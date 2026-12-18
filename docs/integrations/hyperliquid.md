@@ -1883,9 +1883,12 @@ Existing HTTP timeouts, retries, and rate-limit waits apply.
 ## Connection management
 
 WebSocket disconnects trigger automatic reconnect with exponential backoff from 250 ms to 5 seconds.
-Reconnect queues all active subscriptions and then forwards `Reconnected`. Order books rebuild from
-snapshots; each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
+The client forwards `Reconnected` before replaying active subscriptions. Order books rebuild from
+snapshots. Each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
+
+An unsubscribe still queued at reconnect can run after replay. If replay includes an expired
+outcome, the venue can close the replacement socket before the unsubscribe takes effect.
 
 A heartbeat ping is sent every 30 seconds to keep the connection alive (Hyperliquid closes
 idle connections after 60 seconds). The shared transport treats 90 seconds without any inbound

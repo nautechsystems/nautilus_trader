@@ -22,6 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -74,6 +75,7 @@ use crate::{
     },
 };
 
+const MESSAGE_QUOTA_TIMEOUT_MS: u64 = 120_000;
 const HEARTBEAT_MESSAGE: &str = r#"{"method":"ping"}"#;
 const CANDLE_COMPLETION_GRACE_MS: u64 = 2_000;
 
@@ -104,6 +106,7 @@ pub enum HandlerCommand {
     Resubscribe { subscription: SubscriptionRequest },
     /// Writes a book subscription on the current connection, opening `gate` once written.
     ///
+    /// A write lost with that connection completes once reconnect replay has sent the book.
     /// With `replace`, sends the unsubscribe first so the venue restarts the stream with a
     /// snapshot. The write always runs, since the stream registry already counts it; `cancel`
     /// only keeps the gate closed.
@@ -242,6 +245,8 @@ impl AllMidsDataTypeCache {
     }
 }
 
+type BookCompletion = tokio::sync::oneshot::Sender<Result<(), HyperliquidWsError>>;
+
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
@@ -251,15 +256,18 @@ pub(super) struct FeedHandler {
     cmd_closed: bool,
     raw_closed: bool,
     reconnect_epoch: Option<u64>,
+    observed_epoch: u64,
+    observed_socket_dropped: bool,
     out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
+    sent: AHashMap<String, SubscriptionRequest>,
+    lost_books: VecDeque<(String, CancellationToken, SnapshotGate, BookCompletion)>,
     all_mids_data_types: AllMidsDataTypeCache,
     post_router: Arc<PostRouter>,
     rate_limits: Arc<WebSocketRateLimits>,
     client_id: u64,
     heartbeat: tokio::time::Interval,
-    retry_manager: RetryManager<HyperliquidWsError>,
     retry_manager_post: RetryManager<PostSendError>,
     message_buffer: VecDeque<NautilusWsMessage>,
     instruments: AHashMap<Ustr, InstrumentAny>,
@@ -307,15 +315,18 @@ impl FeedHandler {
             cmd_closed: false,
             raw_closed: false,
             reconnect_epoch: None,
+            observed_epoch: 0,
+            observed_socket_dropped: false,
             out_tx,
             account_id,
             subscriptions,
+            sent: AHashMap::new(),
+            lost_books: VecDeque::new(),
             all_mids_data_types: AllMidsDataTypeCache::default(),
             post_router,
             rate_limits,
             client_id,
             heartbeat,
-            retry_manager: create_websocket_retry_manager(),
             retry_manager_post: create_websocket_retry_manager(),
             message_buffer: VecDeque::new(),
             instruments: AHashMap::new(),
@@ -345,32 +356,49 @@ impl FeedHandler {
         self.signal.load(Ordering::Relaxed)
     }
 
-    async fn send_with_retry(&self, payload: String) -> anyhow::Result<()> {
-        if let Some(client) = &self.client {
-            let rate_key = self.rate_limits.message_key();
-            self.retry_manager
-                .invocation(
-                    "websocket_send",
-                    || {
-                        let payload = payload.clone();
-                        async move {
-                            client
-                                .send_text(payload, Some(std::slice::from_ref(&rate_key)))
-                                .await
-                                .map_err(|e| {
-                                    HyperliquidWsError::ClientError(format!("Send failed: {e}"))
-                                })
-                        }
-                    },
-                    should_retry_hyperliquid_error,
-                    |e| create_hyperliquid_timeout_error(e.to_string()),
-                )
-                .execute()
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            Err(anyhow::anyhow!("No WebSocket client available"))
+    pub(super) fn is_observed_socket_live(&self) -> bool {
+        !self.observed_socket_dropped
+            && self.client.as_ref().is_some_and(|client| {
+                client.is_active() && client.connection_epoch() == self.observed_epoch
+            })
+    }
+
+    async fn send_on_observed_socket(&mut self, payload: String) -> Result<(), HyperliquidWsError> {
+        if self.observed_socket_dropped {
+            return Err(SendError::ConnectionChanged.into());
         }
+
+        let client = self.client.as_ref().ok_or_else(|| {
+            HyperliquidWsError::ClientError("No WebSocket client available".to_string())
+        })?;
+
+        let epoch = self.observed_epoch;
+        let result = tokio::select! {
+            biased;
+            () = async {
+                while !client.is_reconnecting() && client.connection_epoch() == epoch {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => Err(SendError::ConnectionChanged.into()),
+            result = async {
+                // The writer can still send after the caller stops waiting for its reply
+                tokio::time::timeout(
+                    Duration::from_millis(MESSAGE_QUOTA_TIMEOUT_MS),
+                    self.rate_limits.acquire_message(),
+                )
+                    .await
+                    .map_err(|_| HyperliquidWsError::OperationTimeout {
+                        timeout_ms: MESSAGE_QUOTA_TIMEOUT_MS,
+                    })?;
+                client.send_text_on_connection(payload, None, epoch).await.map_err(Into::into)
+            } => result,
+        };
+
+        if result.as_ref().is_err_and(is_socket_drop_error) {
+            self.observed_socket_dropped = true;
+        }
+
+        result
     }
 
     pub(super) async fn next(&mut self) -> Option<NautilusWsMessage> {
@@ -417,6 +445,10 @@ impl FeedHandler {
                             return None;
                         }
                         HandlerCommand::Subscribe { subscriptions } => {
+                            for key in subscriptions.iter().map(subscription_to_key) {
+                                self.rate_limits.dequeue_subscription(self.client_id, &key);
+                            }
+
                             self.subscribe(subscriptions).await;
                         }
                         HandlerCommand::Unsubscribe { subscriptions } => {
@@ -436,7 +468,13 @@ impl FeedHandler {
                             // The registry already counts the stream, so skipping or interrupting
                             // the write could leave a stream that depth shares unsubscribed; a
                             // later queued unsubscribe settles the final state instead.
-                            let result = self.write_book(subscription, replace).await;
+                            let result = self.write_book(&subscription, replace).await;
+
+                            if result.as_ref().is_err_and(is_socket_drop_error) {
+                                let key = subscription_to_key(&subscription);
+                                self.lost_books.push_back((key, cancel, gate, completion));
+                                continue;
+                            }
 
                             if result.is_ok() && !cancel.is_cancelled() {
                                 gate.open();
@@ -573,7 +611,10 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
+                                self.sent.clear();
+                                self.observed_socket_dropped = false;
                                 self.reconnect_epoch = Some(epoch);
+                                self.observed_epoch = epoch;
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
                             }
@@ -701,9 +742,10 @@ impl FeedHandler {
 
                 _ = self.heartbeat.tick() => {
                     if self.client.as_ref().is_some_and(WebSocketClient::is_active)
-                        && let Err(e) = self.send_with_retry(
+                        && let Err(e) = self.send_on_observed_socket(
                             HEARTBEAT_MESSAGE.to_string(),
                         ).await
+                        && !is_socket_drop_error(&e)
                     {
                         log::error!("Error sending WebSocket heartbeat: {e}");
                     }
@@ -883,43 +925,64 @@ impl FeedHandler {
             }
 
             self.all_mids_data_types.apply(&subscription, true);
-            let request = HyperliquidWsRequest::Subscribe { subscription };
-            match serde_json::to_string(&request) {
-                Ok(payload) => {
-                    log::debug!("Sending subscribe payload ({} bytes)", payload.len());
-                    let compact = self.prepare_compact_request(&request);
-                    if let Err(e) = self.send_with_retry(payload).await {
-                        self.compact_write_failed(compact);
-                        log::error!("Error subscribing to {key}: {e}");
-                        self.subscriptions.mark_failure(&key);
-                    }
+
+            let request = HyperliquidWsRequest::Subscribe {
+                subscription: subscription.clone(),
+            };
+
+            if let Err(e) = self.send_subscription_request(&request).await {
+                if !is_socket_drop_error(&e) {
+                    log::error!("Error subscribing to {key}: {e}");
                 }
-                Err(e) => {
-                    log::error!("Error serializing subscription for {key}: {e}");
-                    self.subscriptions.mark_failure(&key);
-                }
+
+                self.subscriptions.mark_failure(&key);
+            } else {
+                self.sent.insert(key, subscription);
             }
         }
     }
 
-    async fn send_book_request(
+    pub(super) async fn replay_subscription(&mut self, subscription: SubscriptionRequest) -> bool {
+        if !self.is_observed_socket_live() {
+            return false;
+        }
+
+        let key = subscription_to_key(&subscription);
+        self.subscribe(vec![subscription]).await;
+
+        if self.sent.contains_key(&key) {
+            return true;
+        }
+
+        if self.is_observed_socket_live()
+            && let Some(client) = &self.client
+            && client.request_reconnect()
+        {
+            log::warn!("Requested WebSocket reconnect after replay failed for {key}");
+        }
+
+        false
+    }
+
+    async fn send_subscription_request(
         &mut self,
         request: &HyperliquidWsRequest,
-        rate_keys: Option<&[Ustr]>,
-        epoch: u64,
     ) -> Result<(), HyperliquidWsError> {
         let payload = serialize_request(request)?;
-        let compact = self.prepare_compact_request(request);
-        let result = match &self.client {
-            Some(client) => client
-                .send_text_on_connection(payload, rate_keys, epoch)
-                .await
-                .map_err(HyperliquidWsError::from),
-            None => Err(HyperliquidWsError::ClientError(
-                "No WebSocket client available".to_string(),
-            )),
-        };
+        let len = payload.len();
 
+        match request {
+            HyperliquidWsRequest::Subscribe { .. } => {
+                log::debug!("Sending subscribe payload ({len} bytes)");
+            }
+            HyperliquidWsRequest::Unsubscribe { .. } => {
+                log::debug!("Sending unsubscribe payload ({len} bytes)");
+            }
+            _ => {}
+        }
+
+        let compact = self.prepare_compact_request(request);
+        let result = self.send_on_observed_socket(payload).await;
         if result.is_err() {
             self.compact_write_failed(compact);
         }
@@ -928,20 +991,11 @@ impl FeedHandler {
 
     async fn write_book(
         &mut self,
-        subscription: SubscriptionRequest,
+        subscription: &SubscriptionRequest,
         replace: bool,
     ) -> Result<(), HyperliquidWsError> {
-        let epoch = self
-            .client
-            .as_ref()
-            .ok_or_else(|| {
-                HyperliquidWsError::ClientError("No WebSocket client available".to_string())
-            })?
-            .connection_epoch();
-
-        let key = subscription_to_key(&subscription);
-        let rate_key = self.rate_limits.message_key();
-        let rate_keys = Some(std::slice::from_ref(&rate_key));
+        let key = subscription_to_key(subscription);
+        let subscription = self.sent.get(&key).unwrap_or(subscription).clone();
 
         if replace {
             // Keeps the stream desired for reconnect replay; its unsubscribe ack is then stale
@@ -950,8 +1004,10 @@ impl FeedHandler {
             let request = HyperliquidWsRequest::Unsubscribe {
                 subscription: subscription.clone(),
             };
-            self.send_book_request(&request, rate_keys, epoch).await?;
+
+            self.send_subscription_request(&request).await?;
         } else {
+            self.rate_limits.dequeue_subscription(self.client_id, &key);
             self.subscriptions.mark_subscribe(&key);
 
             if let Err(e) = self
@@ -965,12 +1021,35 @@ impl FeedHandler {
         }
 
         let request = HyperliquidWsRequest::Subscribe { subscription };
-        if let Err(e) = self.send_book_request(&request, rate_keys, epoch).await {
+        if let Err(e) = self.send_subscription_request(&request).await {
             self.subscriptions.mark_failure(&key);
             return Err(e);
         }
 
         Ok(())
+    }
+
+    pub(super) fn complete_replay(&mut self) {
+        while self.is_observed_socket_live()
+            && let Some((key, cancel, gate, completion)) = self.lost_books.pop_front()
+        {
+            let result = if cancel.is_cancelled() {
+                Ok(())
+            } else if self.sent.contains_key(&key) {
+                gate.open();
+                if !self.is_observed_socket_live() {
+                    gate.lock().close();
+                    self.lost_books.push_front((key, cancel, gate, completion));
+                    return;
+                }
+                Ok(())
+            } else {
+                let message = format!("Reconnect replay did not send book {key}");
+                Err(HyperliquidWsError::Connection(message))
+            };
+
+            let _ = completion.send(result);
+        }
     }
 
     async fn unsubscribe(&mut self, subscriptions: Vec<SubscriptionRequest>) {
@@ -979,19 +1058,13 @@ impl FeedHandler {
             self.subscriptions.mark_unsubscribe(&key);
             self.all_mids_data_types.apply(&subscription, false);
 
+            // Replay can reopen a book with other options, and the venue matches the full payload
+            let subscription = self.sent.remove(&key).unwrap_or(subscription);
             let request = HyperliquidWsRequest::Unsubscribe { subscription };
-            match serde_json::to_string(&request) {
-                Ok(payload) => {
-                    log::debug!("Sending unsubscribe payload ({} bytes)", payload.len());
-                    let compact = self.prepare_compact_request(&request);
-                    if let Err(e) = self.send_with_retry(payload).await {
-                        self.compact_write_failed(compact);
-                        log::error!("Error unsubscribing from {key}: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Error serializing unsubscription for {key}: {e}");
-                }
+            if let Err(e) = self.send_subscription_request(&request).await
+                && !is_socket_drop_error(&e)
+            {
+                log::error!("Error unsubscribing from {key}: {e}");
             }
         }
     }
@@ -2031,6 +2104,16 @@ where
     send().await
 }
 
+// A reconnect follows each of these, so replay restores desired subscriptions
+fn is_socket_drop_error(error: &HyperliquidWsError) -> bool {
+    matches!(
+        error,
+        HyperliquidWsError::TransportSend(
+            SendError::ConnectionChanged | SendError::BrokenPipe(_) | SendError::WriteTimeout
+        )
+    )
+}
+
 fn should_retry_post_send(error: &PostSendError) -> bool {
     matches!(
         error,
@@ -2154,29 +2237,9 @@ pub(super) fn subscription_to_key(sub: &SubscriptionRequest) -> String {
     }
 }
 
-/// Determines whether a Hyperliquid WebSocket error should trigger a retry.
-pub(crate) fn should_retry_hyperliquid_error(error: &HyperliquidWsError) -> bool {
-    match error {
-        HyperliquidWsError::TungsteniteError(_) => true,
-        HyperliquidWsError::ClientError(msg) => {
-            let msg_lower = msg.to_lowercase();
-            msg_lower.contains("timeout")
-                || msg_lower.contains("timed out")
-                || msg_lower.contains("connection")
-                || msg_lower.contains("network")
-        }
-        _ => false,
-    }
-}
-
 fn serialize_request(request: &HyperliquidWsRequest) -> Result<String, HyperliquidWsError> {
     serde_json::to_string(request)
         .map_err(|e| HyperliquidWsError::MessageSerialization(e.to_string()))
-}
-
-/// Creates a timeout error for Hyperliquid retry logic.
-pub(crate) fn create_hyperliquid_timeout_error(msg: String) -> HyperliquidWsError {
-    HyperliquidWsError::ClientError(msg)
 }
 
 #[cfg(test)]
@@ -2191,6 +2254,7 @@ pub(super) mod tests {
     };
 
     use ahash::{AHashMap, AHashSet};
+    use futures_util::StreamExt;
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
@@ -2204,8 +2268,10 @@ pub(super) mod tests {
     use nautilus_network::{
         RECONNECTED,
         error::SendError,
+        mode::ConnectionMode,
+        ratelimiter::quota::Quota,
         retry::{RetryConfig, RetryError, RetryManager},
-        websocket::SubscriptionState,
+        websocket::{SubscriptionState, WebSocketConfig, channel_epoch_message_handler},
     };
     use parking_lot::Mutex;
     use rstest::rstest;
@@ -2231,7 +2297,7 @@ pub(super) mod tests {
         },
         AllMidsDataTypeCache, AssetContextCaches, CandleExpiry, CandleStreams, FeedHandler,
         FrameContext, HandlerCommand, PostSendError, send_post_before_deadline,
-        send_post_with_retry, should_retry_post_send,
+        send_post_with_retry, should_retry_post_send, subscription_to_key,
     };
     use crate::{
         common::{
@@ -3252,6 +3318,372 @@ pub(super) mod tests {
         assert!(cancelled_gate.lock().is_closed());
     }
 
+    const BBO_FRAME: &str = r#"{"channel":"bbo","data":{"coin":"BTC","time":1700000000000,"bbo":[{"px":"98450.5","sz":"1.0","n":1},{"px":"98451.0","sz":"1.0","n":1}]}}"#;
+
+    async fn connected_ws_client(
+        reconnects: u64,
+    ) -> (
+        super::WebSocketClient,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let accept = async || {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        };
+
+        let connect = super::WebSocketClient::epoch_builder()
+            .config(WebSocketConfig::builder().url(url).build().unwrap())
+            .epoch_handler(channel_epoch_message_handler().0)
+            .connect();
+        let (client, mut socket) = tokio::join!(connect, accept());
+        let client = client.unwrap();
+
+        for epoch in 1..=reconnects {
+            assert!(client.request_reconnect());
+            socket = accept().await;
+            let replaced = || async { client.is_active() && client.connection_epoch() == epoch };
+            nautilus_common::testing::wait_until_async(replaced, Duration::from_secs(5)).await;
+        }
+
+        (client, socket)
+    }
+
+    #[tokio::test]
+    async fn book_write_before_reconnect_notice_is_left_to_replay() {
+        let (client, _socket) = connected_ws_client(1).await;
+
+        // The new socket is live, but the handler has not seen its reconnect notice
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        let book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+
+        let result = handler.write_book(&book, true).await;
+        assert!(result.as_ref().is_err_and(super::is_socket_drop_error));
+    }
+
+    #[tokio::test]
+    async fn ordinary_subscribe_waits_for_late_quota() {
+        let (client, mut socket) = connected_ws_client(0).await;
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        tokio::time::pause();
+        let limits = &handler.rate_limits;
+        let key = limits.message_key();
+        let quota = Quota::with_period(Duration::from_secs(60)).unwrap();
+        limits.messages.add_quota_for_key(key, quota);
+        assert!(limits.messages.check_key(&key).is_ok());
+
+        let subscription = SubscriptionRequest::Trades {
+            coin: Ustr::from("BTC"),
+        };
+
+        handler.subscribe(vec![subscription]).await;
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(
+            frame.as_str(),
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_quota_timeout_reconnects_with_topic_pending() {
+        let (client, _socket) = connected_ws_client(0).await;
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        tokio::time::pause();
+        let limits = &handler.rate_limits;
+        let key = limits.message_key();
+        let quota = Quota::with_period(Duration::from_secs(180)).unwrap();
+        limits.messages.add_quota_for_key(key, quota);
+        assert!(limits.messages.check_key(&key).is_ok());
+
+        let subscription = SubscriptionRequest::Trades {
+            coin: Ustr::from("BTC"),
+        };
+
+        assert!(!handler.replay_subscription(subscription).await);
+        assert!(handler.client.as_ref().unwrap().is_reconnecting());
+        assert_eq!(
+            handler.subscriptions.pending_subscribe_topics(),
+            ["trades:BTC"]
+        );
+        assert!(handler.sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_replay_preserves_frames_and_waits_to_complete_books() {
+        let (client, _socket) = connected_ws_client(2).await;
+
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+        handler.raw_rx = raw_rx;
+        handler.out_tx = out_tx;
+
+        let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        handler.lost_books.push_back((
+            "l2Book:BTC".to_string(),
+            CancellationToken::new(),
+            gate.clone(),
+            completion_tx,
+        ));
+        let (missing_tx, mut missing_rx) = tokio::sync::oneshot::channel();
+        let missing_gate = SnapshotGate::default();
+        missing_gate.lock().close();
+        let missing_key = "l2Book:ETH".to_string();
+        handler.lost_books.push_back((
+            missing_key.clone(),
+            CancellationToken::new(),
+            missing_gate.clone(),
+            missing_tx,
+        ));
+
+        raw_tx.send((1, Message::Text(RECONNECTED.into()))).unwrap();
+        raw_tx.send((1, Message::Text(BBO_FRAME.into()))).unwrap();
+        raw_tx.send((2, Message::Text(RECONNECTED.into()))).unwrap();
+
+        let notice = handler.next().await.unwrap();
+        assert!(matches!(notice, NautilusWsMessage::Reconnected));
+        handler.send(notice).unwrap();
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok((NautilusWsMessage::Reconnected, Some(1)))
+        ));
+
+        // Epoch 1 is superseded. Its received frames remain valid, but its book writes cannot settle
+        handler.complete_replay();
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Quote(_))
+        ));
+        assert!(gate.lock().is_closed());
+        assert!(completion_rx.try_recv().is_err());
+        assert!(missing_rx.try_recv().is_err());
+
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+        handler.observed_socket_dropped = true;
+        assert!(!handler.is_observed_socket_live());
+        handler.complete_replay();
+        assert!(gate.lock().is_closed());
+        handler.sent.insert(
+            missing_key,
+            SubscriptionRequest::L2Book {
+                coin: Ustr::from("ETH"),
+                n_sig_figs: None,
+                mantissa: None,
+            },
+        );
+
+        raw_tx.send((2, Message::Text(RECONNECTED.into()))).unwrap();
+        raw_tx.send((2, Message::Text(BBO_FRAME.into()))).unwrap();
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+        assert!(handler.is_observed_socket_live());
+
+        let book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+
+        handler.subscribe(vec![book]).await;
+        handler.complete_replay();
+        assert!(!gate.lock().is_closed());
+        assert!(completion_rx.await.unwrap().is_ok());
+        assert!(missing_gate.lock().is_closed());
+        assert!(matches!(
+            missing_rx.await.unwrap(),
+            Err(HyperliquidWsError::Connection(message))
+                if message == "Reconnect replay did not send book l2Book:ETH"
+        ));
+
+        handler.send(NautilusWsMessage::Reconnected).unwrap();
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok((NautilusWsMessage::Reconnected, Some(2)))
+        ));
+
+        let live = handler.next().await.unwrap();
+        assert!(matches!(live, NautilusWsMessage::Quote(_)));
+        handler.send(live).unwrap();
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok((NautilusWsMessage::Quote(_), None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_book_completion_leaves_later_write_pending() {
+        let (client, _socket) = connected_ws_client(0).await;
+        let mode = client.connection_mode_atomic();
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        let [(first_gate, first), (second_gate, mut second)] = ["BTC", "ETH"].map(|coin| {
+            let book = SubscriptionRequest::L2Book {
+                coin: Ustr::from(coin),
+                n_sig_figs: None,
+                mantissa: None,
+            };
+            let key = subscription_to_key(&book);
+            handler.sent.insert(key.clone(), book);
+            let gate = SnapshotGate::default();
+            gate.lock().close();
+            let (completion, receiver) = tokio::sync::oneshot::channel();
+            handler
+                .lost_books
+                .push_back((key, CancellationToken::new(), gate.clone(), completion));
+            (gate, receiver)
+        });
+        let blocked_gate = second_gate.clone();
+        let runtime = tokio::runtime::Handle::current();
+
+        let (handler, first, reconnected) = tokio::task::spawn_blocking(move || {
+            let blocked = blocked_gate.lock();
+
+            let settle = std::thread::spawn(move || {
+                handler.complete_replay();
+                handler
+            });
+            let first = runtime
+                .block_on(async { tokio::time::timeout(Duration::from_secs(5), first).await });
+            let reconnected = ConnectionMode::request_reconnect(&mode);
+            drop(blocked);
+            (settle.join().unwrap(), first, reconnected)
+        })
+        .await
+        .unwrap();
+
+        assert!(first.unwrap().unwrap().is_ok());
+        assert!(reconnected);
+        assert!(!first_gate.lock().is_closed());
+        assert!(second_gate.lock().is_closed());
+        assert!(matches!(
+            second.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(handler.lost_books.front().unwrap().0, "l2Book:ETH");
+    }
+
+    #[tokio::test]
+    async fn unsent_compact_request_after_socket_drop_does_not_invalidate_replacement_socket() {
+        let (client, _socket) = connected_ws_client(1).await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+        handler.raw_rx = raw_rx;
+
+        let compact_book = SubscriptionRequest::L2 {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+
+        // Both compact commands abort on the superseded epoch and must clear pending
+        handler.subscribe(vec![compact_book.clone()]).await;
+        handler.unsubscribe(vec![compact_book]).await;
+        assert!(
+            handler
+                .compact_books
+                .get(&Ustr::from("BTC"))
+                .is_some_and(|stream| stream.pending.is_empty())
+        );
+
+        raw_tx
+            .send((
+                0,
+                Message::Text(r#"{"channel":"error","data":"unrelated error"}"#.into()),
+            ))
+            .unwrap();
+        raw_tx.send((0, Message::Text(BBO_FRAME.into()))).unwrap();
+        raw_tx.send((1, Message::Text(RECONNECTED.into()))).unwrap();
+
+        // The old-epoch error frame must not clear compact_books or reconnect epoch 1
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Quote(_))
+        ));
+        assert!(
+            handler
+                .compact_books
+                .get(&Ustr::from("BTC"))
+                .is_some_and(|stream| stream.pending.is_empty())
+        );
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+        assert!(handler.is_observed_socket_live());
+    }
+
+    #[tokio::test]
+    async fn book_replace_and_unsubscribe_match_last_sent_options() {
+        let (client, socket) = connected_ws_client(0).await;
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        let replayed = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+
+        let original = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: Some(5),
+            mantissa: Some(2),
+        };
+
+        handler.subscribe(vec![replayed]).await;
+        handler.write_book(&original, true).await.unwrap();
+        handler.unsubscribe(vec![original]).await;
+        handler
+            .subscribe(vec![SubscriptionRequest::Bbo {
+                coin: Ustr::from("BTC"),
+            }])
+            .await;
+
+        let frames: Vec<_> = socket
+            .map(|frame| frame.unwrap().into_text().unwrap().to_string())
+            .take_while(|frame| std::future::ready(!frame.contains("bbo")))
+            .collect()
+            .await;
+        assert_eq!(
+            frames,
+            [
+                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+                r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+                r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+            ]
+        );
+    }
+
     fn retry_manager_with_backoff() -> RetryManager<PostSendError> {
         RetryManager::new(RetryConfig {
             max_retries: 1,
@@ -3411,6 +3843,18 @@ pub(super) mod tests {
             should_retry_post_send(&PostSendError::Transport(error)),
             expected
         );
+    }
+
+    #[rstest]
+    #[case(SendError::ConnectionChanged, true)]
+    #[case(SendError::BrokenPipe("transport failed".to_string()), true)]
+    #[case(SendError::BrokenPipe("connection reset by peer".to_string()), true)]
+    #[case(SendError::WriteTimeout, true)]
+    #[case(SendError::Closed, false)]
+    #[case(SendError::Timeout, false)]
+    #[case(SendError::BufferFull, false)]
+    fn lost_book_write_is_left_to_replay(#[case] error: SendError, #[case] expected: bool) {
+        assert_eq!(super::is_socket_drop_error(&error.into()), expected);
     }
 
     #[tokio::test]
