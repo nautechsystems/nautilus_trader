@@ -38,7 +38,7 @@ use nautilus_model::{
     },
     instruments::{InstrumentAny, SyntheticInstrument},
     orderbook::OrderBook,
-    orders::OrderAny,
+    orders::{Order, OrderAny},
     position::Position,
     types::{Currency, Money},
 };
@@ -55,6 +55,7 @@ struct TestCacheDatabaseState {
     strategies: AHashMap<StrategyId, AHashMap<String, Bytes>>,
     instrument_closes: AHashMap<InstrumentId, InstrumentClose>,
     events: Vec<String>,
+    order_writes: Vec<String>,
     fail_load_actor: bool,
     fail_load_strategy: bool,
     fail_update_actor: bool,
@@ -92,6 +93,12 @@ impl TestCacheDatabaseControl {
     #[must_use]
     pub fn events(&self) -> Vec<String> {
         self.state.lock().events.clone()
+    }
+
+    /// Returns order additions and quantity updates in persistence order.
+    #[must_use]
+    pub fn order_writes(&self) -> Vec<String> {
+        self.state.lock().order_writes.clone()
     }
 
     /// Seeds actor state for a later load.
@@ -358,7 +365,12 @@ impl CacheDatabaseAdapter for TestCacheDatabase {
         Ok(())
     }
 
-    fn add_order(&self, _order: &OrderAny, _client_id: Option<ClientId>) -> anyhow::Result<()> {
+    fn add_order(&self, order: &OrderAny, _client_id: Option<ClientId>) -> anyhow::Result<()> {
+        self.control.state.lock().order_writes.push(format!(
+            "add_order:{}:{}",
+            order.client_order_id(),
+            order.init_event().quantity
+        ));
         Ok(())
     }
 
@@ -487,7 +499,14 @@ impl CacheDatabaseAdapter for TestCacheDatabase {
         Ok(())
     }
 
-    fn update_order(&self, _order_event: &OrderEventAny) -> anyhow::Result<()> {
+    fn update_order(&self, order_event: &OrderEventAny) -> anyhow::Result<()> {
+        if let OrderEventAny::Updated(update) = order_event {
+            self.control.state.lock().order_writes.push(format!(
+                "update_order:{}:{}",
+                update.client_order_id, update.quantity
+            ));
+        }
+
         Ok(())
     }
 

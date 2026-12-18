@@ -60,7 +60,7 @@ use nautilus_common::{
     },
     runner::{
         TradingCommandMessage, capture_trading_cmd, trading_cmd_is_dispatching,
-        try_get_trading_cmd_sender,
+        try_get_trading_cmd_sender, with_deferred_trading_commands,
     },
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -226,7 +226,7 @@ impl ExecutionEngine {
             MessagingSwitchboard::exec_engine_process(),
             TypedIntoHandler::from(move |event: OrderEventAny| {
                 if let Some(rc) = weak2.upgrade() {
-                    rc.borrow_mut().process(&event);
+                    with_deferred_trading_commands(|| rc.borrow_mut().process(&event));
                 }
             }),
         );
@@ -1748,10 +1748,7 @@ impl ExecutionEngine {
         if let Some(cid) = command.client_id()
             && self.external_clients.contains(&cid)
         {
-            let topic = format!("commands.trading.{cid}");
-            msgbus::publish_any(topic.into(), &command);
-
-            // The external client now owns the submitted orders, exactly like a registered client
+            // A synchronous subscriber can cancel or acknowledge during publication
             match &command {
                 TradingCommand::SubmitOrder(cmd) => {
                     self.cache
@@ -1765,6 +1762,9 @@ impl ExecutionEngine {
                 }
                 _ => {}
             }
+
+            let topic = format!("commands.trading.{cid}");
+            msgbus::publish_any(topic.into(), &command);
 
             if self.config.debug {
                 log::debug!("Skipping execution command for external client {cid}: {command}");

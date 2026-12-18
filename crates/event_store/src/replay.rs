@@ -3436,6 +3436,11 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            "mark_order_algorithm_handoff",
+            CacheMutationRecoveryClass::MissingLiveRecovery,
+            &[],
+        ),
+        cache_mutation(
             "mark_orders_dispatched",
             CacheMutationRecoveryClass::MissingLiveRecovery,
             &[],

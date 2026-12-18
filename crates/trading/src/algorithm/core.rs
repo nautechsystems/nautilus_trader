@@ -88,8 +88,6 @@ pub struct ExecutionAlgorithmCore {
     /// Tracks uncompensated late-fill quantity per primary order, discharged
     /// against later spawn restorations.
     spawn_fill_debts: AHashMap<ClientOrderId, Quantity>,
-    /// Tracks submission handoffs until the cached primary leaves local control.
-    handed_off_primaries: AHashSet<ClientOrderId>,
     /// Maps primary order client IDs to the command params supplied at submission.
     submit_params: AHashMap<ClientOrderId, Params>,
     /// The portfolio shared by the trader.
@@ -139,7 +137,6 @@ impl Debug for ExecutionAlgorithmCore {
             .field("subscribed_strategies", &self.subscribed_strategies.len())
             .field("spawn_reductions", &self.spawn_reductions.len())
             .field("spawn_fill_debts", &self.spawn_fill_debts.len())
-            .field("handed_off_primaries", &self.handed_off_primaries.len())
             .field("submit_params", &self.submit_params.len())
             .field(
                 "strategy_event_handlers",
@@ -175,7 +172,6 @@ impl ExecutionAlgorithmCore {
             subscribed_strategies: AHashSet::new(),
             spawn_reductions: AHashMap::new(),
             spawn_fill_debts: AHashMap::new(),
-            handed_off_primaries: AHashSet::new(),
             submit_params: AHashMap::new(),
             portfolio: None,
             strategy_event_handlers: IndexMap::new(),
@@ -353,24 +349,17 @@ impl ExecutionAlgorithmCore {
         }
     }
 
-    /// Marks a primary order as handed off for submission and clears its spawn accounting.
-    pub(crate) fn mark_primary_handed_off(&mut self, primary_id: ClientOrderId) {
-        self.clear_primary_spawn_state(primary_id);
-        self.handed_off_primaries.insert(primary_id);
-    }
-
     /// Clears accounting once the primary can no longer be changed locally.
     pub(crate) fn clear_primary_spawn_state(&mut self, primary_id: ClientOrderId) {
         self.spawn_reductions
             .retain(|_, reduction| reduction.primary_id != primary_id);
         self.spawn_fill_debts.remove(&primary_id);
-        self.handed_off_primaries.remove(&primary_id);
     }
 
     /// Returns whether a primary submission is awaiting a non-local cached status.
     #[must_use]
     pub(crate) fn primary_was_handed_off(&self, primary_id: ClientOrderId) -> bool {
-        self.handed_off_primaries.contains(&primary_id)
+        self.cache_ref().is_order_algorithm_handed_off(&primary_id)
     }
 
     /// Discards debt that can no longer be discharged after primary submission.
@@ -420,7 +409,6 @@ impl ExecutionAlgorithmCore {
         self.subscribed_strategies.clear();
         self.spawn_reductions.clear();
         self.spawn_fill_debts.clear();
-        self.handed_off_primaries.clear();
         self.submit_params.clear();
         self.strategy_event_handlers.clear();
     }
@@ -661,11 +649,10 @@ mod tests {
     }
 
     #[rstest]
-    fn test_primary_handoff_clears_only_its_spawn_state() {
+    fn test_clear_primary_spawn_state_preserves_other_primaries() {
         let mut core = ExecutionAlgorithmCore::new(create_test_config());
         let primary_a = ClientOrderId::from("A");
         let primary_b = ClientOrderId::from("B");
-        let primary_c = ClientOrderId::from("C");
         let child_a = ClientOrderId::from("A-E1");
         let child_b = ClientOrderId::from("B-E1");
         core.track_pending_spawn_reduction(child_a, primary_a, Quantity::from("0.3"), false);
@@ -673,14 +660,10 @@ mod tests {
         core.add_spawn_fill_debt(primary_a, Quantity::from("0.1"));
         core.add_spawn_fill_debt(primary_b, Quantity::from("0.2"));
 
-        core.mark_primary_handed_off(primary_c);
-        core.mark_primary_handed_off(primary_a);
+        core.clear_primary_spawn_state(primary_a);
 
         assert!(core.spawn_reduction(child_a).is_none());
         assert!(core.spawn_fill_debt(primary_a).is_none());
-        assert!(core.primary_was_handed_off(primary_a));
-        assert!(!core.primary_was_handed_off(primary_b));
-        assert!(core.primary_was_handed_off(primary_c));
         let retained = core.spawn_reduction(child_b).unwrap();
         assert_eq!(retained.primary_id, primary_b);
         assert_eq!(retained.deducted_qty, Quantity::from("0.7"));
@@ -699,13 +682,11 @@ mod tests {
 
         let _ = core.spawn_client_order_id(&primary_id);
         core.add_subscribed_strategy(strategy_id);
-        core.mark_primary_handed_off(primary_id);
 
         core.reset();
 
         assert!(core.spawn_sequence(&primary_id).is_none());
         assert!(!core.is_strategy_subscribed(&strategy_id));
-        assert!(!core.primary_was_handed_off(primary_id));
     }
 
     #[rstest]

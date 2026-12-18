@@ -10889,6 +10889,47 @@ fn test_set_mark_xrate_panics_on_zero(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_algorithm_handoff_is_cleared_on_order_transition_purge_and_reset() {
+    let mut cache = Cache::default();
+    let instrument_id = audusd_sim().id();
+    let ids = ["O-HANDOFF-1", "O-HANDOFF-2"].map(ClientOrderId::from);
+
+    let [primary, other] = ids.map(|client_order_id| {
+        OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from(1))
+            .build()
+    });
+
+    for order in [&primary, &other] {
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache.mark_order_algorithm_handoff(order.client_order_id());
+    }
+
+    assert!(ids.iter().all(|id| cache.is_order_algorithm_handed_off(id)));
+    cache
+        .update_order(&TestOrderEventStubs::submitted(
+            &primary,
+            AccountId::test_default(),
+        ))
+        .unwrap();
+    assert!(!cache.is_order_algorithm_handed_off(&ids[0]));
+    assert!(cache.is_order_algorithm_handed_off(&ids[1]));
+
+    cache.purge_order(ids[1], false).unwrap();
+    assert!(!cache.is_order_algorithm_handed_off(&ids[1]));
+    cache.add_order(other, None, None, false).unwrap();
+    cache.mark_order_algorithm_handoff(ids[1]);
+    cache.reset();
+
+    assert!(
+        ids.iter()
+            .all(|id| !cache.is_order_algorithm_handed_off(id))
+    );
+}
+
+#[rstest]
 fn test_purge_order() {
     let mut cache = Cache::default();
     let audusd_sim = audusd_sim();

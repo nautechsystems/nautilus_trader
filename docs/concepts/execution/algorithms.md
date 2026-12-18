@@ -1,9 +1,8 @@
 # Execution Algorithms
 
 An `ExecutionAlgorithm` receives primary orders selected by `exec_algorithm_id` and can split them
-into smaller spawned orders. NautilusTrader supports custom algorithms and includes a native Rust
-TWAP implementation. Use this page to configure TWAP, write an algorithm, and manage spawned
-orders.
+into smaller spawned orders. Use this page to configure the native Rust TWAP and SPLIT
+algorithms, write a custom algorithm, and manage spawned orders.
 
 For the component and routing model, see [Execution](index.md#execution-flow).
 
@@ -73,6 +72,70 @@ quantity denials, because those instrument limits apply to base quantities.
 If a primary order still has unsent slices and hasn't closed when the trader shuts down, native TWAP
 reports a shutdown error with the primary order ID and remaining quantity. Shutdown doesn't accelerate
 the schedule or wait for venue fills.
+
+## SPLIT (quantity-capped order splitting)
+
+SPLIT submits standalone `MARKET` and `LIMIT` orders in quantity-capped slices through the
+normal risk and execution routes. It dispatches the slices immediately, with the original
+order as the final slice. An order that fits submits unchanged unless its quantity needs
+more decimal places to represent its exact value. The strategy uses the instrument's size precision
+for such a quantity before caching and publishing the initial order. If SPLIT receives a cached
+order that still needs this correction, it publishes an `OrderUpdated` event before submission.
+
+SPLIT uses the instrument's `max_quantity` by default. Set the string-valued
+`exec_algorithm_params["max_child_qty"]` to a positive quantity in instrument units to lower that
+cap or supply a cap when the instrument has no maximum. Each slice must fit the effective cap
+and satisfy the instrument's size precision, increment, and minimum quantity. For orders that
+need multiple slices, SPLIT also applies the instrument's notional bounds at the limit price or the
+available market reference price. Reduce-only orders are exempt from the minimum notional. When SPLIT
+divides a Derive limit order that can rest, it uses the venue's resting minimum quantity.
+
+SPLIT redistributes a remainder below the applicable minimum across slices when a legal split
+exists. If these limits leave no legal split, SPLIT denies the order before submitting any slice.
+
+SPLIT limits each order to 4,096 slices, including the primary, to bound the number of callbacks
+queued during dispatch. If an order requires more slices, SPLIT denies it before submitting any slice.
+
+Register SPLIT on an initialized Rust `BacktestEngine` or `LiveNode`. Set the same algorithm ID
+when creating the order in your registered strategy. With an effective cap of 1,000, this order
+produces two 1,000-unit spawned orders and a 500-unit primary:
+
+```rust
+use nautilus_model::{enums::OrderSide, identifiers::ExecAlgorithmId, types::Quantity};
+use nautilus_trading::{SplitAlgorithm, SplitAlgorithmConfig, Strategy};
+
+let split_id = ExecAlgorithmId::new("SPLIT");
+engine.add_exec_algorithm(SplitAlgorithm::new(SplitAlgorithmConfig {
+    exec_algorithm_id: Some(split_id),
+    ..Default::default()
+}))?;
+
+let order = order_factory.market(
+    instrument_id,
+    OrderSide::Buy,
+    Quantity::from("2500"),
+    None, // time_in_force
+    None, // reduce_only
+    None, // quote_quantity
+    Some(split_id),
+    Some([("max_child_qty".into(), "1000".into())].into()),
+    None, // tags
+    None, // client_order_id
+);
+strategy.submit_order(order, None, None, None)?;
+```
+
+SPLIT denies invalid slice quantities before dispatch. It rejects quote-denominated orders, contingent
+orders, and order lists. A fill-or-kill order must fit in one slice. A limit order's display
+quantity must fit every slice. Route native stops directly by omitting the algorithm ID. An
+emulated stop can use SPLIT after the emulator releases it as a market or limit order.
+
+The primary keeps its client order ID. Use `orders_for_exec_spawn(primary_id)` to track the
+group. Each order can be modified, canceled, or filled independently, so a filled primary can
+still have open spawned orders. With `manage_gtd_expiry` enabled, the strategy manages each
+GTD slice's expiry independently. If a child failure restores quantity to a still-local primary during
+dispatch, SPLIT denies the remainder. Child orders already handed off follow their usual
+lifecycle.
 
 ## Custom execution algorithms
 
@@ -167,7 +230,9 @@ For example, the first order spawned from `O-20230404-001-000` has the ID
 When hyphens are disabled (`use_hyphens_in_client_order_ids=False`), the algorithm derives a
 32-character UUID from the full primary order ID and the spawn sequence. The same inputs produce
 the same child ID. The UUID contains only hexadecimal characters, which meets OKX's client order
-ID requirements.
+ID requirements. For venues with tight ID length limits, set
+`use_hyphens_in_client_order_ids: Some(false)` in the Rust algorithm config to avoid
+appending a suffix to a long primary ID.
 
 When the setting is omitted or `None`, the algorithm uses hyphens if the primary order ID contains
 one.

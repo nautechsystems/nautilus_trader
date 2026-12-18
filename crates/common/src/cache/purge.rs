@@ -327,6 +327,7 @@ impl Cache {
 
         if order_details.is_some() {
             self.orders.remove(&client_order_id);
+            self.orders_algorithm_handed_off.remove(&client_order_id);
         } else {
             log::warn!("Order {client_order_id} not found when purging");
         }

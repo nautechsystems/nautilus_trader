@@ -697,6 +697,26 @@ pub fn trading_cmd_is_dispatching() -> bool {
     TRADING_CMD_DISPATCHES.with(|dispatches| !dispatches.borrow().is_empty())
 }
 
+/// Runs an inline handler and dispatches captured trading commands after it returns.
+///
+/// An installed sender or an enclosing dispatch retains control of command delivery.
+/// If the handler panics, the commands captured by this scope are dropped.
+pub fn with_deferred_trading_commands(handler: impl FnOnce()) {
+    if EXEC_CMD_SENDER.with_borrow(Option::is_some) || trading_cmd_is_dispatching() {
+        handler();
+        return;
+    }
+
+    let guard = TradingCommandDispatchGuard::new(TradingCommandDispatch::Sync(Vec::new()));
+    handler();
+
+    let TradingCommandDispatch::Sync(pending) = guard.finish() else {
+        unreachable!("synchronous dispatch returns scoped commands");
+    };
+
+    dispatch_trading_children(pending, &mut |_| {});
+}
+
 /// Captures a trading command for dispatch after the current endpoint handler returns.
 ///
 /// # Panics
@@ -887,7 +907,14 @@ fn dispatch_trading_cmd(
     message: QueuedTradingCommand,
     before: &mut impl FnMut(&TradingCommandMessage),
 ) {
-    let mut pending = message.dispatch(before, Vec::new());
+    let pending = message.dispatch(before, Vec::new());
+    dispatch_trading_children(pending, before);
+}
+
+fn dispatch_trading_children(
+    mut pending: Vec<QueuedTradingCommand>,
+    before: &mut impl FnMut(&TradingCommandMessage),
+) {
     if pending.is_empty() {
         return;
     }

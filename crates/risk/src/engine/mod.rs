@@ -35,7 +35,10 @@ use nautilus_common::{
     },
     msgbus,
     msgbus::{MessagingSwitchboard, TypedHandler, TypedIntoHandler, get_message_bus},
-    runner::{TradingCommandMessage, try_get_trading_cmd_sender},
+    runner::{
+        TradingCommandMessage, capture_trading_cmd, trading_cmd_is_dispatching,
+        try_get_trading_cmd_sender, with_deferred_trading_commands,
+    },
     throttler::Throttler,
 };
 use nautilus_core::{UUID4, WeakCell};
@@ -45,8 +48,8 @@ use nautilus_execution::trailing::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{
-        AggregationSource, ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide,
-        PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
+        ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide, PriceType, TimeInForce,
+        TradingState, TrailingOffsetType, TriggerType,
     },
     events::{
         OrderDenied, OrderDeniedReason, OrderEventAny, OrderModifyDenied, OrderPriceField,
@@ -149,18 +152,16 @@ impl RiskEngine {
         // event-loop iteration, preventing a synchronous `deny_order()` from
         // dispatching an `OrderDenied` back into a strategy that still holds a
         // mutable borrow - which would otherwise panic on `RefCell` re-entrancy.
-        // If no sender is installed, the queued endpoint falls back to direct dispatch.
         msgbus::register_trading_command_endpoint(
             MessagingSwitchboard::risk_engine_queue_execute(),
             TypedIntoHandler::from(move |cmd: TradingCommand| {
+                let endpoint = MessagingSwitchboard::risk_engine_execute();
                 if let Some(sender) = try_get_trading_cmd_sender() {
-                    sender.execute(TradingCommandMessage::new(
-                        MessagingSwitchboard::risk_engine_execute(),
-                        cmd,
-                    ));
+                    sender.execute(TradingCommandMessage::new(endpoint, cmd));
+                } else if trading_cmd_is_dispatching() {
+                    capture_trading_cmd(TradingCommandMessage::new(endpoint, cmd));
                 } else {
-                    let endpoint = MessagingSwitchboard::risk_engine_execute();
-                    msgbus::send_trading_command(endpoint, cmd);
+                    with_deferred_trading_commands(|| msgbus::send_trading_command(endpoint, cmd));
                 }
             }),
         );
@@ -582,6 +583,14 @@ impl RiskEngine {
     }
 
     fn handle_submit_order(&mut self, command: SubmitOrder) {
+        if self
+            .cache
+            .borrow()
+            .is_order_closed(&command.client_order_id)
+        {
+            return;
+        }
+
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::SubmitOrder(command));
             return;
@@ -1366,9 +1375,10 @@ impl RiskEngine {
 
         for order in orders {
             let price = match order {
-                OrderAny::Market(_) | OrderAny::MarketToLimit(_) => {
-                    self.market_order_price(instrument.id(), order.order_side())
-                }
+                OrderAny::Market(_) | OrderAny::MarketToLimit(_) => self
+                    .cache
+                    .borrow()
+                    .market_order_price(&instrument.id(), order.order_side()),
                 _ => None,
             };
 
@@ -1617,46 +1627,6 @@ impl RiskEngine {
         }
 
         increase
-    }
-
-    fn market_order_price(
-        &self,
-        instrument_id: InstrumentId,
-        order_side: OrderSide,
-    ) -> Option<Price> {
-        let price_type = match order_side {
-            OrderSide::Buy => PriceType::Ask,
-            OrderSide::Sell => PriceType::Bid,
-        };
-
-        let cache = self.cache.borrow();
-
-        if let Some(price) = cache.price(&instrument_id, price_type) {
-            return Some(price);
-        }
-
-        if let Some(price) = cache.price(&instrument_id, PriceType::Last) {
-            return Some(price);
-        }
-
-        let bar_price = |price_type| {
-            cache
-                .bar_types(
-                    Some(&instrument_id),
-                    Some(&price_type),
-                    AggregationSource::External,
-                )
-                .into_iter()
-                .filter_map(|bar_type| {
-                    cache
-                        .bar(bar_type)
-                        .map(|bar| (bar.ts_init, *bar_type, bar.close))
-                })
-                .max_by_key(|(ts_init, bar_type, _)| (*ts_init, *bar_type))
-                .map(|(_, _, price)| price)
-        };
-
-        bar_price(price_type).or_else(|| bar_price(PriceType::Last))
     }
 
     #[allow(

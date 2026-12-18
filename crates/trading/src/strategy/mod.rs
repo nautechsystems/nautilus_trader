@@ -40,6 +40,7 @@ use nautilus_common::{
         Actor, DataActor,
         registry::{ActorAccessError, ActorEntry},
     },
+    cache::OrderLookupError,
     component::{Component, with_component_borrow},
     enums::ComponentState,
     logging::{CMD, EVT, RECV, SEND},
@@ -206,6 +207,9 @@ pub trait Strategy: DataActor {
 
     /// Submits an order list.
     ///
+    /// The first order selects the execution algorithm for a native list.
+    /// The emulator routes each leg separately.
+    ///
     /// # Errors
     ///
     /// Returns an error if the strategy is not registered, the order list is invalid,
@@ -244,6 +248,12 @@ pub trait Strategy: DataActor {
                 );
             }
         }
+
+        let has_emulated_order = orders
+            .iter()
+            .any(|o| o.emulation_trigger().is_some() || o.is_emulated());
+
+        let exec_algorithm_id = orders[0].exec_algorithm_id();
 
         let should_deny = {
             let core = StrategyNative::strategy_core_mut(self);
@@ -311,9 +321,7 @@ pub trait Strategy: DataActor {
 
         let params = params.filter(|params| !params.is_empty());
 
-        let first_order = orders.first();
         let order_inits: Vec<_> = orders.iter().map(|o| o.init_event().clone()).collect();
-        let exec_algorithm_id = first_order.and_then(Order::exec_algorithm_id);
 
         let command = SubmitOrderList::new(
             trader_id,
@@ -328,10 +336,6 @@ pub trait Strategy: DataActor {
             ts_init,
             None, // correlation_id
         );
-
-        let has_emulated_order = orders
-            .iter()
-            .any(|o| o.emulation_trigger().is_some() || o.is_emulated());
 
         if has_emulated_order {
             send_emulator_command(TradingCommand::SubmitOrderList(command));
@@ -350,6 +354,10 @@ pub trait Strategy: DataActor {
     }
 
     /// Modifies an order.
+    ///
+    /// For algorithm orders, the native strategy uses the cached execution client when
+    /// `client_id` is omitted. After dispatch, modifications go through risk even if the
+    /// execution client has yet to acknowledge the order.
     ///
     /// A supplied quantity counts as an update while the order is pending update,
     /// even when the quantity is unchanged. For a closed or pending-cancel order,
@@ -559,14 +567,12 @@ pub trait Strategy: DataActor {
 
         let params = params.filter(|params| !params.is_empty());
 
-        // TODO: Snapshot the order from the cache. Callers identify it by ID; we own the
-        // snapshot so later calls (which take `&OrderAny` and may re-enter the cache)
-        // run without holding a live cache borrow.
-        let order = StrategyNative::strategy_core_mut(self)
-            .cache_rc()
-            .borrow()
-            .try_order_owned(&client_order_id)
-            .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
+        let (order, local_algo_id, client_id) = order_for_command(
+            StrategyNative::strategy_core(self),
+            client_order_id,
+            client_id,
+        )
+        .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
 
         let command_id = UUID4::new();
 
@@ -589,10 +595,7 @@ pub trait Strategy: DataActor {
 
         if order.emulation_trigger().is_some() || order.is_emulated() {
             send_emulator_command(TradingCommand::CancelOrder(command));
-        } else if let Some(algo_id) = order
-            .exec_algorithm_id()
-            .filter(|_| order.is_active_local())
-        {
+        } else if let Some(algo_id) = local_algo_id {
             let endpoint = format!("{algo_id}.execute");
             msgbus::send_any(endpoint.into(), &TradingCommand::CancelOrder(command));
         } else {
@@ -1897,6 +1900,15 @@ pub trait Strategy: DataActor {
         };
 
         let client_order_id = order.client_order_id();
+
+        if core
+            .cache_ref()
+            .order(&client_order_id)
+            .is_some_and(|cached| cached.is_closed() || cached.has_pending_cancel_command())
+        {
+            return Ok(());
+        }
+
         let timer_name = format!("GTD-EXPIRY:{client_order_id}");
 
         let current_time_ns = {
@@ -2051,12 +2063,12 @@ where
 
         let params = params.filter(|params| !params.is_empty());
 
-        // TODO: Snapshot the order from the cache. See `cancel_order` for the rationale.
-        let order = StrategyNative::strategy_core_mut(self)
-            .cache_rc()
-            .borrow()
-            .try_order_owned(&client_order_id)
-            .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
+        let (order, local_algo_id, client_id) = order_for_command(
+            StrategyNative::strategy_core(self),
+            client_order_id,
+            client_id,
+        )
+        .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
 
         let mut updating = false;
         if quantity.is_some_and(|q| q != order.quantity() || order.is_pending_update()) {
@@ -2126,10 +2138,7 @@ where
 
         if order.emulation_trigger().is_some() || order.is_emulated() {
             send_emulator_command(TradingCommand::ModifyOrder(command));
-        } else if let Some(algo_id) = order
-            .exec_algorithm_id()
-            .filter(|_| order.is_active_local())
-        {
+        } else if let Some(algo_id) = local_algo_id {
             let endpoint = format!("{algo_id}.execute");
             msgbus::send_any(endpoint.into(), &TradingCommand::ModifyOrder(command));
         } else {
@@ -2617,7 +2626,9 @@ where
 
     let params = params.filter(|params| !params.is_empty());
 
-    {
+    let normalized;
+
+    let order = {
         let cache_rc = core.cache_rc();
         let mut cache = cache_rc.try_borrow_mut().map_err(|_| {
             anyhow::anyhow!(
@@ -2626,17 +2637,42 @@ where
             )
         })?;
 
-        if cache
-            .order(&order.client_order_id())
-            .is_some_and(|cached_order| !cached_order.is_active_local())
+        let client_order_id = order.client_order_id();
+        if cache.order(&client_order_id).is_some_and(|cached_order| {
+            !cached_order.is_active_local()
+                || (cached_order.is_primary()
+                    && cached_order
+                        .events_ref()
+                        .iter()
+                        .any(|event| matches!(event, OrderEventAny::Updated(_))))
+        }) || cache.is_order_algorithm_handed_off(&client_order_id)
+            || cache.is_order_dispatched(&client_order_id)
         {
-            anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
+            anyhow::bail!("Order denied: duplicate {client_order_id}");
         }
+
+        // Persist an exact initialization so replay can construct the primary before any reductions
+        let quantity = order.quantity();
+        let order = if order.is_primary()
+            && order.event_count() == 1
+            && quantity.checked_rescale(quantity.precision).is_none()
+            && let Some(instrument) = cache.instrument(&order.instrument_id())
+            && let Some(exact) = quantity.checked_rescale(instrument.size_precision())
+        {
+            let mut init = order.init_event().clone();
+            init.quantity = exact;
+            normalized = OrderAny::try_from(init)?;
+            &normalized
+        } else {
+            order
+        };
 
         if !should_deny_for_market_exit {
             cache.add_order(order.clone(), position_id, client_id, true)?;
         }
-    }
+
+        order
+    };
 
     if should_deny_for_market_exit {
         let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
@@ -2729,13 +2765,22 @@ pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
         strategy.cancel_gtd_expiry(&client_order_id);
     }
 
-    // Events are logged unconditionally so residual events received after stop
-    // remain observable, but dispatch is gated on the running state.
-    if !running || !current {
-        return false;
+    // A slice spawned during start or resume may initialize before the transition
+    // completes or arrive queued after the lifecycle generation advances
+    let dispatch = running && current;
+    if dispatch
+        || (matches!(event, OrderEventAny::Initialized(_))
+            && matches!(
+                StrategyNative::strategy_core(strategy).actor.state(),
+                ComponentState::Starting | ComponentState::Resuming | ComponentState::Running
+            ))
+    {
+        maintain_gtd_timer(strategy, event);
     }
 
-    restore_gtd_timer(strategy, event);
+    if !dispatch {
+        return false;
+    }
 
     let manager_actions = {
         let core = StrategyNative::strategy_core_mut(strategy);
@@ -2769,11 +2814,12 @@ pub(crate) fn maintain_position_event<T: Strategy + StrategyNative + ?Sized>(
     current && core.actor.is_running() && !matches!(event, PositionEvent::PositionAdjusted(_))
 }
 
-fn restore_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
+fn maintain_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
     strategy: &mut T,
     event: &OrderEventAny,
 ) {
     match event {
+        OrderEventAny::Initialized(init) if init.time_in_force == TimeInForce::Gtd => {}
         OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {}
         OrderEventAny::FillVoided(event) if event.is_reopened => {}
         _ => return,
@@ -2789,21 +2835,16 @@ fn restore_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
         return;
     };
 
-    match event {
+    let needs_timer = match event {
+        OrderEventAny::Initialized(init) => order.is_spawned() && order.init_id() == init.event_id,
         OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {
-            if !(order.is_open() || order.is_inflight()) || order.has_pending_cancel_command() {
-                return;
-            }
+            (order.is_open() || order.is_inflight()) && !order.has_pending_cancel_command()
         }
-        OrderEventAny::FillVoided(event) if event.is_reopened => {
-            if !order.is_open() {
-                return;
-            }
-        }
-        _ => return,
-    }
+        OrderEventAny::FillVoided(_) => order.is_open(),
+        _ => false,
+    };
 
-    if strategy.has_gtd_expiry_timer(&client_order_id) {
+    if !needs_timer || strategy.has_gtd_expiry_timer(&client_order_id) {
         return;
     }
 
@@ -2819,7 +2860,7 @@ fn restore_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
     }
 
     if let Err(e) = strategy.set_gtd_expiry(&order) {
-        log::error!("Failed to restore GTD expiry for {client_order_id}: {e}");
+        log::error!("Failed to set GTD expiry for {client_order_id}: {e}");
     }
 }
 
@@ -2886,6 +2927,25 @@ fn closing_qty(
     }
 
     Ok(Some(rounded))
+}
+
+fn order_for_command(
+    core: &StrategyCore,
+    client_order_id: ClientOrderId,
+    client_id: Option<ClientId>,
+) -> Result<(OrderAny, Option<ExecAlgorithmId>, Option<ClientId>), OrderLookupError> {
+    let cache = core.cache_ref();
+    let order = cache.try_order_owned(&client_order_id)?;
+    let algo_id = order.exec_algorithm_id();
+    let local_algo_id =
+        algo_id.filter(|_| order.is_active_local() && !cache.is_order_dispatched(&client_order_id));
+    let client_id = if algo_id.is_some() {
+        client_id.or_else(|| cache.client_id(&client_order_id).copied())
+    } else {
+        client_id
+    };
+
+    Ok((order, local_algo_id, client_id))
 }
 
 fn registered_trader_id(core: &StrategyCore) -> anyhow::Result<TraderId> {

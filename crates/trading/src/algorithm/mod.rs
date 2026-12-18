@@ -46,6 +46,7 @@ use std::{
 pub mod binding;
 pub mod config;
 pub mod core;
+pub mod split;
 pub mod twap;
 
 pub use core::{ExecutionAlgorithmCore, ExecutionAlgorithmNative, StrategyEventHandlers};
@@ -67,7 +68,7 @@ use nautilus_common::{
     msgbus::{self, MessagingSwitchboard, TypedHandler},
     timer::TimeEvent,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderStatus, TimeInForce, TriggerType},
     events::{
@@ -83,6 +84,7 @@ use nautilus_model::{
     orders::{LimitOrder, MarketOrder, MarketToLimitOrder, Order, OrderAny, OrderError, OrderList},
     types::{Price, Quantity, quantity::QuantityRaw},
 };
+pub use split::{SplitAlgorithm, SplitAlgorithmConfig};
 pub use twap::{TwapAlgorithm, TwapAlgorithmConfig};
 use ustr::Ustr;
 
@@ -243,8 +245,8 @@ pub trait ExecutionAlgorithm: DataActor {
 
     /// Handles a cancel order command for algorithm-managed orders.
     ///
-    /// This generates an internal cancel event and publishes it. The order
-    /// is canceled locally without sending a command to the execution engine.
+    /// Cancels locally held orders and forwards direct cancels for dispatched orders
+    /// to execution. The execution client already handles venue-wide cancellations.
     /// Unknown or closed orders produce `OrderCancelDenied`.
     ///
     /// # Errors
@@ -254,13 +256,15 @@ pub trait ExecutionAlgorithm: DataActor {
     where
         Self: ExecutionAlgorithmNative,
     {
-        let (order, is_pending_cancel) = {
+        let id = command.client_order_id;
+
+        let (order, is_pending_cancel, dispatched, client_id) = {
             let cache = ExecutionAlgorithmNative::exec_algorithm_core_mut(self).cache_ref();
             (
-                cache
-                    .order(&command.client_order_id)
-                    .map(|order| order.clone()),
-                cache.is_order_pending_cancel_local(&command.client_order_id),
+                cache.order_owned(&id),
+                cache.is_order_pending_cancel_local(&id),
+                cache.is_order_dispatched(&id),
+                cache.client_id(&id).copied(),
             )
         };
 
@@ -288,6 +292,20 @@ pub trait ExecutionAlgorithm: DataActor {
                     events,
                 )
             });
+        }
+
+        if dispatched {
+            // The engine sends derived cancels after calling the client's cancel-all
+            if command.causation_id.is_none() {
+                let mut command = command;
+                command.client_id = command.client_id.or(client_id);
+                msgbus::send_trading_command(
+                    MessagingSwitchboard::exec_engine_queue_execute(),
+                    TradingCommand::CancelOrder(command),
+                );
+            }
+
+            return Ok(());
         }
 
         let event = OrderEventAny::Canceled(self.generate_order_canceled(&order));
@@ -489,13 +507,7 @@ pub trait ExecutionAlgorithm: DataActor {
         )?;
 
         if reduce_primary {
-            self.reduce_primary_order(primary, quantity);
-            ExecutionAlgorithmNative::exec_algorithm_core_mut(self).track_pending_spawn_reduction(
-                client_order_id,
-                primary.client_order_id(),
-                quantity,
-                primary.is_quote_quantity(),
-            );
+            reduce_primary_for_spawn(self, primary, client_order_id, quantity);
         }
 
         Ok(spawned)
@@ -635,13 +647,7 @@ pub trait ExecutionAlgorithm: DataActor {
         )?;
 
         if reduce_primary {
-            self.reduce_primary_order(primary, quantity);
-            ExecutionAlgorithmNative::exec_algorithm_core_mut(self).track_pending_spawn_reduction(
-                client_order_id,
-                primary.client_order_id(),
-                quantity,
-                primary.is_quote_quantity(),
-            );
+            reduce_primary_for_spawn(self, primary, client_order_id, quantity);
         }
 
         Ok(spawned)
@@ -670,37 +676,7 @@ pub trait ExecutionAlgorithm: DataActor {
         new_qty.precision = primary_qty.precision;
 
         let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(self);
-        let ts_now = core.clock_mut().timestamp_ns();
-
-        let updated = OrderUpdated::new(
-            primary.trader_id(),
-            primary.strategy_id(),
-            primary.instrument_id(),
-            primary.client_order_id(),
-            new_qty,
-            UUID4::new(),
-            ts_now,
-            ts_now,
-            false, // reconciliation
-            primary.venue_order_id(),
-            primary.account_id(),
-            None, // price
-            None, // trigger_price
-            None, // protection_price
-            primary.is_quote_quantity(),
-        );
-
-        let event = OrderEventAny::Updated(updated);
-
-        {
-            let cache_rc = core.cache_rc();
-            let mut cache = cache_rc.borrow_mut();
-            *primary = cache
-                .update_order(&event)
-                .expect("Failed to update order in cache");
-        }
-
-        publish_order_event(&event);
+        update_primary_quantity(core, primary, new_qty).expect("Failed to update order in cache");
     }
 
     /// Restores a spawn reduction while the cached primary order remains local.
@@ -1675,13 +1651,7 @@ where
         )?;
 
         if reduce_primary {
-            self.reduce_primary_order(primary, quantity);
-            ExecutionAlgorithmNative::exec_algorithm_core_mut(self).track_pending_spawn_reduction(
-                client_order_id,
-                primary.client_order_id(),
-                quantity,
-                primary.is_quote_quantity(),
-            );
+            reduce_primary_for_spawn(self, primary, client_order_id, quantity);
         }
 
         Ok(spawned)
@@ -1693,80 +1663,176 @@ where
         position_id: Option<PositionId>,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        let trader_id =
-            registered_trader_id(ExecutionAlgorithmNative::exec_algorithm_core_mut(self))?;
-
-        let order_exists = {
-            let cache = ExecutionAlgorithmNative::exec_algorithm_core_mut(self).cache_ref();
-            let cached_order = cache.order(&order.client_order_id());
-            if cached_order
-                .as_ref()
-                .is_some_and(|cached_order| !cached_order.is_active_local())
-            {
-                anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
-            }
-
-            cached_order.is_some()
-        };
-
-        if order.emulation_trigger().is_some() {
-            let client_order_id = order.client_order_id();
-            self.restore_primary_order_quantity(&order, true);
-            return Err(EmulatedOrderSubmissionError { client_order_id }.into());
-        }
-
-        let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(self);
-        let ts_init = core.clock_mut().timestamp_ns();
-
-        // For spawned orders, use the parent's strategy ID
-        let strategy_id = order.strategy_id();
-
         let primary_id = order
             .exec_spawn_id()
             .unwrap_or_else(|| order.client_order_id());
-        let params = core.submit_params(&primary_id);
+        let params = self.exec_algorithm_core().submit_params(&primary_id);
+        submit_order_with_params(self, &order, position_id, client_id, params)
+    }
+}
 
+fn submit_order_with_params<T>(
+    algo: &mut T,
+    order: &OrderAny,
+    position_id: Option<PositionId>,
+    client_id: Option<ClientId>,
+    params: Option<Params>,
+) -> anyhow::Result<()>
+where
+    T: ExecutionAlgorithm + ExecutionAlgorithmNative + ?Sized,
+{
+    let trader_id = registered_trader_id(algo.exec_algorithm_core_mut())?;
+
+    let order_init = OrderInitialized::from(order);
+
+    let (order_exists, reuse_primary) = {
+        let cache = algo.exec_algorithm_core_mut().cache_ref();
+        let client_order_id = order.client_order_id();
+        let cached_order = cache.order(&client_order_id);
+        if cached_order
+            .as_ref()
+            .is_some_and(|cached_order| !cached_order.is_active_local())
+            || cache.is_order_algorithm_handed_off(&client_order_id)
+            || cache.is_order_dispatched(&client_order_id)
         {
-            let cache_rc = core.cache_rc();
-            let mut cache = cache_rc.borrow_mut();
+            anyhow::bail!("Order denied: duplicate {client_order_id}");
+        }
+
+        // Re-adding a reduced primary replaces its persisted event stream with initialization
+        let reuse_primary = order.is_primary()
+            && cached_order.as_ref().is_some_and(|cached| {
+                let cached_init = OrderInitialized::from(&**cached);
+
+                let precisions = |init: &OrderInitialized| {
+                    [
+                        Some(init.quantity.precision),
+                        init.display_qty.map(|quantity| quantity.precision),
+                        init.price.map(|price| price.precision),
+                        init.trigger_price.map(|price| price.precision),
+                        init.activation_price.map(|price| price.precision),
+                    ]
+                };
+
+                cached.last_event() == order.last_event()
+                    && cached_init == order_init
+                    && precisions(&cached_init) == precisions(&order_init)
+            })
+            && cache.position_id(&client_order_id).copied() == position_id
+            && cache.client_id(&client_order_id).copied() == client_id;
+
+        (cached_order.is_some(), reuse_primary)
+    };
+
+    if order.emulation_trigger().is_some() {
+        let client_order_id = order.client_order_id();
+        algo.restore_primary_order_quantity(order, true);
+        return Err(EmulatedOrderSubmissionError { client_order_id }.into());
+    }
+
+    let core = algo.exec_algorithm_core_mut();
+    let ts_init = core.clock_mut().timestamp_ns();
+
+    // For spawned orders, use the parent's strategy ID
+    let strategy_id = order.strategy_id();
+
+    {
+        let cache_rc = core.cache_rc();
+        let mut cache = cache_rc.borrow_mut();
+        if !reuse_primary {
             cache.add_order(order.clone(), position_id, client_id, true)?;
         }
 
-        if !order_exists {
-            publish_order_initialized(&order);
-        }
-
-        let command = SubmitOrder::new(
-            trader_id,
-            client_id,
-            strategy_id,
-            order.instrument_id(),
-            order.client_order_id(),
-            OrderInitialized::from(&order),
-            order.exec_algorithm_id(),
-            position_id,
-            params,
-            UUID4::new(),
-            ts_init,
-            None, // correlation_id
-        );
-
-        if core.config.log_commands {
-            let id = &core.actor.actor_id;
-            log::info!("{id} {SEND}{CMD} {command}");
-        }
-
+        cache.mark_order_algorithm_handoff(order.client_order_id());
         if order.is_primary() {
-            core.mark_primary_handed_off(order.client_order_id());
+            core.clear_primary_spawn_state(order.client_order_id());
         }
-
-        msgbus::send_trading_command(
-            MessagingSwitchboard::risk_engine_queue_execute(),
-            TradingCommand::SubmitOrder(command),
-        );
-
-        Ok(())
     }
+
+    if !order_exists {
+        publish_order_initialized(order);
+    }
+
+    let command = SubmitOrder::new(
+        trader_id,
+        client_id,
+        strategy_id,
+        order.instrument_id(),
+        order.client_order_id(),
+        order_init,
+        order.exec_algorithm_id(),
+        position_id,
+        params,
+        UUID4::new(),
+        ts_init,
+        None, // correlation_id
+    );
+
+    if core.config.log_commands {
+        let id = &core.actor.actor_id;
+        log::info!("{id} {SEND}{CMD} {command}");
+    }
+
+    msgbus::send_trading_command(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        TradingCommand::SubmitOrder(command),
+    );
+
+    Ok(())
+}
+
+fn reduce_primary_for_spawn<T>(
+    algo: &mut T,
+    primary: &mut OrderAny,
+    client_order_id: ClientOrderId,
+    quantity: Quantity,
+) where
+    T: ExecutionAlgorithm + ExecutionAlgorithmNative + ?Sized,
+{
+    algo.reduce_primary_order(primary, quantity);
+    algo.exec_algorithm_core_mut()
+        .track_pending_spawn_reduction(
+            client_order_id,
+            primary.client_order_id(),
+            quantity,
+            primary.is_quote_quantity(),
+        );
+}
+
+fn update_primary_quantity(
+    core: &mut ExecutionAlgorithmCore,
+    primary: &mut OrderAny,
+    new_qty: Quantity,
+) -> anyhow::Result<()> {
+    let ts_now = core.clock_mut().timestamp_ns();
+
+    let updated = OrderUpdated::new(
+        primary.trader_id(),
+        primary.strategy_id(),
+        primary.instrument_id(),
+        primary.client_order_id(),
+        new_qty,
+        UUID4::new(),
+        ts_now,
+        ts_now,
+        false, // reconciliation
+        primary.venue_order_id(),
+        primary.account_id(),
+        None, // price
+        None, // trigger_price
+        None, // protection_price
+        primary.is_quote_quantity(),
+    );
+
+    let event = OrderEventAny::Updated(updated);
+
+    {
+        let cache_rc = core.cache_rc();
+        let mut cache = cache_rc.borrow_mut();
+        *primary = cache.update_order(&event)?;
+    }
+
+    publish_order_event(&event);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -4188,6 +4254,61 @@ mod tests {
     }
 
     #[rstest]
+    #[case::quantity("1.00", "1.0", "51000.0", "51000.0")]
+    #[case::price("1.0", "1.0", "51000.00", "51000.0")]
+    fn test_algorithm_submit_order_preserves_primary_precision(
+        #[case] cached_qty: &str,
+        #[case] submitted_qty: &str,
+        #[case] cached_price: &str,
+        #[case] submitted_price: &str,
+    ) {
+        let mut algo = create_test_algorithm();
+        register_algorithm(&mut algo);
+        let client_order_id = ClientOrderId::from("O-ALGO-PRECISION");
+        let cached = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .client_order_id(client_order_id)
+            .quantity(Quantity::from(cached_qty))
+            .price(Price::from(cached_price))
+            .exec_algorithm_id(algo.id())
+            .exec_spawn_id(client_order_id)
+            .build();
+        let cache = algo.core.cache_rc();
+        cache
+            .borrow_mut()
+            .add_order(cached.clone(), None, None, false)
+            .unwrap();
+        let mut init = cached.init_event().clone();
+        init.quantity = Quantity::from(submitted_qty);
+        init.price = Some(Price::from(submitted_price));
+        let submitted = OrderAny::try_from(init).unwrap();
+        let (handler, messages) = get_typed_into_message_saving_handler(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+
+        algo.submit_order(submitted, None, None).unwrap();
+
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let messages = messages.get_messages();
+
+        let [TradingCommand::SubmitOrder(command)] = messages.as_slice() else {
+            panic!("expected one submit command");
+        };
+
+        assert_eq!(order.quantity().to_string(), submitted_qty);
+        assert_eq!(order.price().unwrap().to_string(), submitted_price);
+        assert_eq!(command.order_init.quantity.to_string(), submitted_qty);
+        assert_eq!(
+            command.order_init.price.unwrap().to_string(),
+            submitted_price
+        );
+    }
+
+    #[rstest]
     fn test_algorithm_submit_order_publishes_initialized_for_new_order() {
         let mut algo = create_test_algorithm();
         register_algorithm(&mut algo);
@@ -6313,18 +6434,27 @@ mod tests {
         let (mut algo, primary_id, mut child) = setup_accepted_spawn();
         cancel_spawned_order(&mut algo, &mut child);
         let primary = algo.cache().order(&primary_id).unwrap();
-        let (handler, _messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
             get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
         msgbus::register_trading_command_endpoint(
             MessagingSwitchboard::risk_engine_queue_execute(),
             handler,
         );
 
-        algo.submit_order(primary, None, None).unwrap();
+        algo.submit_order(primary.clone(), None, None).unwrap();
 
         assert!(algo.core.spawn_reduction(child.client_order_id()).is_none());
         assert!(algo.core.spawn_fill_debt(primary_id).is_none());
         assert!(algo.core.primary_was_handed_off(primary_id));
+
+        reset_state(&mut algo);
+        assert!(algo.core.primary_was_handed_off(primary_id));
+        let error = algo.submit_order(primary, None, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Order denied: duplicate {primary_id}")
+        );
+        assert_eq!(messages.get_messages().len(), 1);
 
         let mut primary = algo.cache().order(&primary_id).unwrap();
         submit_order_in_cache(&mut algo, &mut primary);

@@ -167,6 +167,7 @@ pub struct Cache {
     accounts: AHashMap<AccountId, SharedCell<AccountAny>>,
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     order_lists: AHashMap<OrderListId, OrderList>,
+    orders_algorithm_handed_off: AHashSet<ClientOrderId>,
     orders_dispatched: AHashSet<ClientOrderId>,
     orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
@@ -210,6 +211,10 @@ impl Debug for Cache {
             .field("external_exec_clients", &self.external_exec_clients)
             .field("accounts", &self.accounts)
             .field("orders", &self.orders)
+            .field(
+                "orders_algorithm_handed_off",
+                &self.orders_algorithm_handed_off,
+            )
             .field("orders_dispatched", &self.orders_dispatched)
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
@@ -289,6 +294,7 @@ impl Cache {
             accounts: AHashMap::new(),
             orders: AHashMap::new(),
             order_lists: AHashMap::new(),
+            orders_algorithm_handed_off: AHashSet::new(),
             orders_dispatched: AHashSet::new(),
             orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
@@ -720,6 +726,7 @@ impl Cache {
             .map(|(id, order)| (id, SharedCell::new(order)))
             .collect();
 
+        self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
         self.restore_positions(cache_map.positions);
 
@@ -826,6 +833,7 @@ impl Cache {
             None => AHashMap::new(),
         };
 
+        self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
 
         if let Some(db) = &self.database {
@@ -1902,6 +1910,7 @@ impl Cache {
         self.accounts.clear();
         self.orders.clear();
         self.order_lists.clear();
+        self.orders_algorithm_handed_off.clear();
         self.orders_dispatched.clear();
         self.orders_purged.clear();
         self.positions.clear();
@@ -2844,6 +2853,10 @@ impl Cache {
         self.index_order_venue_ids(&order, old_order_cell.is_some())?;
         if let Some(old_order_cell) = &old_order_cell {
             self.clear_replaced_order_indexes(old_order_cell, &order, position_id);
+        }
+
+        if !order.is_active_local() {
+            self.orders_algorithm_handed_off.remove(&client_order_id);
         }
 
         self.index.orders.insert(client_order_id);
@@ -3990,6 +4003,7 @@ impl Cache {
             self.index.orders_active_local.insert(client_order_id);
         } else {
             self.index.orders_active_local.remove(&client_order_id);
+            self.orders_algorithm_handed_off.remove(&client_order_id);
         }
 
         // Update in-flight state
@@ -5649,6 +5663,19 @@ impl Cache {
         }
     }
 
+    /// Records an order's handoff from its execution algorithm to risk.
+    ///
+    /// The process-local record protects the cached order while its status is active locally.
+    pub fn mark_order_algorithm_handoff(&mut self, client_order_id: ClientOrderId) {
+        self.orders_algorithm_handed_off.insert(client_order_id);
+    }
+
+    /// Returns whether an execution algorithm handed the order to risk.
+    #[must_use]
+    pub fn is_order_algorithm_handed_off(&self, client_order_id: &ClientOrderId) -> bool {
+        self.orders_algorithm_handed_off.contains(client_order_id)
+    }
+
     /// Records execution client handoffs until their first status transitions.
     ///
     /// Records are process-local and may refer to uncached external orders.
@@ -7014,6 +7041,47 @@ impl Cache {
             PriceType::Last => self.trade(instrument_id).map(|trade| trade.price),
             PriceType::Mark => self.mark_price(instrument_id).map(|mark| mark.value),
         }
+    }
+
+    /// Returns the reference price for a market order.
+    ///
+    /// Uses the ask for a buy or bid for a sell, then the last trade, then the latest
+    /// external bar close for the order side or last price.
+    #[must_use]
+    pub fn market_order_price(
+        &self,
+        instrument_id: &InstrumentId,
+        order_side: OrderSide,
+    ) -> Option<Price> {
+        let price_type = match order_side {
+            OrderSide::Buy => PriceType::Ask,
+            OrderSide::Sell => PriceType::Bid,
+        };
+
+        if let Some(price) = self.price(instrument_id, price_type) {
+            return Some(price);
+        }
+
+        if let Some(price) = self.price(instrument_id, PriceType::Last) {
+            return Some(price);
+        }
+
+        let bar_price = |price_type| {
+            self.bar_types(
+                Some(instrument_id),
+                Some(&price_type),
+                AggregationSource::External,
+            )
+            .into_iter()
+            .filter_map(|bar_type| {
+                self.bar(bar_type)
+                    .map(|bar| (bar.ts_init, *bar_type, bar.close))
+            })
+            .max_by_key(|(ts_init, bar_type, _)| (*ts_init, *bar_type))
+            .map(|(_, _, price)| price)
+        };
+
+        bar_price(price_type).or_else(|| bar_price(PriceType::Last))
     }
 
     /// Returns cached quotes for the `instrument_id` in reverse insertion order.
