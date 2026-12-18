@@ -830,10 +830,13 @@ impl FeedHandler {
     }
 
     fn confirm_unsubscribe(&self, key: &str) {
-        let pending = self.subscriptions.pending_unsubscribe_topics();
-        self.subscriptions.confirm_unsubscribe(key);
-
-        if pending.iter().any(|t| t == key) {
+        if self
+            .subscriptions
+            .pending_unsubscribe_topics()
+            .iter()
+            .any(|t| t == key)
+        {
+            self.subscriptions.confirm_unsubscribe(key);
             self.rate_limits.release_subscription(self.client_id, key);
         }
     }
@@ -3079,12 +3082,13 @@ pub(super) mod tests {
         ] {
             raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         }
+        // Drop the sender when !acked so handler.next() drains and returns None
         let raw_tx = acked.then_some(raw_tx);
 
         let next = tokio::time::timeout(Duration::from_secs(1), handler.next())
             .await
             .unwrap();
-        assert_eq!(next.is_none(), !acked);
+
         if acked {
             assert!(matches!(
                 next,
@@ -3093,9 +3097,11 @@ pub(super) mod tests {
                     ..
                 })
             ));
+            assert!(handler.compact_books.contains_key(&eth));
+        } else {
+            assert!(next.is_none());
+            assert!(handler.compact_books.is_empty());
         }
-        assert_eq!(handler.compact_books.is_empty(), !acked);
-        assert_eq!(handler.compact_books.contains_key(&eth), acked);
         assert!(subs.is_subscribed(&Ustr::from("l2"), &Ustr::from("BTC")));
         assert!(subs.pending_unsubscribe_topics().is_empty());
         assert!(reserve(&trades));
