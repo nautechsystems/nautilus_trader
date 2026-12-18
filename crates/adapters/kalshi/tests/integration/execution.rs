@@ -44,6 +44,7 @@ use nautilus_model::{
     },
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, builder::OrderTestBuilder},
+    reports::OrderStatusReport,
     types::{Currency, Price, Quantity},
 };
 use rstest::rstest;
@@ -847,10 +848,7 @@ fn set_cached_report_venue(
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
 }
 
-fn assert_targeted_report(
-    report: &nautilus_model::reports::OrderStatusReport,
-    instrument: InstrumentId,
-) {
+fn assert_targeted_report(report: &OrderStatusReport, instrument: InstrumentId) {
     assert_eq!(report.venue_order_id, VenueOrderId::from("order-a"));
     assert_eq!(
         report.client_order_id,
