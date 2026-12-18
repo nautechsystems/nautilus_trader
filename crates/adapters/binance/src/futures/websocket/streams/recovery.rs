@@ -22,6 +22,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use ahash::AHashSet;
 use anyhow::Context;
 use dashmap::DashMap;
 #[cfg(test)]
@@ -32,7 +33,7 @@ use nautilus_live::{
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, PositionId},
+    identifiers::{ClientOrderId, InstrumentId, PositionId},
     instruments::Instrument,
     reports::OrderStatusReport,
 };
@@ -49,14 +50,23 @@ use super::{
 };
 use crate::{
     common::{
-        consts::BINANCE_WS_HEARTBEAT_SECS,
+        consts::{
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
+            BINANCE_WS_HEARTBEAT_SECS,
+        },
+        encoder::encode_broker_id,
         enums::{BinanceEnvironment, BinanceProductType},
-        symbol::format_instrument_id,
+        symbol::{format_binance_symbol, format_instrument_id},
         urls::get_futures_user_stream_url,
     },
     futures::{
         conversions::with_reduce_only_limit,
-        http::{client::BinanceFuturesHttpClient, query::BinanceOpenOrdersParamsBuilder},
+        execution::create_algo_order_status_report,
+        http::{
+            client::{BinanceFuturesHttpClient, is_algo_order_type},
+            error::BinanceFuturesHttpError,
+            query::{BinanceOpenOrdersParamsBuilder, BinanceOrderQueryParamsBuilder},
+        },
     },
 };
 
@@ -302,9 +312,10 @@ async fn close_recovery_listen_key(ctx: &RecoveryCtx) -> anyhow::Result<()> {
 /// window. Uses the Arc-backed HTTP instruments cache for precision lookups,
 /// which does not require `&self` access.
 ///
-/// This does not cover orders that filled or canceled during the rotation
-/// gap, because `query_open_orders` returns open orders only. The engine's
-/// periodic open-order reconciliation is expected to repair that state.
+/// Tracked orders missing from the open lists (filled or canceled during the
+/// gap) are queried one by one, since the open lists cannot show them. A
+/// failed single-order query is logged rather than returned, so it does not
+/// rerun the whole recovery.
 ///
 /// # Errors
 ///
@@ -312,6 +323,21 @@ async fn close_recovery_listen_key(ctx: &RecoveryCtx) -> anyhow::Result<()> {
 /// be resolved, so `recover_with_retry` schedules another attempt instead of
 /// silently leaving the gap unrepaired.
 async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
+    // Snapshot before querying so an order submitted meanwhile is not taken as gone
+    let tracked: Vec<(ClientOrderId, InstrumentId, bool)> = ctx
+        .dispatch_ctx
+        .dispatch_state
+        .order_identities
+        .iter()
+        .map(|entry| {
+            (
+                *entry.key(),
+                entry.instrument_id,
+                is_algo_order_type(entry.order_type),
+            )
+        })
+        .collect();
+
     let params = BinanceOpenOrdersParamsBuilder::default()
         .build()
         .map_err(|e| anyhow::anyhow!("{e}"))
@@ -338,6 +364,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     };
 
     let mut emitted = 0_usize;
+    let mut listed = AHashSet::new();
 
     let open_ok = match open_orders_result {
         Ok(orders) => {
@@ -373,6 +400,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                             order.reduce_only == Some(true),
                             order.position_side,
                         );
+                        listed.extend(report.client_order_id);
                         emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
@@ -419,6 +447,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
+                        listed.extend(report.client_order_id);
                         emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
@@ -442,8 +471,118 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
         anyhow::bail!("recovery reconcile failed: both REST queries returned errors");
     }
 
+    for (client_order_id, instrument_id, is_algo) in tracked {
+        if listed.contains(&client_order_id) {
+            continue;
+        }
+
+        let symbol = ustr::Ustr::from(&format_binance_symbol(&instrument_id));
+        let precisions = precision_for_symbol(&symbol);
+        let result = match precisions {
+            Ok((_, price_precision, size_precision)) => {
+                query_order_report(
+                    ctx,
+                    client_order_id,
+                    instrument_id,
+                    is_algo,
+                    (price_precision, size_precision),
+                    ts_init,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+
+        match result {
+            Ok(Some(report)) => {
+                emit_order_report(ctx, report, None);
+                emitted += 1;
+            }
+            Ok(None) => {
+                log::debug!("Order {client_order_id} not found during recovery reconcile");
+            }
+            Err(e) => {
+                log::error!(
+                    "Failed to query order {client_order_id} during recovery reconcile, state may be stale: {e:#}"
+                );
+            }
+        }
+    }
+
     log::info!("Recovery reconcile emitted {emitted} OrderStatusReport(s)");
     Ok(())
+}
+
+/// Queries one tracked order by client order ID. Returns `None` when the venue
+/// does not know it, e.g. a submit still in flight.
+async fn query_order_report(
+    ctx: &RecoveryCtx,
+    client_order_id: ClientOrderId,
+    instrument_id: InstrumentId,
+    is_algo: bool,
+    (price_precision, size_precision): (u8, u8),
+    ts_init: nautilus_core::UnixNanos,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let dispatch = &ctx.dispatch_ctx;
+
+    if is_algo {
+        let result = ctx
+            .http_client
+            .query_algo_order_with_history(instrument_id, Some(client_order_id), None)
+            .await?;
+        return result
+            .map(|result| {
+                create_algo_order_status_report(
+                    &result,
+                    dispatch.account_id,
+                    instrument_id,
+                    price_precision,
+                    size_precision,
+                    dispatch.treat_expired_as_canceled,
+                    dispatch.use_position_ids,
+                    ts_init,
+                )
+            })
+            .transpose();
+    }
+
+    let params = BinanceOrderQueryParamsBuilder::default()
+        .symbol(format_binance_symbol(&instrument_id))
+        .orig_client_order_id(encode_broker_id(
+            &client_order_id,
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+        ))
+        .build()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let order = match ctx.http_client.query_order(&params).await {
+        Ok(order) => order,
+        Err(BinanceFuturesHttpError::BinanceError {
+            code: BINANCE_NO_SUCH_ORDER_CODE,
+            ..
+        }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let venue_position_id = make_venue_position_id(
+        dispatch.use_position_ids,
+        instrument_id,
+        order.position_side,
+    )?;
+    let report = order.to_order_status_report(
+        dispatch.account_id,
+        instrument_id,
+        price_precision,
+        size_precision,
+        dispatch.treat_expired_as_canceled,
+        ts_init,
+    )?;
+    let report = with_reduce_only_limit(
+        report,
+        dispatch.product_type,
+        order.reduce_only == Some(true),
+        order.position_side,
+    );
+    Ok(Some(with_venue_position_id(report, venue_position_id)))
 }
 
 fn emit_order_report(
@@ -512,7 +651,7 @@ mod tests {
     use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
-        enums::{AccountType, OrderSide, OrderType},
+        enums::{AccountType, OrderSide, OrderStatus, OrderType},
         identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
         instruments::stubs::crypto_perpetual_ethusdt,
         types::{Currency, Price, Quantity},
@@ -1105,6 +1244,101 @@ mod tests {
             error.to_string(),
             "recovery reconcile failed: both REST queries returned errors"
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_reconcile_queries_tracked_orders_missing_from_open_lists(
+        #[values(false, true)] open_orders_fail: bool,
+    ) {
+        let filled_id = ClientOrderId::from("O-FILLED");
+        let filled_venue_id = encode_broker_id(&filled_id, BINANCE_NAUTILUS_FUTURES_BROKER_ID);
+        let order = move |uri: Uri| {
+            let filled_venue_id = filled_venue_id.clone();
+            async move {
+                let query = uri.query().unwrap_or_default();
+                if !query.contains(&format!("origClientOrderId={filled_venue_id}")) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"code": -2013, "msg": "Order does not exist."})),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "symbol": "ETHUSDT",
+                    "orderId": 7,
+                    "clientOrderId": filled_venue_id,
+                    "origQty": "1",
+                    "executedQty": "1",
+                    "avgPrice": "1",
+                    "price": "1",
+                    "status": "FILLED",
+                    "timeInForce": "GTC",
+                    "type": "LIMIT",
+                    "side": "BUY",
+                    "positionSide": "BOTH",
+                    "reduceOnly": true
+                }))
+                .into_response()
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/fapi/v1/openOrders",
+                get(move || async move {
+                    if open_orders_fail {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"code": -1, "msg": "test query failure"})),
+                        )
+                            .into_response();
+                    }
+                    Json(json!([])).into_response()
+                }),
+            )
+            .route("/fapi/v1/openAlgoOrders", get(|| async { Json(json!([])) }))
+            .route("/fapi/v1/order", get(order));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (context, mut event_rx) = recovery_context(format!("http://{address}"));
+
+        let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+        let mut definition = crypto_perpetual_ethusdt();
+        definition.id = instrument_id;
+        context
+            .http_client
+            .cache_reconciliation_instrument(definition.into());
+        // One order filled during the gap, one submit the venue has not seen yet
+        for client_order_id in [filled_id, ClientOrderId::from("O-INFLIGHT")] {
+            context.dispatch_ctx.dispatch_state.order_identities.insert(
+                client_order_id,
+                OrderIdentity {
+                    instrument_id,
+                    strategy_id: StrategyId::from("RECOVERY-001"),
+                    order_side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    price: None,
+                    quantity: Quantity::from(1),
+                    is_quote_quantity: false,
+                    venue_position_id: None,
+                },
+            );
+        }
+
+        emit_open_order_reports(&context).await.unwrap();
+        let event = event_rx.try_recv().unwrap();
+        let extra = event_rx.try_recv();
+        server_task.abort();
+
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+            panic!("Expected recovery order status report, was {event:?}");
+        };
+        assert_eq!(report.client_order_id, Some(filled_id));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.filled_qty, report.quantity);
+        assert!(report.reduce_only);
+        assert!(extra.is_err(), "unexpected extra event: {extra:?}");
     }
 
     #[rstest]
