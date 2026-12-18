@@ -5001,10 +5001,11 @@ impl ExecutionManager {
             order.filled_qty(),
             requires_authoritative_fills,
         );
+        let quantity_increased = ReportReconciler::is_quantity_increase(order, report);
 
         if has_missing_fills
             && requires_authoritative_fills
-            && order.status() == OrderStatus::Submitted
+            && (order.status() == OrderStatus::Submitted || quantity_increased)
         {
             let ts_now = self.clock.borrow().timestamp_ns();
             let events = generate_reconciliation_order_pre_fill_events(order, report, ts_now);
@@ -5036,6 +5037,9 @@ impl ExecutionManager {
         }
 
         if snapshot_fill.is_some()
+            || (quantity_increased
+                && report.order_status == OrderStatus::Filled
+                && (order.is_pending_update() || order.is_pending_cancel()))
             || (order.status() == OrderStatus::PendingUpdate
                 && matches!(
                     report.order_status,

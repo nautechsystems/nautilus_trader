@@ -71,6 +71,18 @@ impl<'a> ReportReconciler<'a> {
         }
     }
 
+    /// Returns whether the report carries a larger base quantity for the same venue order.
+    ///
+    /// A replacement can report only its own size, excluding earlier fills on the original order.
+    #[must_use]
+    pub fn is_quantity_increase(order: &OrderAny, report: &OrderStatusReport) -> bool {
+        !order.is_quote_quantity()
+            && order.venue_order_id() == Some(report.venue_order_id)
+            && order.account_id() == Some(report.account_id)
+            && order.instrument_id() == report.instrument_id
+            && report.quantity > order.quantity()
+    }
+
     /// Returns whether the engine applied and published the event, projecting historical fills onto the order alone.
     pub fn process(&mut self, event: &OrderEventAny) -> bool {
         let application = self.engine.position_application(event);
@@ -270,7 +282,8 @@ impl<'a> ReportReconciler<'a> {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         if requires_authoritative_fills && report.filled_qty > order.filled_qty() {
-            if order.status() == OrderStatus::Submitted {
+            if order.status() == OrderStatus::Submitted || Self::is_quantity_increase(order, report)
+            {
                 self.apply_pre_fill_events(order, report, ts_now);
             }
 
