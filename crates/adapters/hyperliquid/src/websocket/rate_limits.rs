@@ -159,7 +159,6 @@ impl WebSocketRateLimits {
     pub(super) fn dequeue_subscription(&self, client_id: u64, key: &str) {
         let queued = &mut self.subscriptions.lock().queued;
         let mut topics = queued.iter();
-
         if let Some(index) = topics.position(|(id, topic)| *id == client_id && topic == key) {
             queued.swap_remove(index);
         }
@@ -206,6 +205,7 @@ impl WebSocketRateLimits {
     pub(super) fn release_client(&self, client_id: u64) {
         let mut counts = self.subscriptions.lock();
         counts.queued.retain(|(id, _)| *id != client_id);
+
         let Some(subscriptions) = counts.clients.remove(&client_id) else {
             return;
         };
