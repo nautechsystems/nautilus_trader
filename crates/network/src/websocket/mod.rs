@@ -29,8 +29,9 @@
 //! # Operating modes
 //!
 //! [`WebSocketClient`] supports handler and stream modes. Handler mode owns the reader and replaces
-//! it during automatic reconnects. Stream mode returns the reader to the caller and disables
-//! automatic reconnects because the client cannot replace caller-owned state.
+//! it during automatic reconnects. The handler builders accept a [header provider](WebSocketHeaderProvider)
+//! for headers that must be supplied separately for each upgrade. Stream mode returns the reader to
+//! the caller and disables automatic reconnects because the client cannot replace caller-owned state.
 //!
 //! # Liveness
 //!
@@ -96,5 +97,6 @@ pub use consts::{AUTHENTICATION_TIMEOUT_SECS, TEXT_PING, TEXT_PONG};
 pub use subscription::{SubscriptionSnapshot, SubscriptionState, split_topic};
 pub use types::{
     CloseHandler, EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader,
-    PingHandler, channel_epoch_message_handler, channel_message_handler,
+    PingHandler, WebSocketHeaderProvider, WebSocketHeaderProviderError,
+    channel_epoch_message_handler, channel_message_handler,
 };

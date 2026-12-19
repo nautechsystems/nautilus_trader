@@ -45,28 +45,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::ReusableBoxFuture;
 
 use super::{
+    RESERVED_UPGRADE_HEADERS,
     error::{TransportError, retryable_status},
     message::{CloseFrame, Message},
     stream::WsTransport,
 };
 
 const MAX_HTTP_HEADER_SIZE: usize = 8192;
-
-// WebSocket upgrade headers we always set, plus body-framing headers that have
-// no place on a GET upgrade.
-const RESERVED_UPGRADE_HEADERS: &[&str] = &[
-    "host",
-    "upgrade",
-    "connection",
-    "sec-websocket-key",
-    "sec-websocket-version",
-    "sec-websocket-protocol",
-    "sec-websocket-extensions",
-    "content-length",
-    "transfer-encoding",
-    "te",
-    "trailer",
-];
 
 /// Performs the client handshake, building the upgrade request with sockudo's
 /// header-aware builder and reading the response locally.

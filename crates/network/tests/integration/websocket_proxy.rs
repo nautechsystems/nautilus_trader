@@ -732,3 +732,114 @@ async fn websocket_client_reuses_proxy_url_on_reconnect(#[case] backend: Transpo
         "expected at least 2 CONNECT requests through proxy after reconnect, was {connects}"
     );
 }
+
+#[rstest]
+#[case::tungstenite(TransportBackend::Tungstenite)]
+#[cfg_attr(
+    feature = "transport-sockudo",
+    case::sockudo(TransportBackend::Sockudo)
+)]
+#[tokio::test]
+async fn header_provider_runs_after_proxy_connect(#[case] backend: TransportBackend) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let (handler, mut incoming) = nautilus_network::websocket::channel_epoch_message_handler();
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{target}/through-proxy"))
+            .proxy_url(format!("http://{proxy_addr}"))
+            .backend(backend)
+            .build()
+            .unwrap();
+
+        let mut connect = tokio::spawn(
+            WebSocketClient::epoch_builder()
+                .config(config)
+                .epoch_handler(handler)
+                .header_provider(Arc::new(move || {
+                    let attempt = provider_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(vec![(
+                        "x-upgrade-attempt".into(),
+                        attempt.to_string().into(),
+                    )])
+                }))
+                .connect(),
+        );
+
+        let mut client = None;
+
+        for (attempt, reject) in [(1, false), (2, true), (2, false)] {
+            let (stream, _) = proxy.accept().await.unwrap();
+            let mut request = BufReader::new(stream);
+            let mut line = String::new();
+            request.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("CONNECT {target} HTTP/1.1\r\n"));
+            loop {
+                line.clear();
+                assert!(request.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.to_ascii_lowercase().starts_with("x-upgrade-attempt:"));
+            }
+            assert!(request.buffer().is_empty());
+            let mut stream = request.into_inner();
+
+            // The test controls release of the CONNECT response after these assertions
+            assert_eq!(calls.load(Ordering::Relaxed), attempt - 1);
+
+            if reject {
+                stream
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                continue;
+            }
+
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            let tunnel = tokio::spawn(async move {
+                let mut target = TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+            });
+            let (stream, _) = upstream.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tungstenite::handshake::server::Request, response| {
+                    assert_eq!(request.uri().path(), "/through-proxy");
+                    assert_eq!(request.headers()["x-upgrade-attempt"], attempt.to_string());
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), attempt);
+
+            if attempt == 1 {
+                // Keep the first connection live until the startup builder has returned
+                client = Some((&mut connect).await.unwrap().unwrap());
+            } else {
+                let (epoch, event) = incoming.recv().await.unwrap();
+                assert_eq!(epoch, 1);
+                assert_eq!(
+                    event,
+                    tungstenite::Message::text(nautilus_network::RECONNECTED)
+                );
+                client.as_ref().unwrap().disconnect().await;
+            }
+            drop(socket);
+            tunnel.abort();
+            let _ = tunnel.await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    })
+    .await
+    .unwrap();
+}

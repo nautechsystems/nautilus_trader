@@ -40,6 +40,22 @@ pub use error::TransportError;
 pub use message::{CloseFrame, Message};
 pub use stream::{BoxedWsTransport, WsTransport};
 
+// WebSocket upgrade headers we always set, plus body-framing headers that have
+// no place on a GET upgrade.
+pub(crate) const RESERVED_UPGRADE_HEADERS: &[&str] = &[
+    "host",
+    "upgrade",
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-extensions",
+    "content-length",
+    "transfer-encoding",
+    "te",
+    "trailer",
+];
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;

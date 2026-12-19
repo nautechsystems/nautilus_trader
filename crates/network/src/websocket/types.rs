@@ -27,6 +27,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use futures_util::stream::{SplitSink, SplitStream};
+use nautilus_core::string::secret::SecretString;
 
 use crate::{
     error::SendError,
@@ -71,6 +72,37 @@ pub type EpochPingHandler = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 /// The callback runs synchronously on the reader task before it ends. Close frames are delivered
 /// only to this callback, not to the message handler.
 pub type CloseHandler = Arc<dyn Fn(Option<CloseFrame>) -> bool + Send + Sync>;
+
+/// A redacted failure to supply WebSocket upgrade headers.
+#[derive(Debug, thiserror::Error)]
+#[error("WebSocket header provider failed")]
+pub struct WebSocketHeaderProviderError;
+
+/// Supplies headers for one handler-mode WebSocket upgrade.
+///
+/// The client invokes this callback once per upgrade attempt, including startup retries and
+/// replacements, after quota, TCP, proxy and TLS setup. Supplied fields replace all base fields
+/// with the same name, case-insensitively. Omitted fields keep their base values. The result is
+/// validated as a batch and discarded after the attempt. An error, duplicate, invalid field,
+/// or reserved upgrade or body-framing field aborts before any WebSocket request is written.
+///
+/// Provider errors and invalid batches return an I/O error of kind `InvalidInput`. Initial
+/// connection stops immediately even with a retry policy. During automatic reconnection the
+/// failure consumes one attempt and the configured reconnect policy applies. The client never
+/// falls back to base headers on failure.
+///
+/// Keep the callback short, nonblocking and panic-free. Do not perform file or network I/O, parse
+/// keys, wait, or reenter the client. Cancellation and dial timeouts cannot preempt it, and a
+/// panic can terminate the task or process. Return the unit error for expected failures.
+///
+/// Tungstenite can trace serialized handshake bytes even when values are marked sensitive.
+/// Use Sockudo for secret upgrade headers when handshake TRACE logging can be enabled.
+pub type WebSocketHeaderProvider = Arc<
+    dyn Fn() -> Result<Vec<(String, SecretString)>, WebSocketHeaderProviderError>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Creates a channel-based message handler.
 ///
