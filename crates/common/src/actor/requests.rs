@@ -140,9 +140,10 @@ impl RequestLifecycle {
         true
     }
 
+    // Ready groups notify once every response scope ends, as in `next_group_response`
     #[cfg(feature = "python")]
-    pub(super) fn has_ready_groups(&self) -> bool {
-        !self.ready.is_empty()
+    pub(super) fn has_deliverable_groups(&self) -> bool {
+        self.depth.get() == 0 && !self.ready.is_empty()
     }
 
     pub(super) fn next_group_response(

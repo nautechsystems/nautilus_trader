@@ -9729,6 +9729,13 @@ def install_retry(actor, bar_type, events):
 
     AFTER_RESPONSE.append(retry)
 
+def join_on_response(actor, request_ids, events):
+    def join():
+        AFTER_RESPONSE.clear()
+        actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
+
+    AFTER_RESPONSE.append(join)
+
 def released(first, last):
     return [(kind, minute) for minute in range(first, last + 1) for kind in ("indicator", "live")]
 "#
@@ -10394,7 +10401,17 @@ def released(first, last):
     }
 
     #[rstest]
+    #[case::bar(false, 2, "[('response', True, None), ('indicator', 4), ('live', 4)]")]
+    #[case::join_from_response_hook(
+        true,
+        3,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('response', True, None), \
+         ('join', True)]"
+    )]
     fn test_python_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar(
+        #[case] joins: bool,
+        #[case] callbacks: usize,
+        #[case] expected: &str,
         clock: Rc<RefCell<VirtualClock>>,
         cache: Rc<RefCell<Cache>>,
         trader_id: TraderId,
@@ -10402,21 +10419,26 @@ def released(first, last):
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let (actor, _module, events) =
+            let (actor, module, events) =
                 start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
             let request_id = request_python_warmup_bars(py, &actor, bar_type);
+
+            if joins {
+                module
+                    .getattr("join_on_response")
+                    .unwrap()
+                    .call1((actor.bind(py), vec![request_id.to_string()], &events))
+                    .unwrap();
+            }
             let queued_delivery = QueuedCallbackScope::enter();
 
             msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
             msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
-            let drained = drain_callbacks(2);
+            let drained = drain_callbacks(callbacks);
             drop(queued_delivery);
 
             assert_eq!(drained, Ok(false));
-            assert_eq!(
-                events.repr().unwrap().to_string(),
-                "[('response', True, None), ('indicator', 4), ('live', 4)]"
-            );
+            assert_eq!(events.repr().unwrap().to_string(), expected);
         });
     }
 

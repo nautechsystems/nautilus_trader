@@ -7041,7 +7041,7 @@ impl DataActorCore {
 
     #[cfg(feature = "python")]
     pub(crate) fn groups_await_replay(&self) -> bool {
-        self.bar_warmup.replay_queued() && self.requests.borrow().has_ready_groups()
+        self.bar_warmup.replay_queued() && self.requests.borrow().has_deliverable_groups()
     }
 
     // Returns the handlers of the cleared requests, whose destruction can run author code
