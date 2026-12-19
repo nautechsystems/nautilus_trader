@@ -1754,6 +1754,7 @@ impl HyperliquidHttpClient {
     fn allows_product_coin(&self, product: HyperliquidProductType, coin: &str) -> bool {
         self.allows_product(product)
             && (product != HyperliquidProductType::Perp
+                || !is_identifiable_coin(coin)
                 || self.allows_perp_dex(perp_dex_from_activity_coin(coin)))
     }
 
@@ -2271,15 +2272,8 @@ impl HyperliquidHttpClient {
         self.decode_scoped_historical_orders(response)
     }
 
-    fn is_identifiably_out_of_scope_coin(&self, coin: &str) -> bool {
-        if coin.is_empty()
-            || coin.trim() != coin
-            || (!coin.starts_with(VAULT_TOKEN_PREFIX) && coin.ends_with(':'))
-        {
-            return false;
-        }
-
-        !self.allows_venue_coin(&Ustr::from(coin))
+    fn is_identifiably_excluded_dex_coin(&self, coin: &str) -> bool {
+        is_identifiable_coin(coin) && !self.allows_perp_dex(perp_dex_from_activity_coin(coin))
     }
 
     fn decode_scoped_user_fills(
@@ -2304,7 +2298,7 @@ impl HyperliquidHttpClient {
             if row
                 .get("coin")
                 .and_then(Value::as_str)
-                .is_some_and(|coin| self.is_identifiably_out_of_scope_coin(coin))
+                .is_some_and(|coin| self.is_identifiably_excluded_dex_coin(coin))
             {
                 if let Some(time) = row.get("time").and_then(Value::as_u64) {
                     oldest_time_ms = Some(oldest_time_ms.map_or(time, |cur| cur.min(time)));
@@ -2346,7 +2340,7 @@ impl HyperliquidHttpClient {
                 .get("order")
                 .and_then(|order| order.get("coin"))
                 .and_then(Value::as_str)
-                .is_some_and(|coin| self.is_identifiably_out_of_scope_coin(coin))
+                .is_some_and(|coin| self.is_identifiably_excluded_dex_coin(coin))
             {
                 continue;
             }
@@ -2962,14 +2956,6 @@ impl HyperliquidHttpClient {
                 .map_err(|e| Error::bad_request(format!("Failed to parse orders: {e}")))?;
 
             for order_value in orders {
-                if order_value
-                    .get("coin")
-                    .and_then(Value::as_str)
-                    .is_some_and(|coin| self.is_identifiably_out_of_scope_coin(coin))
-                {
-                    continue;
-                }
-
                 let order: WsBasicOrderData = match serde_json::from_value(order_value) {
                     Ok(order) => order,
                     Err(e) => {
@@ -2980,7 +2966,7 @@ impl HyperliquidHttpClient {
                 };
 
                 let product_type = self.product_type_for_venue_coin(&order.coin);
-                if !self.allows_product_coin(product_type, &order.coin) {
+                if !self.allows_product(product_type) {
                     continue;
                 }
 
@@ -2993,6 +2979,14 @@ impl HyperliquidHttpClient {
                             continue;
                         }
                     };
+
+                if !self.allows_perp_dex(perp_dex_from_symbol(instrument.id().symbol.as_str())) {
+                    log::warn!(
+                        "Ignoring open order for {} outside perp_dexes scope",
+                        order.coin
+                    );
+                    continue;
+                }
 
                 if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                     continue;
@@ -3587,10 +3581,6 @@ impl HyperliquidHttpClient {
                     .and_then(|coin| coin.as_str())
                     .ok_or_else(|| Error::bad_request("coin not found in position"))?;
 
-                if !self.allows_product_coin(HyperliquidProductType::Perp, coin) {
-                    continue;
-                }
-
                 let instrument = match self
                     .get_or_create_instrument(&Ustr::from(coin), Some(HyperliquidProductType::Perp))
                 {
@@ -3601,6 +3591,11 @@ impl HyperliquidHttpClient {
                         continue;
                     }
                 };
+
+                if !self.allows_perp_dex(perp_dex_from_symbol(instrument.id().symbol.as_str())) {
+                    log::warn!("Ignoring position for {coin} outside perp_dexes scope");
+                    continue;
+                }
 
                 if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                     continue;
@@ -4882,6 +4877,15 @@ fn reconciliation_dexes_from_builders(
     dexes
 }
 
+// Malformed coins stay in scope so strict decoding and instrument lookup reject them
+fn is_identifiable_coin(coin: &str) -> bool {
+    !coin.is_empty()
+        && !coin.contains(char::is_whitespace)
+        && coin.split_once(':').is_none_or(|(prefix, name)| {
+            !prefix.is_empty() && !name.is_empty() && !name.contains(':')
+        })
+}
+
 fn perp_dex_from_activity_coin(coin: &str) -> Option<Ustr> {
     if coin.starts_with(VAULT_TOKEN_PREFIX) {
         return None;
@@ -5115,7 +5119,8 @@ mod tests {
 
     use super::{
         HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, HyperliquidRawHttpClient,
-        RETRY_AFTER_HEADER, resolve_perp_dex_name, validate_schedule_cancel_time,
+        RETRY_AFTER_HEADER, is_identifiable_coin, resolve_perp_dex_name,
+        validate_schedule_cancel_time,
     };
     use crate::{
         common::{
@@ -7183,6 +7188,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default_perp("BTC", true)]
+    #[case::builder_perp("xyz:ONE", true)]
+    #[case::spot_pair("@107", true)]
+    #[case::vault_token("vntls:0x1234", true)]
+    #[case::outcome("#200", true)]
+    #[case::empty("", false)]
+    #[case::leading_whitespace(" xyz:ONE", false)]
+    #[case::inner_whitespace("xyz :ONE", false)]
+    #[case::empty_name("flx:", false)]
+    #[case::empty_vault_name("vntls:", false)]
+    #[case::empty_prefix(":ONE", false)]
+    #[case::double_colon("flx::XYZ100", false)]
+    fn test_is_identifiable_coin(#[case] coin: &str, #[case] expected: bool) {
+        assert_eq!(is_identifiable_coin(coin), expected);
+    }
+
+    #[rstest]
     fn test_decode_scoped_user_fills_skips_excluded_preserves_cap_and_validates_in_scope() {
         let mut client = HyperliquidHttpClient::default();
         client.set_perp_dexes(Some(&["xyz".to_string()])).unwrap();
@@ -7236,6 +7258,8 @@ mod tests {
             Some("BTC"),
             Some("xyz:ONE"),
             Some(""),
+            Some(" xyz:ONE"),
+            Some("xyz :ONE"),
             Some(" flx:TEST"),
             Some("flx:"),
             None,
@@ -7307,7 +7331,16 @@ mod tests {
         assert_eq!(decoded.rows[0].order.coin, "BTC");
 
         // In-scope and unidentifiable rows must still fail decoding
-        for bad_coin in [Some("BTC"), Some("xyz:ONE"), Some(""), Some("flx:"), None] {
+        for bad_coin in [
+            Some("BTC"),
+            Some("xyz:ONE"),
+            Some(""),
+            Some(" xyz:ONE"),
+            Some("xyz :ONE"),
+            Some(" flx:TEST"),
+            Some("flx:"),
+            None,
+        ] {
             let mut bad_row = valid_btc.clone();
             bad_row["order"]["sz"] = serde_json::json!("not-a-decimal");
             match bad_coin {
@@ -7330,5 +7363,53 @@ mod tests {
                 .decode_scoped_historical_orders(serde_json::json!({"error": "bad"}))
                 .is_err()
         );
+    }
+
+    #[rstest]
+    #[case::default_dex("BTC")]
+    #[case::builder_dex("flx:TEST")]
+    fn test_decode_scoped_history_without_perp_dexes_validates_product_excluded_rows(
+        #[case] coin: &str,
+    ) {
+        let mut client = HyperliquidHttpClient::default();
+        client
+            .set_product_types(vec![HyperliquidProductType::Spot])
+            .unwrap();
+        let invalid_fill = serde_json::json!({
+            "coin": coin,
+            "px": "100.0",
+            "sz": "1.0",
+            "side": "B",
+            "time": 1_700_000_000_000_u64,
+            "startPosition": "0",
+            "dir": "Open Long",
+            "closedPnl": "0",
+            "hash": "0xaaaa",
+            "oid": 1001_u64,
+            "crossed": true,
+            "fee": "not-a-decimal",
+            "tid": 1_u64,
+            "feeToken": "USDC",
+        });
+        let invalid_order = serde_json::json!({
+            "order": {
+                "coin": coin,
+                "side": "B",
+                "limitPx": "100.0",
+                "sz": "not-a-decimal",
+                "oid": 2001_u64,
+                "timestamp": 1_700_000_000_000_u64,
+                "origSz": "1.0",
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_001_u64,
+        });
+
+        let fills = client.decode_scoped_user_fills(serde_json::Value::Array(vec![invalid_fill]));
+        let orders =
+            client.decode_scoped_historical_orders(serde_json::Value::Array(vec![invalid_order]));
+
+        assert!(fills.is_err());
+        assert!(orders.is_err());
     }
 }
