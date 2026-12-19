@@ -250,10 +250,7 @@ impl KrakenSpotExecutionClient {
         // untracked path and the engine reconciles them from status reports.
         if order.is_quote_quantity() {
             self.ws_dispatch_state
-                .record_untracked_submission(order.client_order_id());
-            // The base quantity of an earlier order under the ID is not this order's
-            self.order_qty_cache
-                .remove(&truncate_cl_ord_id(&order.client_order_id()));
+                .record_pending_submission(order.client_order_id());
             return;
         }
         self.ws_dispatch_state.register_identity(
@@ -275,8 +272,8 @@ impl KrakenSpotExecutionClient {
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
     /// updates after a restart dispatch as tracked orders rather than as reports. A quote-quantity
-    /// order gets back only its shortened client order ID and venue order ID and still reports, as
-    /// at submission.
+    /// order gets back only its shortened client order ID and the binding of its venue order ID, or
+    /// without one its pending submission, and still reports, as at submission.
     fn restore_active_orders(&self) {
         self.ws_dispatch_state.forget_restored_orders();
 
@@ -289,13 +286,16 @@ impl KrakenSpotExecutionClient {
                     .insert(kraken_cl_ord_id, client_order_id);
             }
 
-            if let Some(venue_order_id) = order.venue_order_id() {
-                self.ws_dispatch_state
-                    .record_restored_venue_order_id(client_order_id, venue_order_id);
-            }
-
             // Untracked as at submission, see `register_order_identity`
             if order.is_quote_quantity() {
+                match order.venue_order_id() {
+                    Some(venue_order_id) => self
+                        .ws_dispatch_state
+                        .cache_order_client_id(venue_order_id.as_str(), client_order_id),
+                    None => self
+                        .ws_dispatch_state
+                        .record_pending_submission(client_order_id),
+                }
                 continue;
             }
 
@@ -402,11 +402,6 @@ impl KrakenSpotExecutionClient {
         self.emitter.emit_order_submitted(order);
 
         let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
-
-        if !order.is_quote_quantity() {
-            self.order_qty_cache
-                .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-        }
 
         if kraken_cl_ord_id != client_order_id.as_str() {
             self.truncated_id_map
@@ -1827,11 +1822,6 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
             self.register_order_identity(order);
             self.emitter.emit_order_submitted(order);
-
-            if !order.is_quote_quantity() {
-                self.order_qty_cache
-                    .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-            }
 
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map

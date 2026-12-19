@@ -584,14 +584,16 @@ impl OrderRequestState {
         reason: Option<&str>,
         ts_event_ns: u64,
     ) {
-        let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
+        let identity = self.dispatch_state.lookup_identity(&client_order_id);
+        // A rejected submission names no order, as on the REST path
+        self.dispatch_state.cleanup_terminal(&client_order_id);
+
+        let Some(identity) = identity else {
             log::warn!(
                 "Kraken WS add_order rejection for untracked order client_order_id={client_order_id}",
             );
             return;
         };
-
-        self.dispatch_state.sent_prices.remove(&client_order_id);
         let reason = reason.filter(|s| !s.is_empty()).unwrap_or("UNKNOWN");
 
         let event = OrderRejected::new(
@@ -1694,6 +1696,38 @@ mod tests {
             }
             other => panic!("expected Rejected, was {other:?}"),
         }
+    }
+
+    /// A rejection ends the pending submission, whether dispatch tracks the order or not, so a later
+    /// venue order echoing its ID does not bind to it.
+    #[rstest]
+    fn test_handle_response_submit_failure_ends_the_pending_submission(
+        #[values(false, true)] tracked: bool,
+    ) {
+        let mut harness = make_harness(60_000);
+        let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
+
+        if tracked {
+            register_default_identity(&harness.dispatch_state, cl_ord_id);
+        } else {
+            harness.dispatch_state.record_pending_submission(cl_ord_id);
+        }
+        harness
+            .state
+            .pending
+            .insert(7, make_identity(PendingOperation::Submit));
+        let response = make_response(
+            KrakenWsMethod::AddOrder,
+            false,
+            7,
+            None,
+            Some("Insufficient funds"),
+        );
+
+        harness.state.handle_response(&response, 2_000);
+
+        assert!(!harness.dispatch_state.is_pending_submission(&cl_ord_id));
+        assert_eq!(harness.event_rx.try_recv().is_ok(), tracked);
     }
 
     #[rstest]

@@ -4245,8 +4245,8 @@ fn restored_order_cached_fill(
 /// and its final trade then completes it. Reconciliation infers no fill from the open row when no
 /// trade read holds the offline fill, and the order's `filled` frame reports the cumulative
 /// quantity the stream did not count, so the engine infers that fill as the order closes. An order
-/// the startup read reports closed has left dispatch, so its final trade reaches the engine as
-/// reports.
+/// the startup read reports closed has left dispatch, so its final trade reaches the engine as a
+/// fill report and its `filled` frame is skipped.
 #[rstest]
 #[case::offline_fill_reported(OfflineFill::Reported)]
 #[case::offline_fill_inferred(OfflineFill::Inferred)]
@@ -4361,7 +4361,7 @@ async fn test_spot_restored_order_completes_with_each_offline_fill_applied_once(
         OfflineFill::Reported | OfflineFill::Inferred => {
             vec![RoutedKind::Order, RoutedKind::Report]
         }
-        OfflineFill::Completed => vec![RoutedKind::Report; 3],
+        OfflineFill::Completed => vec![RoutedKind::Report],
     };
     assert_eq!(routed, expected_routes);
 }
@@ -6301,6 +6301,8 @@ async fn test_spot_order_takes_its_reconnect_restatement_before_its_fills(
         order
     } else {
         connect_restarted_spot_client(&harness, addr, false).await;
+        state.command_responses.lock().await.submit =
+            OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ORESTO-AAAAA-AAAAAA"]}}"#);
         let order = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(test_trader_id())
             .strategy_id(test_strategy_id())
@@ -7073,9 +7075,84 @@ async fn test_spot_new_order_reusing_a_filled_cl_ord_id_takes_its_own_fill() {
     assert_eq!(reusing.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
 }
 
-/// A quote-quantity order this client submits under the ID of its closed order reports under that
-/// ID and at its own quantity, although dispatch does not track it and the closed order's last
-/// frame arrives late.
+/// A new venue order whose frames echo the `cl_ord_id` of a submission Kraken rejected takes its own
+/// fill under its own venue order ID, and leaves the rejected order alone.
+#[rstest]
+#[tokio::test]
+async fn test_spot_new_order_reusing_a_rejected_cl_ord_id_takes_its_own_fill() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    state.command_responses.lock().await.submit = OrderCommandResponse::StructuredReject;
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from_decimal_dp(dec!(0.1), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    harness.submit_via_risk(&order);
+    let rejected = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Rejected)
+        })
+        .await;
+    assert!(rejected, "routed {:?}", harness.routed());
+    let [snapshot, trade, canceled] = reusing_order_frames(&instrument, &cl_ord_id);
+
+    reconnect_with_snapshot(&state, snapshot).await;
+
+    for frame in [trade, canceled] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let reusing_id = ClientOrderId::from(REUSING_VENUE_ORDER_ID);
+    let canceled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&reusing_id)
+                .is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    assert!(canceled, "routed {:?}", harness.routed());
+    let first = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (
+            first.status(),
+            first.venue_order_id(),
+            first.filled_qty().as_decimal(),
+        ),
+        (OrderStatus::Rejected, None, dec!(0)),
+    );
+    let reusing = cache.order(&reusing_id).unwrap();
+    assert_eq!(
+        (
+            reusing.venue_order_id(),
+            reusing.quantity().as_decimal(),
+            reusing.filled_qty().as_decimal(),
+        ),
+        (
+            Some(VenueOrderId::from(REUSING_VENUE_ORDER_ID)),
+            dec!(0.8),
+            dec!(0.4),
+        ),
+    );
+    assert_eq!(reusing.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
+}
+
+/// A quote-quantity order this client submits under the shortened `cl_ord_id` of its closed order
+/// reports under its client order ID and at its own quantity, although dispatch does not track it
+/// and the closed order's late frames state the closed order's quantity.
 #[rstest]
 #[tokio::test]
 async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under_it(
@@ -7086,7 +7163,8 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
     let (mut client, mut rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
     add_test_spot_account_to_cache(&cache);
     client.connect().await.unwrap();
-    let client_order_id = ClientOrderId::from("O-REUSED");
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
     let cached_order = |is_quote_quantity: bool| {
         let order = OrderTestBuilder::new(OrderType::Market)
             .trader_id(test_trader_id())
@@ -7109,7 +7187,7 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
         external_btc_frame(json!({
             "order_id": order_id,
             "order_qty": if order_id == RESTORED_VENUE_ORDER_ID { order_qty } else { None },
-            "cl_ord_id": client_order_id.as_str(),
+            "cl_ord_id": cl_ord_id,
             "exec_type": exec_type,
             "order_status": order_status,
             "order_type": "market",
@@ -7120,6 +7198,8 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
             "time_in_force": "GTC",
         }))
     };
+    state.command_responses.lock().await.submit =
+        OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ORESTO-AAAAA-AAAAAA"]}}"#);
     client
         .submit_order(submit_order_command(&cached_order(
             earlier_is_quote_quantity,
@@ -7144,6 +7224,8 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
     })
     .await;
 
+    state.command_responses.lock().await.submit =
+        OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ONEWVO-BBBBB-BBBBBB"]}}"#);
     client
         .submit_order(submit_order_command(&cached_order(true)))
         .unwrap();

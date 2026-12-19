@@ -112,30 +112,19 @@ fn execution_locked(
         ts_init,
     );
 
-    let is_terminal = is_terminal_exec_type(exec.exec_type);
-
-    // Kraken frees a client order ID once its order closes, and a `trade` frame can complete an
-    // order ahead of its `filled` frame
-    if let Some(cid) = state.lookup_order_client_id(&exec.order_id)
-        && (is_terminal || (state.filled_orders.contains(&cid) && !state.is_submitted(&cid)))
-    {
-        state.record_closed_venue_order_id(cid, &exec.order_id);
-
-        if !is_terminal {
-            state.bound_link(&exec.order_id);
-        }
-    }
-
     // Run terminal cache cleanup regardless of which early return the inner
-    // dispatch hit (symbol miss, instrument miss, stale-filled suppression,
+    // dispatch hit (symbol miss, instrument miss, late-frame skip,
     // parse error). Keying eviction off `exec.order_id` means it does not
     // depend on `cl_ord_id` or identity resolution succeeding.
-    if is_terminal {
+    if is_terminal_exec_type(exec.exec_type) {
         state.forget_order_symbol(&exec.order_id);
-        state.forget_order_client_id(&exec.order_id);
+        state.record_closed_order(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
         state.forget_venue_order_type(&exec.order_id);
-        state.forget_reusing_venue_order_id(&exec.order_id);
+
+        if order_qty_cache.contains_key(&exec.order_id) {
+            order_qty_cache.remove(&exec.order_id);
+        }
     }
 }
 
@@ -154,7 +143,7 @@ pub(crate) fn link_submitted_order(
     ts_init: UnixNanos,
 ) {
     let mut unlinked_closes = state.unlinked_closes.lock();
-    state.cache_submitted_order(venue_order_id, client_order_id);
+    state.bind_pending_submission(venue_order_id.as_str(), client_order_id);
 
     if let Some(exec) = unlinked_closes.remove(&venue_order_id.to_string()) {
         execution_locked(
@@ -178,19 +167,48 @@ pub(crate) fn resolves_to_tracked_order(
     state: &WsDispatchState,
     truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
 ) -> bool {
-    let is_own_id = |cid: &ClientOrderId| !state.is_id_of_other_venue_order(cid, &exec.order_id);
+    match frame_order(exec, state, truncated_id_map) {
+        FrameOrder::Bound(cid) | FrameOrder::Pending(cid) => {
+            state.order_identities.contains_key(&cid)
+        }
+        FrameOrder::Closed(_) | FrameOrder::External => false,
+    }
+}
 
-    state
-        .lookup_order_client_id(&exec.order_id)
-        .filter(is_own_id)
-        .or_else(|| {
-            exec.cl_ord_id
-                .as_deref()
-                .filter(|_| !state.is_reusing_venue_order_id(&exec.order_id))
-                .and_then(|id| resolve_client_order_id(id, truncated_id_map))
-                .filter(is_own_id)
-        })
-        .is_some_and(|cid| state.order_identities.contains_key(&cid))
+/// The order of this client a Spot frame belongs to.
+#[derive(Clone, Copy, Debug)]
+enum FrameOrder {
+    /// The order its venue order ID is bound to.
+    Bound(ClientOrderId),
+    /// The pending submission its `cl_ord_id` names.
+    Pending(ClientOrderId),
+    /// An order that has closed, whose frame arrives late.
+    Closed(ClientOrderId),
+    /// No order of this client.
+    External,
+}
+
+/// Returns the order a frame belongs to. Kraken requires a `cl_ord_id` to be unique only among
+/// open orders, so a frame's `cl_ord_id` names an order of this client only while that order's
+/// venue order ID is unknown, and the venue order ID decides once it is bound.
+fn frame_order(
+    exec: &KrakenWsExecutionData,
+    state: &WsDispatchState,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+) -> FrameOrder {
+    if let Some(cid) = state.lookup_order_client_id(&exec.order_id) {
+        return FrameOrder::Bound(cid);
+    }
+
+    if let Some(cid) = state.closed_order_client_id(&exec.order_id) {
+        return FrameOrder::Closed(cid);
+    }
+
+    exec.cl_ord_id
+        .as_deref()
+        .and_then(|id| resolve_client_order_id(id, truncated_id_map))
+        .filter(|cid| state.is_pending_submission(cid))
+        .map_or(FrameOrder::External, FrameOrder::Pending)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -205,41 +223,38 @@ fn execution_inner(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    let echoed_id = exec
-        .cl_ord_id
-        .as_deref()
-        .and_then(|id| resolve_client_order_id(id, truncated_id_map));
-    let linked_id = state.lookup_order_client_id(&exec.order_id);
+    let order = frame_order(exec, state, truncated_id_map);
 
-    // Kraken keeps an order's venue order ID through an amend, so another venue order under the
-    // `cl_ord_id` of a restored or closed order is a new order reusing it, which dispatches by its
-    // own venue order ID alone unless this client submitted it. It keeps dispatching that way
-    // until it closes, however long the closed order is remembered
-    let reused_id = linked_id
-        .into_iter()
-        .chain(echoed_id)
-        .find(|cid| state.is_id_of_other_venue_order(cid, &exec.order_id))
-        .or_else(|| echoed_id.filter(|_| state.is_reusing_venue_order_id(&exec.order_id)));
-    let unlinked;
-    let (exec, echoed_id) = if let Some(cid) = reused_id {
-        log::warn!(
-            "Kraken Spot order {} reuses the client order ID of order {cid}, \
-             dispatching it without the client order ID",
+    if let FrameOrder::Closed(cid) = order
+        && exec.exec_id.is_none()
+    {
+        log::debug!(
+            "Skipping late spot execution for closed order: cid={cid}, order_id={}",
             exec.order_id,
         );
-        state.record_reusing_venue_order_id(&exec.order_id);
+        return;
+    }
 
-        // An echo can link the order before the reuse is known
-        if linked_id == Some(cid) {
-            state.forget_order_client_id(&exec.order_id);
+    // A frame of no order of this client reports without the `cl_ord_id` it echoes, which can be
+    // the ID of an order of this client that closed or was rejected
+    let external;
+    let exec = match order {
+        FrameOrder::External if exec.cl_ord_id.is_some() => {
+            external = KrakenWsExecutionData {
+                cl_ord_id: None,
+                ..exec.clone()
+            };
+            &external
         }
-        unlinked = KrakenWsExecutionData {
-            cl_ord_id: None,
-            ..exec.clone()
-        };
-        (&unlinked, None)
-    } else {
-        (exec, echoed_id)
+        _ => exec,
+    };
+    let resolved_id = match order {
+        FrameOrder::Bound(cid) | FrameOrder::Closed(cid) => Some(cid),
+        FrameOrder::Pending(cid) => {
+            state.bind_pending_submission(&exec.order_id, cid);
+            Some(cid)
+        }
+        FrameOrder::External => None,
     };
 
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
@@ -286,55 +301,25 @@ fn execution_inner(
         return;
     };
 
-    // Mirror the existing behavior: cache the order quantity by truncated cli
-    // ord id so the parser can fall back to it for quote-quantity orders. An
-    // echo that names no order keys nothing, since unrelated orders can share it.
-    // A closing or closed order's frame leaves the quantity to the next order
-    // under its `cl_ord_id`.
-    let qty_key = exec.cl_ord_id.as_ref().filter(|_| echoed_id.is_some());
-    let cached_qty = qty_key.and_then(|id| order_qty_cache.load().get(id).copied());
-    let is_closed = is_terminal_exec_type(exec.exec_type)
-        || echoed_id.is_some_and(|cid| state.is_closed_venue_order(&cid, &exec.order_id));
-
-    if let (Some(qty), Some(cl_ord_id), false) = (exec.order_qty, qty_key, is_closed) {
-        order_qty_cache.insert(cl_ord_id.clone(), qty);
-    }
-
-    // Resolve the `ClientOrderId`. The venue-id cache answers first, so a venue order bound to a
-    // client order ID keeps it whatever `cl_ord_id` its frames echo. Otherwise a frame's valid
-    // `cl_ord_id` resolves through the truncation map and seeds the cache so later delta frames
-    // (which routinely omit `cl_ord_id`) can recover it; without the cache a tracked order's delta
-    // `new` would fall through to the untracked report path and the strategy would never see
-    // `OrderAccepted` (issue #4051).
-    let resolved_id = state.lookup_order_client_id(&exec.order_id).or(echoed_id);
-
-    if let Some(cid) = resolved_id {
-        state.cache_order_client_id(&exec.order_id, cid);
-    }
-
-    // Stale-report suppression for previously-tracked orders that already
-    // reached the filled terminal state. Once this client submits the ID again,
-    // only the frames of a venue order known to have closed are stale. The link
-    // stays for the order's later frames that omit `cl_ord_id`.
-    if let Some(cid) = resolved_id
-        && state.filled_orders.contains(&cid)
-        && (!state.is_submitted(&cid) || state.is_closed_venue_order(&cid, &exec.order_id))
-    {
-        state.bound_link(&exec.order_id);
-        log::debug!(
-            "Skipping stale spot execution for filled order: cid={cid}, order_id={}",
-            exec.order_id,
-        );
+    if let FrameOrder::Closed(cid) = order {
+        report_late_fill(exec, cid, instrument, state, emitter, account_id, ts_init);
         return;
     }
 
     let identity = resolved_id.and_then(|cid| state.lookup_identity(&cid));
 
-    // Nothing else removes the link of an order dispatch does not track when its terminal frame is
-    // lost
-    if identity.is_none() && resolved_id.is_some() {
-        state.bound_link(&exec.order_id);
-    }
+    // An untracked order's frame that omits its quantity takes the one an earlier frame stated,
+    // keyed by venue order ID, since a closed order's shortened `cl_ord_id` can be a newer order's
+    let cached_qty = if identity.is_none() {
+        let cached_qty = order_qty_cache.load().get(&exec.order_id).copied();
+
+        if let Some(qty) = exec.order_qty {
+            order_qty_cache.insert(exec.order_id.clone(), qty);
+        }
+        cached_qty
+    } else {
+        None
+    };
 
     if identity.is_none()
         && shaped_execution(
@@ -427,6 +412,34 @@ fn execution_inner(
             }
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
+    }
+}
+
+/// Reports the trade a late frame of a closed order states, under the client order ID the order
+/// closed under.
+fn report_late_fill(
+    exec: &KrakenWsExecutionData,
+    client_order_id: ClientOrderId,
+    instrument: &InstrumentAny,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    match parse_ws_fill_report(exec, instrument, account_id, ts_init) {
+        Ok(mut report) => {
+            report.client_order_id = Some(client_order_id);
+
+            if state.check_and_insert_trade(report.trade_id) {
+                log::debug!(
+                    "Skipping duplicate spot fill for closed order {client_order_id}: trade_id={}",
+                    report.trade_id
+                );
+                return;
+            }
+            emitter.send_fill_report(report);
+        }
+        Err(e) => log::error!("Failed to parse fill report: {e}"),
     }
 }
 
@@ -1147,6 +1160,7 @@ fn fill_tracked_as_report(
 ) -> bool {
     let trade_id = report.trade_id;
     let last_qty = report.last_qty;
+    let venue_order_id = report.venue_order_id;
 
     ensure_accepted_emitted(
         client_order_id,
@@ -1162,7 +1176,14 @@ fn fill_tracked_as_report(
     let route = || emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)));
     match state.route_trade(trade_id, route) {
         Ok(true) => {
-            count_tracked_fill(last_qty, client_order_id, identity, instrument, state);
+            count_tracked_fill(
+                last_qty,
+                venue_order_id,
+                client_order_id,
+                identity,
+                instrument,
+                state,
+            );
             true
         }
         Ok(false) => {
@@ -1216,6 +1237,7 @@ fn fill_tracked(
     emitter.send_order_event(OrderEventAny::Filled(filled));
     count_tracked_fill(
         report.last_qty,
+        report.venue_order_id,
         client_order_id,
         identity,
         instrument,
@@ -1227,6 +1249,7 @@ fn fill_tracked(
 /// dispatch once it is complete.
 fn count_tracked_fill(
     last_qty: Quantity,
+    venue_order_id: VenueOrderId,
     client_order_id: ClientOrderId,
     identity: &OrderIdentity,
     instrument: &InstrumentAny,
@@ -1238,9 +1261,11 @@ fn count_tracked_fill(
     let cumulative = previous + last_qty;
     state.record_filled_qty(client_order_id, cumulative);
 
+    // A `trade` frame can complete an order ahead of its `filled` frame
     if cumulative >= identity.quantity {
         state.insert_filled(client_order_id);
         state.cleanup_terminal(&client_order_id);
+        state.record_closed_order(venue_order_id.as_str());
     }
 }
 
@@ -1449,7 +1474,7 @@ mod tests {
             },
         );
         state.insert_accepted(cid);
-        state.cache_order_client_id(VENUE_ORDER_ID, cid);
+        state.bind_pending_submission(VENUE_ORDER_ID, cid);
 
         if let Some((price, trigger_price)) = sent {
             state.record_sent_prices(cid, price.map(Price::from), trigger_price.map(Price::from));
@@ -2684,7 +2709,7 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
-    /// The venue order that reuses the client order ID of `VENUE_ORDER_ID`.
+    /// A venue order whose frames echo the `cl_ord_id` of another order of this client.
     const REUSING_VENUE_ORDER_ID: &str = "ONEWVO-BBBBB-BBBBBB";
 
     /// How the first venue order under a reused client order ID closes.
@@ -2717,10 +2742,6 @@ mod tests {
                 Self::Expired => vec![sparse_frame(VENUE_ORDER_ID, "expired", 0.0)],
             }
         }
-
-        fn is_filled(self) -> bool {
-            !matches!(self, Self::Canceled | Self::Expired)
-        }
     }
 
     /// A frame of `order_id` echoing `cl_ord_id`, in full.
@@ -2743,30 +2764,69 @@ mod tests {
         }
     }
 
-    /// Kraken requires a client order ID to be unique only among open orders, so a new venue order
-    /// can reuse the ID of an order that closed. Its frames report under its own venue order ID,
-    /// with the fill they carry, also once later closes evict the closed order's record and as many
-    /// other orders reuse an ID. Late frames of the filled order, echoed or sparse, still dispatch
-    /// nothing, and its terminal frame removes its link.
+    /// Closes the links of `DEDUP_CAPACITY` other venue orders, which evicts every earlier close
+    /// from the record of closed orders.
+    fn close_other_orders(state: &WsDispatchState) {
+        for i in 0..DEDUP_CAPACITY {
+            let order_id = format!("V-{i}");
+            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
+            state.record_closed_order(&order_id);
+        }
+    }
+
+    /// Why the client order ID a new venue order echoes names no pending submission.
+    #[derive(Clone, Copy, Debug)]
+    enum EchoedId {
+        /// The order under the ID closed.
+        Closed(FirstClose),
+        /// The order under the ID closed, and later closes evicted its record.
+        ClosedPastCapacity,
+        /// The submission under the ID was rejected before its venue order ID was known.
+        Rejected,
+        /// The order under the ID is open at another venue order ID.
+        Open,
+        /// The order under the ID was restored at connect with another venue order ID.
+        Restored,
+        /// No order of this client used the ID.
+        Unknown,
+    }
+
+    /// Kraken requires a `cl_ord_id` to be unique only among open orders, so another tool can place
+    /// an order under the ID of an order of this client that closed or was rejected. Such an order
+    /// reports under its own venue order ID alone, with the fill it takes, and leaves the order of
+    /// this client alone.
     #[rstest]
-    fn test_new_venue_order_reusing_a_closed_orders_id_reports_its_fills(
+    fn test_frame_naming_no_pending_submission_reports_under_its_venue_order_id(
         #[values(
-            FirstClose::TradeThenFilled,
-            FirstClose::Trade,
-            FirstClose::Filled,
-            FirstClose::Canceled,
-            FirstClose::Expired
+            EchoedId::Closed(FirstClose::TradeThenFilled),
+            EchoedId::Closed(FirstClose::Trade),
+            EchoedId::Closed(FirstClose::Filled),
+            EchoedId::Closed(FirstClose::Canceled),
+            EchoedId::Closed(FirstClose::Expired),
+            EchoedId::ClosedPastCapacity,
+            EchoedId::Rejected,
+            EchoedId::Open,
+            EchoedId::Restored,
+            EchoedId::Unknown
         )]
-        close: FirstClose,
+        echoed: EchoedId,
         #[values("O-RESTORED", "O-SHORT")] cl_ord_id: &str,
         #[values(false, true)] trade_echoes: bool,
-        #[values(false, true)] past_capacity: bool,
     ) {
         let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
+        let (state, cid) = match echoed {
+            EchoedId::Closed(_) | EchoedId::ClosedPastCapacity | EchoedId::Open => {
+                tracked_state(OrderType::Limit, None)
+            }
+            EchoedId::Rejected => {
+                let cid = ClientOrderId::new("O-RESTORED");
+                (submitted_state(cid), cid)
+            }
+            EchoedId::Restored => restored_state(),
+            EchoedId::Unknown => (WsDispatchState::new(), ClientOrderId::new("O-RESTORED")),
+        };
         let shortened = Arc::new(AtomicMap::new());
         shortened.insert("O-SHORT".to_string(), cid);
-        let quantities = Arc::new(AtomicMap::new());
         let dispatch = |exec: &KrakenWsExecutionData| {
             execution(
                 exec,
@@ -2774,37 +2834,32 @@ mod tests {
                 &emitter,
                 &instruments(),
                 &shortened,
-                &quantities,
+                &Arc::new(AtomicMap::new()),
                 AccountId::from("KRAKEN-001"),
                 UnixNanos::default(),
             );
         };
 
-        for frame in close.frames() {
-            dispatch(&frame);
+        match echoed {
+            EchoedId::Closed(close) => close.frames().iter().for_each(dispatch),
+            EchoedId::ClosedPastCapacity => {
+                FirstClose::Canceled.frames().iter().for_each(dispatch);
+                close_other_orders(&state);
+            }
+            // As the REST reply's rejection does
+            EchoedId::Rejected => state.cleanup_terminal(&cid),
+            EchoedId::Open | EchoedId::Restored | EchoedId::Unknown => {}
         }
-        assert!(state.lookup_identity(&cid).is_none());
         drain(&mut rx);
-
+        let trade = KrakenWsExecutionData {
+            cl_ord_id: trade_echoes.then(|| cl_ord_id.to_string()),
+            ..reusing_trade(dec!(0.4))
+        };
         dispatch(&echoed_frame(
             REUSING_VENUE_ORDER_ID,
             cl_ord_id,
             "pending_new",
         ));
-
-        if past_capacity {
-            for i in 0..DEDUP_CAPACITY {
-                let other = ClientOrderId::new(format!("O-{i}"));
-                state.cache_order_client_id(&format!("V-{i}"), other);
-                state.insert_filled(other);
-                state.record_closed_venue_order_id(other, &format!("V-{i}"));
-                state.record_reusing_venue_order_id(&format!("OREUSE-{i}"));
-            }
-        }
-        let trade = KrakenWsExecutionData {
-            cl_ord_id: trade_echoes.then(|| cl_ord_id.to_string()),
-            ..reusing_trade(dec!(0.4))
-        };
         dispatch(&trade);
         dispatch(&sparse_frame(REUSING_VENUE_ORDER_ID, "canceled", 0.4));
 
@@ -2834,101 +2889,10 @@ mod tests {
                 (OrderStatus::Canceled, vec![]),
             ],
         );
-
-        if close.is_filled() && !past_capacity {
-            dispatch(&KrakenWsExecutionData {
-                cl_ord_id: Some(cl_ord_id.to_string()),
-                ..second_trade_execution()
-            });
-            dispatch(&sparse_frame(VENUE_ORDER_ID, "filled", 1.0));
-
-            let events = drain(&mut rx);
-            assert!(events.is_empty(), "{events:?}");
-            assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
-            assert!(!state.bounded_links.lock().contains(VENUE_ORDER_ID));
-        }
-        assert!(!state.is_reusing_venue_order_id(REUSING_VENUE_ORDER_ID));
-    }
-
-    /// How dispatch learns that the client order ID of a linked venue order is another order's.
-    #[derive(Clone, Copy, Debug)]
-    enum OtherOrder {
-        /// The order closes on the stream after the linked order's first frame.
-        Closed,
-        /// The order is restored at connect and still tracked.
-        Restored,
-    }
-
-    /// An echo can link a new venue order to the ID it reuses before dispatch learns that the ID is
-    /// another order's. The order's later frames, echoed or sparse, still report under its own venue
-    /// order ID alone, and leave the other order alone.
-    #[rstest]
-    fn test_venue_order_linked_before_its_reuse_is_known_reports_without_the_id(
-        #[values(OtherOrder::Closed, OtherOrder::Restored)] other: OtherOrder,
-        #[values(false, true)] trade_echoes: bool,
-        #[values(false, true)] close_echoes: bool,
-    ) {
-        let (emitter, mut rx) = emitter(true);
-        let (state, cid) = match other {
-            OtherOrder::Closed => tracked_state(OrderType::Limit, None),
-            OtherOrder::Restored => restored_state(),
-        };
-        dispatch(
-            &echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "pending_new"),
-            &state,
-            &emitter,
-        );
-        let linked = state.lookup_order_client_id(REUSING_VENUE_ORDER_ID);
-
-        match other {
-            OtherOrder::Closed => {
-                dispatch(
-                    &sparse_frame(VENUE_ORDER_ID, "canceled", 0.0),
-                    &state,
-                    &emitter,
-                );
-            }
-            OtherOrder::Restored => {
-                state.record_restored_venue_order_id(cid, VenueOrderId::new(VENUE_ORDER_ID));
-            }
-        }
-        drain(&mut rx);
-
-        let trade = KrakenWsExecutionData {
-            cl_ord_id: trade_echoes.then(|| cid.to_string()),
-            ..reusing_trade(dec!(0.4))
-        };
-        let close = KrakenWsExecutionData {
-            cl_ord_id: close_echoes.then(|| cid.to_string()),
-            ..sparse_frame(REUSING_VENUE_ORDER_ID, "canceled", 0.4)
-        };
-        dispatch(&trade, &state, &emitter);
-        dispatch(&close, &state, &emitter);
-
-        assert_eq!(linked, Some(cid));
-        let events = drain(&mut rx);
-        assert!(!events.is_empty());
-
-        for event in &events {
-            let ids = match event {
-                ExecutionEvent::Report(ExecutionReport::Order(report)) => {
-                    (report.client_order_id, report.venue_order_id)
-                }
-                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
-                    (fill.client_order_id, fill.venue_order_id)
-                }
-                event => panic!("expected a report of the new order, was {event:?}"),
-            };
-            assert_eq!(ids, (None, VenueOrderId::new(REUSING_VENUE_ORDER_ID)));
-        }
-        let fills = events
-            .iter()
-            .filter(|event| matches!(event, ExecutionEvent::Report(ExecutionReport::Fill(_))))
-            .count();
-        assert_eq!(fills, 1, "{events:?}");
+        assert_eq!(state.lookup_order_client_id(REUSING_VENUE_ORDER_ID), None);
         assert_eq!(
             state.lookup_identity(&cid).is_some(),
-            matches!(other, OtherOrder::Restored)
+            matches!(echoed, EchoedId::Open | EchoedId::Restored)
         );
         assert_eq!(
             state.previous_filled_qty(&cid).unwrap_or_default(),
@@ -2936,50 +2900,71 @@ mod tests {
         );
     }
 
-    /// The late `filled` frame of an order that its trade completed leaves the order this client
-    /// submitted since under the same ID tracked, however often the ID closed in between, so the
-    /// new order's own frames still dispatch as its events.
+    /// How a newer order shares the `cl_ord_id` of a closed order.
+    #[derive(Clone, Copy, Debug)]
+    enum SharedId {
+        /// It has the same client order ID.
+        Same,
+        /// Its client order ID shortens to the same `cl_ord_id`.
+        Shortened,
+    }
+
+    /// A late frame of a closed order, such as a replayed cancel, dispatches nothing and leaves the
+    /// newer order under its `cl_ord_id` to its own frames, whether the newer order's venue order ID
+    /// is known yet or not.
     #[rstest]
-    fn test_late_filled_frame_leaves_a_later_order_of_the_id_tracked(
-        #[values(false, true)] filled_echoes: bool,
-        #[values(false, true)] accepted_before: bool,
+    fn test_late_frame_of_a_closed_order_leaves_a_newer_order_under_its_id(
+        #[values(
+            FirstClose::TradeThenFilled,
+            FirstClose::Trade,
+            FirstClose::Filled,
+            FirstClose::Canceled,
+            FirstClose::Expired
+        )]
+        close: FirstClose,
+        #[values(SharedId::Same, SharedId::Shortened)] shared: SharedId,
+        #[values(false, true)] late_echoes: bool,
+        #[values(false, true)] newer_known_first: bool,
     ) {
-        const CLOSES: usize = 32;
-
         let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
-
-        for frame in FirstClose::Trade.frames() {
-            dispatch(&frame, &state, &emitter);
-        }
-
-        for i in 0..CLOSES {
-            let order_id = format!("OCLOSE-{i}");
-            register_submitted(&state, cid);
-            dispatch(
-                &echoed_frame(&order_id, cid.as_str(), "new"),
+        let (state, closed) = tracked_state(OrderType::Limit, None);
+        let shortened = Arc::new(AtomicMap::new());
+        shortened.insert("O-SHORT".to_string(), closed);
+        let dispatch = |exec: &KrakenWsExecutionData| {
+            execution(
+                exec,
                 &state,
                 &emitter,
+                &instruments(),
+                &shortened,
+                &Arc::new(AtomicMap::new()),
+                AccountId::from("KRAKEN-001"),
+                UnixNanos::default(),
             );
-            dispatch(&sparse_frame(&order_id, "canceled", 0.0), &state, &emitter);
-        }
-        register_submitted(&state, cid);
-        drain(&mut rx);
-        let new = echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "new");
-        let filled = KrakenWsExecutionData {
-            cl_ord_id: filled_echoes.then(|| cid.to_string()),
-            ..sparse_frame(VENUE_ORDER_ID, "filled", 1.0)
         };
-        let frames = if accepted_before {
-            [new, filled]
+        close.frames().iter().for_each(dispatch);
+
+        let (newer, cl_ord_id) = match shared {
+            SharedId::Same => (closed, closed.as_str()),
+            SharedId::Shortened => (ClientOrderId::new("O-NEWER"), "O-SHORT"),
+        };
+        register_submitted(&state, newer);
+        // As the client maps the shortened ID at submission
+        shortened.insert("O-SHORT".to_string(), newer);
+        drain(&mut rx);
+        let replayed_cancel = KrakenWsExecutionData {
+            cl_ord_id: late_echoes.then(|| cl_ord_id.to_string()),
+            ..sparse_frame(VENUE_ORDER_ID, "canceled", 0.0)
+        };
+        let new = echoed_frame(REUSING_VENUE_ORDER_ID, cl_ord_id, "new");
+        let frames = if newer_known_first {
+            [new, replayed_cancel]
         } else {
-            [filled, new]
+            [replayed_cancel, new]
         };
 
-        for frame in &frames {
-            dispatch(frame, &state, &emitter);
-        }
-        dispatch(&reusing_trade(dec!(0.4)), &state, &emitter);
+        frames.iter().for_each(dispatch);
+        dispatch(&reusing_trade(dec!(0.4)));
 
         let events = drain(&mut rx);
         assert!(
@@ -2992,262 +2977,145 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(state.lookup_identity(&cid).is_some());
-    }
 
-    /// An order this client submits under the ID of its filled order dispatches as tracked until it
-    /// closes, however many other orders close meanwhile.
-    #[rstest]
-    fn test_order_resubmitted_under_a_filled_orders_id_stays_tracked_past_capacity(
-        #[values(false, true)] is_quote_quantity: bool,
-        #[values(false, true)] trade_echoes: bool,
-    ) {
-        let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
-
-        for frame in FirstClose::TradeThenFilled.frames() {
-            dispatch(&frame, &state, &emitter);
-        }
-
-        if is_quote_quantity {
-            state.record_untracked_submission(cid);
-        } else {
-            register_submitted(&state, cid);
-        }
-        dispatch(
-            &echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "new"),
-            &state,
-            &emitter,
-        );
-
-        for i in 0..DEDUP_CAPACITY {
-            state.record_closed_venue_order_id(
-                ClientOrderId::new(format!("O-{i}")),
-                &format!("V-{i}"),
+        for event in &events {
+            let ExecutionEvent::Order(event) = event else {
+                unreachable!()
+            };
+            assert_eq!(
+                (event.client_order_id(), event.venue_order_id()),
+                (newer, Some(VenueOrderId::new(REUSING_VENUE_ORDER_ID))),
             );
         }
-        drain(&mut rx);
-        let trade = KrakenWsExecutionData {
-            cl_ord_id: trade_echoes.then(|| cid.to_string()),
-            ..reusing_trade(dec!(0.4))
+        assert!(state.lookup_identity(&newer).is_some());
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert!(state.unlinked_closes.lock().is_empty());
+    }
+
+    /// A bound order's frame stays with it although its shortened `cl_ord_id` names a pending
+    /// submission, as it does until Kraken rejects a submission under the ID of an open order.
+    #[rstest]
+    fn test_bound_orders_frame_stays_with_it_when_its_id_names_a_pending_submission() {
+        let (emitter, mut rx) = emitter(true);
+        let (state, bound) = tracked_state(OrderType::Limit, None);
+        let pending = ClientOrderId::new("O-PENDING");
+        register_submitted(&state, pending);
+        let shortened = Arc::new(AtomicMap::new());
+        shortened.insert("O-SHORT".to_string(), pending);
+
+        execution(
+            &KrakenWsExecutionData {
+                cl_ord_id: Some("O-SHORT".to_string()),
+                ..trade_execution()
+            },
+            &state,
+            &emitter,
+            &instruments(),
+            &shortened,
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let events = drain(&mut rx);
+        let [ExecutionEvent::Order(OrderEventAny::Filled(fill))] = events.as_slice() else {
+            panic!("expected the bound order's fill, was {events:?}");
         };
-        dispatch(&trade, &state, &emitter);
+        assert_eq!(
+            (fill.client_order_id, fill.venue_order_id),
+            (bound, VenueOrderId::new(VENUE_ORDER_ID)),
+        );
+        assert!(state.is_pending_submission(&pending));
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(bound));
+    }
+
+    /// A REST reply arriving after the stream closed its order leaves the order closed, so the
+    /// order's late frames dispatch nothing.
+    #[rstest]
+    fn test_rest_reply_after_the_stream_closed_its_order_leaves_it_closed(
+        #[values(FirstClose::TradeThenFilled, FirstClose::Trade, FirstClose::Canceled)]
+        close: FirstClose,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-SUBMITTED");
+        let state = submitted_state(cid);
         dispatch(
-            &sparse_frame(REUSING_VENUE_ORDER_ID, "canceled", 0.4),
+            &echoed_frame(VENUE_ORDER_ID, cid.as_str(), "new"),
             &state,
             &emitter,
         );
 
-        let outcomes: Vec<_> = drain(&mut rx)
-            .iter()
-            .map(|event| match event {
-                ExecutionEvent::Order(OrderEventAny::Filled(event)) => {
-                    (Some(event.client_order_id), OrderStatus::PartiallyFilled)
-                }
-                ExecutionEvent::Order(OrderEventAny::Canceled(event)) => {
-                    (Some(event.client_order_id), OrderStatus::Canceled)
-                }
-                ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _)) => {
-                    (report.client_order_id, report.order_status)
-                }
-                event => panic!("expected the new order's fill or close, was {event:?}"),
-            })
-            .collect();
-        assert_eq!(
-            outcomes,
-            [
-                (Some(cid), OrderStatus::PartiallyFilled),
-                (Some(cid), OrderStatus::Canceled),
-            ],
-        );
-    }
+        for frame in close.frames() {
+            dispatch(&frame, &state, &emitter);
+        }
+        drain(&mut rx);
 
-    /// An order this client submits under the ID of a restored order that closed takes the ID over:
-    /// its frames dispatch as tracked, or report under the ID for a quote-quantity order, whether or
-    /// not a REST reply links it first.
-    #[rstest]
-    #[case::tracked(false, false)]
-    #[case::tracked_and_linked(false, true)]
-    #[case::quote_quantity(true, false)]
-    fn test_order_submitted_under_a_restored_orders_id_keeps_the_id(
-        #[case] is_quote_quantity: bool,
-        #[case] reply_first: bool,
-    ) {
-        let (emitter, mut rx) = emitter(true);
-        let (state, cid) = restored_state();
-        state.record_restored_venue_order_id(cid, VenueOrderId::new(VENUE_ORDER_ID));
+        reply(VENUE_ORDER_ID, cid, &state, &emitter);
         dispatch(
             &sparse_frame(VENUE_ORDER_ID, "canceled", 0.0),
             &state,
             &emitter,
         );
 
-        if is_quote_quantity {
-            state.record_untracked_submission(cid);
-        } else {
-            register_submitted(&state, cid);
-        }
-
-        if reply_first {
-            reply(REUSING_VENUE_ORDER_ID, cid, &state, &emitter);
-        }
-        drain(&mut rx);
-        dispatch(
-            &echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "new"),
-            &state,
-            &emitter,
-        );
-        dispatch(&reusing_trade(dec!(0.4)), &state, &emitter);
-
-        let events = drain(&mut rx);
-
-        if is_quote_quantity {
-            assert!(
-                matches!(
-                    events.as_slice(),
-                    [
-                        ExecutionEvent::Report(ExecutionReport::OrderWithFills(new, _)),
-                        ExecutionEvent::Report(ExecutionReport::OrderWithFills(traded, fills)),
-                    ] if new.client_order_id == Some(cid)
-                        && traded.client_order_id == Some(cid)
-                        && fills.iter().all(|fill| fill.client_order_id == Some(cid))
-                ),
-                "{events:?}"
-            );
-        } else {
-            assert!(
-                matches!(
-                    events.as_slice(),
-                    [
-                        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
-                        ExecutionEvent::Order(OrderEventAny::Filled(_)),
-                    ]
-                ),
-                "{events:?}"
-            );
-        }
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert_eq!(state.closed_order_client_id(VENUE_ORDER_ID), Some(cid));
     }
 
-    /// A venue order whose client order ID is another order's does not resolve to that order,
-    /// although an earlier echo linked it or the ID was submitted again since.
+    /// A late trade of a closed order reports once, under the order it belongs to, even when its
+    /// frame echoes the `cl_ord_id` of a newer order, which stays pending.
     #[rstest]
-    fn test_reusing_venue_order_resolves_to_no_tracked_order(
-        #[values(false, true)] linked: bool,
-        #[values(false, true)] submitted_again: bool,
-    ) {
-        let (emitter, _rx) = emitter(true);
-        let (state, cid) = restored_state();
-
-        if linked {
-            state.cache_order_client_id(REUSING_VENUE_ORDER_ID, cid);
-        }
-        state.record_restored_venue_order_id(cid, VenueOrderId::new(VENUE_ORDER_ID));
-        let frame = echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "new");
-
-        if submitted_again {
-            dispatch(&frame, &state, &emitter);
-            register_submitted(&state, cid);
-        }
-
-        let shortened = Arc::new(AtomicMap::new());
-        assert!(!resolves_to_tracked_order(&frame, &state, &shortened));
-        assert!(resolves_to_tracked_order(
-            &echoed_frame(VENUE_ORDER_ID, cid.as_str(), "new"),
-            &state,
-            &shortened,
-        ));
-    }
-
-    /// The link of a filled order stays for its late frames that omit `cl_ord_id`, whether its trade
-    /// completed it or a late frame echoing its ID linked it again, also once this client submitted
-    /// the ID again, and retires with the other bounded links when its `filled` frame never
-    /// arrives.
-    #[rstest]
-    #[case::completed_by_its_trade(false, false)]
-    #[case::relinked_by_a_late_frame(true, false)]
-    #[case::relinked_after_a_resubmission(true, true)]
-    fn test_filled_orders_link_retires_beyond_capacity(
-        #[case] relinked_by_a_late_frame: bool,
-        #[case] resubmitted: bool,
+    fn test_late_trade_of_a_closed_order_reports_under_it(
+        #[values(false, true)] newer_submitted: bool,
+        #[values(false, true)] echoes: bool,
     ) {
         let (emitter, mut rx) = emitter(true);
         let (state, cid) = tracked_state(OrderType::Limit, None);
-        let close = if relinked_by_a_late_frame {
-            FirstClose::TradeThenFilled
-        } else {
-            FirstClose::Trade
-        };
+        dispatch(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 0.0),
+            &state,
+            &emitter,
+        );
 
-        for frame in close.frames() {
-            dispatch(&frame, &state, &emitter);
-        }
-
-        if resubmitted {
+        if newer_submitted {
             register_submitted(&state, cid);
         }
-
-        if relinked_by_a_late_frame {
-            dispatch(
-                &KrakenWsExecutionData {
-                    cl_ord_id: Some(cid.to_string()),
-                    ..second_trade_execution()
-                },
-                &state,
-                &emitter,
-            );
-        }
         drain(&mut rx);
-        let linked = state.lookup_order_client_id(VENUE_ORDER_ID);
+        let late_trade = KrakenWsExecutionData {
+            cl_ord_id: echoes.then(|| cid.to_string()),
+            ..second_trade_execution()
+        };
 
-        for i in 0..DEDUP_CAPACITY {
-            let order_id = format!("V-{i}");
-            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
-            state.bound_link(&order_id);
-        }
+        dispatch(&late_trade, &state, &emitter);
+        dispatch(&late_trade, &state, &emitter);
 
-        assert_eq!(linked, Some(cid));
+        let events = drain(&mut rx);
+        let [ExecutionEvent::Report(ExecutionReport::Fill(fill))] = events.as_slice() else {
+            panic!("expected one fill report, was {events:?}");
+        };
+        assert_eq!(
+            (fill.client_order_id, fill.venue_order_id, fill.trade_id),
+            (
+                Some(cid),
+                VenueOrderId::new(VENUE_ORDER_ID),
+                TradeId::new(second_trade_execution().exec_id.unwrap()),
+            ),
+        );
+        assert_eq!(state.is_pending_submission(&cid), newer_submitted);
         assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
     }
 
-    /// The link of an order dispatch does not track retires with the other bounded links, since its
-    /// terminal frame can be lost, while a tracked open order keeps its link.
+    /// A late frame of a closed order leaves the quantity of a newer quote-quantity order whose
+    /// shortened `cl_ord_id` it shares, also once later closes evict the closed order's record, so
+    /// the newer order's frames that omit the quantity report its own.
     #[rstest]
-    fn test_untracked_orders_link_retires_beyond_capacity() {
-        let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
-        let external = ClientOrderId::new("O-EXTERNAL");
-        dispatch(
-            &echoed_frame(VENUE_ORDER_ID, cid.as_str(), "new"),
-            &state,
-            &emitter,
-        );
-        dispatch(
-            &echoed_frame(REUSING_VENUE_ORDER_ID, external.as_str(), "new"),
-            &state,
-            &emitter,
-        );
-        drain(&mut rx);
-        let linked = state.lookup_order_client_id(REUSING_VENUE_ORDER_ID);
-
-        for i in 0..DEDUP_CAPACITY {
-            let order_id = format!("V-{i}");
-            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
-            state.bound_link(&order_id);
-        }
-
-        assert_eq!(linked, Some(external));
-        assert_eq!(state.lookup_order_client_id(REUSING_VENUE_ORDER_ID), None);
-        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
-    }
-
-    /// A frame of a closing or closed order leaves the quantity cached for its `cl_ord_id` to the
-    /// next order under it, such as a quote-quantity order submitted again under the ID.
-    #[rstest]
-    fn test_closed_order_frames_leave_the_cached_quantity(
-        #[values(false, true)] closed_before: bool,
+    fn test_late_frame_leaves_a_newer_quote_orders_quantity(
+        #[values(false, true)] past_capacity: bool,
     ) {
         let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
+        let (state, closed) = tracked_state(OrderType::Limit, None);
+        let shortened = Arc::new(AtomicMap::new());
+        shortened.insert("O-SHORT".to_string(), closed);
         let quantities = Arc::new(AtomicMap::new());
         let dispatch = |exec: &KrakenWsExecutionData| {
             execution(
@@ -3255,52 +3123,100 @@ mod tests {
                 &state,
                 &emitter,
                 &instruments(),
-                &Arc::new(AtomicMap::new()),
+                &shortened,
                 &quantities,
                 AccountId::from("KRAKEN-001"),
                 UnixNanos::default(),
             );
         };
+        dispatch(&sparse_frame(VENUE_ORDER_ID, "canceled", 0.0));
 
-        if closed_before {
-            dispatch(&sparse_frame(VENUE_ORDER_ID, "canceled", 0.0));
+        if past_capacity {
+            close_other_orders(&state);
         }
-        state.record_untracked_submission(cid);
-        let late = if closed_before {
-            KrakenWsExecutionData {
-                exec_type: KrakenExecType::Restated,
-                ..echoed_frame(VENUE_ORDER_ID, cid.as_str(), "new")
-            }
-        } else {
-            echoed_frame(VENUE_ORDER_ID, cid.as_str(), "canceled")
-        };
+        let quote = ClientOrderId::new("O-QUOTE");
+        state.record_pending_submission(quote);
+        shortened.insert("O-SHORT".to_string(), quote);
         dispatch(&KrakenWsExecutionData {
-            order_qty: Some(dec!(1.0)),
-            ..late
+            order_qty: Some(dec!(0.5)),
+            ..echoed_frame(REUSING_VENUE_ORDER_ID, "O-SHORT", "pending_new")
         });
+        dispatch(&KrakenWsExecutionData {
+            exec_type: KrakenExecType::Restated,
+            ..echoed_frame(VENUE_ORDER_ID, "O-SHORT", "new")
+        });
+        // As a connect does, so the next frame reads the cached quantity
+        state.forget_spot_order_shapes();
         drain(&mut rx);
 
-        assert_eq!(quantities.load().get(cid.as_str()), None);
+        dispatch(&reusing_trade(dec!(0.2)));
+
+        let events = drain(&mut rx);
+        let status = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Order(report))
+                    if report.venue_order_id == VenueOrderId::new(REUSING_VENUE_ORDER_ID) =>
+                {
+                    Some(report)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected the quote order's report, was {events:?}"));
+        assert_eq!(
+            (status.client_order_id, status.quantity),
+            (Some(quote), Quantity::from("0.5")),
+        );
     }
 
-    /// An order this client submits again under the ID of its closed order dispatches as tracked at
-    /// its new venue order ID, while late frames of either venue order dispatch nothing, whether or
-    /// not an untracked order closed under the ID before both.
+    /// A frame resolves to a tracked order only through a venue order ID bound to it or the
+    /// `cl_ord_id` of a pending submission.
+    #[rstest]
+    fn test_resolves_to_tracked_order_through_a_binding_or_a_pending_submission() {
+        let (emitter, _rx) = emitter(true);
+        let (state, bound) = tracked_state(OrderType::Limit, None);
+        let pending = ClientOrderId::new("O-PENDING");
+        let quote = ClientOrderId::new("O-QUOTE");
+        register_submitted(&state, pending);
+        state.record_pending_submission(quote);
+        let shortened = Arc::new(AtomicMap::new());
+        let resolves = |order_id: &str, cl_ord_id: &str| {
+            resolves_to_tracked_order(
+                &echoed_frame(order_id, cl_ord_id, "new"),
+                &state,
+                &shortened,
+            )
+        };
+
+        assert!(resolves(VENUE_ORDER_ID, "O-OTHER"));
+        assert!(resolves(REUSING_VENUE_ORDER_ID, pending.as_str()));
+        assert!(!resolves(REUSING_VENUE_ORDER_ID, quote.as_str()));
+        assert!(!resolves(REUSING_VENUE_ORDER_ID, bound.as_str()));
+        assert!(state.is_pending_submission(&pending));
+
+        dispatch(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 0.0),
+            &state,
+            &emitter,
+        );
+        register_submitted(&state, bound);
+
+        assert!(!resolves(VENUE_ORDER_ID, bound.as_str()));
+        assert!(resolves(REUSING_VENUE_ORDER_ID, bound.as_str()));
+    }
+
+    /// An order this client submits again under the ID of its filled order dispatches as tracked at
+    /// its new venue order ID, whether or not the REST reply links it first, while late frames of
+    /// either venue order dispatch nothing.
     #[rstest]
     fn test_order_resubmitted_under_a_filled_orders_id_dispatches_as_tracked(
         #[values(FirstClose::TradeThenFilled, FirstClose::Trade, FirstClose::Filled)]
         close: FirstClose,
         #[values(false, true)] reply_first: bool,
-        #[values(false, true)] after_untracked: bool,
+        #[values(false, true)] past_capacity: bool,
     ) {
         let (emitter, mut rx) = emitter(true);
         let (state, cid) = tracked_state(OrderType::Limit, None);
-
-        if after_untracked {
-            state.record_untracked_submission(cid);
-            state.record_closed_venue_order_id(cid, "OUNTRK-CCCCC-CCCCCC");
-            register_submitted(&state, cid);
-        }
 
         for frame in close.frames() {
             dispatch(&frame, &state, &emitter);
@@ -3316,25 +3232,27 @@ mod tests {
             &state,
             &emitter,
         );
-        dispatch(
-            &echoed_frame(VENUE_ORDER_ID, cid.as_str(), "filled"),
-            &state,
-            &emitter,
-        );
+
+        if past_capacity {
+            close_other_orders(&state);
+        } else {
+            dispatch(
+                &echoed_frame(VENUE_ORDER_ID, cid.as_str(), "filled"),
+                &state,
+                &emitter,
+            );
+        }
         dispatch(&reusing_trade(dec!(1.0)), &state, &emitter);
         dispatch(
             &sparse_frame(REUSING_VENUE_ORDER_ID, "filled", 1.0),
             &state,
             &emitter,
         );
-
-        for order_id in [VENUE_ORDER_ID, REUSING_VENUE_ORDER_ID] {
-            dispatch(
-                &echoed_frame(order_id, cid.as_str(), "filled"),
-                &state,
-                &emitter,
-            );
-        }
+        dispatch(
+            &echoed_frame(REUSING_VENUE_ORDER_ID, cid.as_str(), "filled"),
+            &state,
+            &emitter,
+        );
 
         let events = drain(&mut rx);
         assert!(
