@@ -166,6 +166,9 @@ audit-as-crates-io = false
 [policy.pyo3-stub-gen]
 audit-as-crates-io = false
 
+[policy.pyo3-stub-gen-derive]
+audit-as-crates-io = false
+
 [[exemptions.ahash]]
 version = "0.8.12"
 criteria = "safe-to-deploy"

@@ -108,21 +108,31 @@ Released on TBD (UTC).
 - Upgraded `uv` tool to v0.13.13
 - Upgraded `hadolint` pre-commit hook to v2.16.1
 - Upgraded `mermaid-lint` pre-commit hook to v0.68.0
-- Upgraded `ruff` pre-commit hook to v0.17.7
 - Upgraded `uv` pre-commit hook to v0.13.13
 - Upgraded `ahash` crate to v0.8.17
 - Upgraded `alloy` crate to v2.8.0
+- Upgraded `alloy-primitives` crate to v1.8.1
 - Upgraded `aws-lc-rs` crate to v1.20.0
+- Upgraded `databento` crate to v0.65.1
 - Upgraded `hyper` crate to v1.13.1
+- Upgraded `hyper-rustls` crate to v0.27.11
 - Upgraded `hyper-util` crate to v0.1.22
 - Upgraded `indexmap` crate to v2.15.0
+- Upgraded `pem` crate to v4.0.1
 - Upgraded `rand` crate to v0.10.5
 - Upgraded `rcgen` crate to v0.14.12
+- Upgraded `redis` crate to v1.8.5
 - Upgraded `rustls` crate to v0.23.49
 - Upgraded `serde` crate to v1.0.230
 - Upgraded `socket2` crate to v0.6.7
 - Upgraded `tokio` crate to v1.54.2
+- Upgraded `tracing` crate to v0.1.45
+- Upgraded `tracing-subscriber` crate to v0.3.24
+- Upgraded `pytest-xdist` package (test) to v3.9.0
+- Upgraded `ruff` package (dev) and pre-commit hook to v0.17.7
+- Upgraded `ty` package (dev) to v1.4.0
 - Upgraded `uvicorn` package (test) to v0.56.0
+- Upgraded `uvloop` package (test) to v0.24.0
 
 ### Documentation Updates
 

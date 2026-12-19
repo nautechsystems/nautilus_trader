@@ -40,13 +40,13 @@
       "published": "2026-12-08T09:10:23.509072Z",
       "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-core@1.7.3": {
-      "published": "2026-09-10T17:48:16.136424Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-core@1.8.1": {
+      "published": "2026-12-15T11:57:40.254069Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "alloy-dyn-abi@1.7.3": {
-      "published": "2026-09-10T17:48:11.710732Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-dyn-abi@1.8.1": {
+      "published": "2026-12-15T11:57:37.761933Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "alloy-eip2124@0.2.0": {
       "published": "2025-04-09T11:36:34.608499Z",
@@ -76,9 +76,9 @@
       "published": "2026-12-08T09:10:26.17753Z",
       "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-json-abi@1.7.3": {
-      "published": "2026-09-10T17:47:56.329745Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-json-abi@1.8.1": {
+      "published": "2026-12-15T11:57:26.620527Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "alloy-json-rpc@2.8.0": {
       "published": "2026-12-08T09:08:35.518821Z",
@@ -92,9 +92,9 @@
       "published": "2026-12-08T09:09:47.699782Z",
       "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-primitives@1.7.3": {
-      "published": "2026-09-10T17:47:49.926942Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-primitives@1.8.1": {
+      "published": "2026-12-15T11:57:20.144427Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "alloy-provider@2.8.0": {
       "published": "2026-12-08T09:10:20.583362Z",
@@ -132,25 +132,25 @@
       "published": "2026-12-08T09:08:42.739557Z",
       "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-sol-macro-expander@1.7.3": {
-      "published": "2026-09-10T17:48:02.432358Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-sol-macro-expander@1.8.1": {
+      "published": "2026-12-15T11:57:30.825414Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "alloy-sol-macro-input@1.7.3": {
-      "published": "2026-09-10T17:47:59.403989Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-sol-macro-input@1.8.1": {
+      "published": "2026-12-15T11:57:28.736797Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "alloy-sol-macro@1.7.3": {
-      "published": "2026-09-10T17:48:05.275007Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-sol-macro@1.8.1": {
+      "published": "2026-12-15T11:57:32.948708Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "alloy-sol-type-parser@1.7.3": {
-      "published": "2026-09-10T17:47:51.327846Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-sol-type-parser@1.8.1": {
+      "published": "2026-12-15T11:57:22.289508Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "alloy-sol-types@1.7.3": {
-      "published": "2026-09-10T17:48:08.462057Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "alloy-sol-types@1.8.1": {
+      "published": "2026-12-15T11:57:35.237856Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "alloy-transport-http@2.8.0": {
       "published": "2026-12-08T09:09:31.985672Z",
@@ -180,21 +180,21 @@
       "published": "2019-11-29T16:07:46.712497Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "anstream@1.0.0": {
-      "published": "2026-02-11T13:23:11.167553Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "anstream@1.0.1": {
+      "published": "2026-12-02T19:20:32.266052Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "anstyle-parse@1.0.1": {
       "published": "2026-12-02T19:20:25.268671Z",
       "verified_at": "2026-12-08T22:37:44Z"
     },
-    "anstyle-query@1.1.5": {
-      "published": "2025-11-13T17:30:22.615151Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "anstyle-query@1.1.6": {
+      "published": "2026-12-02T19:20:25.684215Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "anstyle-wincon@3.0.11": {
-      "published": "2025-11-13T17:30:26.488661Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "anstyle-wincon@3.0.12": {
+      "published": "2026-12-02T19:20:29.230847Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "anstyle@1.0.15": {
       "published": "2026-12-02T19:20:24.589882Z",
@@ -408,9 +408,9 @@
       "published": "2024-10-01T19:36:32.827442Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "async-task@4.7.1": {
-      "published": "2024-04-27T23:06:20.560257Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "async-task@4.8.0": {
+      "published": "2026-12-03T22:40:53.359664Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "async-trait@0.1.92": {
       "published": "2026-08-08T07:10:35.376083Z",
@@ -432,9 +432,9 @@
       "published": "2026-10-03T23:54:20.956999Z",
       "verified_at": "2026-10-07T01:54:01Z"
     },
-    "autocfg@1.5.1": {
-      "published": "2026-05-22T11:03:04.576867Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "autocfg@1.5.2": {
+      "published": "2026-12-14T01:49:50.167448Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "aws-lc-rs@1.20.0": {
       "published": "2026-12-12T00:10:33.213449Z",
@@ -452,9 +452,9 @@
       "published": "2026-04-14T07:55:20.258398Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "backon@1.6.0": {
-      "published": "2025-10-18T14:26:03.985662Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "backon@1.7.0": {
+      "published": "2026-12-02T10:16:59.504547Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "base16ct@0.2.0": {
       "published": "2023-02-26T17:06:02.943914Z",
@@ -512,9 +512,9 @@
       "published": "2023-03-09T02:08:25.969182Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "block-buffer@0.12.1": {
-      "published": "2026-06-11T15:40:05.682576Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "block-buffer@0.12.2": {
+      "published": "2026-12-07T11:21:22.80492Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "block-buffer@0.9.0": {
       "published": "2020-06-10T16:49:53.236800Z",
@@ -540,21 +540,21 @@
       "published": "2026-06-15T10:06:29.221470Z",
       "verified_at": "2026-09-29T01:34:18Z"
     },
-    "borsh-derive@1.8.1": {
-      "published": "2026-08-26T20:58:07.118903Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "borsh-derive@1.9.0": {
+      "published": "2026-12-07T16:41:14.720776Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "borsh@1.8.1": {
-      "published": "2026-08-26T20:58:11.161301Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "borsh@1.9.0": {
+      "published": "2026-12-07T16:41:19.780143Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "brotli-decompressor@6.4.0": {
-      "published": "2026-11-24T07:45:07.496537Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "brotli-decompressor@6.4.2": {
+      "published": "2026-12-04T07:04:15.842463Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "brotli@9.1.3": {
-      "published": "2026-11-15T17:56:30.887046Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "brotli@9.1.5": {
+      "published": "2026-12-04T07:39:13.124083Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "bs58@0.5.1": {
       "published": "2024-03-19T12:50:23.529199Z",
@@ -596,9 +596,9 @@
       "published": "2021-09-04T11:07:33.449935Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "cc@1.12.0": {
-      "published": "2026-11-27T06:16:09.631686Z",
-      "verified_at": "2026-11-30T20:29:32Z"
+    "cc@1.14.0": {
+      "published": "2026-12-11T06:46:55.465416Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "cfg-if@1.0.5": {
       "published": "2026-09-16T17:36:11.278420Z",
@@ -616,9 +616,9 @@
       "published": "2025-07-11T19:08:33.700056Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "chrono@0.4.45": {
-      "published": "2026-06-04T12:16:42.063037Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "chrono@0.4.46": {
+      "published": "2026-12-10T16:37:33.175588Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "ciborium-io@0.2.2": {
       "published": "2024-01-24T03:02:36.662214Z",
@@ -676,9 +676,9 @@
       "published": "2026-01-16T16:13:51.893178Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "combine@4.6.9": {
-      "published": "2026-10-15T13:17:58.967822Z",
-      "verified_at": "2026-10-19T22:11:10Z"
+    "combine@4.6.10": {
+      "published": "2026-12-08T14:01:15.039547Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "comfy-table@8.0.1": {
       "published": "2026-09-25T15:21:37.465536Z",
@@ -698,11 +698,11 @@
     },
     "console@0.16.6": {
       "published": "2026-09-10T07:42:27.489839Z",
-      "verified_at": "2026-10-25T07:20:59Z"
+      "verified_at": "2026-12-19T01:04:39Z"
     },
-    "const-hex@1.19.3": {
-      "published": "2026-09-16T22:07:44.344471Z",
-      "verified_at": "2026-09-19T22:29:50Z"
+    "const-hex@1.20.0": {
+      "published": "2026-11-25T18:14:22.015037Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "const-oid@0.10.3": {
       "published": "2026-11-10T17:17:10.923953Z",
@@ -760,9 +760,9 @@
       "published": "2025-01-25T01:35:46.131569Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "cpufeatures@0.3.1": {
-      "published": "2026-08-26T18:39:59.636708Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "cpufeatures@0.3.2": {
+      "published": "2026-12-09T22:21:14.137589Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "crc-catalog@2.5.0": {
       "published": "2026-04-24T18:44:55.973498Z",
@@ -824,9 +824,9 @@
       "published": "2025-10-17T13:56:07.013801Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "ctutils@0.4.8": {
-      "published": "2026-11-02T20:07:29.778900Z",
-      "verified_at": "2026-11-15T21:13:02Z"
+    "ctutils@0.4.9": {
+      "published": "2026-12-06T20:20:55.213141Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "cucumber-codegen@0.23.0": {
       "published": "2026-04-23T22:34:41.042099Z",
@@ -908,9 +908,9 @@
       "published": "2026-08-03T10:39:52.996245Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "databento@0.65.0": {
-      "published": "2026-11-18T15:09:24.255882Z",
-      "verified_at": "2026-11-23T02:30:54Z"
+    "databento@0.65.1": {
+      "published": "2026-12-15T22:44:57.622349Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "datafusion-catalog-listing@56.0.0": {
       "published": "2026-11-24T00:26:29.126895Z",
@@ -1328,9 +1328,9 @@
       "published": "2025-10-14T17:47:36.464125Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "getrandom@0.4.3": {
-      "published": "2026-06-17T18:01:59.979552Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "getrandom@0.4.4": {
+      "published": "2026-12-07T06:38:24.287606Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "gherkin@0.16.0": {
       "published": "2026-04-23T21:00:40.911829Z",
@@ -1432,25 +1432,25 @@
       "published": "2025-03-03T14:44:09.975762Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "httpdate@1.0.3": {
-      "published": "2023-08-13T10:55:54.391658Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "httpdate@1.0.4": {
+      "published": "2026-12-14T17:31:14.047391Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "humantime@2.4.0": {
       "published": "2026-07-02T11:38:57.566374Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "hybrid-array@0.4.15": {
-      "published": "2026-09-08T18:21:39.618460Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "hybrid-array@0.4.16": {
+      "published": "2026-12-09T20:07:22.725587Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "hyper-named-pipe@0.1.1": {
       "published": "2026-07-20T17:16:46.064696Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "hyper-rustls@0.27.10": {
-      "published": "2026-09-20T18:30:18.653717Z",
-      "verified_at": "2026-09-24T00:16:49Z"
+    "hyper-rustls@0.27.11": {
+      "published": "2026-12-15T15:46:40.561951Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "hyper-timeout@0.5.2": {
       "published": "2024-11-03T19:44:30.127358Z",
@@ -1616,17 +1616,17 @@
       "published": "2026-11-15T20:07:15.798108Z",
       "verified_at": "2026-11-21T23:02:06Z"
     },
-    "jiff-core@1.0.2": {
-      "published": "2026-11-24T11:54:34.376623Z",
-      "verified_at": "2026-11-27T22:56:34Z"
+    "jiff-core@1.1.1": {
+      "published": "2026-12-09T02:22:01.819558Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "jiff-static@0.2.46": {
       "published": "2026-11-15T20:07:22.529489Z",
       "verified_at": "2026-11-21T23:02:06Z"
     },
-    "jiff-static@1.0.3": {
-      "published": "2026-11-24T11:54:39.118792Z",
-      "verified_at": "2026-11-27T22:56:34Z"
+    "jiff-static@1.1.1": {
+      "published": "2026-12-09T02:22:09.304629Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "jiff-tzdb-platform@0.1.3": {
       "published": "2025-03-23T00:40:18.397031Z",
@@ -1648,13 +1648,13 @@
       "published": "2026-11-15T20:07:27.802364Z",
       "verified_at": "2026-11-21T23:02:06Z"
     },
-    "jiff@1.0.3": {
-      "published": "2026-11-24T11:54:44.498191Z",
-      "verified_at": "2026-11-27T22:56:34Z"
+    "jiff@1.1.1": {
+      "published": "2026-12-09T02:22:14.454554Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "jni-macros@0.22.4": {
       "published": "2026-03-16T13:29:39.385205Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+      "verified_at": "2026-12-19T01:04:39Z"
     },
     "jni-sys-macros@0.4.1": {
       "published": "2026-01-09T00:23:44.614075Z",
@@ -1666,7 +1666,7 @@
     },
     "jni@0.22.4": {
       "published": "2026-03-16T15:38:08.740007Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+      "verified_at": "2026-12-19T01:04:39Z"
     },
     "jobserver@0.1.35": {
       "published": "2026-07-06T01:43:15.155394Z",
@@ -1688,9 +1688,9 @@
       "published": "2026-09-29T17:05:12.689457Z",
       "verified_at": "2026-10-07T01:54:01Z"
     },
-    "keccak@0.2.2": {
-      "published": "2026-08-21T12:55:13.628790Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "keccak@0.2.3": {
+      "published": "2026-12-10T19:17:59.988192Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "konst@0.2.20": {
       "published": "2026-04-16T01:55:59.017141Z",
@@ -1728,9 +1728,9 @@
       "published": "2025-09-21T03:34:35.057671Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "libbz2-rs-sys@0.2.7": {
-      "published": "2026-11-19T13:24:13.076740Z",
-      "verified_at": "2026-11-25T00:49:16Z"
+    "libbz2-rs-sys@0.2.8": {
+      "published": "2026-12-15T19:28:18.69007Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "libc@0.2.191": {
       "published": "2026-10-16T22:56:46.041660Z",
@@ -1750,7 +1750,7 @@
     },
     "libsqlite3-sys@0.37.0": {
       "published": "2026-03-15T10:35:25.809035Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "linked-hash-map@0.5.6": {
       "published": "2022-06-25T19:52:40.173594Z",
@@ -1788,9 +1788,9 @@
       "published": "2026-11-15T09:07:32.797714Z",
       "verified_at": "2026-11-21T23:02:06Z"
     },
-    "macro-string@0.2.0": {
-      "published": "2026-02-24T17:53:12.864771Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "macro-string@0.3.0": {
+      "published": "2026-07-18T21:25:34.440401Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "madsim-macros@0.2.12": {
       "published": "2022-12-14T04:09:03.798912Z",
@@ -1812,9 +1812,9 @@
       "published": "2026-03-27T14:59:39.677170Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "memchr@2.8.3": {
-      "published": "2026-07-08T00:49:54.408285Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "memchr@2.8.4": {
+      "published": "2026-12-06T02:05:54.642915Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "mimalloc@0.1.52": {
       "published": "2026-05-22T13:15:21.565252Z",
@@ -1832,9 +1832,9 @@
       "published": "2026-03-13T00:19:26.378812Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "mio@1.2.5": {
-      "published": "2026-11-13T17:07:23.414067Z",
-      "verified_at": "2026-11-17T22:56:37Z"
+    "mio@1.2.6": {
+      "published": "2026-12-11T17:15:07.870613Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "multimap@0.10.1": {
       "published": "2025-05-11T19:27:20.627530Z",
@@ -1926,7 +1926,7 @@
     },
     "object_store@0.14.2": {
       "published": "2026-09-15T15:15:46.622836Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+      "verified_at": "2026-12-19T01:04:39Z"
     },
     "oid-registry@0.8.1": {
       "published": "2025-02-10T12:58:00.890947Z",
@@ -1960,13 +1960,13 @@
       "published": "2026-05-31T22:29:03.704393Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "parity-scale-codec-derive@3.7.5": {
-      "published": "2025-05-20T11:07:20.198816Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "parity-scale-codec-derive@3.8.0": {
+      "published": "2026-12-08T21:30:34.532833Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "parity-scale-codec@3.7.5": {
-      "published": "2025-05-20T11:07:30.721787Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "parity-scale-codec@3.8.0": {
+      "published": "2026-12-08T21:30:41.84864Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "parking@2.2.1": {
       "published": "2024-09-07T17:39:03.956479Z",
@@ -2012,9 +2012,9 @@
       "published": "2020-07-22T03:04:24.611193Z",
       "verified_at": "2026-10-25T07:20:59Z"
     },
-    "pem@4.0.0": {
-      "published": "2026-07-28T13:38:46.529827Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "pem@4.0.1": {
+      "published": "2026-12-14T16:16:33.756159Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "percent-encoding@2.3.2": {
       "published": "2025-08-21T08:46:50.131801Z",
@@ -2132,13 +2132,13 @@
       "published": "2026-03-04T11:12:33.029865Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "proc-macro-error-attr3@3.0.1": {
-      "published": "2026-06-08T12:21:47.091289Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "proc-macro-error-attr3@3.1.1": {
+      "published": "2026-08-30T20:02:17.628161Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "proc-macro-error3@3.0.1": {
-      "published": "2026-06-08T13:18:01.303364Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "proc-macro-error3@3.1.1": {
+      "published": "2026-08-30T20:03:00.374787Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "proc-macro2@1.0.107": {
       "published": "2026-07-19T00:18:25.189787Z",
@@ -2210,7 +2210,7 @@
     },
     "quick-xml@0.41.0": {
       "published": "2026-06-29T18:04:43.720155Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+      "verified_at": "2026-12-19T01:04:39Z"
     },
     "quinn-proto@0.11.19": {
       "published": "2026-09-30T09:13:59.040527Z",
@@ -2232,9 +2232,9 @@
       "published": "2025-06-17T09:12:38.227277Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "r-efi@6.0.0": {
-      "published": "2026-02-03T09:53:46.251122Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "r-efi@7.2.0": {
+      "published": "2026-11-13T12:15:09.733879Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "radium@0.7.0": {
       "published": "2021-11-10T20:29:10.529846Z",
@@ -2304,9 +2304,9 @@
       "published": "2026-12-02T21:25:19.894473Z",
       "verified_at": "2026-12-06T23:05:56Z"
     },
-    "redis@1.8.4": {
-      "published": "2026-12-06T08:34:28.293191Z",
-      "verified_at": "2026-12-09T20:47:38Z"
+    "redis@1.8.5": {
+      "published": "2026-12-12T20:30:45.808528Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "redox_syscall@0.5.18": {
       "published": "2025-10-04T14:57:04.747959Z",
@@ -2392,9 +2392,9 @@
       "published": "2026-01-14T04:29:49.781840Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "rustc-hash@2.1.4": {
-      "published": "2026-12-04T22:49:57.568826Z",
-      "verified_at": "2026-12-08T22:37:44Z"
+    "rustc-hash@2.1.5": {
+      "published": "2026-12-15T22:04:30.244838Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "rustc-hex@2.1.0": {
       "published": "2020-01-10T14:09:36.503165Z",
@@ -2452,9 +2452,9 @@
       "published": "2020-01-11T17:02:30.960838Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "schannel@0.1.30": {
-      "published": "2026-10-16T16:28:12.118695Z",
-      "verified_at": "2026-10-19T22:11:10Z"
+    "schannel@0.1.31": {
+      "published": "2026-12-08T16:28:38.218988Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "schemars@0.9.0": {
       "published": "2025-05-26T19:46:52.671598Z",
@@ -2596,9 +2596,9 @@
       "published": "2025-04-30T14:38:09.894118Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "sha2@0.11.1": {
-      "published": "2026-10-12T18:58:22.836567Z",
-      "verified_at": "2026-10-15T21:32:23Z"
+    "sha2@0.11.3": {
+      "published": "2026-11-30T15:13:54.363111Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "sha2@0.9.9": {
       "published": "2022-01-06T18:32:21.638830Z",
@@ -2620,9 +2620,9 @@
       "published": "2026-05-17T18:56:12.775983Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "signal-hook-registry@1.4.8": {
-      "published": "2025-12-25T17:35:43.742246Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "signal-hook-registry@1.4.9": {
+      "published": "2026-12-05T15:08:15.840486Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "signature@2.2.0": {
       "published": "2023-11-12T20:49:39.435224Z",
@@ -2636,17 +2636,17 @@
       "published": "2026-07-14T17:42:45.047242Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "simd_cesu8@1.2.0": {
-      "published": "2026-07-13T21:51:49.803302Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "simd_cesu8@1.2.1": {
+      "published": "2026-12-07T18:43:03.605718Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "simdutf8@0.1.5": {
       "published": "2024-09-22T09:18:22.610907Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "siphasher@1.0.4": {
-      "published": "2026-09-25T08:51:05.944322Z",
-      "verified_at": "2026-09-29T01:12:23Z"
+    "siphasher@1.0.5": {
+      "published": "2026-12-10T09:40:36.528105Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "slab@0.4.12": {
       "published": "2026-01-31T12:59:22.609198Z",
@@ -2702,31 +2702,31 @@
     },
     "sqlx-core@0.9.0": {
       "published": "2026-05-21T17:33:20.890999Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx-macros-core@0.9.0": {
-      "published": "2026-05-21T17:34:54.550730Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "published": "2026-05-21T17:34:54.55073Z",
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx-macros@0.9.0": {
       "published": "2026-05-21T17:35:10.879458Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx-mysql@0.9.0": {
       "published": "2026-05-21T17:33:45.946246Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx-postgres@0.9.0": {
-      "published": "2026-05-21T17:34:06.907340Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "published": "2026-05-21T17:34:06.90734Z",
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx-sqlite@0.9.0": {
       "published": "2026-05-21T17:34:25.569561Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "sqlx@0.9.0": {
       "published": "2026-05-21T17:35:53.403466Z",
-      "verified_at": "2026-11-25T00:55:54Z"
+      "verified_at": "2026-12-19T01:42:17Z"
     },
     "stable_deref_trait@1.2.1": {
       "published": "2025-10-09T05:24:54.643083Z",
@@ -2776,9 +2776,9 @@
       "published": "2024-06-24T17:25:24.458503Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "syn-solidity@1.7.3": {
-      "published": "2026-09-10T17:47:52.145195Z",
-      "verified_at": "2026-09-13T23:01:44Z"
+    "syn-solidity@1.8.1": {
+      "published": "2026-12-15T11:57:24.139007Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "syn@1.0.109": {
       "published": "2023-02-24T09:58:43.791097Z",
@@ -3000,25 +3000,25 @@
       "published": "2026-01-12T18:43:05.227461Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "tracing-attributes@0.1.31": {
-      "published": "2025-11-26T11:23:01.809940Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "tracing-attributes@0.1.32": {
+      "published": "2026-12-11T17:02:19.555702Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "tracing-core@0.1.36": {
-      "published": "2025-12-18T14:13:04.171045Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "tracing-core@0.1.37": {
+      "published": "2026-12-11T16:35:34.30278Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "tracing-log@0.2.0": {
       "published": "2023-10-25T17:01:37.024993Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "tracing-subscriber@0.3.23": {
-      "published": "2026-03-13T10:04:15.571048Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "tracing-subscriber@0.3.24": {
+      "published": "2026-12-14T21:20:01.703879Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "tracing@0.1.44": {
-      "published": "2025-12-18T14:26:12.360139Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "tracing@0.1.45": {
+      "published": "2026-12-14T21:02:45.707107Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "try-lock@0.2.5": {
       "published": "2023-12-07T16:13:16.960779Z",
@@ -3080,9 +3080,9 @@
       "published": "2026-10-31T18:12:10.001920Z",
       "verified_at": "2026-11-15T21:13:02Z"
     },
-    "unicode-segmentation@1.13.3": {
-      "published": "2026-06-01T15:58:43.979474Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "unicode-segmentation@1.14.0": {
+      "published": "2026-12-08T23:48:25.262835Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "unicode-width@0.2.3": {
       "published": "2026-10-28T00:24:47.852753Z",
@@ -3188,9 +3188,9 @@
       "published": "2026-01-22T08:14:59.195606Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "wasmtimer@0.4.5": {
-      "published": "2026-11-06T17:40:46.796404Z",
-      "verified_at": "2026-11-15T21:13:02Z"
+    "wasmtimer@0.4.6": {
+      "published": "2026-12-15T03:18:01.837499Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "web-sys@0.3.107": {
       "published": "2026-10-30T06:15:08.844914Z",
@@ -3404,25 +3404,25 @@
       "published": "2026-10-22T08:51:43.982490Z",
       "verified_at": "2026-10-26T21:43:39Z"
     },
-    "zlib-rs@0.6.9": {
-      "published": "2026-11-24T10:21:02.166726Z",
-      "verified_at": "2026-11-27T22:56:34Z"
+    "zlib-rs@0.6.10": {
+      "published": "2026-12-15T19:17:03.903729Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
     "zmij@1.0.23": {
       "published": "2026-07-13T12:58:53.705886Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "zstd-safe@8.3.0": {
-      "published": "2026-11-12T13:52:13.798643Z",
-      "verified_at": "2026-11-15T21:13:02Z"
+    "zstd-safe@8.4.0": {
+      "published": "2026-11-24T16:16:11.488578Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "zstd-sys@2.1.3+zstd.1.5.7": {
-      "published": "2026-11-12T13:51:56.138815Z",
-      "verified_at": "2026-11-15T21:13:02Z"
+    "zstd-sys@2.2.0+zstd.1.6.0": {
+      "published": "2026-11-24T16:15:57.624132Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     },
-    "zstd@0.14.4": {
-      "published": "2026-11-12T13:52:19.291516Z",
-      "verified_at": "2026-11-15T21:13:02Z"
+    "zstd@0.14.5": {
+      "published": "2026-11-24T16:16:25.521735Z",
+      "verified_at": "2026-12-19T00:36:08Z"
     }
   },
   "schema": 1

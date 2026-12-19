@@ -130,7 +130,7 @@ nautilus-tardis = { path = "crates/adapters/tardis", version = "0.71.0", default
 # - object_store must stay in line with datafusion (pre-1.0: minor bumps can break)
 # -----------------------------------------------------------------------------
 ahash = { version = "0.8.17", features = ["serde"] }
-alloy-primitives = { version = "1.7.3", default-features = false, features = [
+alloy-primitives = { version = "1.8.1", default-features = false, features = [
   "std",
   "serde",
 ] }
@@ -183,7 +183,7 @@ hyper = { version = "1.13.1", default-features = false, features = [
   "client",
   "http1",
 ] }
-hyper-rustls = { version = "0.27.10", default-features = false, features = [
+hyper-rustls = { version = "0.27.11", default-features = false, features = [
   "http1",
   "http2",
   "tls12",
@@ -221,7 +221,7 @@ parquet = { version = "60.2.0", default-features = false, features = [
   "arrow_canonical_extension_types",
   "async",
 ] }
-pem = "4.0.0"
+pem = "4.0.1"
 percent-encoding = "2.3.2"
 proc-macro2 = "1.0.107"
 pyo3 = { version = "0.30.1", default-features = false, features = [
@@ -247,7 +247,7 @@ rand = { version = "0.10.5", default-features = false, features = [
   "thread_rng",
 ] }
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
-redis = { version = "1.8.4", default-features = false, features = [
+redis = { version = "1.8.5", default-features = false, features = [
   "connection-manager",
   "sentinel",
   "streams",
@@ -329,8 +329,8 @@ tower-http = { version = "0.7.1", default-features = false, features = [
   "follow-redirect",
 ] }
 tower-service = "0.3.3"
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = [
   "std",
   "env-filter",
   "fmt",
@@ -353,7 +353,7 @@ bollard = { version = "0.22.0", default-features = false, features = [
 bzip2 = "0.6.1"
 cosmrs = { version = "0.22.0", default-features = false }
 csv = "1.4.0"
-databento = { version = "0.65.0" }
+databento = { version = "0.65.1" }
 dydx-proto = { version = "0.4.0", default-features = false }
 fallible-streaming-iterator = "0.1.9"
 ibapi = "=5.0.0"
