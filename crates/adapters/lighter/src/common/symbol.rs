@@ -251,9 +251,9 @@ impl MarketRegistry {
 
         let canonical = canonical_symbol_key(venue_symbol);
 
-        // Evict any prior mapping that shared this market_index but pointed
-        // at a different InstrumentId.
-        if let Some((_, prior_id)) = self.by_index.remove(&market_index)
+        // Atomically insert or update without removing unchanged keys so concurrent
+        // WebSocket readers never observe a transient lookup miss during refresh.
+        if let Some(prior_id) = self.by_index.insert(market_index, instrument_id)
             && prior_id != instrument_id
         {
             self.by_id
@@ -265,17 +265,13 @@ impl MarketRegistry {
             }
         }
 
-        // Evict any prior mapping that shared this InstrumentId but pointed
-        // at a different market_index.
-        if let Some((_, prior_index)) = self.by_id.remove(&instrument_id)
+        if let Some(prior_index) = self.by_id.insert(instrument_id, market_index)
             && prior_index != market_index
         {
             self.by_index
                 .remove_if(&prior_index, |_, id| *id == instrument_id);
         }
 
-        self.by_index.insert(market_index, instrument_id);
-        self.by_id.insert(instrument_id, market_index);
         self.by_raw_symbol
             .insert((canonical, product_type), instrument_id);
         instrument_id
@@ -617,6 +613,39 @@ mod tests {
         assert_eq!(registry.market_index(&second), Some(4250));
         assert_eq!(registry.market_index(&bo_named_like_perp), Some(4251));
         assert_eq!(registry.len(), 4);
+    }
+
+    #[rstest]
+    fn registry_concurrent_refresh_never_drops_unchanged_lookup() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let registry = Arc::new(MarketRegistry::new());
+        let expected = registry.insert(18_954, "BTC-UPDOWN-1H", LighterProductType::BinaryOptions);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reader_registry = Arc::clone(&registry);
+        let reader_done = Arc::clone(&done);
+
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0_usize;
+            while !reader_done.load(Ordering::Acquire) || reads < 1_000 {
+                assert_eq!(reader_registry.instrument_id(18_954), Some(expected));
+                assert_eq!(reader_registry.market_index(&expected), Some(18_954));
+                reads += 1;
+            }
+        });
+
+        for _ in 0..2_000 {
+            let reinserted =
+                registry.insert(18_954, "BTC-UPDOWN-1H", LighterProductType::BinaryOptions);
+            assert_eq!(reinserted, expected);
+        }
+
+        done.store(true, Ordering::Release);
+        reader.join().expect("reader thread");
     }
 
     proptest! {

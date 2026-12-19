@@ -23,9 +23,10 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -38,9 +39,10 @@ use nautilus_common::{
             RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
             SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeMarkPrices,
+            SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeInstrumentClose,
             UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
             UnsubscribeTrades,
         },
@@ -83,7 +85,7 @@ use crate::{
         client::{LighterHttpClient, LighterRawHttpClient},
         error::LighterHttpError,
         models::{LighterEvent, LighterOrderBookDetails},
-        parse::parse_l2_order_book_snapshot,
+        parse::{BinaryOptionBookLifecycle, parse_l2_order_book_snapshot},
         query::LighterOrderBookOrdersQuery,
     },
     websocket::{
@@ -93,10 +95,12 @@ use crate::{
     },
 };
 
+mod lifecycle;
 mod limits;
 mod market_stats;
 
 use self::{
+    lifecycle::{BinaryOptionLifecycle, BinaryOptionLifecycleKind},
     limits::{clamp_book_snapshot_limit, clamp_recent_trades_limit},
     market_stats::{
         MarketStatsKind, MarketStatsSubscription, emit_ws_message as emit_market_stats_ws_message,
@@ -104,6 +108,41 @@ use self::{
         unsubscribe_channel as unsubscribe_market_stats_channel,
     },
 };
+
+enum BinaryOptionRefreshTrigger {
+    Market {
+        instrument_id: InstrumentId,
+        market_id: i64,
+        allow_retries: bool,
+    },
+    Reconnect,
+}
+
+enum BinaryOptionStatsOp {
+    Subscribe {
+        instrument_id: InstrumentId,
+        market_id: i64,
+        generation: u64,
+    },
+    Reconcile {
+        instrument_id: InstrumentId,
+        market_id: i64,
+        generation: u64,
+    },
+    Unsubscribe {
+        instrument_id: InstrumentId,
+        market_id: i64,
+    },
+}
+
+const SETTLEMENT_REFRESH_RETRY_BACKOFFS_MS: &[u64] = &[250, 500, 1_000, 2_000, 4_000];
+
+#[derive(Clone, Copy)]
+struct BinaryOptionApplyOptions {
+    ts_init: UnixNanos,
+    rest_fetch_epoch: u64,
+    emit_instruments: bool,
+}
 
 #[derive(Debug)]
 pub struct LighterDataClient {
@@ -126,6 +165,10 @@ pub struct LighterDataClient {
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     instrument_statuses: Arc<DashMap<InstrumentId, LighterMarketStatus>>,
     instrument_status_subscriptions: Arc<DashSet<InstrumentId>>,
+    binary_option_lifecycle: Arc<BinaryOptionLifecycle>,
+    binary_option_refresh_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<BinaryOptionRefreshTrigger>>,
+    binary_option_stats_tx: Option<tokio::sync::mpsc::UnboundedSender<BinaryOptionStatsOp>>,
     market_stats_subscriptions: Arc<DashMap<InstrumentId, MarketStatsSubscription>>,
     market_stats_subscription_generations: Arc<DashMap<InstrumentId, u64>>,
     next_market_stats_subscription_generation: AtomicU64,
@@ -191,6 +234,9 @@ impl LighterDataClient {
             instruments: Arc::new(AtomicMap::new()),
             instrument_statuses: Arc::new(DashMap::new()),
             instrument_status_subscriptions: Arc::new(DashSet::new()),
+            binary_option_lifecycle: Arc::new(BinaryOptionLifecycle::new()),
+            binary_option_refresh_tx: None,
+            binary_option_stats_tx: None,
             market_stats_subscriptions: Arc::new(DashMap::new()),
             market_stats_subscription_generations: Arc::new(DashMap::new()),
             next_market_stats_subscription_generation: AtomicU64::new(1),
@@ -347,25 +393,33 @@ impl LighterDataClient {
     }
 
     async fn bootstrap_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
-        let mut instruments_with_status = self
+        let order_books = self
             .http_client
             .request_instruments_with_status()
             .await
             .context("failed to fetch instruments during bootstrap")?;
 
-        if let Some(bo_config) = self.binary_options_config() {
-            let binary_options = self
-                .http_client
-                .request_binary_option_instruments_with_status(bo_config)
-                .await
-                .context("failed to fetch binary option instruments during bootstrap")?;
-            instruments_with_status.extend(binary_options);
-        }
+        let binary_options = match self.binary_options_config() {
+            Some(bo_config) => {
+                let events = self
+                    .http_client
+                    .fetch_binary_option_events(bo_config)
+                    .await
+                    .context("failed to fetch binary option instruments during bootstrap")?;
+                self.http_client
+                    .parse_binary_option_events_with_lifecycle(&events, Some(bo_config), true)
+                    .context("failed to parse binary option instruments during bootstrap")?
+            }
+            None => Vec::new(),
+        };
 
-        let instruments: Vec<InstrumentAny> = instruments_with_status
-            .iter()
-            .map(|(instrument, _)| instrument.clone())
-            .collect();
+        let mut instruments = Vec::with_capacity(order_books.len() + binary_options.len());
+        instruments.extend(order_books.iter().map(|(instrument, _)| instrument.clone()));
+        instruments.extend(
+            binary_options
+                .iter()
+                .map(|(instrument, _)| instrument.clone()),
+        );
 
         let mut ws_cache: Vec<(i64, InstrumentAny)> = Vec::with_capacity(instruments.len());
         self.instruments.rcu(|m| {
@@ -385,10 +439,26 @@ impl LighterDataClient {
             }
         }
 
+        let ts_init = self.clock.get_time_ns();
         self.instrument_statuses.clear();
 
-        for (instrument, status) in &instruments_with_status {
+        for (instrument, status) in &order_books {
             cache_lighter_instrument_status(&self.instrument_statuses, instrument.id(), *status);
+        }
+
+        for (instrument, lifecycle) in &binary_options {
+            cache_lighter_instrument_status(
+                &self.instrument_statuses,
+                instrument.id(),
+                lifecycle.status,
+            );
+            self.binary_option_lifecycle.apply_book_lifecycle(
+                &self.data_sender,
+                instrument.id(),
+                *lifecycle,
+                ts_init,
+                false,
+            );
         }
 
         self.ws_client.cache_instruments(ws_cache);
@@ -449,6 +519,11 @@ impl LighterDataClient {
         let cancellation_token = self.cancellation_token.clone();
         let data_sender = self.data_sender.clone();
         let market_stats_subscriptions = Arc::clone(&self.market_stats_subscriptions);
+        let registry = Arc::clone(&self.registry);
+        let binary_option_lifecycle = Arc::clone(&self.binary_option_lifecycle);
+        let binary_option_refresh_tx = self.binary_option_refresh_tx.clone();
+        let binary_option_stats_tx = self.binary_option_stats_tx.clone();
+        let clock = self.clock;
 
         let future = async move {
             log::debug!("Lighter WebSocket consumption loop started");
@@ -507,6 +582,44 @@ impl LighterDataClient {
                                     &message,
                                 );
                             }
+                            Some(NautilusWsMessage::BinaryOptionMarketStats {
+                                stats,
+                                timestamp_ms,
+                            }) => {
+                                if let Some(instrument_id) = registry.instrument_id(stats.market_id)
+                                    && let Some(market_id) = binary_option_lifecycle
+                                        .apply_market_stats(
+                                            &data_sender,
+                                            instrument_id,
+                                            &stats,
+                                            timestamp_ms,
+                                            clock.get_time_ns(),
+                                        )
+                                    && let Some(refresh_tx) = &binary_option_refresh_tx
+                                {
+                                    enqueue_binary_option_settlement_refresh(
+                                        &binary_option_lifecycle,
+                                        refresh_tx,
+                                        instrument_id,
+                                        market_id,
+                                    );
+                                }
+                            }
+                            Some(NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
+                                market_id,
+                            }) => {
+                                if let Some(instrument_id) = registry.instrument_id(market_id)
+                                    && let Some(stats_tx) = &binary_option_stats_tx
+                                    && let Some((active_market_id, generation)) =
+                                        binary_option_lifecycle.active_ws_subscription(&instrument_id)
+                                {
+                                    let _ = stats_tx.send(BinaryOptionStatsOp::Reconcile {
+                                        instrument_id,
+                                        market_id: active_market_id,
+                                        generation,
+                                    });
+                                }
+                            }
                             Some(NautilusWsMessage::Raw(value)) => {
                                 log::debug!("Unhandled Lighter raw frame: {value}");
                             }
@@ -526,6 +639,9 @@ impl LighterDataClient {
                             ) => {}
                             Some(NautilusWsMessage::Reconnected { .. }) => {
                                 log::debug!("Lighter WebSocket reconnected");
+                                if let Some(refresh_tx) = &binary_option_refresh_tx {
+                                    let _ = refresh_tx.send(BinaryOptionRefreshTrigger::Reconnect);
+                                }
                             }
                             None => {
                                 log::debug!("Lighter WebSocket next_event returned None");
@@ -555,6 +671,52 @@ impl LighterDataClient {
         Ok(())
     }
 
+    fn binary_option_refresh_context(&self) -> BinaryOptionRefreshContext {
+        BinaryOptionRefreshContext {
+            http_client: self.http_client.clone(),
+            instrument_refresh_lock: Arc::clone(&self.instrument_refresh_lock),
+            publish_lock: Arc::clone(&self.instrument_publish_lock),
+            instruments_cache: Arc::clone(&self.instruments),
+            statuses: Arc::clone(&self.instrument_statuses),
+            lifecycle: Arc::clone(&self.binary_option_lifecycle),
+            registry: Arc::clone(&self.registry),
+            ws_client: self.ws_client.clone(),
+            stats_tx: self.binary_option_stats_tx.clone(),
+            data_sender: self.data_sender.clone(),
+            clock: self.clock,
+            cancellation: self.cancellation_token.clone(),
+        }
+    }
+
+    fn spawn_binary_option_lifecycle_task(&mut self) -> anyhow::Result<()> {
+        let Some(bo_config) = self.binary_options_config().cloned() else {
+            self.binary_option_refresh_tx = None;
+            self.binary_option_stats_tx = None;
+            return Ok(());
+        };
+
+        let (refresh_tx, refresh_rx) =
+            tokio::sync::mpsc::unbounded_channel::<BinaryOptionRefreshTrigger>();
+        let (stats_tx, stats_rx) = tokio::sync::mpsc::unbounded_channel::<BinaryOptionStatsOp>();
+        self.binary_option_refresh_tx = Some(refresh_tx);
+        self.binary_option_stats_tx = Some(stats_tx);
+
+        let ctx = self.binary_option_refresh_context();
+
+        let future = async move {
+            tokio::join!(
+                run_binary_option_window_loop(&ctx),
+                run_binary_option_refresh_loop(&ctx, &bo_config, refresh_rx),
+                run_binary_option_stats_ops_loop(&ctx, stats_rx),
+            );
+        };
+
+        self.tasks
+            .spawn(future)
+            .context("failed to register Lighter binary option lifecycle task")?;
+        Ok(())
+    }
+
     fn spawn_instrument_refresh(&self) -> anyhow::Result<()> {
         let minutes = self.config.update_instruments_interval_mins;
         if minutes == 0 {
@@ -570,6 +732,8 @@ impl LighterDataClient {
         let instruments_cache = Arc::clone(&self.instruments);
         let statuses = Arc::clone(&self.instrument_statuses);
         let status_subscriptions = Arc::clone(&self.instrument_status_subscriptions);
+        let binary_option_lifecycle = Arc::clone(&self.binary_option_lifecycle);
+        let binary_option_stats_tx = self.binary_option_stats_tx.clone();
         let registry = Arc::clone(&self.registry);
         let ws_client = self.ws_client.clone();
         let data_sender = self.data_sender.clone();
@@ -593,9 +757,15 @@ impl LighterDataClient {
                             guard = instrument_refresh_lock.lock() => guard,
                         };
 
+                        let extra_market_ids = binary_option_lifecycle.subscribed_market_ids();
+                        let rest_fetch_epoch = binary_option_lifecycle.ws_status_epoch();
                         let Some(result) = await_instrument_refresh(
                             &cancellation,
-                            fetch_all_instrument_payloads(&http_client, binary_options.as_ref()),
+                            fetch_all_instrument_payloads(
+                                &http_client,
+                                binary_options.as_ref(),
+                                &extra_market_ids,
+                            ),
                         ).await else {
                             log::debug!("Lighter instrument refresh task cancelled");
                             break;
@@ -606,18 +776,21 @@ impl LighterDataClient {
                             break;
                         }
 
-                        match result.and_then(|(details, events)| {
+                        match result.and_then(|payload| {
                             parse_all_instrument_payloads(
                                 &http_client,
-                                &details,
-                                events.as_deref(),
+                                &payload,
                                 binary_options.as_ref(),
                                 true,
                             )
                         }) {
-                            Ok(items) => {
+                            Ok(parsed) => {
+                                let total = parsed.len();
                                 instruments_cache.rcu(|m| {
-                                    for (instrument, _) in &items {
+                                    for (instrument, _) in &parsed.order_books {
+                                        m.insert(instrument.id(), instrument.clone());
+                                    }
+                                    for (instrument, _) in &parsed.binary_options {
                                         m.insert(instrument.id(), instrument.clone());
                                     }
                                 });
@@ -631,10 +804,10 @@ impl LighterDataClient {
                                     ws_client.cache_instruments(ws_cache);
                                 }
 
-                                statuses.clear();
+                                clear_non_binary_option_statuses(&statuses);
                                 let ts_init = clock.get_time_ns();
 
-                                for (instrument, status) in &items {
+                                for (instrument, status) in &parsed.order_books {
                                     cache_lighter_instrument_status(
                                         &statuses,
                                         instrument.id(),
@@ -652,9 +825,21 @@ impl LighterDataClient {
                                     emit_lighter_instrument(&data_sender, instrument);
                                 }
 
+                                apply_refreshed_binary_options(
+                                    &statuses,
+                                    &binary_option_lifecycle,
+                                    binary_option_stats_tx.as_ref(),
+                                    &data_sender,
+                                    &parsed.binary_options,
+                                    BinaryOptionApplyOptions {
+                                        ts_init,
+                                        rest_fetch_epoch,
+                                        emit_instruments: true,
+                                    },
+                                );
+
                                 log::debug!(
-                                    "Lighter instruments refreshed: client_id={client_id}, count={}",
-                                    items.len(),
+                                    "Lighter instruments refreshed: client_id={client_id}, count={total}",
                                 );
                             }
                             Err(e) => {
@@ -695,6 +880,8 @@ impl LighterDataClient {
         }
 
         self.is_connected.store(false, Ordering::Release);
+        self.binary_option_refresh_tx = None;
+        self.binary_option_stats_tx = None;
 
         self.take_shutdown_result("Failed to roll back Lighter data startup")
     }
@@ -706,6 +893,171 @@ impl LighterDataClient {
 
     fn clear_instrument_status_subscriptions(&self) {
         self.instrument_status_subscriptions.clear();
+        self.binary_option_lifecycle.clear_subscriptions();
+    }
+
+    fn spawn_binary_option_stats_subscribe(
+        &self,
+        instrument_id: InstrumentId,
+        market_id: i64,
+        generation: u64,
+    ) {
+        if let Some(stats_tx) = &self.binary_option_stats_tx {
+            let _ = stats_tx.send(BinaryOptionStatsOp::Subscribe {
+                instrument_id,
+                market_id,
+                generation,
+            });
+
+            return;
+        }
+
+        let ws = self.ws_client.clone();
+        let lifecycle = Arc::clone(&self.binary_option_lifecycle);
+        self.spawn_task(async move {
+            if !lifecycle.is_active_generation(&instrument_id, generation) {
+                return;
+            }
+
+            if let Err(e) = ws
+                .subscribe_binary_option_market_stats(LighterMarketSelection::Market(market_id))
+                .await
+            {
+                log::error!(
+                    "Failed to subscribe to Lighter bo_market_stats for {instrument_id} \
+                     (market_id={market_id}): {e:?}",
+                );
+                lifecycle.rollback_ws_subscription(instrument_id, generation);
+            }
+        });
+    }
+
+    fn spawn_binary_option_stats_unsubscribe(&self, instrument_id: InstrumentId, market_id: i64) {
+        if let Some(stats_tx) = &self.binary_option_stats_tx {
+            let _ = stats_tx.send(BinaryOptionStatsOp::Unsubscribe {
+                instrument_id,
+                market_id,
+            });
+
+            return;
+        }
+
+        let ws = self.ws_client.clone();
+        self.spawn_task(async move {
+            if let Err(e) = ws
+                .unsubscribe_binary_option_market_stats(LighterMarketSelection::Market(market_id))
+                .await
+            {
+                log::error!(
+                    "Failed to unsubscribe from Lighter bo_market_stats for {instrument_id} \
+                     (market_id={market_id}): {e:?}",
+                );
+            }
+        });
+    }
+
+    fn subscribe_binary_option_lifecycle(
+        &self,
+        instrument_id: InstrumentId,
+        kind: BinaryOptionLifecycleKind,
+    ) {
+        let market_id = self
+            .registry
+            .market_index(&instrument_id)
+            .or_else(|| binary_option_market_id_from_instrument_id(&instrument_id));
+        let cached = self.binary_option_lifecycle.has_entry(&instrument_id);
+        if cached {
+            if let Some((subscribe_market_id, generation)) = self
+                .binary_option_lifecycle
+                .activate_subscription(instrument_id, kind, market_id)
+            {
+                self.spawn_binary_option_stats_subscribe(
+                    instrument_id,
+                    subscribe_market_id,
+                    generation,
+                );
+            }
+
+            if let Some(refresh_market_id) =
+                self.binary_option_lifecycle.emit_current_for_subscription(
+                    &self.data_sender,
+                    instrument_id,
+                    kind,
+                    self.clock.get_time_ns(),
+                )
+                && let Some(refresh_tx) = &self.binary_option_refresh_tx
+            {
+                enqueue_binary_option_settlement_refresh(
+                    &self.binary_option_lifecycle,
+                    refresh_tx,
+                    instrument_id,
+                    refresh_market_id,
+                );
+            }
+
+            return;
+        }
+
+        self.binary_option_lifecycle
+            .register_pending_subscription(instrument_id, kind, market_id);
+
+        let ctx = self.binary_option_refresh_context();
+        let binary_options_enabled = self.binary_options_config().is_some();
+
+        self.spawn_task(async move {
+            let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
+            let rest_fetch_epoch = ctx.lifecycle.ws_status_epoch();
+
+            let result = fetch_single_instrument_payload(
+                &ctx.http_client,
+                &ctx.registry,
+                instrument_id,
+                binary_options_enabled,
+            )
+            .await;
+            let _publish_guard = ctx.publish_lock.lock();
+
+            if ctx.cancellation.is_cancelled() {
+                return;
+            }
+
+            let parsed = match result.and_then(|payload| {
+                parse_single_instrument_payload(
+                    &ctx.http_client,
+                    &ctx.registry,
+                    payload,
+                    instrument_id,
+                    true,
+                )
+            }) {
+                Ok(ParsedSingleInstrument::BinaryOption(instrument, book_lifecycle)) => {
+                    (instrument, book_lifecycle)
+                }
+                Ok(ParsedSingleInstrument::OrderBook(..)) => return,
+                Err(e) => {
+                    log::error!(
+                        "Failed to fetch Lighter binary option lifecycle for {instrument_id}: {e:?}"
+                    );
+                    return;
+                }
+            };
+
+            let (instrument, book_lifecycle) = parsed;
+            let market_id = book_lifecycle.market_id;
+
+            ctx.publish_single(&instrument, book_lifecycle, rest_fetch_epoch, false);
+
+            let ws_sub = ctx
+                .lifecycle
+                .ensure_ws_subscription(instrument.id(), market_id);
+            drop(_publish_guard);
+            drop(_refresh_guard);
+
+            if let Some((subscribe_market_id, generation)) = ws_sub {
+                ctx.enqueue_stats_subscribe(instrument_id, subscribe_market_id, generation)
+                    .await;
+            }
+        });
     }
 
     fn emit_cached_instrument_status(&self, instrument_id: InstrumentId) -> bool {
@@ -924,18 +1276,60 @@ async fn fetch_single_instrument_payload(
     Ok(FetchedInstrumentPayload::BinaryOptionEvents { events, config })
 }
 
+enum ParsedSingleInstrument {
+    OrderBook(InstrumentAny, LighterMarketStatus),
+    BinaryOption(InstrumentAny, BinaryOptionBookLifecycle),
+}
+
+struct FetchedBinaryOptionEvents {
+    primary: Vec<LighterEvent>,
+    extra_market_ids: Vec<i64>,
+    recovery: Option<(Vec<LighterEvent>, LighterBinaryOptionsConfig)>,
+}
+
+struct FetchedAllInstrumentPayloads {
+    details: LighterOrderBookDetails,
+    binary_options: Option<FetchedBinaryOptionEvents>,
+}
+
+struct ParsedAllInstruments {
+    order_books: Vec<(InstrumentAny, LighterMarketStatus)>,
+    binary_options: Vec<(InstrumentAny, BinaryOptionBookLifecycle)>,
+}
+
+impl ParsedAllInstruments {
+    fn len(&self) -> usize {
+        self.order_books.len() + self.binary_options.len()
+    }
+
+    fn collect_instruments(&self) -> Vec<InstrumentAny> {
+        let mut instruments = Vec::with_capacity(self.len());
+        instruments.extend(
+            self.order_books
+                .iter()
+                .map(|(instrument, _)| instrument.clone()),
+        );
+        instruments.extend(
+            self.binary_options
+                .iter()
+                .map(|(instrument, _)| instrument.clone()),
+        );
+        instruments
+    }
+}
+
 fn parse_single_instrument_payload(
     http_client: &LighterHttpClient,
     registry: &MarketRegistry,
     fetched: FetchedInstrumentPayload,
     instrument_id: InstrumentId,
     publish: bool,
-) -> Result<(InstrumentAny, LighterMarketStatus), LighterHttpError> {
+) -> Result<ParsedSingleInstrument, LighterHttpError> {
     match fetched {
         FetchedInstrumentPayload::BinaryOptionEvents { events, config } => {
             // Parse detached first so a mismatched symbol/venue never pollutes the live registry.
-            let matched = http_client
-                .parse_binary_option_events(&events, Some(&config), false)?
+            let (instrument, lifecycle) = http_client
+                .parse_binary_option_events_with_lifecycle(&events, Some(&config), false)?
                 .into_iter()
                 .find(|(instrument, _)| instrument.id() == instrument_id)
                 .ok_or_else(|| {
@@ -945,7 +1339,7 @@ fn parse_single_instrument_payload(
             if publish
                 && let Some(market_id) = binary_option_market_id_from_instrument_id(&instrument_id)
             {
-                let raw_symbol = matched.0.raw_symbol();
+                let raw_symbol = instrument.raw_symbol();
                 registry.insert(
                     market_id,
                     raw_symbol.as_str(),
@@ -953,41 +1347,826 @@ fn parse_single_instrument_payload(
                 );
             }
 
-            Ok(matched)
+            Ok(ParsedSingleInstrument::BinaryOption(instrument, lifecycle))
         }
-        FetchedInstrumentPayload::OrderBookDetails(details) => {
-            http_client.parse_instrument_detail(details, instrument_id, publish)
+        FetchedInstrumentPayload::OrderBookDetails(details) => http_client
+            .parse_instrument_detail(details, instrument_id, publish)
+            .map(|(instrument, status)| ParsedSingleInstrument::OrderBook(instrument, status)),
+    }
+}
+
+async fn fetch_binary_option_refresh_events(
+    http_client: &LighterHttpClient,
+    bo_config: &LighterBinaryOptionsConfig,
+    extra_market_ids: &[i64],
+) -> Result<FetchedBinaryOptionEvents, LighterHttpError> {
+    let primary = http_client.fetch_binary_option_events(bo_config).await?;
+
+    let recovery = if extra_market_ids.is_empty() {
+        None
+    } else {
+        let present: AHashSet<i64> = primary
+            .iter()
+            .flat_map(|event| {
+                event
+                    .order_books
+                    .iter()
+                    .map(|book| book.order_book.market_id)
+            })
+            .collect();
+
+        let missing: Vec<i64> = extra_market_ids
+            .iter()
+            .copied()
+            .filter(|id| *id > 0 && !present.contains(id))
+            .collect();
+
+        if let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&missing)
+        {
+            let recovered = http_client
+                .fetch_binary_option_events(&recovery_config)
+                .await?;
+            Some((recovered, recovery_config))
+        } else {
+            None
+        }
+    };
+
+    Ok(FetchedBinaryOptionEvents {
+        primary,
+        extra_market_ids: extra_market_ids.to_vec(),
+        recovery,
+    })
+}
+
+fn parse_binary_option_refresh_events(
+    http_client: &LighterHttpClient,
+    fetched: &FetchedBinaryOptionEvents,
+    bo_config: &LighterBinaryOptionsConfig,
+    apply: bool,
+) -> Result<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>, LighterHttpError> {
+    let mut binary = http_client.parse_binary_option_events_with_lifecycle(
+        &fetched.primary,
+        Some(bo_config),
+        apply,
+    )?;
+
+    let mut seen_ids: AHashSet<InstrumentId> = binary
+        .iter()
+        .map(|(instrument, _)| instrument.id())
+        .collect();
+    let mut seen_market_ids: AHashSet<i64> = binary
+        .iter()
+        .map(|(_, lifecycle)| lifecycle.market_id)
+        .collect();
+
+    // Subscribed out-of-filter markets present in `primary` were skipped by client-side
+    // discovery filters (`operator_account_index`, `market_deployer`, or sibling books in
+    // multi-outcome events). Parse them from `primary` without an extra HTTP call.
+    let filtered_extra_ids: Vec<i64> = fetched
+        .extra_market_ids
+        .iter()
+        .copied()
+        .filter(|id| *id > 0 && !seen_market_ids.contains(id))
+        .collect();
+
+    if let Some(primary_recovery_config) =
+        LighterBinaryOptionsConfig::for_recovery_market_ids(&filtered_extra_ids)
+    {
+        for item in http_client.parse_binary_option_events_with_lifecycle(
+            &fetched.primary,
+            Some(&primary_recovery_config),
+            apply,
+        )? {
+            if seen_ids.insert(item.0.id()) {
+                seen_market_ids.insert(item.1.market_id);
+                binary.push(item);
+            }
         }
     }
+
+    if let Some((recovered, recovery_config)) = &fetched.recovery {
+        for item in http_client.parse_binary_option_events_with_lifecycle(
+            recovered,
+            Some(recovery_config),
+            apply,
+        )? {
+            if seen_ids.insert(item.0.id()) {
+                binary.push(item);
+            }
+        }
+    }
+
+    Ok(binary)
 }
 
 async fn fetch_all_instrument_payloads(
     http_client: &LighterHttpClient,
     binary_options: Option<&LighterBinaryOptionsConfig>,
-) -> Result<(LighterOrderBookDetails, Option<Vec<LighterEvent>>), LighterHttpError> {
+    extra_binary_option_market_ids: &[i64],
+) -> Result<FetchedAllInstrumentPayloads, LighterHttpError> {
     let details = http_client.fetch_instrument_details(None).await?;
-    let events = match binary_options {
-        Some(bo_config) => Some(http_client.fetch_binary_option_events(bo_config).await?),
+
+    let binary_options = match binary_options {
+        Some(bo_config) => Some(
+            fetch_binary_option_refresh_events(
+                http_client,
+                bo_config,
+                extra_binary_option_market_ids,
+            )
+            .await?,
+        ),
         None => None,
     };
 
-    Ok((details, events))
+    Ok(FetchedAllInstrumentPayloads {
+        details,
+        binary_options,
+    })
 }
 
 fn parse_all_instrument_payloads(
     http_client: &LighterHttpClient,
-    details: &LighterOrderBookDetails,
-    events: Option<&[LighterEvent]>,
+    payload: &FetchedAllInstrumentPayloads,
     binary_options: Option<&LighterBinaryOptionsConfig>,
     apply: bool,
-) -> Result<Vec<(InstrumentAny, LighterMarketStatus)>, LighterHttpError> {
-    let mut instruments = http_client.parse_instrument_details(details, apply)?;
-    if let (Some(events), Some(bo_config)) = (events, binary_options) {
-        let binary = http_client.parse_binary_option_events(events, Some(bo_config), apply)?;
-        instruments.extend(binary);
+) -> Result<ParsedAllInstruments, LighterHttpError> {
+    let order_books = http_client.parse_instrument_details(&payload.details, apply)?;
+
+    let binary_options = match (&payload.binary_options, binary_options) {
+        (Some(fetched), Some(bo_config)) => {
+            parse_binary_option_refresh_events(http_client, fetched, bo_config, apply)?
+        }
+        _ => Vec::new(),
+    };
+
+    Ok(ParsedAllInstruments {
+        order_books,
+        binary_options,
+    })
+}
+
+struct BinaryOptionRefreshContext {
+    http_client: LighterHttpClient,
+    instrument_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    publish_lock: Arc<parking_lot::Mutex<()>>,
+    instruments_cache: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    statuses: Arc<DashMap<InstrumentId, LighterMarketStatus>>,
+    lifecycle: Arc<BinaryOptionLifecycle>,
+    registry: Arc<MarketRegistry>,
+    ws_client: LighterWebSocketClient,
+    stats_tx: Option<tokio::sync::mpsc::UnboundedSender<BinaryOptionStatsOp>>,
+    data_sender: EventSender<DataEvent>,
+    clock: &'static AtomicTime,
+    cancellation: CancellationToken,
+}
+
+impl BinaryOptionRefreshContext {
+    async fn enqueue_stats_subscribe(
+        &self,
+        instrument_id: InstrumentId,
+        market_id: i64,
+        generation: u64,
+    ) {
+        if let Some(stats_tx) = &self.stats_tx {
+            let _ = stats_tx.send(BinaryOptionStatsOp::Subscribe {
+                instrument_id,
+                market_id,
+                generation,
+            });
+
+            return;
+        }
+
+        if !self
+            .lifecycle
+            .is_active_generation(&instrument_id, generation)
+        {
+            return;
+        }
+
+        if let Err(e) = self
+            .ws_client
+            .subscribe_binary_option_market_stats(LighterMarketSelection::Market(market_id))
+            .await
+        {
+            log::error!(
+                "Failed to subscribe to Lighter bo_market_stats for {instrument_id} \
+                 (market_id={market_id}): {e:?}",
+            );
+            self.lifecycle
+                .rollback_ws_subscription(instrument_id, generation);
+        }
     }
 
-    Ok(instruments)
+    fn publish_all(
+        &self,
+        status_subscriptions: &DashSet<InstrumentId>,
+        parsed: &ParsedAllInstruments,
+        instruments: &[InstrumentAny],
+        rest_fetch_epoch: u64,
+    ) {
+        self.instruments_cache.rcu(|map| {
+            for instrument in instruments {
+                map.insert(instrument.id(), instrument.clone());
+            }
+        });
+
+        let ws_cache = build_ws_instrument_cache(&self.instruments_cache, &self.registry);
+        if !ws_cache.is_empty() {
+            self.ws_client.cache_instruments(ws_cache);
+        }
+
+        clear_non_binary_option_statuses(&self.statuses);
+        let ts_init = self.clock.get_time_ns();
+
+        for (instrument, status) in &parsed.order_books {
+            cache_lighter_instrument_status(&self.statuses, instrument.id(), *status);
+            emit_lighter_instrument_status_if_subscribed(
+                &self.data_sender,
+                status_subscriptions,
+                instrument.id(),
+                *status,
+                ts_init,
+                ts_init,
+            );
+        }
+
+        apply_refreshed_binary_options(
+            &self.statuses,
+            &self.lifecycle,
+            self.stats_tx.as_ref(),
+            &self.data_sender,
+            &parsed.binary_options,
+            BinaryOptionApplyOptions {
+                ts_init,
+                rest_fetch_epoch,
+                emit_instruments: false,
+            },
+        );
+
+        for instrument in instruments {
+            emit_lighter_instrument(&self.data_sender, instrument);
+        }
+    }
+
+    fn publish_single(
+        &self,
+        instrument: &InstrumentAny,
+        book_lifecycle: BinaryOptionBookLifecycle,
+        rest_fetch_epoch: u64,
+        emit_instrument: bool,
+    ) {
+        self.instruments_cache.rcu(|map| {
+            map.insert(instrument.id(), instrument.clone());
+        });
+
+        self.ws_client
+            .cache_instrument(book_lifecycle.market_id, instrument.clone());
+        cache_lighter_instrument_status(&self.statuses, instrument.id(), book_lifecycle.status);
+        self.lifecycle.apply_book_lifecycle_at_epoch(
+            &self.data_sender,
+            instrument.id(),
+            book_lifecycle,
+            self.clock.get_time_ns(),
+            rest_fetch_epoch,
+            true,
+        );
+
+        if let Some(stats_tx) = &self.stats_tx {
+            enqueue_stats_subscription_or_reconcile(
+                &self.lifecycle,
+                stats_tx,
+                instrument.id(),
+                book_lifecycle.market_id,
+            );
+        }
+
+        if emit_instrument {
+            emit_lighter_instrument(&self.data_sender, instrument);
+        }
+    }
+
+    async fn fetch_and_apply_settlement_refresh(
+        &self,
+        instrument_id: InstrumentId,
+        market_id: i64,
+    ) -> bool {
+        let _refresh_guard = tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => return true,
+            guard = self.instrument_refresh_lock.lock() => guard,
+        };
+
+        if self.lifecycle.has_confirmed_close(&instrument_id) {
+            return false;
+        }
+
+        let rest_fetch_epoch = self.lifecycle.ws_status_epoch();
+        let fetched = await_instrument_refresh(
+            &self.cancellation,
+            fetch_single_instrument_payload(&self.http_client, &self.registry, instrument_id, true),
+        )
+        .await;
+
+        let Some(result) = fetched else {
+            return true;
+        };
+
+        let _publish_guard = self.publish_lock.lock();
+
+        if self.cancellation.is_cancelled() {
+            return true;
+        }
+
+        match result.and_then(|payload| {
+            parse_single_instrument_payload(
+                &self.http_client,
+                &self.registry,
+                payload,
+                instrument_id,
+                true,
+            )
+        }) {
+            Ok(ParsedSingleInstrument::BinaryOption(instrument, book_lifecycle)) => {
+                self.publish_single(&instrument, book_lifecycle, rest_fetch_epoch, true);
+            }
+            Ok(ParsedSingleInstrument::OrderBook(..)) => {}
+            Err(e) => {
+                log::warn!(
+                    "Failed to refresh Lighter binary option settlement for \
+                     {instrument_id} (market_id={market_id}): {e:?}",
+                );
+            }
+        }
+
+        false
+    }
+
+    async fn refresh_market_attempt(
+        &self,
+        instrument_id: InstrumentId,
+        market_id: i64,
+        attempt: usize,
+        allow_retries: bool,
+        mut inflight_guard: SettlementRefreshGuard,
+    ) -> SettlementRefreshOutcome {
+        if self.lifecycle.has_confirmed_close(&instrument_id)
+            || !self.lifecycle.is_subscribed_any(&instrument_id)
+        {
+            self.lifecycle.finish_settlement_refresh(market_id, true);
+            inflight_guard.disarm();
+
+            return SettlementRefreshOutcome::Done;
+        }
+
+        if self
+            .fetch_and_apply_settlement_refresh(instrument_id, market_id)
+            .await
+        {
+            return SettlementRefreshOutcome::Cancelled;
+        }
+
+        let confirmed_or_unsubscribed = self.lifecycle.has_confirmed_close(&instrument_id)
+            || !self.lifecycle.is_subscribed_any(&instrument_id);
+
+        if !confirmed_or_unsubscribed
+            && allow_retries
+            && let Some(&delay_ms) = SETTLEMENT_REFRESH_RETRY_BACKOFFS_MS.get(attempt)
+        {
+            return SettlementRefreshOutcome::ScheduleRetry {
+                next_attempt: attempt + 1,
+                allow_retries,
+                delay: Duration::from_millis(delay_ms),
+                guard: inflight_guard,
+            };
+        }
+
+        self.lifecycle
+            .finish_settlement_refresh(market_id, confirmed_or_unsubscribed);
+        inflight_guard.disarm();
+
+        SettlementRefreshOutcome::Done
+    }
+
+    async fn refresh_on_reconnect(&self, bo_config: &LighterBinaryOptionsConfig) -> bool {
+        let _refresh_guard = tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => return true,
+            guard = self.instrument_refresh_lock.lock() => guard,
+        };
+
+        let subscribed_market_ids = self.lifecycle.subscribed_market_ids();
+        let rest_fetch_epoch = self.lifecycle.ws_status_epoch();
+        let fetched = await_instrument_refresh(
+            &self.cancellation,
+            fetch_binary_option_refresh_events(
+                &self.http_client,
+                bo_config,
+                &subscribed_market_ids,
+            ),
+        )
+        .await;
+
+        let Some(result) = fetched else {
+            return true;
+        };
+
+        let _publish_guard = self.publish_lock.lock();
+
+        if self.cancellation.is_cancelled() {
+            return true;
+        }
+
+        match result.and_then(|events| {
+            parse_binary_option_refresh_events(&self.http_client, &events, bo_config, true)
+        }) {
+            Ok(binary_options) => {
+                if !binary_options.is_empty() {
+                    self.instruments_cache.rcu(|m| {
+                        for (instrument, _) in &binary_options {
+                            m.insert(instrument.id(), instrument.clone());
+                        }
+                    });
+
+                    let ws_cache =
+                        build_ws_instrument_cache(&self.instruments_cache, &self.registry);
+
+                    if !ws_cache.is_empty() {
+                        self.ws_client.cache_instruments(ws_cache);
+                    }
+
+                    apply_refreshed_binary_options(
+                        &self.statuses,
+                        &self.lifecycle,
+                        self.stats_tx.as_ref(),
+                        &self.data_sender,
+                        &binary_options,
+                        BinaryOptionApplyOptions {
+                            ts_init: self.clock.get_time_ns(),
+                            rest_fetch_epoch,
+                            emit_instruments: true,
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                log::warn!("Failed to refresh Lighter binary options after reconnect: {e:?}");
+            }
+        }
+
+        drop(_publish_guard);
+        drop(_refresh_guard);
+
+        self.reconcile_ws_subscriptions_after_reconnect().await;
+
+        false
+    }
+
+    async fn reconcile_ws_subscriptions_after_reconnect(&self) {
+        // Re-issue any lifecycle `bo_market_stats` subscriptions whose prior
+        // subscribe attempt failed and rolled back `ws_subscribed`.
+        for (instrument_id, market_id, generation) in
+            self.lifecycle.claim_pending_ws_subscriptions()
+        {
+            self.enqueue_stats_subscribe(instrument_id, market_id, generation)
+                .await;
+        }
+
+        // Reconcile any marked-subscribed streams whose reconnect replay was rejected.
+        if let Some(stats_tx) = &self.stats_tx {
+            for (instrument_id, market_id, generation) in self.lifecycle.active_ws_subscriptions() {
+                let _ = stats_tx.send(BinaryOptionStatsOp::Reconcile {
+                    instrument_id,
+                    market_id,
+                    generation,
+                });
+            }
+        }
+    }
+}
+
+fn enqueue_binary_option_settlement_refresh(
+    lifecycle: &BinaryOptionLifecycle,
+    refresh_tx: &tokio::sync::mpsc::UnboundedSender<BinaryOptionRefreshTrigger>,
+    instrument_id: InstrumentId,
+    market_id: i64,
+) {
+    let Some(allow_retries) = lifecycle.try_begin_settlement_refresh(market_id) else {
+        return;
+    };
+
+    if refresh_tx
+        .send(BinaryOptionRefreshTrigger::Market {
+            instrument_id,
+            market_id,
+            allow_retries,
+        })
+        .is_err()
+    {
+        lifecycle.clear_settlement_refresh(market_id);
+    }
+}
+
+async fn run_binary_option_window_loop(ctx: &BinaryOptionRefreshContext) {
+    let notify = ctx.lifecycle.notify_handle();
+    loop {
+        let now = ctx.clock.get_time_ns();
+        ctx.lifecycle.reconcile_windows(&ctx.data_sender, now);
+        let next_delay = ctx.lifecycle.next_window_boundary_delay(now);
+        match next_delay {
+            Some(delay) => {
+                let sleep = tokio::time::sleep(delay);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    () = ctx.cancellation.cancelled() => break,
+                    () = notify.notified() => {}
+                    () = &mut sleep => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancellation.cancelled() => break,
+                    () = notify.notified() => {}
+                }
+            }
+        }
+    }
+}
+
+struct SettlementRefreshGuard {
+    lifecycle: Arc<BinaryOptionLifecycle>,
+    market_id: i64,
+    disarmed: bool,
+}
+
+impl SettlementRefreshGuard {
+    fn new(lifecycle: Arc<BinaryOptionLifecycle>, market_id: i64) -> Self {
+        Self {
+            lifecycle,
+            market_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SettlementRefreshGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.lifecycle.clear_settlement_refresh(self.market_id);
+        }
+    }
+}
+
+enum SettlementRefreshOutcome {
+    Done,
+    Cancelled,
+    ScheduleRetry {
+        next_attempt: usize,
+        allow_retries: bool,
+        delay: Duration,
+        guard: SettlementRefreshGuard,
+    },
+}
+
+async fn run_binary_option_refresh_loop(
+    ctx: &BinaryOptionRefreshContext,
+    bo_config: &LighterBinaryOptionsConfig,
+    mut refresh_rx: tokio::sync::mpsc::UnboundedReceiver<BinaryOptionRefreshTrigger>,
+) {
+    let mut delayed_retries = FuturesUnordered::new();
+
+    loop {
+        let next_attempt = tokio::select! {
+            biased;
+            () = ctx.cancellation.cancelled() => break,
+            trigger = refresh_rx.recv() => {
+                let Some(trigger) = trigger else {
+                    break;
+                };
+
+                match trigger {
+                    BinaryOptionRefreshTrigger::Market {
+                        instrument_id,
+                        market_id,
+                        allow_retries,
+                    } => (
+                        instrument_id,
+                        market_id,
+                        0,
+                        allow_retries,
+                        SettlementRefreshGuard::new(Arc::clone(&ctx.lifecycle), market_id),
+                    ),
+                    BinaryOptionRefreshTrigger::Reconnect => {
+                        if ctx.refresh_on_reconnect(bo_config).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            Some(retry) = delayed_retries.next(), if !delayed_retries.is_empty() => retry,
+        };
+
+        let (instrument_id, market_id, attempt, allow_retries, guard) = next_attempt;
+
+        match ctx
+            .refresh_market_attempt(instrument_id, market_id, attempt, allow_retries, guard)
+            .await
+        {
+            SettlementRefreshOutcome::Cancelled => break,
+            SettlementRefreshOutcome::Done => {}
+            SettlementRefreshOutcome::ScheduleRetry {
+                next_attempt,
+                allow_retries,
+                delay,
+                guard,
+            } => {
+                delayed_retries.push(async move {
+                    tokio::time::sleep(delay).await;
+                    (instrument_id, market_id, next_attempt, allow_retries, guard)
+                });
+            }
+        }
+    }
+}
+
+async fn run_binary_option_stats_ops_loop(
+    ctx: &BinaryOptionRefreshContext,
+    mut stats_rx: tokio::sync::mpsc::UnboundedReceiver<BinaryOptionStatsOp>,
+) {
+    let mut pending_acks = FuturesUnordered::new();
+    let mut inflight_counts: AHashMap<i64, usize> = AHashMap::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancellation.cancelled() => break,
+            Some((instrument_id, market_id, generation, result)) = pending_acks.next(), if !pending_acks.is_empty() => {
+                if let Some(count) = inflight_counts.get_mut(&market_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inflight_counts.remove(&market_id);
+                    }
+                }
+
+                if let Err(e) = result {
+                    log::error!(
+                        "Failed to subscribe to Lighter bo_market_stats for {instrument_id} \
+                         (market_id={market_id}): {e:?}",
+                    );
+                    ctx.lifecycle
+                        .rollback_ws_subscription(instrument_id, generation);
+                }
+            }
+            op = stats_rx.recv() => {
+                let Some(op) = op else {
+                    break;
+                };
+
+                let is_reconcile = matches!(op, BinaryOptionStatsOp::Reconcile { .. });
+                match op {
+                    BinaryOptionStatsOp::Subscribe {
+                        instrument_id,
+                        market_id,
+                        generation,
+                    }
+                    | BinaryOptionStatsOp::Reconcile {
+                        instrument_id,
+                        market_id,
+                        generation,
+                    } => {
+                        if !ctx
+                            .lifecycle
+                            .is_active_generation(&instrument_id, generation)
+                        {
+                            continue;
+                        }
+
+                        if is_reconcile
+                            && (inflight_counts.contains_key(&market_id)
+                                || ctx.ws_client.is_binary_option_market_stats_active(market_id))
+                        {
+                            continue;
+                        }
+
+                        match ctx
+                            .ws_client
+                            .enqueue_binary_option_market_stats_subscribe(
+                                LighterMarketSelection::Market(market_id),
+                            )
+                            .await
+                        {
+                            Ok(pending) => {
+                                *inflight_counts.entry(market_id).or_insert(0) += 1;
+                                let ws = ctx.ws_client.clone();
+                                pending_acks.push(async move {
+                                    let res = ws.await_subscribe(pending).await;
+                                    (instrument_id, market_id, generation, res)
+                                });
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "Failed to subscribe to Lighter bo_market_stats for \
+                                     {instrument_id} (market_id={market_id}): {e:?}",
+                                );
+                                ctx.lifecycle
+                                    .rollback_ws_subscription(instrument_id, generation);
+                            }
+                        }
+                    }
+                    BinaryOptionStatsOp::Unsubscribe {
+                        instrument_id,
+                        market_id,
+                    } => {
+                        if let Err(e) = ctx
+                            .ws_client
+                            .unsubscribe_binary_option_market_stats(
+                                LighterMarketSelection::Market(market_id),
+                            )
+                            .await
+                        {
+                            log::error!(
+                                "Failed to unsubscribe from Lighter bo_market_stats for \
+                                 {instrument_id} (market_id={market_id}): {e:?}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_stats_subscription_or_reconcile(
+    lifecycle: &BinaryOptionLifecycle,
+    stats_tx: &tokio::sync::mpsc::UnboundedSender<BinaryOptionStatsOp>,
+    instrument_id: InstrumentId,
+    market_id: i64,
+) {
+    if let Some((subscribe_market_id, generation)) =
+        lifecycle.ensure_ws_subscription(instrument_id, market_id)
+    {
+        let _ = stats_tx.send(BinaryOptionStatsOp::Subscribe {
+            instrument_id,
+            market_id: subscribe_market_id,
+            generation,
+        });
+    } else if let Some((active_market_id, generation)) =
+        lifecycle.active_ws_subscription(&instrument_id)
+    {
+        let _ = stats_tx.send(BinaryOptionStatsOp::Reconcile {
+            instrument_id,
+            market_id: active_market_id,
+            generation,
+        });
+    }
+}
+
+fn apply_refreshed_binary_options(
+    statuses: &DashMap<InstrumentId, LighterMarketStatus>,
+    lifecycle: &BinaryOptionLifecycle,
+    stats_tx: Option<&tokio::sync::mpsc::UnboundedSender<BinaryOptionStatsOp>>,
+    sender: &EventSender<DataEvent>,
+    binary_options: &[(InstrumentAny, BinaryOptionBookLifecycle)],
+    options: BinaryOptionApplyOptions,
+) {
+    for (instrument, book_lifecycle) in binary_options {
+        cache_lighter_instrument_status(statuses, instrument.id(), book_lifecycle.status);
+        lifecycle.apply_book_lifecycle_at_epoch(
+            sender,
+            instrument.id(),
+            *book_lifecycle,
+            options.ts_init,
+            options.rest_fetch_epoch,
+            true,
+        );
+
+        if let Some(stats_tx) = stats_tx {
+            enqueue_stats_subscription_or_reconcile(
+                lifecycle,
+                stats_tx,
+                instrument.id(),
+                book_lifecycle.market_id,
+            );
+        }
+
+        if options.emit_instruments {
+            emit_lighter_instrument(sender, instrument);
+        }
+    }
+}
+
+fn clear_non_binary_option_statuses(statuses: &DashMap<InstrumentId, LighterMarketStatus>) {
+    statuses.retain(|instrument_id, _| {
+        product_type_from_instrument_id(instrument_id) == Some(LighterProductType::BinaryOptions)
+    });
 }
 
 fn build_ws_instrument_cache(
@@ -1134,6 +2313,8 @@ impl DataClient for LighterDataClient {
         self.abort_tasks();
         self.spawn_ws_disconnect();
         self.is_connected.store(false, Ordering::Release);
+        self.binary_option_refresh_tx = None;
+        self.binary_option_stats_tx = None;
         self.clear_instrument_status_subscriptions();
         self.clear_market_stats_subscriptions();
         Ok(())
@@ -1144,6 +2325,8 @@ impl DataClient for LighterDataClient {
         self.abort_tasks();
         self.spawn_ws_disconnect();
         self.is_connected.store(false, Ordering::Release);
+        self.binary_option_refresh_tx = None;
+        self.binary_option_stats_tx = None;
         self.clear_instrument_status_subscriptions();
         self.clear_market_stats_subscriptions();
         Ok(())
@@ -1205,6 +2388,7 @@ impl DataClient for LighterDataClient {
         }
 
         let session_result = async {
+            self.spawn_binary_option_lifecycle_task()?;
             self.spawn_ws()
                 .await
                 .context("failed to spawn Lighter WebSocket consumer")?;
@@ -1264,6 +2448,9 @@ impl DataClient for LighterDataClient {
 
         self.instruments.store(AHashMap::new());
         self.instrument_statuses.clear();
+        self.binary_option_lifecycle.clear_all();
+        self.binary_option_refresh_tx = None;
+        self.binary_option_stats_tx = None;
         self.registry.clear();
 
         self.is_connected.store(false, Ordering::Relaxed);
@@ -1302,6 +2489,16 @@ impl DataClient for LighterDataClient {
         subscription: SubscribeInstrumentStatus,
     ) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
+            if product_type_from_instrument_id(&instrument_id)
+                == Some(LighterProductType::BinaryOptions)
+            {
+                self.subscribe_binary_option_lifecycle(
+                    instrument_id,
+                    BinaryOptionLifecycleKind::Status,
+                );
+                return Ok(());
+            }
+
             self.instrument_status_subscriptions.insert(instrument_id);
             if self.emit_cached_instrument_status(instrument_id) {
                 return Ok(());
@@ -1360,6 +2557,23 @@ impl DataClient for LighterDataClient {
                 }
             });
 
+            Ok(())
+        })
+    }
+
+    fn subscribe_instrument_close(
+        &mut self,
+        subscription: SubscribeInstrumentClose,
+    ) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
+            anyhow::ensure!(
+                product_type_from_instrument_id(&instrument_id)
+                    == Some(LighterProductType::BinaryOptions),
+                "Lighter instrument close subscriptions require a binary option instrument: \
+                 {instrument_id}",
+            );
+
+            self.subscribe_binary_option_lifecycle(instrument_id, BinaryOptionLifecycleKind::Close);
             Ok(())
         })
     }
@@ -1478,9 +2692,15 @@ impl DataClient for LighterDataClient {
             );
 
             let instrument_id = bar_type.instrument_id();
-            if !self.instruments.contains_key(&instrument_id) {
-                return Err(InstrumentLookupError::not_found(instrument_id).into());
-            }
+            let instrument = self
+                .instruments
+                .get_cloned(&instrument_id)
+                .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+            anyhow::ensure!(
+                !matches!(instrument, InstrumentAny::BinaryOption(_)),
+                "Lighter does not offer contract bar streams for binary option instruments: \
+                 {instrument_id}",
+            );
 
             let ws = self.ws_client.clone();
             self.spawn_task(async move {
@@ -1565,6 +2785,28 @@ impl DataClient for LighterDataClient {
     ) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             self.instrument_status_subscriptions.remove(&instrument_id);
+            if let Some(market_id) = self
+                .binary_option_lifecycle
+                .deactivate_subscription(instrument_id, BinaryOptionLifecycleKind::Status)
+            {
+                self.spawn_binary_option_stats_unsubscribe(instrument_id, market_id);
+            }
+
+            Ok(())
+        })
+    }
+
+    fn unsubscribe_instrument_close(
+        &mut self,
+        unsubscription: &UnsubscribeInstrumentClose,
+    ) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
+            if let Some(market_id) = self
+                .binary_option_lifecycle
+                .deactivate_subscription(instrument_id, BinaryOptionLifecycleKind::Close)
+            {
+                self.spawn_binary_option_stats_unsubscribe(instrument_id, market_id);
+            }
 
             Ok(())
         })
@@ -1640,15 +2882,7 @@ impl DataClient for LighterDataClient {
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         log::debug!("Requesting Lighter instruments");
 
-        let http = self.http_client.clone();
-        let ws = self.ws_client.clone();
-        let registry = Arc::clone(&self.registry);
-        let sender = self.data_sender.clone();
-        let instruments_cache = Arc::clone(&self.instruments);
-        let instrument_refresh_lock = Arc::clone(&self.instrument_refresh_lock);
-        let publish_lock = Arc::clone(&self.instrument_publish_lock);
-        let cancel = self.cancellation_token.clone();
-        let status_cache = Arc::clone(&self.instrument_statuses);
+        let ctx = self.binary_option_refresh_context();
         let status_subscriptions = Arc::clone(&self.instrument_status_subscriptions);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
@@ -1657,24 +2891,34 @@ impl DataClient for LighterDataClient {
         let end_nanos = datetime_to_unix_nanos(request.end);
         let publish = request.start.is_none() && request.end.is_none();
         let params = request.params;
-        let clock = self.clock;
         let binary_options = self.binary_options_config().cloned();
 
         self.spawn_task(async move {
-            let _refresh_guard = instrument_refresh_lock.lock().await;
+            let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
+            let extra_market_ids = if publish {
+                ctx.lifecycle.subscribed_market_ids()
+            } else {
+                Vec::new()
+            };
 
-            let result = fetch_all_instrument_payloads(&http, binary_options.as_ref()).await;
-            let _publish_guard = publish_lock.lock();
+            let rest_fetch_epoch = ctx.lifecycle.ws_status_epoch();
 
-            if cancel.is_cancelled() {
+            let result = fetch_all_instrument_payloads(
+                &ctx.http_client,
+                binary_options.as_ref(),
+                &extra_market_ids,
+            )
+            .await;
+            let _publish_guard = ctx.publish_lock.lock();
+
+            if ctx.cancellation.is_cancelled() {
                 return;
             }
 
-            let instruments_with_status = match result.and_then(|(details, events)| {
+            let parsed = match result.and_then(|payload| {
                 parse_all_instrument_payloads(
-                    &http,
-                    &details,
-                    events.as_deref(),
+                    &ctx.http_client,
+                    &payload,
                     binary_options.as_ref(),
                     publish,
                 )
@@ -1682,46 +2926,20 @@ impl DataClient for LighterDataClient {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instruments: {e:?}");
-                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
+                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
                     return;
                 }
             };
 
-            let instruments: Vec<InstrumentAny> = instruments_with_status
-                .iter()
-                .map(|(instrument, _)| instrument.clone())
-                .collect();
+            let instruments = parsed.collect_instruments();
 
             if publish {
-                instruments_cache.rcu(|map| {
-                    for instrument in &instruments {
-                        map.insert(instrument.id(), instrument.clone());
-                    }
-                });
-
-                let ws_cache = build_ws_instrument_cache(&instruments_cache, &registry);
-                if !ws_cache.is_empty() {
-                    ws.cache_instruments(ws_cache);
-                }
-
-                status_cache.clear();
-                let ts_init = clock.get_time_ns();
-
-                for (instrument, status) in &instruments_with_status {
-                    cache_lighter_instrument_status(&status_cache, instrument.id(), *status);
-                    emit_lighter_instrument_status_if_subscribed(
-                        &sender,
-                        &status_subscriptions,
-                        instrument.id(),
-                        *status,
-                        ts_init,
-                        ts_init,
-                    );
-                }
-
-                for instrument in &instruments {
-                    emit_lighter_instrument(&sender, instrument);
-                }
+                ctx.publish_all(
+                    &status_subscriptions,
+                    &parsed,
+                    &instruments,
+                    rest_fetch_epoch,
+                );
             }
 
             let response = DataResponse::Instruments(InstrumentsResponse::new(
@@ -1731,11 +2949,11 @@ impl DataClient for LighterDataClient {
                 instruments,
                 start_nanos,
                 end_nanos,
-                clock.get_time_ns(),
+                ctx.clock.get_time_ns(),
                 params,
             ));
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
+            if let Err(e) = ctx.data_sender.send(DataEvent::Response(response)) {
                 log::error!("Failed to send instruments response: {e}");
             }
         });
@@ -1748,15 +2966,7 @@ impl DataClient for LighterDataClient {
 
         log::debug!("Requesting Lighter instrument: {instrument_id}");
 
-        let http = self.http_client.clone();
-        let ws = self.ws_client.clone();
-        let registry = Arc::clone(&self.registry);
-        let sender = self.data_sender.clone();
-        let instruments_cache = Arc::clone(&self.instruments);
-        let instrument_refresh_lock = Arc::clone(&self.instrument_refresh_lock);
-        let publish_lock = Arc::clone(&self.instrument_publish_lock);
-        let cancel = self.cancellation_token.clone();
-        let status_cache = Arc::clone(&self.instrument_statuses);
+        let ctx = self.binary_option_refresh_context();
         let status_subscriptions = Arc::clone(&self.instrument_status_subscriptions);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
@@ -1764,15 +2974,15 @@ impl DataClient for LighterDataClient {
         let end_nanos = datetime_to_unix_nanos(request.end);
         let publish = request.start.is_none() && request.end.is_none();
         let params = request.params;
-        let clock = self.clock;
         let binary_options_enabled = self.binary_options_config().is_some();
 
         self.spawn_task(async move {
-            let _refresh_guard = instrument_refresh_lock.lock().await;
+            let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
+            let rest_fetch_epoch = ctx.lifecycle.ws_status_epoch();
 
             let fetched = match fetch_single_instrument_payload(
-                &http,
-                &registry,
+                &ctx.http_client,
+                &ctx.registry,
                 instrument_id,
                 binary_options_enabled,
             )
@@ -1781,20 +2991,20 @@ impl DataClient for LighterDataClient {
                 Ok(fetched) => fetched,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
-                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
+                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
                     return;
                 }
             };
 
-            let _publish_guard = publish_lock.lock();
+            let _publish_guard = ctx.publish_lock.lock();
 
-            if cancel.is_cancelled() {
+            if ctx.cancellation.is_cancelled() {
                 return;
             }
 
-            let (instrument, status) = match parse_single_instrument_payload(
-                &http,
-                &registry,
+            let parsed = match parse_single_instrument_payload(
+                &ctx.http_client,
+                &ctx.registry,
                 fetched,
                 instrument_id,
                 publish,
@@ -1802,33 +3012,46 @@ impl DataClient for LighterDataClient {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
-                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
+                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
                     return;
                 }
             };
 
-            if publish {
-                instruments_cache.rcu(|map| {
-                    map.insert(instrument.id(), instrument.clone());
-                });
+            let instrument = match parsed {
+                ParsedSingleInstrument::OrderBook(instrument, status) => {
+                    if publish {
+                        ctx.instruments_cache.rcu(|map| {
+                            map.insert(instrument.id(), instrument.clone());
+                        });
 
-                if let Some(market_index) = registry.market_index(&instrument.id()) {
-                    ws.cache_instrument(market_index, instrument.clone());
+                        if let Some(market_index) = ctx.registry.market_index(&instrument.id()) {
+                            ctx.ws_client
+                                .cache_instrument(market_index, instrument.clone());
+                        }
+
+                        cache_lighter_instrument_status(&ctx.statuses, instrument.id(), status);
+                        let ts_init = ctx.clock.get_time_ns();
+                        emit_lighter_instrument_status_if_subscribed(
+                            &ctx.data_sender,
+                            &status_subscriptions,
+                            instrument.id(),
+                            status,
+                            ts_init,
+                            ts_init,
+                        );
+                        emit_lighter_instrument(&ctx.data_sender, &instrument);
+                    }
+
+                    instrument
                 }
+                ParsedSingleInstrument::BinaryOption(instrument, book_lifecycle) => {
+                    if publish {
+                        ctx.publish_single(&instrument, book_lifecycle, rest_fetch_epoch, true);
+                    }
 
-                cache_lighter_instrument_status(&status_cache, instrument.id(), status);
-                let ts_init = clock.get_time_ns();
-                emit_lighter_instrument_status_if_subscribed(
-                    &sender,
-                    &status_subscriptions,
-                    instrument.id(),
-                    status,
-                    ts_init,
-                    ts_init,
-                );
-
-                emit_lighter_instrument(&sender, &instrument);
-            }
+                    instrument
+                }
+            };
 
             let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
                 request_id,
@@ -1837,11 +3060,11 @@ impl DataClient for LighterDataClient {
                 instrument,
                 start_nanos,
                 end_nanos,
-                clock.get_time_ns(),
+                ctx.clock.get_time_ns(),
                 params,
             )));
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
+            if let Err(e) = ctx.data_sender.send(DataEvent::Response(response)) {
                 log::error!("Failed to send instrument response: {e}");
             }
         });
@@ -1861,6 +3084,12 @@ impl DataClient for LighterDataClient {
             .instruments
             .get_cloned(&instrument_id)
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+
+        anyhow::ensure!(
+            !matches!(instrument, InstrumentAny::BinaryOption(_)),
+            "Lighter does not offer contract bar history for binary option instruments: \
+             {instrument_id}",
+        );
 
         let http = self.http_client.clone();
         let sender = self.data_sender.clone();
@@ -1927,17 +3156,28 @@ impl DataClient for LighterDataClient {
         let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let limit = clamp_recent_trades_limit(request.limit);
+        let raw_limit = request.limit.map(|n| n.get());
+        let recent_limit = clamp_recent_trades_limit(request.limit);
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
         let params = request.params;
         let clock = self.clock;
 
         self.spawn_task(async move {
-            match http.request_recent_trades(&instrument, limit).await {
-                Ok(mut trades) => {
-                    retain_trades_in_range(&mut trades, start_nanos, end_nanos);
+            let result = if matches!(instrument, InstrumentAny::BinaryOption(_)) {
+                http.request_binary_option_trades(&instrument, start_nanos, end_nanos, raw_limit)
+                    .await
+            } else {
+                http.request_recent_trades(&instrument, recent_limit)
+                    .await
+                    .map(|mut trades| {
+                        retain_trades_in_range(&mut trades, start_nanos, end_nanos);
+                        trades
+                    })
+            };
 
+            match result {
+                Ok(trades) => {
                     let response = DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,
@@ -1955,6 +3195,7 @@ impl DataClient for LighterDataClient {
                 }
                 Err(e) => {
                     log::error!("Lighter trades request failed for {instrument_id}: {e}");
+                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
                 }
             }
         });
@@ -3665,5 +4906,140 @@ mod tests {
             BarSpecification::new(3, BarAggregation::Minute, PriceType::Last),
             AggregationSource::External,
         )
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_refresh_events_preserves_out_of_filter_subscribed_book() {
+        let http_client = LighterHttpClient::new(
+            crate::common::enums::LighterEnvironment::Mainnet,
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: crate::http::models::LighterEvents = serde_json::from_str(fixture).unwrap();
+
+        // Filter primary discovery to a different operator so the subscribed book (4331)
+        // is present in raw `primary` yet filtered out by `bo_config`.
+        let bo_config = LighterBinaryOptionsConfig::builder()
+            .operator_account_index(999_999)
+            .build();
+
+        let fetched = FetchedBinaryOptionEvents {
+            primary: events.events,
+            extra_market_ids: vec![4331],
+            recovery: None,
+        };
+
+        let parsed =
+            parse_binary_option_refresh_events(&http_client, &fetched, &bo_config, false).unwrap();
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1.market_id, 4331);
+    }
+
+    #[rstest]
+    fn test_enqueue_binary_option_settlement_refresh_coalesces_duplicates() {
+        let lifecycle = BinaryOptionLifecycle::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = InstrumentId::from("BTC-UPDOWN-1H-1797638400-18954-BO.LIGHTER");
+
+        enqueue_binary_option_settlement_refresh(&lifecycle, &tx, id, 18_954);
+        enqueue_binary_option_settlement_refresh(&lifecycle, &tx, id, 18_954);
+        enqueue_binary_option_settlement_refresh(&lifecycle, &tx, id, 18_954);
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BinaryOptionRefreshTrigger::Market {
+                instrument_id,
+                market_id: 18_954,
+                allow_retries: true,
+            } if instrument_id == id
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate refresh must be coalesced"
+        );
+
+        // Exhausting a cycle without confirmation enforces a cooldown instead of
+        // immediately restarting another full retry cycle.
+        let now = std::time::Instant::now();
+        lifecycle.finish_settlement_refresh_at(18_954, false, now);
+        assert_eq!(lifecycle.try_begin_settlement_refresh_at(18_954, now), None);
+        assert_eq!(
+            lifecycle.try_begin_settlement_refresh_at(18_954, now + Duration::from_secs(59)),
+            None,
+        );
+
+        // After cooldown elapses, a single probe (allow_retries=false) is permitted.
+        assert_eq!(
+            lifecycle.try_begin_settlement_refresh_at(18_954, now + Duration::from_secs(60)),
+            Some(false),
+        );
+
+        // Confirming close clears cooldown state completely.
+        lifecycle.finish_settlement_refresh_at(18_954, true, now + Duration::from_secs(60));
+        enqueue_binary_option_settlement_refresh(&lifecycle, &tx, id, 18_954);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BinaryOptionRefreshTrigger::Market {
+                instrument_id,
+                market_id: 18_954,
+                allow_retries: true,
+            } if instrument_id == id
+        ));
+    }
+
+    #[rstest]
+    fn test_apply_refreshed_binary_options_starts_stream_for_recovered_pending_subscription() {
+        let http_client = LighterHttpClient::new(
+            crate::common::enums::LighterEnvironment::Mainnet,
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: crate::http::models::LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = http_client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, false)
+            .unwrap();
+        let (instrument, book_lifecycle) = &parsed[0];
+
+        let statuses = DashMap::new();
+        let lifecycle = BinaryOptionLifecycle::new();
+        let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let data_sender: EventSender<DataEvent> = data_tx.into();
+        let (stats_tx, mut stats_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Simulate a pending subscription left behind after a failed initial uncached fetch.
+        lifecycle.register_pending_subscription(
+            instrument.id(),
+            BinaryOptionLifecycleKind::Status,
+            Some(book_lifecycle.market_id),
+        );
+
+        apply_refreshed_binary_options(
+            &statuses,
+            &lifecycle,
+            Some(&stats_tx),
+            &data_sender,
+            &parsed[..1],
+            BinaryOptionApplyOptions {
+                ts_init: UnixNanos::from(1_000_000_000),
+                rest_fetch_epoch: 0,
+                emit_instruments: false,
+            },
+        );
+
+        assert!(matches!(
+            stats_rx.try_recv().unwrap(),
+            BinaryOptionStatsOp::Subscribe {
+                instrument_id,
+                market_id,
+                ..
+            } if instrument_id == instrument.id() && market_id == book_lifecycle.market_id
+        ));
     }
 }

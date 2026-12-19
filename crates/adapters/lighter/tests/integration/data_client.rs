@@ -51,17 +51,22 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
 use nautilus_common::{
-    clients::DataClient,
-    live::runner::{replace_data_event_sender, replace_system_event_sender},
+    cache::Cache,
+    clients::{DataClient, ExecutionClient},
+    live::runner::{
+        replace_data_event_sender, replace_exec_event_sender, replace_system_event_sender,
+    },
     messages::{
         DataEvent, SystemEvent,
         data::{
             DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestFundingRates,
             RequestInstrument, RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars,
             SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrument, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus,
+            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeIndexPrices,
+            UnsubscribeInstrument, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
+            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::{SocketState, SocketStateChange},
     },
@@ -73,23 +78,28 @@ use nautilus_lighter::{
         consts::LIGHTER_VENUE,
         enums::{LighterDeployment, LighterFundingResolution},
     },
-    config::{LighterBinaryOptionsConfig, LighterDataClientConfig},
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
     data::LighterDataClient,
+    execution::LighterExecutionClient,
     http::{
         client::LIGHTER_FUNDINGS_MAX_LIMIT,
         query::{LighterEventKind, LighterFundingsQuery},
     },
 };
-use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
+use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{BarSpecification, BarType, Data, OrderBookDeltas},
-    enums::{AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag},
-    identifiers::{ClientId, InstrumentId, Venue},
+    enums::{
+        AccountType, AggregationSource, BarAggregation, BookAction, BookType, InstrumentCloseType,
+        MarketStatusAction, OmsType, PriceType, RecordFlag,
+    },
+    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, analysis::book_check_integrity},
     types::Price,
 };
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 const ETH_PERP_SYMBOL: &str = "ETH-PERP";
@@ -132,14 +142,16 @@ fn client_id() -> ClientId {
 }
 
 // Queued test frames are sent one per subscribe acknowledgement in FIFO order
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribe_received: Arc<tokio::sync::Notify>,
     subscribe_errors: Arc<tokio::sync::Mutex<Vec<u64>>>,
+    subscribe_error_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     push_after_subscribe: Arc<tokio::sync::Mutex<Vec<String>>>,
+    live_ws_tx: tokio::sync::broadcast::Sender<Option<String>>,
     drop_after_next_subscribe: Arc<AtomicBool>,
     funding_cap: Arc<AtomicBool>,
     funding_calls: Arc<AtomicUsize>,
@@ -147,9 +159,51 @@ struct TestServerState {
     events_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     events_responses: Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>,
     events_default_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    trades_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    trades_responses: Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>,
+    recent_trades_calls: Arc<AtomicUsize>,
+    recent_trades_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    order_book_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+}
+
+impl Default for TestServerState {
+    fn default() -> Self {
+        let (live_ws_tx, _) = tokio::sync::broadcast::channel(128);
+
+        Self {
+            connection_count: Arc::default(),
+            subscribes: Arc::default(),
+            unsubscribes: Arc::default(),
+            unsubscribe_received: Arc::default(),
+            subscribe_errors: Arc::default(),
+            subscribe_error_gate: Arc::default(),
+            push_after_subscribe: Arc::default(),
+            live_ws_tx,
+            drop_after_next_subscribe: Arc::default(),
+            funding_cap: Arc::default(),
+            funding_calls: Arc::default(),
+            events_calls: Arc::default(),
+            events_queries: Arc::default(),
+            events_responses: Arc::default(),
+            events_default_response: Arc::default(),
+            trades_queries: Arc::default(),
+            trades_responses: Arc::default(),
+            recent_trades_calls: Arc::default(),
+            recent_trades_response: Arc::default(),
+            order_book_orders_response: Arc::default(),
+        }
+    }
 }
 
 impl TestServerState {
+    fn send_live_frame(&self, frame: &Value) {
+        let _ = self.live_ws_tx.send(Some(frame.to_string()));
+    }
+
+    fn force_close_sockets(&self) {
+        let _ = self.live_ws_tx.send(None);
+    }
+
     async fn subscribes(&self) -> Vec<Value> {
         self.subscribes.lock().await.clone()
     }
@@ -210,7 +264,11 @@ async fn order_book_details() -> Response {
         .into_response()
 }
 
-async fn order_book_orders() -> Response {
+async fn order_book_orders(State(state): State<Arc<TestServerState>>) -> Response {
+    if let Some(custom) = state.order_book_orders_response.lock().await.clone() {
+        return (StatusCode::OK, custom.to_string()).into_response();
+    }
+
     (
         StatusCode::OK,
         std::fs::read_to_string(data_path().join("http_order_book_orders.json")).unwrap(),
@@ -218,12 +276,32 @@ async fn order_book_orders() -> Response {
         .into_response()
 }
 
-async fn recent_trades() -> Response {
+async fn recent_trades(State(state): State<Arc<TestServerState>>) -> Response {
+    state.recent_trades_calls.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(custom) = state.recent_trades_response.lock().await.clone() {
+        return (StatusCode::OK, custom.to_string()).into_response();
+    }
+
     (
         StatusCode::OK,
         std::fs::read_to_string(data_path().join("http_recent_trades.json")).unwrap(),
     )
         .into_response()
+}
+
+async fn trades(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    state.trades_queries.lock().await.push(query);
+    let body = state
+        .trades_responses
+        .lock()
+        .await
+        .pop_front()
+        .unwrap_or_else(|| json!({"code": 200, "trades": []}));
+    (StatusCode::OK, body.to_string()).into_response()
 }
 
 async fn fundings(
@@ -289,14 +367,39 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
     }
 
     let (mut sink, mut stream) = socket.split();
+    let mut live_ws_rx = state.live_ws_tx.subscribe();
     let _ = sink
         .send(Message::Text(
             json!({"type":"connected"}).to_string().into(),
         ))
         .await;
 
-    while let Some(message) = stream.next().await {
-        let Ok(message) = message else { break };
+    loop {
+        let message = tokio::select! {
+            live = live_ws_rx.recv() => {
+                match live {
+                    Ok(Some(payload)) => {
+                        if sink.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(None) => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            next = stream.next() => {
+                match next {
+                    Some(Ok(msg)) => msg,
+                    _ => break,
+                }
+            }
+        };
+
         match message {
             Message::Text(text) => {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -308,11 +411,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
                         if let Some(code) = state.pop_subscribe_error().await {
-                            let error = json!({
+                            let gate = state.subscribe_error_gate.lock().await.take();
+                            if let Some(rx) = gate {
+                                let _ = rx.await;
+                            }
+
+                            let mut error = json!({
                                 "type": "error",
                                 "code": code,
                                 "message": "injected subscribe failure",
                             });
+
+                            if code == 30_012
+                                && let Some(ch) = value.get("channel").and_then(Value::as_str)
+                            {
+                                error["channel"] = json!(ch);
+                            }
 
                             if sink
                                 .send(Message::Text(error.to_string().into()))
@@ -393,6 +507,7 @@ fn build_router(state: Arc<TestServerState>) -> Router {
         .route("/api/v1/orderBookDetails", get(order_book_details))
         .route("/api/v1/orderBookOrders", get(order_book_orders))
         .route("/api/v1/recentTrades", get(recent_trades))
+        .route("/api/v1/trades", get(trades))
         .route("/api/v1/fundings", get(fundings))
         .route("/api/v1/candles", get(candles))
         .route("/api/v1/events", get(events))
@@ -2728,6 +2843,1692 @@ async fn test_binary_options_discovery_rolling_windows_and_recovery_after_expiry
         queries[5].get("market_ids").map(String::as_str),
         Some("4332")
     );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+struct BoEventWindow<'a> {
+    event_id: i64,
+    market_id: i64,
+    symbol: &'a str,
+    start_ms: i64,
+    end_ms: i64,
+    is_frozen: bool,
+    status: &'a str,
+    settlement_price: Option<i32>,
+    outcome: i32,
+}
+
+fn active_bo_event_window(spec: &BoEventWindow<'_>) -> Value {
+    let fixture = load_json("http_binary_option_events.json");
+    let mut event = fixture["events"][1].clone();
+    event["event_id"] = json!(spec.event_id);
+    event["tag"] = json!("eth-updown-15m");
+    event["start_at"] = json!(spec.start_ms);
+    event["end_at"] = json!(spec.end_ms);
+    event["order_books"][0]["market_id"] = json!(spec.market_id);
+    event["order_books"][0]["symbol"] = json!(spec.symbol);
+    event["order_books"][0]["status"] = json!(spec.status);
+    event["order_books"][0]["is_frozen"] = json!(spec.is_frozen);
+    event["order_books"][0]["start_timestamp"] = json!(spec.start_ms);
+    event["order_books"][0]["end_timestamp"] = json!(spec.end_ms);
+    event["order_books"][0]["price_decimals"] = json!(3);
+    event["order_books"][0]["supported_price_decimals"] = json!(3);
+    event["order_books"][0]["settlement_cap"] = json!(1000);
+    event["order_books"][0]["default_price"] = json!(500);
+    event["order_books"][0]["outcome"] = json!(spec.outcome);
+    if let Some(price) = spec.settlement_price {
+        event["order_books"][0]["settlement_price"] = json!(price);
+    }
+
+    event["order_books"][0]["stats"]["market_id"] = json!(spec.market_id);
+    event["order_books"][0]["stats"]["symbol"] = json!(spec.symbol);
+    event["order_books"][0]["stats"]["status"] = json!(spec.status);
+    event["order_books"][0]["stats"]["outcome"] = json!(spec.outcome);
+    event
+}
+
+fn bo_market_stats_frame(
+    kind: &str,
+    market_id: i64,
+    symbol: &str,
+    status: &str,
+    outcome: i32,
+    timestamp_ms: u64,
+) -> Value {
+    json!({
+        "type": kind,
+        "channel": format!("bo_market_stats:{market_id}"),
+        "bo_market_stats": {
+            "symbol": symbol,
+            "market_id": market_id,
+            "mid_price": "",
+            "best_ask_price": "",
+            "best_bid_price": "",
+            "last_trade_price": "0.00",
+            "daily_base_token_volume": 0,
+            "daily_quote_token_volume": 0,
+            "daily_price_low": 0,
+            "daily_price_high": 0,
+            "daily_price_change": 0,
+            "lifetime_quote_token_volume": 0,
+            "open_interest": "0.0000",
+            "status": status,
+            "outcome": outcome
+        },
+        "timestamp": timestamp_ms
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_book_recovery_quotes_trades_and_bar_rejection() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market_id = 42_001;
+    let symbol = "ETH-UPDOWN-15M-ACTIVE";
+
+    let event = active_bo_event_window(&BoEventWindow {
+        event_id: 30_001,
+        market_id,
+        symbol,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 600_000,
+        is_frozen: false,
+        status: "active",
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    state
+        .events_responses
+        .lock()
+        .await
+        .push_back(json!({"code": 200, "next_cursor": 0, "events": [event]}));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-ACTIVE-42001-BO.LIGHTER");
+
+    // 1. Order book snapshot, sequential delta, depth, and nonce-gap book recovery.
+    let mut snapshot = load_json("ws_order_book_subscribed.json");
+    snapshot["channel"] = json!("order_book:42001");
+    snapshot["order_book"]["nonce"] = json!(100);
+    snapshot["order_book"]["begin_nonce"] = json!(100);
+    snapshot["order_book"]["bids"] = json!([{"price": "0.480", "size": "10.000"}]);
+    snapshot["order_book"]["asks"] = json!([{"price": "0.520", "size": "12.000"}]);
+    state.enqueue_push(snapshot.clone()).await;
+
+    let mut recovery_snapshot = snapshot.clone();
+    recovery_snapshot["order_book"]["nonce"] = json!(110);
+    recovery_snapshot["order_book"]["begin_nonce"] = json!(110);
+    recovery_snapshot["order_book"]["bids"] = json!([{"price": "0.490", "size": "25.000"}]);
+    state.enqueue_push(recovery_snapshot).await;
+
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            bo_id,
+            BookType::L2_MBP,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .expect("subscribe_book_deltas");
+    client
+        .subscribe_book_depth(SubscribeBookDepth::new(
+            bo_id,
+            BookType::L2_MBP,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .expect("subscribe_book_depth");
+
+    let initial_deltas = next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::Data(Data::BookDeltas(d)) if d.instrument_id == bo_id),
+    )
+    .await
+    .expect("initial BO book deltas");
+
+    let DataEvent::Data(Data::BookDeltas(deltas)) = initial_deltas else {
+        panic!("expected BookDeltas");
+    };
+
+    let mut book = OrderBook::new(bo_id, BookType::L2_MBP);
+    book.apply_deltas(&deltas).unwrap();
+    assert_eq!(book.best_bid_price(), Some(Price::from("0.480")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("0.520")));
+
+    // Wait for depth snapshot from cache/stream.
+    next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::Data(Data::BookDepth(d)) if d.instrument_id == bo_id),
+    )
+    .await
+    .expect("initial BO depth");
+
+    // Inject a nonce gap (begin_nonce=105 != expected 100) to trigger automatic book recovery.
+    let mut gap_update = load_json("ws_order_book_update.json");
+    gap_update["channel"] = json!("order_book:42001");
+    gap_update["order_book"]["begin_nonce"] = json!(105);
+    gap_update["order_book"]["nonce"] = json!(106);
+    gap_update["order_book"]["bids"] = json!([{"price": "0.485", "size": "1.000"}]);
+    state.send_live_frame(&gap_update);
+
+    let recovered = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::BookDeltas(d))
+                if d.instrument_id == bo_id
+                    && d.deltas.iter().any(|delta| delta.sequence == 110)
+        )
+    })
+    .await
+    .expect("recovered BO snapshot after nonce gap");
+
+    let DataEvent::Data(Data::BookDeltas(recovered_deltas)) = recovered else {
+        panic!("expected recovered BookDeltas");
+    };
+
+    book.apply_deltas(&recovered_deltas).unwrap();
+    assert_eq!(book.best_bid_price(), Some(Price::from("0.490")));
+    book_check_integrity(&book).expect("book integrity");
+
+    // 2. Quotes: empty/one-sided unavailable quotes emit no synthetic zero QuoteTick,
+    // while two-sided quotes emit exact prices and sizes.
+    let mut empty_ticker = load_json("ws_ticker_subscribed_empty.json");
+    empty_ticker["channel"] = json!("ticker:42001");
+    empty_ticker["ticker"]["s"] = json!(symbol);
+    state.enqueue_push(empty_ticker).await;
+
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_quotes");
+
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .any(|s| s["channel"] == "ticker/42001")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // One-sided ticker (unavailable ask "") and explicit zero-price ticker must both be skipped.
+    state.send_live_frame(&json!({
+        "type": "update/ticker",
+        "channel": "ticker:42001",
+        "last_updated_at": 1_797_643_200_000_u64,
+        "nonce": 2,
+        "timestamp": 1_797_643_200_100_u64,
+        "ticker": {
+            "s": symbol,
+            "a": {"price": "", "size": ""},
+            "b": {"price": "0.490", "size": "15.000"},
+            "last_updated_at": 1_797_643_200_000_u64
+        }
+    }));
+    state.send_live_frame(&json!({
+        "type": "update/ticker",
+        "channel": "ticker:42001",
+        "last_updated_at": 1_797_643_200_150_u64,
+        "nonce": 3,
+        "timestamp": 1_797_643_200_160_u64,
+        "ticker": {
+            "s": symbol,
+            "a": {"price": "0.000", "size": "1.000"},
+            "b": {"price": "0.000", "size": "1.000"},
+            "last_updated_at": 1_797_643_200_150_u64
+        }
+    }));
+    state.send_live_frame(&json!({
+        "type": "update/ticker",
+        "channel": "ticker:42001",
+        "last_updated_at": 1_797_643_200_200_u64,
+        "nonce": 4,
+        "timestamp": 1_797_643_200_300_u64,
+        "ticker": {
+            "s": symbol,
+            "a": {"price": "0.510", "size": "8.000"},
+            "b": {"price": "0.490", "size": "15.000"},
+            "last_updated_at": 1_797_643_200_200_u64
+        }
+    }));
+
+    let quote_event = next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::Data(Data::Quote(q)) if q.instrument_id == bo_id),
+    )
+    .await
+    .expect("two-sided BO quote");
+
+    let DataEvent::Data(Data::Quote(quote)) = quote_event else {
+        panic!("expected QuoteTick");
+    };
+
+    assert_eq!(quote.bid_price.as_decimal(), dec!(0.490));
+    assert_eq!(quote.ask_price.as_decimal(), dec!(0.510));
+    assert_eq!(quote.bid_size.as_decimal(), dec!(15.000));
+    assert_eq!(quote.ask_size.as_decimal(), dec!(8.000));
+
+    // 3. Live trades: mixed execution + market-settlement rows emit only executions.
+    state
+        .enqueue_push(json!({
+            "type": "subscribed/trade",
+            "channel": "trade:42001",
+            "nonce": 1,
+            "trades": [
+                {
+                    "trade_id": 5001,
+                    "tx_hash": "0xaa",
+                    "type": "market-settlement",
+                    "market_id": 42001,
+                    "size": "5.000",
+                    "price": "1.000",
+                    "usd_amount": "0.000",
+                    "ask_id": 0,
+                    "bid_id": 0,
+                    "ask_client_id": 0,
+                    "bid_client_id": 0,
+                    "ask_account_id": 1,
+                    "bid_account_id": 2,
+                    "is_maker_ask": false,
+                    "block_height": 100,
+                    "timestamp": 1_797_643_205_000_i64,
+                    "transaction_time": 1_797_643_205_000_000_i64
+                },
+                {
+                    "trade_id": 5002,
+                    "tx_hash": "0xbb",
+                    "type": "trade",
+                    "market_id": 42001,
+                    "size": "3.250",
+                    "price": "0.510",
+                    "usd_amount": "1.6575",
+                    "ask_id": 10,
+                    "bid_id": 11,
+                    "ask_client_id": 0,
+                    "bid_client_id": 0,
+                    "ask_account_id": 1,
+                    "bid_account_id": 2,
+                    "is_maker_ask": true,
+                    "block_height": 101,
+                    "timestamp": 1_797_643_206_000_i64,
+                    "transaction_time": 1_797_643_206_000_000_i64
+                }
+            ],
+            "liquidation_trades": []
+        }))
+        .await;
+
+    client
+        .subscribe_trades(SubscribeTrades::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_trades");
+
+    let trade_event = next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::Data(Data::Trade(t)) if t.instrument_id == bo_id),
+    )
+    .await
+    .expect("BO execution trade");
+
+    let DataEvent::Data(Data::Trade(trade)) = trade_event else {
+        panic!("expected TradeTick");
+    };
+
+    assert_eq!(trade.trade_id.as_str(), "5002");
+    assert_eq!(trade.price.as_decimal(), dec!(0.510));
+    assert_eq!(trade.size.as_decimal(), dec!(3.250));
+
+    // 4. Contract bars, mark/index prices, and funding rates reject binary options.
+    let bo_bar_type = BarType::new(
+        bo_id,
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+        AggregationSource::External,
+    );
+
+    let sub_bars_err = client
+        .subscribe_bars(SubscribeBars::new(
+            bo_bar_type,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        sub_bars_err.to_string().contains("binary option"),
+        "expected binary option error, was: {sub_bars_err}",
+    );
+
+    let req_bars_err = client
+        .request_bars(RequestBars::new(
+            bo_bar_type,
+            None,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        req_bars_err.to_string().contains("binary option"),
+        "expected binary option error, was: {req_bars_err}",
+    );
+
+    let mark_err = client
+        .subscribe_mark_prices(SubscribeMarkPrices::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        mark_err.to_string().contains("perpetual"),
+        "expected perpetual-only error, was: {mark_err}",
+    );
+
+    let index_err = client
+        .subscribe_index_prices(SubscribeIndexPrices::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        index_err.to_string().contains("perpetual or spot"),
+        "expected perpetual-or-spot error, was: {index_err}",
+    );
+
+    let sub_funding_err = client
+        .subscribe_funding_rates(SubscribeFundingRates::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        sub_funding_err.to_string().contains("perpetual"),
+        "expected perpetual-only error, was: {sub_funding_err}",
+    );
+
+    let req_funding_err = client
+        .request_funding_rates(RequestFundingRates::new(
+            bo_id,
+            None,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        req_funding_err.to_string().contains("perpetual"),
+        "expected perpetual-only error, was: {req_funding_err}",
+    );
+
+    let non_bo_close_err = client
+        .subscribe_instrument_close(SubscribeInstrumentClose::new(
+            eth_perp_id(),
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap_err();
+    assert!(
+        non_bo_close_err.to_string().contains("binary option"),
+        "expected binary option error, was: {non_bo_close_err}",
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_lifecycle_freeze_reconnect_rollover_and_settlement() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market1_id = 43_001;
+    let symbol1 = "ETH-UPDOWN-15M-W1";
+    let market2_id = 43_002;
+    let symbol2 = "ETH-UPDOWN-15M-W2";
+
+    let w1_active = active_bo_event_window(&BoEventWindow {
+        event_id: 31_001,
+        market_id: market1_id,
+        symbol: symbol1,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 600_000,
+        is_frozen: false,
+        status: "active",
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let w1_frozen = active_bo_event_window(&BoEventWindow {
+        event_id: 31_001,
+        market_id: market1_id,
+        symbol: symbol1,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 600_000,
+        is_frozen: true,
+        status: "active",
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let w2_rolled = active_bo_event_window(&BoEventWindow {
+        event_id: 31_002,
+        market_id: market2_id,
+        symbol: symbol2,
+        start_ms: now_ms - 10_000,
+        end_ms: now_ms + 900_000,
+        is_frozen: false,
+        status: "active",
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let w1_unfrozen = w1_active.clone();
+
+    let w1_settled = active_bo_event_window(&BoEventWindow {
+        event_id: 31_001,
+        market_id: market1_id,
+        symbol: symbol1,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 600_000,
+        is_frozen: false,
+        status: "settled",
+        settlement_price: Some(393),
+        outcome: 0,
+    });
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap -> W1 active.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w1_active]}));
+        // 2. Reconnect primary refresh -> rolled W2 active (W1 dropped from active listing).
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w2_rolled.clone()]}));
+        // 3. Reconnect recovery batch for subscribed W1 -> W1 frozen!
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w1_frozen]}));
+        // 4. Explicit request_instruments -> W2 active, then recovery batch for W1 -> unfrozen!
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w2_rolled]}));
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w1_unfrozen]}));
+        // 5. Settlement confirmation single-market refresh triggered by WS `settled` -> settlement_price=393!
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [w1_settled]}));
+    }
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(
+        LighterBinaryOptionsConfig::builder()
+            .tag("eth-updown-15m".to_string())
+            .event_kind(LighterEventKind::Recurrent)
+            .build(),
+    );
+
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let w1_id = InstrumentId::from("ETH-UPDOWN-15M-W1-43001-BO.LIGHTER");
+    let w2_id = InstrumentId::from("ETH-UPDOWN-15M-W2-43002-BO.LIGHTER");
+
+    // Subscribe to both status and close -> shares one bo_market_stats/43001 WS subscription.
+    client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            w1_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_status");
+    client
+        .subscribe_instrument_close(SubscribeInstrumentClose::new(
+            w1_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_close");
+
+    let initial_status = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentStatus(s)) if s.instrument_id == w1_id)
+    })
+    .await
+    .expect("initial Trading status");
+
+    let DataEvent::Data(Data::InstrumentStatus(s0)) = initial_status else {
+        panic!("expected InstrumentStatus");
+    };
+
+    assert_eq!(s0.action, MarketStatusAction::Trading);
+    assert_eq!(s0.is_trading, Some(true));
+
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .filter(|s| s["channel"] == "bo_market_stats/43001")
+                .count()
+                == 1
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Force WebSocket disconnect -> reconnect replays bo_market_stats/43001, discovers rolled W2,
+    // and recovers W1's missed freeze via batched recovery query.
+    state.force_close_sockets();
+
+    let mut saw_w2_rollover = false;
+
+    let frozen_status = next_event_matching(&mut rx, Duration::from_secs(5), |event| {
+        if let DataEvent::Data(Data::Instrument(inst)) = event
+            && inst.id() == w2_id
+        {
+            saw_w2_rollover = true;
+        }
+
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == w1_id && s.action == MarketStatusAction::Pause
+        )
+    })
+    .await
+    .expect("missed freeze recovered on reconnect");
+
+    let DataEvent::Data(Data::InstrumentStatus(s_frozen)) = frozen_status else {
+        panic!("expected Pause status");
+    };
+
+    assert_eq!(s_frozen.reason, Some(Ustr::from("frozen")));
+    assert_eq!(s_frozen.is_trading, Some(false));
+
+    if !saw_w2_rollover {
+        next_event_matching(
+            &mut rx,
+            Duration::from_secs(2),
+            |event| matches!(event, DataEvent::Data(Data::Instrument(inst)) if inst.id() == w2_id),
+        )
+        .await
+        .expect("rolled W2 discovered on reconnect");
+    }
+
+    // Wait for reconnect subscription replay.
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .filter(|s| s["channel"] == "bo_market_stats/43001")
+                .count()
+                >= 2
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+
+    // Unfreeze via refresh -> resumes Trading.
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(client_id()),
+            Some(*LIGHTER_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instruments unfreeze");
+
+    let unfrozen_status = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == w1_id && s.action == MarketStatusAction::Trading
+        )
+    })
+    .await
+    .expect("unfrozen Trading status");
+
+    let DataEvent::Data(Data::InstrumentStatus(s_unfrozen)) = unfrozen_status else {
+        panic!("expected resumed Trading status");
+    };
+
+    assert_eq!(s_unfrozen.is_trading, Some(true));
+
+    // Provisional outcome alone while waiting-for-settlement and in-settlement must NOT emit InstrumentClose.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market1_id,
+        symbol1,
+        "waiting-for-settlement",
+        1,
+        (now_ms + 1_000) as u64,
+    ));
+
+    let waiting = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == w1_id && s.action == MarketStatusAction::Close
+        )
+    })
+    .await
+    .expect("waiting-for-settlement status");
+
+    let DataEvent::Data(Data::InstrumentStatus(s_waiting)) = waiting else {
+        panic!("expected Close status");
+    };
+
+    assert_eq!(s_waiting.reason, Some(Ustr::from("waiting-for-settlement")));
+
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market1_id,
+        symbol1,
+        "in-settlement",
+        1,
+        (now_ms + 2_000) as u64,
+    ));
+
+    let in_settlement = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == w1_id && s.action == MarketStatusAction::PostClose
+        )
+    })
+    .await
+    .expect("in-settlement status");
+
+    let DataEvent::Data(Data::InstrumentStatus(s_in_settlement)) = in_settlement else {
+        panic!("expected PostClose status");
+    };
+
+    assert_eq!(s_in_settlement.reason, Some(Ustr::from("in-settlement")));
+
+    // Verify no premature InstrumentClose arrived during pending settlement.
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, DataEvent::Data(Data::InstrumentClose(_))),
+            "unexpected premature InstrumentClose: {event:?}",
+        );
+    }
+
+    // WS `settled` triggers single-market REST confirmation and emits final status + continuous InstrumentClose(0.393).
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market1_id,
+        symbol1,
+        "settled",
+        0,
+        (now_ms + 3_000) as u64,
+    ));
+
+    let mut saw_settled_status = false;
+
+    let close_event = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
+        if let DataEvent::Data(Data::InstrumentStatus(s)) = event
+            && s.instrument_id == w1_id
+            && s.action == MarketStatusAction::NotAvailableForTrading
+            && s.reason == Some(Ustr::from("settled"))
+        {
+            saw_settled_status = true;
+        }
+
+        matches!(event, DataEvent::Data(Data::InstrumentClose(c)) if c.instrument_id == w1_id)
+    })
+    .await
+    .expect("confirmed InstrumentClose after REST refresh");
+
+    assert!(saw_settled_status);
+
+    let DataEvent::Data(Data::InstrumentClose(close)) = close_event else {
+        panic!("expected InstrumentClose");
+    };
+
+    assert_eq!(close.close_price.as_decimal(), dec!(0.393));
+    assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
+
+    // Unsubscribing status alone keeps bo_market_stats/43001 active until close also unsubscribes.
+    client
+        .unsubscribe_instrument_status(&UnsubscribeInstrumentStatus::new(
+            w1_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe_instrument_status");
+    state.assert_no_unsubscribes().await;
+
+    client
+        .unsubscribe_instrument_close(&UnsubscribeInstrumentClose::new(
+            w1_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe_instrument_close");
+    wait_until_async(
+        || async {
+            state
+                .unsubscribes()
+                .await
+                .iter()
+                .any(|u| u["channel"] == "bo_market_stats/43001")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_closed_book_queryable_and_mixed_history_replay() {
+    let (addr, state) = start_server().await;
+    let fixture = load_json("http_binary_option_events.json");
+    let settled_event = fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // Bootstrap returns empty active set; single-market recovery fetches settled market 4331.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [settled_event]}));
+    }
+
+    // Closed book: recentTrades is empty and orderBookOrders returns an empty book.
+    *state.recent_trades_response.lock().await = Some(json!({"code": 200, "trades": []}));
+    *state.order_book_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "total_asks": 0,
+        "asks": [],
+        "total_bids": 0,
+        "bids": []
+    }));
+
+    // Paginated `/api/v1/trades` mixing execution rows and `market-settlement` rows.
+    {
+        let mut trades_q = state.trades_responses.lock().await;
+        trades_q.push_back(json!({
+            "code": 200,
+            "next_cursor": "cursor-page-2",
+            "trades": [
+                {
+                    "trade_id": 9003,
+                    "tx_hash": "0x03",
+                    "type": "market-settlement",
+                    "market_id": 4331,
+                    "size": "4.000",
+                    "price": "0.393",
+                    "usd_amount": "0.000",
+                    "ask_id": 0,
+                    "bid_id": 0,
+                    "ask_client_id": 0,
+                    "bid_client_id": 0,
+                    "ask_account_id": 1,
+                    "bid_account_id": 2,
+                    "is_maker_ask": false,
+                    "block_height": 202,
+                    "timestamp": 1_797_503_500_000_i64,
+                    "transaction_time": 1_797_503_500_000_000_i64
+                },
+                {
+                    "trade_id": 9002,
+                    "tx_hash": "0x02",
+                    "type": "trade",
+                    "market_id": 4331,
+                    "size": "1.924",
+                    "price": "0.520",
+                    "usd_amount": "1.00048",
+                    "ask_id": 20,
+                    "bid_id": 21,
+                    "ask_client_id": 0,
+                    "bid_client_id": 0,
+                    "ask_account_id": 1,
+                    "bid_account_id": 2,
+                    "is_maker_ask": true,
+                    "block_height": 201,
+                    "timestamp": 1_797_502_000_000_i64,
+                    "transaction_time": 1_797_502_000_000_000_i64
+                }
+            ]
+        }));
+        trades_q.push_back(json!({
+            "code": 200,
+            "trades": [
+                {
+                    "trade_id": 9001,
+                    "tx_hash": "0x01",
+                    "type": "trade",
+                    "market_id": 4331,
+                    "size": "2.000",
+                    "price": "0.480",
+                    "usd_amount": "0.960",
+                    "ask_id": 18,
+                    "bid_id": 19,
+                    "ask_client_id": 0,
+                    "bid_client_id": 0,
+                    "ask_account_id": 1,
+                    "bid_account_id": 2,
+                    "is_maker_ask": false,
+                    "block_height": 200,
+                    "timestamp": 1_797_501_000_000_i64,
+                    "transaction_time": 1_797_501_000_000_000_i64
+                }
+            ]
+        }));
+    }
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+
+    let settled_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    client
+        .request_instrument(RequestInstrument::new(
+            settled_id,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("recover settled BO");
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instrument(_)))
+    })
+    .await
+    .expect("settled BO recovered");
+
+    // 1. Historical trades use `/api/v1/trades`, paginate, exclude `market-settlement`, and sort ascending.
+    client
+        .request_trades(RequestTrades::new(
+            settled_id,
+            None,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades on settled BO");
+
+    let trades_resp = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("trades response");
+
+    let DataEvent::Response(DataResponse::Trades(resp)) = trades_resp else {
+        panic!("expected TradesResponse");
+    };
+
+    assert_eq!(resp.data.len(), 2);
+    assert_eq!(resp.data[0].trade_id.as_str(), "9001");
+    assert_eq!(resp.data[0].price.as_decimal(), dec!(0.480));
+    assert_eq!(resp.data[1].trade_id.as_str(), "9002");
+    assert_eq!(resp.data[1].price.as_decimal(), dec!(0.520));
+    assert_eq!(state.recent_trades_calls.load(Ordering::SeqCst), 0);
+
+    let queries = state.trades_queries.lock().await;
+    assert_eq!(queries.len(), 2);
+    assert_eq!(
+        queries[0].get("market_id").map(String::as_str),
+        Some("4331")
+    );
+    assert_eq!(queries[0].get("type").map(String::as_str), Some("trade"));
+    assert_eq!(
+        queries[1].get("cursor").map(String::as_str),
+        Some("cursor-page-2"),
+    );
+
+    // 2. Closed book snapshot remains queryable even when empty.
+    client
+        .request_book_snapshot(RequestBookSnapshot::new(
+            settled_id,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_book_snapshot on closed BO");
+
+    let book_resp = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Book(_)))
+    })
+    .await
+    .expect("book snapshot response");
+
+    let DataEvent::Response(DataResponse::Book(book)) = book_resp else {
+        panic!("expected BookResponse");
+    };
+
+    assert_eq!(book.instrument_id, settled_id);
+    assert_eq!(book.data.best_bid_price(), None);
+    assert_eq!(book.data.best_ask_price(), None);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_close_held_when_execution_client_registered_on_same_channel() {
+    let (addr, state) = start_server().await;
+    let fixture = load_json("http_binary_option_events.json");
+    let mut settled_event = fixture["events"][0].clone();
+    settled_event["order_books"][0]["status"] = json!("settled");
+    settled_event["order_books"][0]["settlement_price"] = json!(1000);
+    state
+        .events_responses
+        .lock()
+        .await
+        .push_back(json!({"code": 200, "next_cursor": 0, "events": [settled_event]}));
+
+    let (exec_tx, _exec_rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(exec_tx);
+
+    let mut data_cfg = build_config(addr);
+    data_cfg.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut data_client, mut data_rx) = build_client(data_cfg);
+
+    let exec_cfg = LighterExecutionClientConfig::builder()
+        .account_id(AccountId::from("LIGHTER-001"))
+        .base_url_http(format!("http://{addr}"))
+        .base_url_ws(format!("ws://{addr}/stream"))
+        .binary_options(LighterBinaryOptionsConfig::default())
+        .build();
+
+    let core = ExecutionClientCore::new(
+        TraderId::from("TRADER-001"),
+        ClientId::from("LIGHTER-EXEC"),
+        *LIGHTER_VENUE,
+        OmsType::Netting,
+        AccountId::from("LIGHTER-001"),
+        AccountType::Margin,
+        None,
+        std::rc::Rc::new(std::cell::RefCell::new(Cache::default())),
+    );
+
+    let mut exec_client = LighterExecutionClient::new(core, exec_cfg).expect("exec client");
+    exec_client.start().expect("start registers close barrier");
+
+    data_client.connect().await.expect("connect");
+    drain_pending(&mut data_rx);
+
+    let settled_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    data_client
+        .subscribe_instrument_close(SubscribeInstrumentClose::new(
+            settled_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_close");
+
+    // Because execution client registered its close barrier on the shared DataEvent channel,
+    // confirmed settlement must NOT be published until execution reconciliation authorizes it.
+    // Subscribe to status immediately after so receiving InstrumentStatus proves the channel was
+    // drained with zero preceding InstrumentClose events (no fixed sleep required).
+    data_client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            settled_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_status");
+
+    let mut saw_close = false;
+
+    let status_event = next_event_matching(&mut data_rx, Duration::from_secs(2), |event| {
+        if matches!(event, DataEvent::Data(Data::InstrumentClose(_))) {
+            saw_close = true;
+        }
+
+        matches!(event, DataEvent::Data(Data::InstrumentStatus(s)) if s.instrument_id == settled_id)
+    })
+    .await
+    .expect("settled status arrived");
+
+    let DataEvent::Data(Data::InstrumentStatus(status)) = status_event else {
+        panic!("expected InstrumentStatus");
+    };
+
+    assert_eq!(status.action, MarketStatusAction::NotAvailableForTrading);
+    assert!(
+        !saw_close,
+        "InstrumentClose must wait for execution barrier"
+    );
+
+    exec_client.stop().expect("stop exec client");
+    data_client
+        .disconnect()
+        .await
+        .expect("disconnect data client");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_uncached_status_subscription_fetches_and_wires_stats_stream() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market_id = 44_001;
+    let symbol = "ETH-UPDOWN-15M-UNCACHED";
+
+    let uncached_event = active_bo_event_window(&BoEventWindow {
+        event_id: 32_001,
+        market_id,
+        symbol,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 600_000,
+        is_frozen: false,
+        status: "active",
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // Bootstrap returns empty active set; uncached subscribe fetches market 44001 on demand.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [uncached_event]}));
+    }
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-UNCACHED-44001-BO.LIGHTER");
+    client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_status uncached");
+
+    let initial = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentStatus(s)) if s.instrument_id == bo_id)
+    })
+    .await
+    .expect("initial status after uncached fetch");
+
+    let DataEvent::Data(Data::InstrumentStatus(s0)) = initial else {
+        panic!("expected InstrumentStatus");
+    };
+
+    assert_eq!(s0.action, MarketStatusAction::Trading);
+
+    // Must subscribe to bo_market_stats/44001 after the on-demand REST fetch succeeds.
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .any(|s| s["channel"] == "bo_market_stats/44001")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Subsequent live WS bo_market_stats update flows through to the subscriber.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market_id,
+        symbol,
+        "in-settlement",
+        0,
+        (now_ms + 1_000) as u64,
+    ));
+
+    let next = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == bo_id && s.action == MarketStatusAction::PostClose
+        )
+    })
+    .await
+    .expect("live bo_market_stats update after uncached subscribe");
+
+    let DataEvent::Data(Data::InstrumentStatus(s1)) = next else {
+        panic!("expected PostClose status");
+    };
+
+    assert_eq!(s1.reason, Some(Ustr::from("in-settlement")));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_settlement_retries_after_stale_rest_without_second_ws_frame() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market_id = 45_001_i64;
+    let symbol = "BTC-RETRY-SETTLE";
+    let bo_id = InstrumentId::from("BTC-RETRY-SETTLE-45001-BO.LIGHTER");
+
+    let active_event = active_bo_event_window(&BoEventWindow {
+        event_id: 9501,
+        market_id,
+        symbol,
+        status: "active",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let stale_in_settlement = active_bo_event_window(&BoEventWindow {
+        event_id: 9501,
+        market_id,
+        symbol,
+        status: "in-settlement",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let confirmed_settled = active_bo_event_window(&BoEventWindow {
+        event_id: 9501,
+        market_id,
+        symbol,
+        status: "settled",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: Some(1_000),
+        outcome: 1,
+    });
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap -> active.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [active_event]}));
+        // 2. First settlement refresh attempt -> still in-settlement (stale REST replica).
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [stale_in_settlement]}));
+        // 3. Retry attempt -> authoritative settled price 1.000.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [confirmed_settled]}));
+    }
+
+    let mut config = build_config(addr);
+    config.update_instruments_interval_mins = 0;
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    client
+        .subscribe_instrument_close(SubscribeInstrumentClose::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_close");
+
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .any(|s| s["channel"] == "bo_market_stats/45001")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Emit ONE single WS `settled` update with periodic refresh disabled; bounded retry
+    // must recover the confirmed close after the stale first REST response.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market_id,
+        symbol,
+        "settled",
+        1,
+        (now_ms + 1_000) as u64,
+    ));
+
+    let close_event = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentClose(c)) if c.instrument_id == bo_id)
+    })
+    .await
+    .expect("InstrumentClose confirmed via bounded settlement retry");
+
+    let DataEvent::Data(Data::InstrumentClose(close)) = close_event else {
+        panic!("expected InstrumentClose");
+    };
+
+    assert_eq!(close.close_price.as_decimal(), dec!(1.000));
+    assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_rejected_replay_recovers_on_same_connection() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market_id = 45_002_i64;
+    let symbol = "BTC-REPLAY-RECOVER";
+    let bo_id = InstrumentId::from("BTC-REPLAY-RECOVER-45002-BO.LIGHTER");
+
+    let active_event = active_bo_event_window(&BoEventWindow {
+        event_id: 9502,
+        market_id,
+        symbol,
+        status: "active",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    *state.events_default_response.lock().await =
+        Some(json!({"code": 200, "next_cursor": 0, "events": [active_event]}));
+
+    let mut config = build_config(addr);
+    config.update_instruments_interval_mins = 0;
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+
+    let (mut client, mut rx, mut system_rx) = build_client_with_system_events(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+    let _ = next_socket_state(&mut system_rx).await;
+
+    client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            bo_id,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_status");
+
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .filter(|s| s["channel"] == "bo_market_stats/45002")
+                .count()
+                >= 1
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    drain_pending(&mut rx);
+
+    // Hold the 30012 replay rejection until after reconnect refresh runs, then release it
+    // without calling request_instruments or triggering another reconnect.
+    let events_before_reconnect = state.events_calls.load(Ordering::SeqCst);
+    let (release_error_tx, release_error_rx) = tokio::sync::oneshot::channel();
+    *state.subscribe_error_gate.lock().await = Some(release_error_rx);
+    state.enqueue_subscribe_error(30_012).await;
+    state.force_close_sockets();
+
+    // Wait for reconnect replay (2nd subscribe) AND reconnect REST refresh to run while
+    // the replay subscribe is still pending on the client.
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 1
+                && state.events_calls.load(Ordering::SeqCst) > events_before_reconnect
+                && state
+                    .subscribes()
+                    .await
+                    .iter()
+                    .filter(|s| s["channel"] == "bo_market_stats/45002")
+                    .count()
+                    >= 2
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Drain reconnect socket-state transitions so we can verify no second reconnect happens.
+    while system_rx.try_recv().is_ok() {}
+
+    // Release the delayed 30012 rejection now that reconnect refresh has already run.
+    // Recovery must occur automatically on the same connection without any explicit refresh.
+    release_error_tx.send(()).expect("release subscribe error");
+
+    wait_until_async(
+        || async {
+            state
+                .subscribes()
+                .await
+                .iter()
+                .filter(|s| s["channel"] == "bo_market_stats/45002")
+                .count()
+                >= 3
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+
+    assert_eq!(*state.connection_count.lock().await, 1);
+    assert!(
+        system_rx.try_recv().is_err(),
+        "recovery must occur on the same connection without another reconnect",
+    );
+
+    // Live bo_market_stats update must now reach the subscriber on the same connection.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market_id,
+        symbol,
+        "in-settlement",
+        0,
+        (now_ms + 2_000) as u64,
+    ));
+
+    let recovered = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            DataEvent::Data(Data::InstrumentStatus(s))
+                if s.instrument_id == bo_id && s.action == MarketStatusAction::PostClose
+        )
+    })
+    .await
+    .expect("live status after same-connection replay recovery");
+
+    let DataEvent::Data(Data::InstrumentStatus(status)) = recovered else {
+        panic!("expected PostClose status");
+    };
+
+    assert_eq!(status.reason, Some(Ustr::from("in-settlement")));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_option_settlement_retry_does_not_block_unrelated_market_recovery() {
+    let (addr, state) = start_server().await;
+    let now_ms = Timestamp::now().as_millisecond();
+    let market_a = 45_003_i64;
+    let market_b = 45_004_i64;
+    let symbol_a = "BTC-RETRY-NONBLOCK-A";
+    let symbol_b = "BTC-RETRY-NONBLOCK-B";
+    let bo_a = InstrumentId::from("BTC-RETRY-NONBLOCK-A-45003-BO.LIGHTER");
+    let bo_b = InstrumentId::from("BTC-RETRY-NONBLOCK-B-45004-BO.LIGHTER");
+
+    let active_a = active_bo_event_window(&BoEventWindow {
+        event_id: 9503,
+        market_id: market_a,
+        symbol: symbol_a,
+        status: "active",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let active_b = active_bo_event_window(&BoEventWindow {
+        event_id: 9504,
+        market_id: market_b,
+        symbol: symbol_b,
+        status: "active",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms + 300_000,
+        settlement_price: None,
+        outcome: 0,
+    });
+
+    let settled_a = active_bo_event_window(&BoEventWindow {
+        event_id: 9503,
+        market_id: market_a,
+        symbol: symbol_a,
+        status: "settled",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms - 1_000,
+        settlement_price: Some(1_000),
+        outcome: 1,
+    });
+
+    let settled_b = active_bo_event_window(&BoEventWindow {
+        event_id: 9504,
+        market_id: market_b,
+        symbol: symbol_b,
+        status: "settled",
+        is_frozen: false,
+        start_ms: now_ms - 60_000,
+        end_ms: now_ms - 1_000,
+        settlement_price: Some(0),
+        outcome: 2,
+    });
+
+    *state.events_default_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_a.clone(), active_b.clone()],
+    }));
+
+    let mut config = build_config(addr);
+    config.update_instruments_interval_mins = 0;
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    for instrument_id in [bo_a, bo_b] {
+        client
+            .subscribe_instrument_close(SubscribeInstrumentClose::new(
+                instrument_id,
+                Some(client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("subscribe_instrument_close");
+    }
+
+    wait_until_async(
+        || async {
+            let subs = state.subscribes().await;
+            subs.iter().any(|s| s["channel"] == "bo_market_stats/45003")
+                && subs.iter().any(|s| s["channel"] == "bo_market_stats/45004")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    drain_pending(&mut rx);
+
+    // 1st REST call (Market A attempt 0): stale active -> schedules Market A delayed retry.
+    // 2nd REST call (Market B attempt 0): settled immediately while Market A is in backoff.
+    // 3rd REST call (Market A retry 1): settled.
+    {
+        let mut responses = state.events_responses.lock().await;
+        responses.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_a.clone(), active_b.clone()],
+        }));
+        responses.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_a.clone(), settled_b.clone()],
+        }));
+        responses.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [settled_a.clone(), settled_b.clone()],
+        }));
+    }
+
+    let events_before = state.events_calls.load(Ordering::SeqCst);
+
+    // Trigger Market A settlement first; its initial REST read returns stale active.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market_a,
+        symbol_a,
+        "settled",
+        1,
+        (now_ms + 1_000) as u64,
+    ));
+
+    wait_until_async(
+        || async { state.events_calls.load(Ordering::SeqCst) > events_before },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // While Market A is waiting in retry backoff, trigger Market B settlement.
+    state.send_live_frame(&bo_market_stats_frame(
+        "update/bo_market_stats",
+        market_b,
+        symbol_b,
+        "settled",
+        2,
+        (now_ms + 1_500) as u64,
+    ));
+
+    // Market B must emit InstrumentClose FIRST (before Market A's retry fires).
+    let first_close = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentClose(_)))
+    })
+    .await
+    .expect("first instrument close");
+
+    let DataEvent::Data(Data::InstrumentClose(close_b)) = first_close else {
+        panic!("expected InstrumentClose");
+    };
+
+    assert_eq!(close_b.instrument_id, bo_b);
+    assert_eq!(close_b.close_price, Price::from("0.000"));
+
+    // Market A must then settle on its scheduled retry.
+    let second_close = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentClose(_)))
+    })
+    .await
+    .expect("second instrument close");
+
+    let DataEvent::Data(Data::InstrumentClose(close_a)) = second_close else {
+        panic!("expected InstrumentClose");
+    };
+
+    assert_eq!(close_a.instrument_id, bo_a);
+    assert_eq!(close_a.close_price, Price::from("1.000"));
 
     client.disconnect().await.expect("disconnect");
 }

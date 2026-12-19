@@ -86,35 +86,52 @@ Omitted selectors default to Lighter Mainnet and select the matching credential 
 Capability matrices describe adapter support. *Not supported by Lighter* identifies a venue API limitation.
 *Not currently implemented* identifies an adapter gap.
 
-| Product type      | Data feed | Trading | Notes                                                     |
-| ----------------- | --------- | ------- | --------------------------------------------------------- |
-| Spot              | ✓         | ✓       | Spot markets; new listings use 64-bit ids from 4095.      |
-| Perpetual futures | ✓         | ✓       | Linear perpetuals; new listings use 64-bit ids from 4095. |
-| Dated futures     | -         | -       | *Not supported by Lighter*.                               |
-| Options           | -         | -       | *Not currently implemented*; venue API available.         |
+| Product type      | Data feed | Trading | Notes                                                                                                     |
+| ----------------- | --------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| Spot              | ✓         | ✓       | Spot markets; new listings use 64-bit ids from 4095.                                                      |
+| Perpetual futures | ✓         | ✓       | Linear perpetuals; new listings use 64-bit ids from 4095.                                                 |
+| Dated futures     | -         | -       | *Not supported by Lighter*.                                                                               |
+| Options           | -         | -       | *Not currently implemented*; venue API available.                                                         |
+| Binary options    | ✓         | -       | Opt-in on Lighter Core; event discovery, market data, and lifecycle; trading *Not currently implemented*. |
 
 ### Binary options
 
-Lighter Core binary options support opt-in event discovery and `BinaryOption` instrument mapping:
+Lighter Core binary options support opt-in event discovery, `BinaryOption` instrument mapping,
+live market data, and full market lifecycle tracking:
 
 - **Configuration**: Set `binary_options` with `LighterBinaryOptionsConfig` on `LighterDataClientConfig`
   or `LighterExecutionClientConfig` (disabled by default; rejected on Robinhood Chain). See
   [Binary options discovery options](#binary-options-discovery-options).
 - **Discovery and mapping**: Discovery paginates `GET /api/v1/events`, filters operator identity
   separately from the event creator, and maps eligible discrete (`0`) and continuous (`1`) books with a
-  `1 USDC` full payout into YES-priced Nautilus `BinaryOption` instruments.
-- **Refresh and recovery**: Listing refreshes pick up new and rolling windows, while recovery lookups
-  fetch inactive or settled instruments on data-client `request_instrument` calls and for execution
-  account history.
+  `1 USDC` full payout into YES-priced Nautilus `BinaryOption` instruments. `orderBooks` and
+  `orderBookDetails` skip `binary_options` and unfamiliar market types.
+- **Refresh and recovery**: Listing refreshes pick up new and rolling windows and keep status- and
+  close-subscribed markets refreshed after rollover or reconnect. Recovery lookups fetch inactive or
+  settled instruments on data-client `request_instrument`, `subscribe_instrument_status`, and
+  `subscribe_instrument_close` calls and for execution account history.
+- **Market data**: Registered binary option books support L2 MBP order-book deltas, depth, and snapshots
+  (including closed-book snapshots when empty), two-sided `QuoteTick` feeds (skipping empty or
+  one-sided quotes rather than emitting zero prices), live `TradeTick` feeds, and paginated
+  `/api/v1/trades` history (so closed books remain queryable when `recentTrades` is empty). Live and
+  historical trade ticks exclude `market-settlement` rows. Contract bar requests and candle streams
+  reject binary options to keep underlying oracle candles separate from contract prices.
+- **Lifecycle and settlement**: `subscribe_instrument_status` and `subscribe_instrument_close` combine
+  `bo_market_stats` updates (`status` and `outcome`), refreshed `/api/v1/events` definitions (including
+  `is_frozen` freeze and unfreeze transitions), and trading-window boundaries. Final `InstrumentClose`
+  requires a confirmed REST `settlement_price`; channels without an execution close barrier publish it
+  immediately, while channels shared with a binary-options-enabled `LighterExecutionClient` hold it
+  until execution settlement reconciliation is implemented. See
+  [Instrument status, close, and trades](#instrument-status-close-and-trades).
 - **Low-level APIs**: `LighterRawHttpClient::get_events` and `LighterHttpClient::request_events` expose
   venue event payloads, REST and WebSocket models decode binary options account positions, and
-  `LighterBinaryOptionMarketStatsFrame` decodes binary options market statistics from JSON.
-- **Live trading and data limits**: Binary-options-specific live feeds, order validation, position
-  reporting, and settlement lifecycle events are not implemented and remain unverified. Startup
+  `LighterBinaryOptionMarketStatsFrame` decodes binary options market statistics from JSON with exact
+  decimals and distinct unavailable (`None`) versus zero (`Some(0)`) quote prices.
+- **Execution limits**: Binary-option-specific order validation, collateral and fee accounting, position
+  reporting, and settlement cash or position close execution are not implemented. Generic order dispatch
+  still accepts registered binary option IDs without binary-option-specific validation. Startup
   mass-status reconciliation omits binary option orders and fills, and scoped position reports reject
-  binary option IDs, until position and settlement reconciliation are implemented. Generic book and
-  trade subscriptions and generic order dispatch accept registered IDs without binary-options-specific
-  handling. `orderBooks` and `orderBookDetails` skip `binary_options` and unfamiliar market types.
+  binary option IDs, until execution reconciliation is implemented.
 
 ## Limitations
 
@@ -361,19 +378,20 @@ if it is wrong. The Python binding does not prompt; review the active environmen
 
 ## Data subscriptions
 
-| Data type            | Sub.         | Snapshot | Hist. | Nautilus type       | Notes                                                 |
-| -------------------- | ------------ | -------- | ----- | ------------------- | ----------------------------------------------------- |
-| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails` and opt-in `events`.   |
-| Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`   | `L2_MBP`; history *Not supported by Lighter*.         |
-| Order book depth     | ✓            | -        | -     | `OrderBookDepth`    | Live top-10; REST *Not currently implemented*.        |
-| Order book snapshots | -            | ✓        | -     | `OrderBook`         | REST snapshot; aggregates up to 250 orders per side.  |
-| Quote ticks          | ✓            | -        | -     | `QuoteTick`         | Live BBO; history *Not supported by Lighter*.         |
-| Trade ticks          | ✓            | -        | ✓     | `TradeTick`         | WebSocket trades; public `recentTrades` REST history. |
-| Bars                 | ✓            | -        | ✓     | `Bar`               | WebSocket candle stream; REST history for backfill.   |
-| Mark prices          | ✓            | -        | -     | `MarkPriceUpdate`   | Perp market stats stream.                             |
-| Index prices         | ✓            | -        | -     | `IndexPriceUpdate`  | Market and spot stats streams.                        |
-| Funding rates        | ✓            | -        | ✓     | `FundingRateUpdate` | Current estimates and REST hourly history.            |
-| Instrument status    | REST         | ✓        | -     | `InstrumentStatus`  | `active` / `inactive` snapshots.                      |
+| Data type            | Sub.         | Snapshot | Hist. | Nautilus type       | Notes                                                                             |
+| -------------------- | ------------ | -------- | ----- | ------------------- | --------------------------------------------------------------------------------- |
+| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails` and opt-in `events`.                               |
+| Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`   | `L2_MBP`; history *Not supported by Lighter*.                                     |
+| Order book depth     | ✓            | -        | -     | `OrderBookDepth`    | Live top-10; REST *Not currently implemented*.                                    |
+| Order book snapshots | -            | ✓        | -     | `OrderBook`         | REST snapshot; aggregates up to 250 orders per side.                              |
+| Quote ticks          | ✓            | -        | -     | `QuoteTick`         | Live BBO; history *Not supported by Lighter*.                                     |
+| Trade ticks          | ✓            | -        | ✓     | `TradeTick`         | WebSocket trades; `recentTrades` (perp/spot) or `trades` (binary options).        |
+| Bars                 | ✓            | -        | ✓     | `Bar`               | Perp and spot candle stream and REST history; rejected for binary options.        |
+| Mark prices          | ✓            | -        | -     | `MarkPriceUpdate`   | Perp market stats stream.                                                         |
+| Index prices         | ✓            | -        | -     | `IndexPriceUpdate`  | Market and spot stats streams.                                                    |
+| Funding rates        | ✓            | -        | ✓     | `FundingRateUpdate` | Current estimates and REST hourly history.                                        |
+| Instrument status    | REST / WS    | ✓        | -     | `InstrumentStatus`  | `orderBookDetails` (perp/spot) and `bo_market_stats` + `events` (binary options). |
+| Instrument close     | ✓            | -        | -     | `InstrumentClose`   | Binary options final settlement; held when an execution close barrier is active.  |
 
 ### Order book data
 
@@ -405,14 +423,29 @@ Set `LighterCandlesQuery.merge_mark_price` to `true` to merge mark-price samples
 `LighterCandle` keeps optional uppercase `O`, `H`, `L`, and `C` fields for unadjusted prices that differ
 from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the option unset.
 
-### Instrument status and trades
+### Instrument status, close, and trades
 
-Instrument status subscriptions replay cached `orderBookDetails` status or fetch a REST snapshot.
-Lighter exposes no WebSocket status-change stream. A venue status other than `active` or `inactive`
-produces no `InstrumentStatus`; the adapter logs a warning.
-
-Trade subscriptions use the public WebSocket stream. History uses public `/api/v1/recentTrades` without
-credentials. The adapter filters at most 100 trades to the requested time range without pagination.
+- **Instrument status**: For perpetual and spot instruments, `subscribe_instrument_status` replays cached
+  `orderBookDetails` status or fetches a REST snapshot. For binary options, `subscribe_instrument_status`
+  and `subscribe_instrument_close` share `bo_market_stats/{market_id}` (`status` and `outcome`),
+  refreshed `/api/v1/events` definitions (including `is_frozen`), and trading-window boundaries to map
+  pre-open (`PreOpen`), active trading (`Trading`), freeze/unfreeze (`Pause` / `Trading`), window expiry
+  and `waiting-for-settlement` (`Close`), `in-settlement` (`PostClose`), and `settled`
+  (`NotAvailableForTrading`). Unknown venue statuses emit no `InstrumentStatus` and log a warning.
+  Because `bo_market_stats` omits `is_frozen`, freeze and unfreeze transitions update on `/api/v1/events`
+  refreshes (`update_instruments_interval_mins`, reconnect, and explicit instrument requests); lower
+  `update_instruments_interval_mins` for tighter refresh cadence on short-lived windows.
+- **Instrument close**: `subscribe_instrument_close` applies to binary options only and rejects other
+  instruments. Final `InstrumentClose` emits only after REST confirms `settled` with an in-range
+  `settlement_price` (never from window expiry or a provisional `outcome` alone). Data-only nodes and
+  channels without a binary-options-enabled execution client publish `InstrumentClose` immediately upon
+  REST confirmation; when a binary-options-enabled `LighterExecutionClient` shares the data channel, its
+  close barrier holds publication until execution settlement reconciliation is implemented.
+- **Trades**: Trade subscriptions use the public WebSocket stream and exclude `market-settlement` rows.
+  Perpetual and spot trade history uses public `/api/v1/recentTrades` without credentials, filtering at
+  most 100 trades to the requested time range without pagination. Binary option trade history always
+  paginates public `/api/v1/trades` with `type=trade` (also filtering `market-settlement` locally) so
+  open and closed books remain queryable even when `recentTrades` is empty.
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
 
@@ -1585,16 +1618,16 @@ Robinhood's dedicated rate-limit reference.
 
 ### Transport limits
 
-| Endpoint or transport              | Limit               | Notes                                                        |
-| ---------------------------------- | ------------------- | ------------------------------------------------------------ |
-| `/api/v1/trades`                   | 100 rows            | Adapter paginates reconciliation at this cap.                |
-| `/api/v1/accountInactiveOrders`    | 100 rows            | Adapter follows `next_cursor` at this cap.                   |
-| `/api/v1/orderBookOrders`          | 250 orders per side | Adapter aggregates these orders into L2 price levels.        |
-| `/api/v1/candles`                  | 500 rows            | Adapter caps REST bar pages at this venue maximum.           |
-| `/api/v1/fundings`                 | 750 rows            | Venue cap; adapter requests 100 rows per page.               |
-| WebSocket `sendTxBatch` batch size | 15 txs              | Adapter cap per request; larger commands split into batches. |
-| WebSocket keepalive                | 2 minutes           | Adapter sends heartbeats every 30 seconds.                   |
-| WebSocket outbound command queue   | Not capped          | Paced before writes; no queue-depth cap.                     |
+| Endpoint or transport              | Limit               | Notes                                                                         |
+| ---------------------------------- | ------------------- | ----------------------------------------------------------------------------- |
+| `/api/v1/trades`                   | 100 rows            | Adapter paginates reconciliation and binary option trade history at this cap. |
+| `/api/v1/accountInactiveOrders`    | 100 rows            | Adapter follows `next_cursor` at this cap.                                    |
+| `/api/v1/orderBookOrders`          | 250 orders per side | Adapter aggregates these orders into L2 price levels.                         |
+| `/api/v1/candles`                  | 500 rows            | Adapter caps REST bar pages at this venue maximum.                            |
+| `/api/v1/fundings`                 | 750 rows            | Venue cap; adapter requests 100 rows per page.                                |
+| WebSocket `sendTxBatch` batch size | 15 txs              | Adapter cap per request; larger commands split into batches.                  |
+| WebSocket keepalive                | 2 minutes           | Adapter sends heartbeats every 30 seconds.                                    |
+| WebSocket outbound command queue   | Not capped          | Paced before writes; no queue-depth cap.                                      |
 
 ### WebSocket limits
 
@@ -1632,11 +1665,14 @@ the next reconnect.
 
 ### Historical request limits
 
-Bar and funding history cap at 500 REST pages: up to 250,000 bars or 49,500 hourly funding intervals.
-Completion on the final page succeeds, as does an explicit-`start` request satisfying its explicit `limit`.
+Bar, funding, and binary option trade history cap at 500 REST pages: up to 250,000 bars, 49,500 hourly
+funding intervals, or 50,000 binary option trades. Completion on the final page succeeds, as does an
+explicit-`start` bar or funding request satisfying its explicit `limit`.
 
-Uncovered ranges return `LighterHttpError::HistoryIncomplete` without partial history or retry.
-The data client logs the error and emits no response. Narrow the range to continue.
+Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without partial history or
+retry, and the data client logs the error without emitting a response. Exhausted or stalled binary
+option trade pagination returns `LighterHttpError::Parse`; the data client logs the error and emits
+`DataEvent::RequestFailed`. Narrow the range to continue.
 
 ## Volume quota and no-fill quoting
 
@@ -1819,11 +1855,13 @@ to discover binary options on Lighter Core. Leaving `binary_options` unset makes
 Validation requires unique IDs in `[1, i64::MAX]` for `event_ids` and `market_ids`, account indices in
 `[0, i64::MAX]`, and non-blank `tag` and `market_deployer` values when set.
 
-Recovery lookups (data-client `request_instrument` and batched execution account history recovery) query
-directly by `market_ids` without `active` or other discovery filters so settled, expired, or out-of-filter
-instruments remain recoverable. `LighterHttpClient::request_instrument` continues querying
-`orderBookDetails`. Include markets with unfilled open orders in `LighterBinaryOptionsConfig` so the
-execution client loads and publishes them during `connect` before execution queries and live dispatch.
+Recovery lookups (data-client `request_instrument`, `subscribe_instrument_status`,
+`subscribe_instrument_close`, lifecycle-subscribed rollover or reconnect refreshes, and batched
+execution account history recovery) query directly by `market_ids` without `active` or other discovery
+filters so settled, expired, or out-of-filter instruments remain recoverable.
+`LighterHttpClient::request_instrument` continues querying `orderBookDetails`. Include markets with
+unfilled open orders in `LighterBinaryOptionsConfig` so the execution client loads and publishes them
+during `connect` before execution queries and live dispatch.
 
 ### Configuration example
 

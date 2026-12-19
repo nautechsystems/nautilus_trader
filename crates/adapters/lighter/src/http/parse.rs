@@ -33,7 +33,7 @@ use ustr::Ustr;
 
 use crate::{
     common::{
-        enums::{LighterMarketStatus, LighterProductType},
+        enums::{LighterMarketStatus, LighterProductType, LighterTradeType},
         parse::{
             MAX_DECIMALS, funding_rate_from_percent, parse_millis_to_nanos, parse_secs_to_nanos,
             price_from_decimal, quantity_from_decimal,
@@ -193,6 +193,20 @@ pub fn parse_binary_option_events_instruments(
     )
 }
 
+/// Lifecycle metadata parsed alongside a Lighter binary option instrument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BinaryOptionBookLifecycle {
+    pub market_id: i64,
+    pub status: LighterMarketStatus,
+    pub is_frozen: bool,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub price_decimals: u8,
+    pub settlement_cap: i32,
+    pub settlement_price_ticks: Option<i32>,
+    pub outcome: Option<i32>,
+}
+
 /// Parses Lighter binary option events into YES-priced Nautilus [`BinaryOption`] instruments
 /// with their venue statuses and registers eligible market IDs in `registry`.
 ///
@@ -209,6 +223,20 @@ pub fn parse_binary_option_events_instruments_with_status(
     filter: Option<&LighterBinaryOptionsConfig>,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<(InstrumentAny, LighterMarketStatus)>> {
+    parse_binary_option_events_with_lifecycle(registry, events, filter, ts_init).map(|items| {
+        items
+            .into_iter()
+            .map(|(instrument, lifecycle)| (instrument, lifecycle.status))
+            .collect()
+    })
+}
+
+pub(crate) fn parse_binary_option_events_with_lifecycle(
+    registry: &MarketRegistry,
+    events: &[LighterEvent],
+    filter: Option<&LighterBinaryOptionsConfig>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>> {
     if let Some(filter) = filter {
         filter.validate()?;
     }
@@ -242,7 +270,7 @@ pub fn parse_binary_option_events_instruments_with_status(
             }
 
             match parse_binary_option_instrument(registry, &event_ctx, book, ts_init) {
-                Ok(instrument) => instruments.push((instrument, book.order_book.status)),
+                Ok((instrument, lifecycle)) => instruments.push((instrument, lifecycle)),
                 Err(e) => {
                     log::debug!(
                         "Skipping Lighter binary option `{}` (market_id={market_id}): {e}",
@@ -260,12 +288,19 @@ pub fn parse_binary_option_events_instruments_with_status(
 ///
 /// # Errors
 ///
-/// Returns an error if the price, size, timestamp, or trade id is invalid.
+/// Returns an error if the row is a `market-settlement` entry or if the price,
+/// size, timestamp, or trade id is invalid.
 pub fn parse_trade_tick(
     trade: &LighterTrade,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
+    anyhow::ensure!(
+        trade.trade_type != LighterTradeType::MarketSettlement,
+        "Lighter market-settlement row {} cannot be parsed as a TradeTick",
+        trade.trade_id,
+    );
+
     let price = price_from_decimal(trade.price, instrument.price_precision())?;
     let size = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let aggressor_side = aggressor_side_from_is_maker_ask(trade.is_maker_ask);
@@ -1014,7 +1049,7 @@ fn parse_binary_option_instrument(
     event_ctx: &BinaryOptionEventContext<'_>,
     book: &LighterBinaryOptionBook,
     ts_init: UnixNanos,
-) -> anyhow::Result<InstrumentAny> {
+) -> anyhow::Result<(InstrumentAny, BinaryOptionBookLifecycle)> {
     let order_book = &book.order_book;
     let currency = registry.settlement_currency();
     let validated = validate_binary_option_book(currency, book)?;
@@ -1042,7 +1077,13 @@ fn parse_binary_option_instrument(
     let outcome_meta = event_ctx.outcome_metadata(order_book.market_id);
     let description = build_binary_option_description(event_ctx.event, outcome_meta.label);
     let outcome = Ustr::from("YES");
-    let info = build_binary_option_info(event_ctx, order_book, &validated, &outcome_meta);
+    let info = build_binary_option_info(
+        event_ctx,
+        order_book,
+        price_decimals,
+        &validated,
+        &outcome_meta,
+    );
 
     anyhow::ensure!(
         order_book.min_quote_amount >= Decimal::ZERO,
@@ -1097,7 +1138,19 @@ fn parse_binary_option_instrument(
         LighterProductType::BinaryOptions,
     );
 
-    Ok(InstrumentAny::BinaryOption(instrument))
+    let lifecycle = BinaryOptionBookLifecycle {
+        market_id: order_book.market_id,
+        status: order_book.status,
+        is_frozen: order_book.is_frozen.unwrap_or(false),
+        start_ms: validated.start_ms,
+        end_ms: validated.end_ms,
+        price_decimals,
+        settlement_cap: validated.settlement_cap,
+        settlement_price_ticks: order_book.settlement_price,
+        outcome: order_book.outcome.or(Some(book.stats.outcome)),
+    };
+
+    Ok((InstrumentAny::BinaryOption(instrument), lifecycle))
 }
 
 fn build_binary_option_description(
@@ -1119,6 +1172,7 @@ fn build_binary_option_description(
 fn build_binary_option_info(
     event_ctx: &BinaryOptionEventContext<'_>,
     order_book: &LighterOrderBook,
+    price_decimals: u8,
     validated: &ValidatedBinaryOptionBook,
     outcome: &BinaryOptionOutcomeMetadata<'_>,
 ) -> Params {
@@ -1231,6 +1285,24 @@ fn build_binary_option_info(
         "is_frozen",
         order_book.is_frozen.map(serde_json::Value::from),
     );
+    push_opt("outcome", order_book.outcome.map(serde_json::Value::from));
+
+    if order_book.status == LighterMarketStatus::Settled
+        && let Some(ticks) = order_book
+            .settlement_price
+            .filter(|ticks| (0..=validated.settlement_cap).contains(ticks))
+    {
+        let settlement_price = Decimal::new(i64::from(ticks), u32::from(price_decimals));
+        push_opt(
+            "settlement_price_ticks",
+            Some(serde_json::Value::from(ticks)),
+        );
+        push_opt(
+            "settlement_price",
+            Some(serde_json::Value::from(settlement_price.to_string())),
+        );
+    }
+
     push_opt(
         "is_taker_fee_enabled",
         order_book.is_taker_fee_enabled.map(serde_json::Value::from),
@@ -2781,5 +2853,77 @@ mod tests {
         );
         assert_eq!(registry.instrument_id(4331), None);
         assert_eq!(registry.instrument_id(4332), Some(instruments[0].id()));
+    }
+
+    #[rstest]
+    fn test_parse_trade_tick_rejects_market_settlement() {
+        let instrument = create_test_instrument();
+        let mut settlement = stub_trade(true);
+        settlement.trade_type = LighterTradeType::MarketSettlement;
+
+        let err = parse_trade_tick(&settlement, &instrument, UnixNanos::from(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("market-settlement"),
+            "expected market-settlement error, was: {err}",
+        );
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_with_lifecycle_captures_settlement_and_freeze() {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        let book = &mut events[0].order_books[0];
+        book.order_book.is_frozen = Some(true);
+        book.order_book.status = LighterMarketStatus::Settled;
+        book.order_book.settlement_price = Some(393);
+        book.order_book.outcome = Some(0);
+
+        let parsed = parse_binary_option_events_with_lifecycle(
+            &registry,
+            &events[..1],
+            None,
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        let (instrument, lifecycle) = &parsed[0];
+        assert_eq!(lifecycle.market_id, 4331);
+        assert_eq!(lifecycle.status, LighterMarketStatus::Settled);
+        assert!(lifecycle.is_frozen);
+        assert_eq!(lifecycle.settlement_cap, 1_000);
+        assert_eq!(lifecycle.price_decimals, 3);
+        assert_eq!(lifecycle.settlement_price_ticks, Some(393));
+        assert_eq!(lifecycle.outcome, Some(0));
+
+        let info = instrument.info().expect("binary option info");
+        assert_eq!(info.get_i64("outcome"), Some(0));
+        assert_eq!(info.get_i64("settlement_price_ticks"), Some(393));
+        assert_eq!(info.get_str("settlement_price"), Some("0.393"));
+    }
+
+    #[rstest]
+    #[case(LighterMarketStatus::Active)]
+    #[case(LighterMarketStatus::WaitingForSettlement)]
+    #[case(LighterMarketStatus::InSettlement)]
+    fn test_parse_binary_option_events_omits_provisional_settlement_price_from_info(
+        #[case] status: LighterMarketStatus,
+    ) {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        let book = &mut events[0].order_books[0];
+        book.order_book.status = status;
+        book.order_book.settlement_price = Some(100);
+
+        let parsed = parse_binary_option_events_with_lifecycle(
+            &registry,
+            &events[..1],
+            None,
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        let info = parsed[0].0.info().expect("binary option info");
+        assert_eq!(info.get_i64("settlement_price_ticks"), None);
+        assert_eq!(info.get_str("settlement_price"), None);
     }
 }

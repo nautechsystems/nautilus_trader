@@ -74,6 +74,13 @@ pub enum NautilusWsMessage {
     MarkPrice(MarkPriceUpdate),
     IndexPrice(IndexPriceUpdate),
     FundingRate(FundingRateUpdate),
+    BinaryOptionMarketStats {
+        stats: Box<LighterBinaryOptionMarketStats>,
+        timestamp_ms: u64,
+    },
+    BinaryOptionMarketStatsSubscriptionFailed {
+        market_id: i64,
+    },
     ExecutionReports(Vec<ExecutionReport>),
     PositionSnapshot {
         reports: Vec<PositionStatusReport>,
@@ -304,6 +311,7 @@ pub enum LighterWsChannelKind {
     Candle,
     MarketStats,
     SpotMarketStats,
+    BinaryOptionMarketStats,
     AccountAll,
     AccountOrders,
     AccountAllOrders,
@@ -326,6 +334,7 @@ impl LighterWsChannelKind {
             Self::Candle => "candle",
             Self::MarketStats => "market_stats",
             Self::SpotMarketStats => "spot_market_stats",
+            Self::BinaryOptionMarketStats => "bo_market_stats",
             Self::AccountAll => "account_all",
             Self::AccountOrders => "account_orders",
             Self::AccountAllOrders => "account_all_orders",
@@ -348,6 +357,7 @@ impl LighterWsChannelKind {
             "candle" => Some(Self::Candle),
             "market_stats" => Some(Self::MarketStats),
             "spot_market_stats" => Some(Self::SpotMarketStats),
+            "bo_market_stats" => Some(Self::BinaryOptionMarketStats),
             "account_all" => Some(Self::AccountAll),
             "account_orders" => Some(Self::AccountOrders),
             "account_all_orders" => Some(Self::AccountAllOrders),
@@ -368,6 +378,7 @@ pub enum LighterWsChannel {
     Ticker(i64),
     MarketStats(LighterMarketSelection),
     SpotMarketStats(LighterMarketSelection),
+    BinaryOptionMarketStats(LighterMarketSelection),
     Trade(i64),
     Candle {
         market_index: i64,
@@ -398,6 +409,7 @@ impl LighterWsChannel {
             Self::Candle { .. } => LighterWsChannelKind::Candle,
             Self::MarketStats(_) => LighterWsChannelKind::MarketStats,
             Self::SpotMarketStats(_) => LighterWsChannelKind::SpotMarketStats,
+            Self::BinaryOptionMarketStats(_) => LighterWsChannelKind::BinaryOptionMarketStats,
             Self::AccountAll(_) => LighterWsChannelKind::AccountAll,
             Self::AccountOrders { .. } => LighterWsChannelKind::AccountOrders,
             Self::AccountAllOrders(_) => LighterWsChannelKind::AccountAllOrders,
@@ -422,7 +434,9 @@ impl LighterWsChannel {
                 market_index,
                 resolution,
             } => format!("{kind}/{market_index}/{}", resolution.as_str()),
-            Self::MarketStats(selection) | Self::SpotMarketStats(selection) => {
+            Self::MarketStats(selection)
+            | Self::SpotMarketStats(selection)
+            | Self::BinaryOptionMarketStats(selection) => {
                 format!("{kind}/{}", selection.subscription_value())
             }
             Self::AccountAll(account_index)
@@ -1400,6 +1414,7 @@ mod tests {
     #[case(LighterWsChannelKind::Candle)]
     #[case(LighterWsChannelKind::MarketStats)]
     #[case(LighterWsChannelKind::SpotMarketStats)]
+    #[case(LighterWsChannelKind::BinaryOptionMarketStats)]
     #[case(LighterWsChannelKind::AccountAll)]
     #[case(LighterWsChannelKind::AccountOrders)]
     #[case(LighterWsChannelKind::AccountAllOrders)]

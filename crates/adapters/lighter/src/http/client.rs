@@ -25,7 +25,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{Bar, BarType, FundingRateUpdate, OrderBookDeltas, TradeTick},
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_network::{
@@ -46,7 +46,7 @@ use crate::{
         credential::Credential,
         enums::{
             LighterCandleResolution, LighterEnvironment, LighterFundingResolution,
-            LighterMarketStatus,
+            LighterMarketStatus, LighterTradeType,
         },
         rate_limit::{
             LIGHTER_REST_BUCKET, LIGHTER_REST_QUOTA, LighterTxRateLimiter, await_tx_quota,
@@ -69,7 +69,7 @@ use crate::{
             LighterSendTxResponse, LighterTrade, LighterTrades, LighterTx,
         },
         parse::{
-            parse_binary_option_events_instruments_with_status, parse_candle_bar,
+            BinaryOptionBookLifecycle, parse_binary_option_events_with_lifecycle, parse_candle_bar,
             parse_funding_rate_update, parse_order_book_details_instruments_with_status,
             parse_order_book_snapshot, parse_trade_tick, register_order_books,
         },
@@ -79,7 +79,8 @@ use crate::{
             LighterCandlesQuery, LighterEventsQuery, LighterFundingsQuery,
             LighterMakerOnlyApiKeysQuery, LighterNextNonceQuery, LighterOrderBookDetailsQuery,
             LighterOrderBookOrdersQuery, LighterOrderBooksQuery, LighterRecentTradesQuery,
-            LighterTradesQuery, LighterTxLookup, LighterTxQuery, validate_client_order_indexes,
+            LighterSortDirection, LighterTradeQueryType, LighterTradeSortBy, LighterTradesQuery,
+            LighterTxLookup, LighterTxQuery, validate_client_order_indexes,
         },
     },
 };
@@ -129,6 +130,7 @@ const DEFAULT_FUNDING_RATES_LIMIT: usize = 100;
 const MAX_BAR_REQUEST_PAGES: usize = 500;
 const MAX_FUNDING_REQUEST_PAGES: usize = 500;
 const MAX_EVENTS_REQUEST_PAGES: usize = 500;
+const MAX_TRADES_REQUEST_PAGES: usize = 500;
 
 trait LighterResponseCheck {
     fn response_code(&self) -> i32;
@@ -1051,6 +1053,21 @@ impl LighterHttpClient {
         config: Option<&LighterBinaryOptionsConfig>,
         apply: bool,
     ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
+        self.parse_binary_option_events_with_lifecycle(events, config, apply)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|(instrument, lifecycle)| (instrument, lifecycle.status))
+                    .collect()
+            })
+    }
+
+    pub(crate) fn parse_binary_option_events_with_lifecycle(
+        &self,
+        events: &[LighterEvent],
+        config: Option<&LighterBinaryOptionsConfig>,
+        apply: bool,
+    ) -> LighterHttpResult<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>> {
         let detached;
 
         let registry = if apply {
@@ -1064,7 +1081,7 @@ impl LighterHttpClient {
         };
 
         let ts_init = self.generate_ts_init();
-        parse_binary_option_events_instruments_with_status(registry, events, config, ts_init)
+        parse_binary_option_events_with_lifecycle(registry, events, config, ts_init)
             .map_err(LighterHttpError::from)
     }
 
@@ -1451,13 +1468,100 @@ impl LighterHttpClient {
         self.parse_trades(&response.trades, instrument)
     }
 
+    pub(crate) async fn request_binary_option_trades(
+        &self,
+        instrument: &InstrumentAny,
+        start_nanos: Option<UnixNanos>,
+        end_nanos: Option<UnixNanos>,
+        limit: Option<usize>,
+    ) -> LighterHttpResult<Vec<TradeTick>> {
+        if limit == Some(0) || start_nanos.zip(end_nanos).is_some_and(|(s, e)| s > e) {
+            return Ok(Vec::new());
+        }
+
+        let market_id = self.market_index(instrument)?;
+        let start_ms = start_nanos.map(|ns| (ns.as_u64() / 1_000_000) as i64);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = AHashSet::new();
+        let mut seen_trade_ids = AHashSet::<TradeId>::new();
+        let mut ticks = Vec::new();
+        let mut reached_end = false;
+
+        for _ in 0..MAX_TRADES_REQUEST_PAGES {
+            let query = Zeroizing::new(LighterTradesQuery {
+                market_id: Some(market_id),
+                sort_by: LighterTradeSortBy::Timestamp,
+                sort_dir: Some(LighterSortDirection::Desc),
+                trade_type: Some(LighterTradeQueryType::Trade),
+                cursor: cursor.clone(),
+                limit: LIGHTER_REST_PAGE_SIZE,
+                ..Default::default()
+            });
+
+            let response = self.inner.get_trades(&query).await?;
+            if !response.trades.is_empty() {
+                let filter = BinaryOptionTradePageFilter {
+                    instrument,
+                    start_nanos,
+                    end_nanos,
+                    limit,
+                };
+
+                let (oldest_ms, limit_reached) = collect_binary_option_trade_page(
+                    &response.trades,
+                    &filter,
+                    &mut seen_trade_ids,
+                    &mut ticks,
+                )?;
+
+                if limit_reached
+                    || start_ms
+                        .zip(oldest_ms)
+                        .is_some_and(|(start, oldest)| oldest < start)
+                {
+                    reached_end = true;
+                    break;
+                }
+            }
+
+            let Some(next) = response.next_cursor else {
+                reached_end = true;
+                break;
+            };
+
+            if next.is_empty() {
+                reached_end = true;
+                break;
+            }
+
+            if !seen_cursors.insert(next.clone()) {
+                return Err(LighterHttpError::Parse(format!(
+                    "Lighter binary option trades pagination repeated cursor `{next}` \
+                     for market_id={market_id}",
+                )));
+            }
+
+            cursor = Some(next);
+        }
+
+        if !reached_end {
+            return Err(LighterHttpError::Parse(format!(
+                "Lighter binary option trades pagination exceeded {MAX_TRADES_REQUEST_PAGES} pages",
+            )));
+        }
+
+        ticks.sort_by_key(|tick| (tick.ts_event, tick.trade_id));
+        Ok(ticks)
+    }
+
     /// Requests historical candles and parses them into Nautilus [`Bar`]s.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument has not been registered, the bar
-    /// type is unsupported, the request fails, the page cap leaves part of the
-    /// requested range uncovered, or a candle cannot be parsed.
+    /// Returns an error if the instrument is a binary option or has not been
+    /// registered, the bar type is unsupported, the request fails, the page
+    /// cap leaves part of the requested range uncovered, or a candle cannot be
+    /// parsed.
     pub async fn request_bars(
         &self,
         instrument: &InstrumentAny,
@@ -1466,6 +1570,13 @@ impl LighterHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> LighterHttpResult<Vec<Bar>> {
+        if matches!(instrument, InstrumentAny::BinaryOption(_)) {
+            return Err(LighterHttpError::Parse(format!(
+                "contract bars are not available for binary option instruments: {}",
+                instrument.id(),
+            )));
+        }
+
         let market_id = self.market_index(instrument)?;
         let resolution = LighterCandleResolution::try_from(&bar_type)?;
         let interval_ms = resolution.interval_millis();
@@ -1825,6 +1936,7 @@ impl LighterHttpClient {
         let ts_init = self.generate_ts_init();
         trades
             .iter()
+            .filter(|trade| trade.trade_type != LighterTradeType::MarketSettlement)
             .map(|trade| parse_trade_tick(trade, instrument, ts_init).map_err(Into::into))
             .collect()
     }
@@ -1871,6 +1983,57 @@ impl LighterHttpClient {
     fn generate_ts_init(&self) -> UnixNanos {
         self.clock.get_time_ns()
     }
+}
+
+struct BinaryOptionTradePageFilter<'a> {
+    instrument: &'a InstrumentAny,
+    start_nanos: Option<UnixNanos>,
+    end_nanos: Option<UnixNanos>,
+    limit: Option<usize>,
+}
+
+fn collect_binary_option_trade_page(
+    trades: &[LighterTrade],
+    filter: &BinaryOptionTradePageFilter<'_>,
+    seen_trade_ids: &mut AHashSet<TradeId>,
+    ticks: &mut Vec<TradeTick>,
+) -> LighterHttpResult<(Option<i64>, bool)> {
+    let mut oldest_ms: Option<i64> = None;
+    for trade in trades {
+        oldest_ms = Some(oldest_ms.map_or(trade.timestamp, |prev| prev.min(trade.timestamp)));
+
+        if trade.trade_type == LighterTradeType::MarketSettlement {
+            continue;
+        }
+
+        // Use historical `ts_event` as `ts_init` so `DataEngine` merges multi-page
+        // descending responses chronologically and preserves ticks during bounded
+        // `trim_to_bounds` checks.
+        let mut tick = parse_trade_tick(trade, filter.instrument, UnixNanos::default())
+            .map_err(LighterHttpError::from)?;
+        tick.ts_init = tick.ts_event;
+
+        if !seen_trade_ids.insert(tick.trade_id) {
+            continue;
+        }
+
+        let out_of_range = filter.end_nanos.is_some_and(|end| tick.ts_event > end)
+            || filter
+                .start_nanos
+                .is_some_and(|start| tick.ts_event < start);
+
+        if out_of_range {
+            continue;
+        }
+
+        ticks.push(tick);
+
+        if filter.limit.is_some_and(|max| ticks.len() >= max) {
+            return Ok((oldest_ms, true));
+        }
+    }
+
+    Ok((oldest_ms, false))
 }
 
 enum EventsPaginationTarget {
@@ -2027,6 +2190,10 @@ fn venue_error(code: i32, message: Option<&str>, default_message: &str) -> Light
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{
+        data::BarSpecification,
+        enums::{AggregationSource, BarAggregation, PriceType},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -2085,6 +2252,408 @@ mod tests {
         assert_eq!(
             LighterRawHttpClient::rate_limit_keys(endpoint),
             vec![LIGHTER_REST_BUCKET.to_string(), route.to_string()],
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_bars_rejects_binary_option_instrument() {
+        let client = LighterHttpClient::new(LighterEnvironment::Mainnet, None, 10, None).unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let bar_type = BarType::new(
+            bo_instrument.id(),
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::External,
+        );
+
+        let err = client
+            .request_bars(bo_instrument, bar_type, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("binary option"),
+            "expected binary option rejection, was: {err}",
+        );
+    }
+
+    #[rstest]
+    fn test_collect_binary_option_trade_page_filters_range_dedups_and_enforces_limit() {
+        let client = LighterHttpClient::new(LighterEnvironment::Mainnet, None, 10, None).unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let make_trade = |trade_id: i64, ts_ms: i64, kind: &str, price: &str| -> LighterTrade {
+            serde_json::from_value(serde_json::json!({
+                "trade_id": trade_id,
+                "tx_hash": "0x01",
+                "type": kind,
+                "market_id": 4331,
+                "size": "1.000",
+                "price": price,
+                "usd_amount": price,
+                "ask_id": 10,
+                "bid_id": 11,
+                "ask_client_id": 0,
+                "bid_client_id": 0,
+                "ask_account_id": 1,
+                "bid_account_id": 2,
+                "is_maker_ask": true,
+                "block_height": 100,
+                "timestamp": ts_ms,
+                "transaction_time": ts_ms * 1_000
+            }))
+            .unwrap()
+        };
+
+        let page = vec![
+            make_trade(105, 5_000, "trade", "0.550"), // after end_nanos
+            make_trade(104, 4_000, "market-settlement", "0.393"), // settlement row skipped
+            make_trade(103, 3_500, "trade", "0.530"), // included (1)
+            make_trade(103, 3_500, "trade", "0.530"), // duplicate skipped
+            make_trade(102, 2_500, "trade", "0.520"), // included (2) -> hits limit
+            make_trade(101, 1_000, "trade", "0.510"), // after limit
+        ];
+
+        let filter = BinaryOptionTradePageFilter {
+            instrument: bo_instrument,
+            start_nanos: Some(UnixNanos::from(2_000_000_000)),
+            end_nanos: Some(UnixNanos::from(4_500_000_000)),
+            limit: Some(2),
+        };
+
+        let mut seen = AHashSet::new();
+        let mut ticks = Vec::new();
+        let (oldest_ms, limit_reached) =
+            collect_binary_option_trade_page(&page, &filter, &mut seen, &mut ticks).unwrap();
+
+        assert_eq!(oldest_ms, Some(2_500));
+        assert!(limit_reached);
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].trade_id.as_str(), "103");
+        assert_eq!(ticks[0].ts_init, ticks[0].ts_event);
+        assert_eq!(ticks[1].trade_id.as_str(), "102");
+        assert_eq!(ticks[1].ts_init, ticks[1].ts_event);
+    }
+
+    #[tokio::test]
+    async fn test_request_binary_option_trades_two_page_bounded_timestamps_survive_trim() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, response::Json, routing::get};
+        use nautilus_common::messages::data::{DataResponse, TradesResponse};
+        use nautilus_core::UUID4;
+        use nautilus_model::identifiers::ClientId;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/api/v1/trades",
+            get(move || {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        // Page 1 (newer historical trades, descending)
+                        Json(serde_json::json!({
+                            "code": 200,
+                            "next_cursor": "cursor-older",
+                            "trades": [{
+                                "trade_id": 302,
+                                "tx_hash": "0x02",
+                                "type": "trade",
+                                "market_id": 4331,
+                                "size": "2.000",
+                                "price": "0.620",
+                                "usd_amount": "1.240",
+                                "ask_id": 10,
+                                "bid_id": 11,
+                                "ask_client_id": 0,
+                                "bid_client_id": 0,
+                                "ask_account_id": 1,
+                                "bid_account_id": 2,
+                                "is_maker_ask": false,
+                                "block_height": 102,
+                                "timestamp": 4_000,
+                                "transaction_time": 4_000_000
+                            }]
+                        }))
+                    } else {
+                        // Page 2 (older historical trade, arrives later in wall-clock time)
+                        Json(serde_json::json!({
+                            "code": 200,
+                            "next_cursor": "",
+                            "trades": [{
+                                "trade_id": 301,
+                                "tx_hash": "0x01",
+                                "type": "trade",
+                                "market_id": 4331,
+                                "size": "1.000",
+                                "price": "0.510",
+                                "usd_amount": "0.510",
+                                "ask_id": 10,
+                                "bid_id": 11,
+                                "ask_client_id": 0,
+                                "bid_client_id": 0,
+                                "ask_account_id": 1,
+                                "bid_account_id": 2,
+                                "is_maker_ask": true,
+                                "block_height": 101,
+                                "timestamp": 2_000,
+                                "transaction_time": 2_000_000
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = LighterHttpClient::new(
+            LighterEnvironment::Mainnet,
+            Some(format!("http://{addr}")),
+            5,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let start = Some(UnixNanos::from(1_500_000_000));
+        let end = Some(UnixNanos::from(4_500_000_000));
+        let ticks = client
+            .request_binary_option_trades(bo_instrument, start, end, None)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].trade_id.as_str(), "301");
+        assert_eq!(ticks[1].trade_id.as_str(), "302");
+        assert!(ticks[0].ts_init < ticks[1].ts_init);
+        assert_eq!(ticks[0].ts_init, ticks[0].ts_event);
+        assert_eq!(ticks[1].ts_init, ticks[1].ts_event);
+
+        // Bounded DataEngine trim uses `ts_init`, so both historical ticks must survive.
+        let mut response = DataResponse::Trades(TradesResponse::new(
+            UUID4::new(),
+            ClientId::from("LIGHTER"),
+            bo_instrument.id(),
+            ticks,
+            start,
+            end,
+            UnixNanos::from(9_999_000_000),
+            None,
+        ));
+        response.trim_to_bounds();
+
+        let DataResponse::Trades(trimmed) = response else {
+            unreachable!()
+        };
+
+        assert_eq!(trimmed.data.len(), 2);
+        assert_eq!(trimmed.data[0].trade_id.as_str(), "301");
+        assert_eq!(trimmed.data[1].trade_id.as_str(), "302");
+    }
+
+    #[tokio::test]
+    async fn test_request_binary_option_trades_rejects_repeated_nonempty_cursor() {
+        use axum::{Router, response::Json, routing::get};
+
+        let app = Router::new().route(
+            "/api/v1/trades",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "next_cursor": "cursor-stuck",
+                    "trades": [{
+                        "trade_id": 103,
+                        "tx_hash": "0x01",
+                        "type": "trade",
+                        "market_id": 4331,
+                        "size": "1.000",
+                        "price": "0.530",
+                        "usd_amount": "0.530",
+                        "ask_id": 10,
+                        "bid_id": 11,
+                        "ask_client_id": 0,
+                        "bid_client_id": 0,
+                        "ask_account_id": 1,
+                        "bid_account_id": 2,
+                        "is_maker_ask": true,
+                        "block_height": 100,
+                        "timestamp": 3_500,
+                        "transaction_time": 3_500_000
+                    }]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = LighterHttpClient::new(
+            LighterEnvironment::Mainnet,
+            Some(format!("http://{addr}")),
+            5,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let err = client
+            .request_binary_option_trades(bo_instrument, None, None, None)
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert!(
+            err.to_string().contains("repeated cursor `cursor-stuck`"),
+            "expected repeated cursor error, was: {err}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_binary_option_trades_checks_cursor_on_empty_pages() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, response::Json, routing::get};
+
+        // 1. Empty page with a new cursor continues to the next page.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/api/v1/trades",
+            get(move || {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Json(serde_json::json!({
+                            "code": 200,
+                            "next_cursor": "cursor-page-2",
+                            "trades": []
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "code": 200,
+                            "next_cursor": "",
+                            "trades": [{
+                                "trade_id": 201,
+                                "tx_hash": "0x02",
+                                "type": "trade",
+                                "market_id": 4331,
+                                "size": "2.000",
+                                "price": "0.610",
+                                "usd_amount": "1.220",
+                                "ask_id": 10,
+                                "bid_id": 11,
+                                "ask_client_id": 0,
+                                "bid_client_id": 0,
+                                "ask_account_id": 1,
+                                "bid_account_id": 2,
+                                "is_maker_ask": false,
+                                "block_height": 101,
+                                "timestamp": 4_000,
+                                "transaction_time": 4_000_000
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = LighterHttpClient::new(
+            LighterEnvironment::Mainnet,
+            Some(format!("http://{addr}")),
+            5,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let ticks = client
+            .request_binary_option_trades(bo_instrument, None, None, None)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].trade_id.as_str(), "201");
+
+        // 2. Empty page repeating the same non-empty cursor fails instead of truncating.
+        let stalled_app = Router::new().route(
+            "/api/v1/trades",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "next_cursor": "cursor-empty-loop",
+                    "trades": []
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, stalled_app).await;
+        });
+
+        let stalled_client = LighterHttpClient::new(
+            LighterEnvironment::Mainnet,
+            Some(format!("http://{addr}")),
+            5,
+            None,
+        )
+        .unwrap();
+        let _ = stalled_client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+
+        let err = stalled_client
+            .request_binary_option_trades(bo_instrument, None, None, None)
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert!(
+            err.to_string()
+                .contains("repeated cursor `cursor-empty-loop`"),
+            "expected repeated cursor error on empty page, was: {err}",
         );
     }
 }

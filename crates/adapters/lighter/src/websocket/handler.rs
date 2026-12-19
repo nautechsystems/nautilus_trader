@@ -57,10 +57,11 @@ use super::{
     account_state::LighterAccountStateReconciler,
     error::LighterWsError,
     messages::{
-        AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
-        LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
-        LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
+        AccountStream, ExecutionReport, LighterAsset, LighterBinaryOptionMarketStatsFrame,
+        LighterBinaryOptionMarketStatsPayload, LighterPosition, LighterUserStats, LighterWsCandle,
+        LighterWsChannel, LighterWsChannelKind, LighterWsFrame, LighterWsOrderBook,
+        LighterWsRequest, LighterWsTx, NautilusWsMessage, SendTxRejectionSource,
+        SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
         parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
@@ -81,7 +82,7 @@ use crate::{
             LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL, SUBSCRIBE_INFLIGHT_MAX,
             SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
         },
-        enums::LighterCandleResolution,
+        enums::{LighterCandleResolution, LighterTradeType},
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
     http::models::{LighterOrder, LighterTrade},
@@ -569,11 +570,11 @@ impl FeedHandler {
     }
 
     pub(super) async fn next(&mut self) -> Option<NautilusWsMessage> {
-        if let Some(msg) = self.pending_messages.pop_front() {
-            return Some(msg);
-        }
-
         loop {
+            if let Some(msg) = self.pending_messages.pop_front() {
+                return Some(msg);
+            }
+
             // Pump each iteration: the select below drains acks that free slots
             self.pump_pending_subscribes().await;
 
@@ -719,9 +720,36 @@ impl FeedHandler {
                             }
 
                             let ts_init = self.clock.get_time_ns();
-                            let subscribed_topic = typed_subscribe_topic(&text);
+                            let header = serde_json::from_str::<LighterWsFrameHeader<'_>>(&text).ok();
+                            let subscribed_topic = header.as_ref().and_then(|h| {
+                                h.kind.starts_with("subscribed/").then_some(h.channel?)
+                            });
 
-                            if let Ok(frame) = serde_json::from_str::<LighterWsFrame>(&text) {
+                            if header.as_ref().is_some_and(|h| {
+                                matches!(
+                                    h.kind,
+                                    "subscribed/bo_market_stats" | "update/bo_market_stats"
+                                )
+                            }) && let Ok(frame) = serde_json::from_str::<
+                                LighterBinaryOptionMarketStatsFrame,
+                            >(&text)
+                            {
+                                if let Some(topic) = subscribed_topic
+                                    && !self.complete_typed_subscription(topic, connection_epoch)
+                                {
+                                    continue;
+                                }
+
+                                let messages = self.handle_binary_option_market_stats(
+                                    &frame.bo_market_stats,
+                                    frame.timestamp,
+                                );
+
+                                if let Some(first) = self.dispatch_results(messages) {
+                                    return Some(first);
+                                }
+                            } else if let Ok(frame) = serde_json::from_str::<LighterWsFrame>(&text)
+                            {
                                 if let LighterWsFrame::Shutdown { close_in_ms } = frame {
                                     if let Some(ws_client) = &self.inner
                                         && ws_client.connection_epoch() == connection_epoch
@@ -1065,7 +1093,10 @@ impl FeedHandler {
         self.subscriptions.confirm_unsubscribe(topic.as_str());
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             let attempts = attempt.retries + 1;
-            if attempt.response_txs.is_empty() && attempt.pending_response_txs.is_empty() {
+            let had_waiters =
+                !attempt.response_txs.is_empty() || !attempt.pending_response_txs.is_empty();
+
+            if !had_waiters {
                 log::warn!(
                     "Lighter subscribe error: {topic} failed after {attempts} attempts: {message}"
                 );
@@ -1079,6 +1110,14 @@ impl FeedHandler {
                 let _ = response_tx.send(Err(format!(
                     "subscription {topic} failed after {attempts} attempts: {message}",
                 )));
+            }
+
+            if !had_waiters
+                && let Some(market_id) = binary_option_market_stats_id_from_topic(topic.as_str())
+            {
+                self.pending_messages.push_back(
+                    NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed { market_id },
+                );
             }
         }
     }
@@ -1870,7 +1909,12 @@ impl FeedHandler {
         };
 
         let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
+
         for trade in trades.iter().chain(liquidation_trades.iter()) {
+            if trade.trade_type == LighterTradeType::MarketSettlement {
+                continue;
+            }
+
             match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
                 Ok(tick) => ticks.push(tick),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
@@ -1975,6 +2019,28 @@ impl FeedHandler {
         }
     }
 
+    fn handle_binary_option_market_stats(
+        &self,
+        payload: &LighterBinaryOptionMarketStatsPayload,
+        timestamp_ms: u64,
+    ) -> Vec<NautilusWsMessage> {
+        match payload {
+            LighterBinaryOptionMarketStatsPayload::All(stats) => stats
+                .values()
+                .map(|stats| NautilusWsMessage::BinaryOptionMarketStats {
+                    stats: Box::new(stats.clone()),
+                    timestamp_ms,
+                })
+                .collect(),
+            LighterBinaryOptionMarketStatsPayload::One(stats) => {
+                vec![NautilusWsMessage::BinaryOptionMarketStats {
+                    stats: stats.clone(),
+                    timestamp_ms,
+                }]
+            }
+        }
+    }
+
     fn handle_candles(
         &mut self,
         channel: Ustr,
@@ -1992,6 +2058,13 @@ impl FeedHandler {
             log::debug!("No instrument cached for Lighter candle market_index={market_index}");
             return Vec::new();
         };
+
+        if matches!(instrument.value(), InstrumentAny::BinaryOption(_)) {
+            log::debug!(
+                "Skipping Lighter candle frame for binary option market_index={market_index}",
+            );
+            return Vec::new();
+        }
 
         let key = (market_index, resolution);
         let mut emitted = Vec::new();
@@ -2273,14 +2346,6 @@ fn subscription_error_code(value: &serde_json::Value) -> Option<u64> {
         })
 }
 
-fn typed_subscribe_topic(text: &str) -> Option<&str> {
-    let header = serde_json::from_str::<LighterWsFrameHeader<'_>>(text).ok()?;
-    header
-        .kind
-        .starts_with("subscribed/")
-        .then_some(header.channel?)
-}
-
 fn parse_send_tx_batch_response(
     value: &serde_json::Value,
     id: Option<&str>,
@@ -2450,6 +2515,17 @@ fn order_book_market_index_from_topic(topic: &str) -> Option<i64> {
     rest.parse::<i64>().ok()
 }
 
+fn binary_option_market_stats_id_from_topic(topic: &str) -> Option<i64> {
+    let (channel, rest) = topic.split_once(':')?;
+    if LighterWsChannelKind::from_wire_str(channel)
+        != Some(LighterWsChannelKind::BinaryOptionMarketStats)
+    {
+        return None;
+    }
+
+    rest.parse::<i64>().ok()
+}
+
 pub(crate) fn should_retry_lighter_ws_error(error: &LighterWsError) -> bool {
     match error {
         LighterWsError::Network(_) => true,
@@ -2487,9 +2563,9 @@ mod tests {
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
     use nautilus_model::{
-        enums::{AccountType, BookAction, RecordFlag},
+        enums::{AccountType, AssetClass, BookAction, RecordFlag},
         identifiers::{InstrumentId, Symbol, Venue},
-        instruments::{CryptoPerpetual, CurrencyPair},
+        instruments::{BinaryOption, CryptoPerpetual, CurrencyPair},
         types::{Currency, Money, Price, Quantity},
     };
     use parking_lot::Mutex;
@@ -6375,5 +6451,219 @@ mod tests {
         assert_eq!(candle_rx.await.unwrap(), Ok(()));
         assert!(handler.subscription_attempts.is_empty());
         assert_eq!(handler.subscriptions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_market_stats_single_and_all_dispatch_and_complete_typed_sub() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = SubscriptionState::new(':');
+        let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, subscriptions);
+
+        let topic = Ustr::from("bo_market_stats:19109");
+        let (sub_tx, sub_rx) = tokio::sync::oneshot::channel();
+        handler.queue_subscribe(
+            LighterWsChannel::BinaryOptionMarketStats(LighterMarketSelection::Market(19_109)),
+            None,
+            Some(sub_tx),
+        );
+        let queued = handler.pending_subs.pop_front().unwrap();
+        handler.inflight_subs.insert(queued.0, queued.1);
+
+        // Unavailable quotes ("") stay None while explicit zero ("0.00") stays Some(0).
+        let subscribed_frame = json!({
+            "type": "subscribed/bo_market_stats",
+            "channel": topic.as_str(),
+            "bo_market_stats": {
+                "symbol": "ETH-UPDOWN-5M-1797643500",
+                "market_id": 19_109,
+                "mid_price": "",
+                "best_ask_price": "",
+                "best_bid_price": "0",
+                "last_trade_price": "0.00",
+                "daily_base_token_volume": 0,
+                "daily_quote_token_volume": 0,
+                "daily_price_low": 0,
+                "daily_price_high": 0,
+                "daily_price_change": 0,
+                "lifetime_quote_token_volume": 0,
+                "open_interest": "0.0000",
+                "status": "active",
+                "outcome": 0
+            },
+            "timestamp": 1_797_643_200_123_u64
+        });
+
+        raw_tx
+            .send((1, Message::Text(subscribed_frame.to_string().into())))
+            .unwrap();
+        let first = handler.next().await.expect("bo_market_stats snapshot");
+        assert_eq!(sub_rx.await.unwrap(), Ok(()));
+
+        let NautilusWsMessage::BinaryOptionMarketStats {
+            stats,
+            timestamp_ms,
+        } = first
+        else {
+            panic!("expected BinaryOptionMarketStats, was {first:?}");
+        };
+
+        assert_eq!(timestamp_ms, 1_797_643_200_123);
+        assert_eq!(stats.market_id, 19_109);
+        assert_eq!(stats.mid_price, None);
+        assert_eq!(stats.best_ask_price, None);
+        assert_eq!(stats.best_bid_price, Some(Decimal::ZERO));
+        assert_eq!(stats.last_trade_price, Decimal::ZERO);
+        assert_eq!(
+            stats.status,
+            crate::common::enums::LighterMarketStatus::Active
+        );
+
+        let update_all = json!({
+            "type": "update/bo_market_stats",
+            "channel": "bo_market_stats:all",
+            "bo_market_stats": {
+                "19109": {
+                    "symbol": "ETH-UPDOWN-5M-1797643500",
+                    "market_id": 19_109,
+                    "mid_price": "0.550",
+                    "best_ask_price": "0.560",
+                    "best_bid_price": "0.540",
+                    "last_trade_price": "0.550",
+                    "daily_base_token_volume": 10.5,
+                    "daily_quote_token_volume": 5.775,
+                    "daily_price_low": 0.45,
+                    "daily_price_high": 0.60,
+                    "daily_price_change": 0.1,
+                    "lifetime_quote_token_volume": 5.775,
+                    "open_interest": "12.0000",
+                    "status": "waiting-for-settlement",
+                    "outcome": 1
+                }
+            },
+            "timestamp": 1_797_643_500_456_u64
+        });
+        raw_tx
+            .send((1, Message::Text(update_all.to_string().into())))
+            .unwrap();
+        let second = handler.next().await.expect("bo_market_stats update");
+
+        let NautilusWsMessage::BinaryOptionMarketStats {
+            stats,
+            timestamp_ms,
+        } = second
+        else {
+            panic!("expected BinaryOptionMarketStats update, was {second:?}");
+        };
+
+        assert_eq!(timestamp_ms, 1_797_643_500_456);
+        assert_eq!(stats.best_bid_price, Some(Decimal::new(540, 3)));
+        assert_eq!(stats.best_ask_price, Some(Decimal::new(560, 3)));
+        assert_eq!(
+            stats.status,
+            crate::common::enums::LighterMarketStatus::WaitingForSettlement
+        );
+        assert_eq!(stats.outcome, 1);
+
+        drop(cmd_tx);
+    }
+
+    #[rstest]
+    fn test_handle_trades_excludes_market_settlement_rows() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+
+        let bo = InstrumentAny::BinaryOption(
+            BinaryOption::builder()
+                .instrument_id(InstrumentId::from("BTC-UPDOWN-1H-18954-BO.LIGHTER"))
+                .raw_symbol(Symbol::new("BTC-UPDOWN-1H"))
+                .asset_class(AssetClass::Alternative)
+                .currency(Currency::USDC())
+                .activation_ns(UnixNanos::from(1_000_000_000))
+                .expiration_ns(UnixNanos::from(2_000_000_000))
+                .price_precision(3)
+                .size_precision(3)
+                .price_increment(Price::from("0.001"))
+                .size_increment(Quantity::from("0.001"))
+                .ts_event(UnixNanos::from(1))
+                .ts_init(UnixNanos::from(1))
+                .build()
+                .unwrap(),
+        );
+        handler.instruments.insert(18_954, bo);
+
+        let execution: LighterTrade = serde_json::from_value(json!({
+            "trade_id": 1001,
+            "tx_hash": "abc",
+            "type": "trade",
+            "market_id": 18_954,
+            "size": "2.500",
+            "price": "0.520",
+            "usd_amount": "1.300",
+            "ask_id": 10,
+            "bid_id": 11,
+            "ask_client_id": 0,
+            "bid_client_id": 0,
+            "ask_account_id": 1,
+            "bid_account_id": 2,
+            "is_maker_ask": true,
+            "block_height": 100,
+            "timestamp": 1_797_643_210_000_i64,
+            "transaction_time": 1_797_643_210_000_000_i64
+        }))
+        .unwrap();
+        let mut settlement = execution.clone();
+        settlement.trade_id = 1002;
+        settlement.trade_type = LighterTradeType::MarketSettlement;
+        settlement.price = Decimal::new(393, 3);
+
+        let messages =
+            handler.handle_trades(&[execution, settlement.clone()], &[], UnixNanos::from(5));
+        assert_eq!(messages.len(), 1);
+
+        let NautilusWsMessage::Trades(ticks) = &messages[0] else {
+            panic!("expected Trades");
+        };
+
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].trade_id.as_str(), "1001");
+        assert_eq!(ticks[0].price.as_decimal(), Decimal::new(520, 3));
+
+        // Settlement-only frame emits no ticks at all.
+        let settlement_only = handler.handle_trades(&[settlement], &[], UnixNanos::from(6));
+        assert!(settlement_only.is_empty());
+
+        // Candles on binary option instruments are skipped to keep underlying oracle candles separate.
+        let candles = vec![
+            LighterWsCandle {
+                t: 1_797_643_200_000,
+                o: Decimal::new(50, 2),
+                h: Decimal::new(55, 2),
+                l: Decimal::new(48, 2),
+                c: Decimal::new(52, 2),
+                v: Decimal::new(10, 0),
+                quote_volume: Decimal::new(5, 0),
+                i: 1,
+            },
+            LighterWsCandle {
+                t: 1_797_643_260_000,
+                o: Decimal::new(52, 2),
+                h: Decimal::new(58, 2),
+                l: Decimal::new(51, 2),
+                c: Decimal::new(57, 2),
+                v: Decimal::new(12, 0),
+                quote_volume: Decimal::new(6, 0),
+                i: 2,
+            },
+        ];
+        let bars =
+            handler.handle_candles(Ustr::from("candle:18954:1m"), &candles, UnixNanos::from(7));
+        assert!(bars.is_empty());
     }
 }

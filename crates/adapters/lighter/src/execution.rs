@@ -120,6 +120,7 @@ use crate::{
             quantity_from_decimal,
         },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
+        settlement::{BinaryOptionCloseBarrier, CloseBarrierRegistration},
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, binary_option_market_id_from_instrument_id,
             format_binary_option_instrument_id_with_venue, format_instrument_id_with_venue,
@@ -275,6 +276,8 @@ pub struct LighterExecutionClient {
     dispatch: WsDispatchState,
     nonce_recovery_inflight: Arc<AtomicBool>,
     auth_refresh_notify: Arc<tokio::sync::Notify>,
+    binary_option_close_barrier: Arc<Mutex<BinaryOptionCloseBarrier>>,
+    binary_option_close_registration: Option<CloseBarrierRegistration>,
 }
 
 impl LighterExecutionClient {
@@ -412,7 +415,21 @@ impl LighterExecutionClient {
             dispatch: WsDispatchState::new(),
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            binary_option_close_barrier: Arc::new(Mutex::new(BinaryOptionCloseBarrier::default())),
+            binary_option_close_registration: None,
         })
+    }
+
+    fn ensure_binary_option_close_barrier_registered(&mut self) {
+        if self.binary_options_config().is_some()
+            && self.binary_option_close_registration.is_none()
+            && let Some(sender) = try_get_data_event_sender()
+        {
+            self.binary_option_close_registration = Some(CloseBarrierRegistration::new(
+                sender,
+                &self.binary_option_close_barrier,
+            ));
+        }
     }
 
     /// Returns a reference to the configuration.
@@ -1933,7 +1950,11 @@ impl LighterExecutionClient {
                                 | NautilusWsMessage::Bar(_)
                                 | NautilusWsMessage::MarkPrice(_)
                                 | NautilusWsMessage::IndexPrice(_)
-                                | NautilusWsMessage::FundingRate(_),
+                                | NautilusWsMessage::FundingRate(_)
+                                | NautilusWsMessage::BinaryOptionMarketStats { .. }
+                                | NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
+                                    ..
+                                },
                             ) => {}
                             None => {
                                 log::debug!("Lighter execution next_event returned None");
@@ -7467,6 +7488,8 @@ impl ExecutionClient for LighterExecutionClient {
         self.emitter.set_sender(sender);
         self.subscribe_applied_fills();
 
+        self.ensure_binary_option_close_barrier_registered();
+
         if self.core.is_started() {
             return Ok(());
         }
@@ -7516,6 +7539,7 @@ impl ExecutionClient for LighterExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.ensure_binary_option_close_barrier_registered();
 
         if self.core.is_connected() && self.pending_tasks.is_open() {
             return Ok(());

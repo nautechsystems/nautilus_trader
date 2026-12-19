@@ -52,6 +52,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use ustr::Ustr;
 
 use crate::{
     common::{
@@ -59,9 +60,9 @@ use crate::{
             DISCONNECT_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RECONNECT_BASE_BACKOFF,
             RECONNECT_MAX_BACKOFF,
         },
-        enums::{LighterCandleResolution, LighterEnvironment},
+        enums::{LighterCandleResolution, LighterEnvironment, LighterProductType},
         rate_limit::ws_message_rate_limiter,
-        symbol::MarketRegistry,
+        symbol::{MarketRegistry, product_type_from_instrument_id},
         urls::lighter_ws_url,
     },
     websocket::{
@@ -79,6 +80,14 @@ struct SubscriptionArgs {
     channel: LighterWsChannel,
     auth: Option<SecretString>,
     generation: u64,
+}
+
+pub(crate) struct PendingSubscribe {
+    channel: LighterWsChannel,
+    topic: String,
+    generation: u64,
+    session: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    response_rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
 }
 
 /// Outer Lighter WebSocket client.
@@ -932,6 +941,14 @@ impl LighterWebSocketClient {
             )));
         }
 
+        if product_type_from_instrument_id(&instrument_id)
+            == Some(LighterProductType::BinaryOptions)
+        {
+            return Err(LighterWsError::Client(format!(
+                "Lighter does not offer contract candle streams for binary option instruments: {instrument_id}",
+            )));
+        }
+
         let market_index = self.market_index_for(&instrument_id)?;
         self.send_subscribe(
             LighterWsChannel::Candle {
@@ -1015,6 +1032,80 @@ impl LighterWebSocketClient {
         selection: LighterMarketSelection,
     ) -> Result<(), LighterWsError> {
         self.send_unsubscribe(LighterWsChannel::SpotMarketStats(selection))
+            .await
+    }
+
+    /// Subscribes to a binary option market-stats stream for all markets or a
+    /// single market index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command cannot be queued or the venue rejects
+    /// the subscription.
+    pub async fn subscribe_binary_option_market_stats(
+        &self,
+        selection: LighterMarketSelection,
+    ) -> Result<(), LighterWsError> {
+        self.send_subscribe(LighterWsChannel::BinaryOptionMarketStats(selection), None)
+            .await
+    }
+
+    pub(crate) fn is_binary_option_market_stats_active(&self, market_id: i64) -> bool {
+        let channel = Ustr::from("bo_market_stats");
+        let symbol = Ustr::from(&market_id.to_string());
+        self.subscriptions.is_subscribed(&channel, &symbol)
+    }
+
+    pub(crate) async fn enqueue_binary_option_market_stats_subscribe(
+        &self,
+        selection: LighterMarketSelection,
+    ) -> Result<PendingSubscribe, LighterWsError> {
+        let Some(pending) = self
+            .enqueue_subscribe_on_session(
+                LighterWsChannel::BinaryOptionMarketStats(selection),
+                None,
+                None,
+            )
+            .await?
+        else {
+            return Err(LighterWsError::Client(
+                "unexpected shared-reference skip for bo_market_stats subscribe".to_string(),
+            ));
+        };
+
+        Ok(pending)
+    }
+
+    pub(crate) async fn await_subscribe(
+        &self,
+        pending: PendingSubscribe,
+    ) -> Result<(), LighterWsError> {
+        let result = match pending.response_rx.await {
+            Ok(result) => result.map_err(LighterWsError::Client),
+            Err(e) => Err(LighterWsError::Client(format!(
+                "handler dropped subscription result for {}: {e}",
+                pending.topic,
+            ))),
+        };
+
+        let sender = self.cmd_tx.read().await;
+        if result.is_err() && sender.same_channel(&pending.session) {
+            self.remove_subscription_args(&pending.channel, pending.generation);
+        }
+
+        result
+    }
+
+    /// Unsubscribes from a binary option market-stats stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command cannot be queued.
+    pub async fn unsubscribe_binary_option_market_stats(
+        &self,
+        selection: LighterMarketSelection,
+    ) -> Result<(), LighterWsError> {
+        self.send_unsubscribe(LighterWsChannel::BinaryOptionMarketStats(selection))
             .await
     }
 
@@ -1168,12 +1259,12 @@ impl LighterWebSocketClient {
         self.send_subscribe_on_session(channel, auth, None).await
     }
 
-    async fn send_subscribe_on_session(
+    async fn enqueue_subscribe_on_session(
         &self,
         channel: LighterWsChannel,
         auth: Option<SecretString>,
         expected_session: Option<&tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
-    ) -> Result<(), LighterWsError> {
+    ) -> Result<Option<PendingSubscribe>, LighterWsError> {
         let topic = channel.topic_key();
         let sender = self.cmd_tx.read().await;
 
@@ -1186,7 +1277,7 @@ impl LighterWebSocketClient {
         if matches!(channel, LighterWsChannel::OrderBook(_))
             && !self.subscriptions.add_reference(&topic)
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let generation = self
@@ -1224,19 +1315,29 @@ impl LighterWebSocketClient {
         let session = sender.clone();
         drop(sender);
 
-        let result = match response_rx.await {
-            Ok(result) => result.map_err(LighterWsError::Client),
-            Err(e) => Err(LighterWsError::Client(format!(
-                "handler dropped subscription result for {topic}: {e}",
-            ))),
+        Ok(Some(PendingSubscribe {
+            channel,
+            topic,
+            generation,
+            session,
+            response_rx,
+        }))
+    }
+
+    async fn send_subscribe_on_session(
+        &self,
+        channel: LighterWsChannel,
+        auth: Option<SecretString>,
+        expected_session: Option<&tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
+    ) -> Result<(), LighterWsError> {
+        let Some(pending) = self
+            .enqueue_subscribe_on_session(channel, auth, expected_session)
+            .await?
+        else {
+            return Ok(());
         };
 
-        let sender = self.cmd_tx.read().await;
-        if result.is_err() && sender.same_channel(&session) {
-            self.remove_subscription_args(&channel, generation);
-        }
-
-        result
+        self.await_subscribe(pending).await
     }
 
     fn restore_subscription_args(
@@ -2146,6 +2247,31 @@ mod tests {
             .expect("newer subscribe task")
             .expect_err("newer generation must fail");
         assert!(!client.subscription_args.contains_key("market_stats:0"));
+    }
+
+    #[tokio::test]
+    async fn subscribe_candles_rejects_binary_option_instrument() {
+        let client = LighterWebSocketClient::new(
+            Some("wss://example/test".to_string()),
+            LighterEnvironment::Mainnet,
+            Arc::new(MarketRegistry::new()),
+            TransportBackend::default(),
+            10,
+            Duration::from_secs(5),
+            None,
+        );
+
+        let bo_id = InstrumentId::from("BTC-UPDOWN-1H-18954-BO.LIGHTER");
+
+        let err = client
+            .subscribe_candles(bo_id, LighterCandleResolution::OneMinute)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("binary option"),
+            "expected binary option candle rejection, was: {err}",
+        );
     }
 
     fn stub_instrument(id: InstrumentId) -> InstrumentAny {
