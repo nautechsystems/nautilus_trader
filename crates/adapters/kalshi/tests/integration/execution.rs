@@ -728,11 +728,12 @@ async fn aggregate_reports_omit_unfilled_external_orders(
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            let mut replies = vec![f["orders"].clone()];
+            if canceled {
+                replies.push(f["orders"].clone());
+            }
+            replies.push(f["cutoff"].clone());
+            replies
         };
 
         replies.extend([f["empty_fills"].clone(), f["empty_fills"].clone()]);
@@ -776,6 +777,18 @@ async fn aggregate_reports_omit_unfilled_external_orders(
         };
 
         let requests = peer.await.unwrap();
+
+        if !mass {
+            assert!(requests[0].contains("/portfolio/orders?"));
+            if canceled {
+                assert!(!requests[0].contains("status="));
+                assert!(requests[1].contains("/historical/orders?"));
+            } else {
+                assert!(requests[0].contains("status=resting"));
+                assert!(requests[1].contains("/historical/cutoff "));
+            }
+        }
+
         let fills = &requests[requests.len() - 2..];
         assert!(fills[0].contains("order_id=external-order"));
         assert!(fills[0].contains("exchange_index=3") && fills[0].contains("subaccount=0"));
@@ -1052,11 +1065,7 @@ async fn external_omissions_check_archived_fills_outside_report_window(#[case] m
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            vec![f["orders"].clone(), f["cutoff"].clone()]
         };
 
         replies.extend([f["empty_fills"].clone(), archived]);
@@ -1117,11 +1126,7 @@ async fn external_omissions_require_complete_fill_evidence(
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            vec![f["orders"].clone(), f["cutoff"].clone()]
         };
 
         if archive {
@@ -1222,24 +1227,50 @@ async fn mass_report_rejects_changes_after_its_fixed_fill_window(#[case] kind: &
 async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let f = report_fixtures();
+        let canceled_at = jiff::Timestamp::now();
+        let start = nautilus_core::datetime::try_datetime_to_unix_nanos(canceled_at).unwrap();
+        let mut open_orders = f["orders"].clone();
+        let mut canceled = open_orders["orders"][0].clone();
+        canceled["order_id"] = "canceled-order".into();
+        canceled["client_order_id"] = "canceled-client".into();
+        canceled["status"] = "canceled".into();
+        canceled["remaining_count_fp"] = "0.00".into();
+        canceled["last_update_time"] = canceled_at.to_string().into();
+        open_orders["orders"].as_array_mut().unwrap().push(canceled);
+
         let (listener, address) = http::bind_peer(0).await;
+        let (client, instrument, _) = report_client(address, true, true);
+        let ticker = format!("ticker={}", instrument.id.symbol);
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
-            for _ in 0..3 {
-                rest::reply(&listener, 200, f["orders"].clone()).await;
-                rest::reply(&listener, 200, f["orders"].clone()).await;
+            let request = rest::reply(&listener, 200, open_orders).await;
+            let target = request.split_ascii_whitespace().nth(1).unwrap();
+            let (path, query) = target.split_once('?').unwrap();
+            assert_eq!(path, "/custom/v3/portfolio/orders");
+            let query: Vec<_> = query.split('&').collect();
+            assert!(query.contains(&"status=resting"), "{target}");
+            assert!(query.contains(&"exchange_index=3"), "{target}");
+            assert!(query.contains(&"subaccount=0"), "{target}");
+            assert!(query.contains(&ticker.as_str()), "{target}");
+            assert!(!target.contains("min_ts="), "{target}");
+
+            for _ in 0..2 {
+                let live = rest::reply(&listener, 200, f["orders"].clone()).await;
+                assert!(live.starts_with("GET /custom/v3/portfolio/orders?"));
+                assert!(!live.contains("status="));
+                let archive = rest::reply(&listener, 200, f["orders"].clone()).await;
+                assert!(archive.starts_with("GET /custom/v3/historical/orders?"));
             }
         });
 
-        let (client, instrument, _) = report_client(address, true, true);
-        let start = Some(get_atomic_clock_realtime().get_time_ns());
         let report = client
             .generate_order_status_reports(&GenerateOrderStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(1),
                 true,
                 Some(instrument.id),
-                start,
+                Some(start),
                 None,
                 None,
                 None,
@@ -1248,6 +1279,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
             .unwrap();
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].venue_order_id, VenueOrderId::from("order-a"));
+        assert_eq!(report[0].order_status, OrderStatus::PartiallyFilled);
         let mut foreign = instrument.id;
         foreign.symbol = Symbol::from("ANOTHER-MARKET");
         let empty = client
