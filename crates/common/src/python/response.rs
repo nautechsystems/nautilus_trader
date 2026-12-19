@@ -217,7 +217,8 @@ where
                 replay_released_bars::<T>(actor_id);
             }
             scope.leave();
-            drain_groups::<T>(py, actor_id, instance.as_ref(), &scope);
+            let request_id = *envelope.correlation_id();
+            drain_groups::<T>(py, actor_id, instance.as_ref(), scope, request_id);
         });
     })
 }
@@ -244,13 +245,21 @@ fn drain_groups<T>(
     py: Python<'_>,
     actor_id: Ustr,
     instance: Option<&Py<PyAny>>,
-    origin: &ResponseScope,
+    origin: ResponseScope,
+    request_id: UUID4,
 ) where
     T: DataActor + HookOwner + Debug + 'static,
 {
+    let mut origin = Some(origin);
+
     loop {
         let prepared = read_actor::<T, _>(actor_id, |actor| {
-            if !actor.core().is_response_current(origin) {
+            if !actor.core().is_response_current(origin.as_ref()?) {
+                return None;
+            }
+
+            if actor.core().groups_await_replay() {
+                queue_groups(actor, origin.take()?, request_id);
                 return None;
             }
 
@@ -375,7 +384,7 @@ where
     let (id, mut scope) = registered??;
 
     scope.leave();
-    drain_groups::<T>(py, actor_id, instance.as_ref(), &scope);
+    drain_groups::<T>(py, actor_id, instance.as_ref(), scope, id);
     Ok(id.to_string())
 }
 
@@ -594,7 +603,32 @@ fn queue_response<T>(
     }
 }
 
-// A queued envelope that reaches a Python component in the steps of the synchronous handler.
+// Queues the delivery of the ready groups behind the replay they wait for. The terminal envelope
+// only names the origin request and reaches no hook
+fn queue_groups<T>(actor: &T, origin: ResponseScope, request_id: UUID4)
+where
+    T: DataActor + HookOwner + Debug + 'static,
+{
+    let actor_id = actor.core().actor_id().inner();
+    let instance = actor.instance();
+    let envelope = DataResponseEnvelope::terminal(request_id, None);
+
+    queue::<T, _, _>(actor_id, &envelope, |envelope| {
+        Some(ResponseCallback {
+            actor_id,
+            envelope: envelope.clone(),
+            callback: None,
+            stage: ResponseStage::Groups,
+            instance,
+            scope: Some(origin),
+            wrapper: None,
+            group: None,
+        })
+    });
+}
+
+// A queued envelope that reaches a Python component in the steps of the synchronous handler, or
+// the group step of a response whose groups waited for a replay.
 // A step never destroys a callback or a Python object during preparation.
 struct ResponseCallback {
     actor_id: Ustr,
@@ -700,6 +734,12 @@ where
                     let origin = self.scope.as_mut()?;
                     origin.leave();
                     if !core.is_response_current(origin) {
+                        return None;
+                    }
+
+                    if core.groups_await_replay() {
+                        let origin = self.scope.take()?;
+                        queue_groups(&*actor, origin, *self.envelope.correlation_id());
                         return None;
                     }
 

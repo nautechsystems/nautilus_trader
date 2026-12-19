@@ -3281,7 +3281,8 @@ pub trait DataActor {
     /// disposal, fault, or [`Component::release_subscriptions`].
     /// Groups can contain other groups and can share children.
     ///
-    /// A group of completed requests can notify before this method returns. Groups created in
+    /// A group of completed requests can notify before this method returns. While held warmup
+    /// bars await a queued replay, it notifies after that replay instead. Groups created in
     /// a response hook notify after that hook returns, in readiness order. Groups made ready by
     /// the same child notify in registration order. Hook errors are logged and do not block groups.
     /// Supply a previously stored `request_id` to correlate completion that occurs before return.
@@ -7025,13 +7026,22 @@ impl DataActorCore {
         &self.bar_warmup
     }
 
+    // Ready groups wait for the queued replay of the bars that completed requests released
     pub(crate) fn next_group_response(
         &self,
     ) -> Option<(
         DataResponseEnvelope,
         Option<TypedHandler<DataResponseEnvelope>>,
     )> {
+        if self.bar_warmup.replay_queued() {
+            return None;
+        }
         self.requests.borrow_mut().next_group_response()
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn groups_await_replay(&self) -> bool {
+        self.bar_warmup.replay_queued() && self.requests.borrow().has_ready_groups()
     }
 
     // Returns the handlers of the cleared requests, whose destruction can run author code
@@ -7204,20 +7214,24 @@ where
     }
 }
 
-// Delivers a replayed bar while it is still the next bar to replay
+// Delivers a replayed bar while it is still the next bar to replay, then the groups that waited
+// for the replay once it ends
 fn handle_released_bar<T>(actor: &mut T, replay: &BarReplay)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    let Some((bar, current)) = actor.core().bar_warmup.take_replay(replay) else {
-        return;
-    };
+    if let Some((bar, current)) = actor.core().bar_warmup.take_replay(replay) {
+        let stale = actor.core().stale_delivery;
+        if !current {
+            actor.core_mut().stale_delivery = true;
+        }
+        actor.handle_bar(&bar);
 
-    // The queued delivery clears the flag when the handler returns
-    if !current {
-        actor.core_mut().stale_delivery = true;
+        // The groups below see the staleness of this callback, not of the bar
+        actor.core_mut().stale_delivery = stale;
     }
-    actor.handle_bar(&bar);
+
+    actor.drain_request_groups();
 }
 
 /// Delivers to `actor` the live bars its completed `update_subscriptions` requests released

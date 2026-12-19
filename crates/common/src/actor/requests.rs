@@ -140,6 +140,11 @@ impl RequestLifecycle {
         true
     }
 
+    #[cfg(feature = "python")]
+    pub(super) fn has_ready_groups(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     pub(super) fn next_group_response(
         &mut self,
     ) -> Option<(
