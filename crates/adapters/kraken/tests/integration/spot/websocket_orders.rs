@@ -106,7 +106,6 @@ async fn start_mock_server() -> (SocketAddr, Arc<MockServerState>) {
         axum::serve(listener, app).await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, state)
 }
 

@@ -47,6 +47,7 @@ use nautilus_model::{
 };
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::net::TcpSocket;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -219,7 +220,6 @@ async fn start_test_server(state: Arc<TestServerState>) -> String {
         axum::serve(listener, app).await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
     format!("ws://{addr}/v2")
 }
 
@@ -253,7 +253,12 @@ async fn test_websocket_connection(#[case] endpoint: &str) {
     let result = client.connect().await;
     assert!(result.is_ok(), "Failed to connect: {result:?}");
 
-    assert!(*state.connection_count.lock().await > 0);
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(*state.connection_count.lock().await, 1);
     let event = tokio::time::timeout(Duration::from_secs(2), system_rx.recv())
         .await
         .unwrap()
@@ -924,8 +929,12 @@ async fn test_websocket_reconnection_after_disconnect() {
     client.wait_until_active(5.0).await.unwrap();
 
     assert!(client.is_active());
-    let initial_count = *state.connection_count.lock().await;
-    assert!(initial_count > 0);
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(*state.connection_count.lock().await, 1);
 
     // Disconnect
     client.disconnect().await.unwrap();
@@ -937,8 +946,12 @@ async fn test_websocket_reconnection_after_disconnect() {
     client.wait_until_active(5.0).await.unwrap();
 
     assert!(client.is_active());
-    let new_count = *state.connection_count.lock().await;
-    assert!(new_count > initial_count);
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(*state.connection_count.lock().await, 2);
 
     client.disconnect().await.unwrap();
 }
@@ -1006,18 +1019,22 @@ async fn test_websocket_subscription_after_reconnect() {
 
 #[rstest]
 #[tokio::test]
-async fn test_websocket_connection_to_invalid_url() {
+async fn test_websocket_connection_refused() {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = socket.local_addr().unwrap();
+
     let config = KrakenDataClientConfig {
-        ws_public_url: Some("ws://127.0.0.1:59999/invalid".to_string()),
+        ws_public_url: Some(format!("ws://{addr}/invalid")),
         ..Default::default()
     };
 
     let mut client =
         KrakenSpotWebSocketClient::new(config, CancellationToken::new(), None).unwrap();
 
-    // Connection should fail
     let result = client.connect().await;
-    assert!(result.is_err() || !client.is_active());
+    assert!(matches!(result, Err(KrakenWsError::ConnectionError(_))));
+    assert!(!client.is_active());
 }
 
 #[rstest]
@@ -1076,8 +1093,11 @@ async fn test_websocket_multiple_rapid_connections() {
     }
 
     // Verify server saw multiple connections
-    let total_connections = *state.connection_count.lock().await;
-    assert!(total_connections >= 3);
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 3 },
+        Duration::from_secs(5),
+    )
+    .await;
 }
 
 #[rstest]

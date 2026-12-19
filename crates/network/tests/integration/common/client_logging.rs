@@ -15,12 +15,16 @@
 
 use std::sync::{Mutex, Once};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async,
     tungstenite::{
-        Message,
+        Error, Message,
         handshake::server::{Request, Response},
     },
 };
@@ -82,40 +86,31 @@ pub(super) async fn start_server(connections: usize, status: Option<u16>) -> Web
 
     let task = tokio::spawn(async move {
         let mut captured = Vec::new();
+        let mut handshakes = FuturesUnordered::new();
         let mut sockets = tokio::task::JoinSet::new();
 
-        for _ in 0..connections {
-            let (stream, _) = listener.accept().await.unwrap();
-
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the handshake callback error type"
-            )]
-            let socket = accept_hdr_async(stream, |request: &Request, response: Response| {
-                captured.push(request.uri().to_string());
-
-                if let Some(status) = status {
-                    return Err(Response::builder()
-                        .status(status)
-                        .body(Some("URL_SECRET_BODY".to_string()))
-                        .unwrap());
-                }
-
-                Ok(response)
-            })
-            .await;
-
-            let socket = match socket {
-                Ok(socket) => socket,
-                Err(_) => {
-                    assert!(status.is_some());
+        while captured.len() < connections {
+            let handshake = tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.unwrap();
+                    handshakes.push(accept_websocket(stream, status));
                     continue;
                 }
+                Some(handshake) = handshakes.next() => handshake,
             };
 
-            sockets.spawn(serve_socket(socket));
+            let Some((target, socket)) = handshake else {
+                continue;
+            };
+
+            captured.push(target);
+
+            if let Some(socket) = socket {
+                sockets.spawn(serve_socket(socket));
+            }
         }
 
+        drop(handshakes);
         tx.send(captured).unwrap();
 
         while sockets.join_next().await.is_some() {}
@@ -129,7 +124,43 @@ pub(super) async fn start_server(connections: usize, status: Option<u16>) -> Web
     }
 }
 
-async fn serve_socket(mut socket: WebSocketStream<tokio::net::TcpStream>) {
+pub(super) async fn accept_websocket<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    status: Option<u16>,
+) -> Option<(String, Option<WebSocketStream<S>>)> {
+    let mut target = None;
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the handshake callback error type"
+    )]
+    let result = accept_hdr_async(stream, |request: &Request, response: Response| {
+        target = Some(request.uri().to_string());
+
+        if let Some(status) = status {
+            return Err(Response::builder()
+                .status(status)
+                .body(Some("URL_SECRET_BODY".to_string()))
+                .unwrap());
+        }
+
+        Ok(response)
+    })
+    .await;
+
+    let target = target?;
+
+    let socket = match result {
+        Ok(socket) => Some(socket),
+        Err(Error::Http(response)) if status == Some(response.status().as_u16()) => None,
+        Err(Error::Io(_)) => return None,
+        Err(e) => panic!("WebSocket handshake failed: {e}"),
+    };
+
+    Some((target, socket))
+}
+
+async fn serve_socket(mut socket: WebSocketStream<TcpStream>) {
     while let Some(Ok(message)) = socket.next().await {
         if let Message::Text(text) = &message
             && let Ok(request) = serde_json::from_str::<serde_json::Value>(text)

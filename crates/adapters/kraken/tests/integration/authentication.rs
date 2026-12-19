@@ -63,9 +63,6 @@ async fn test_http_client_get_websockets_token() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    // Give server time to start
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
     // Create HTTP client with credentials (API secret must be base64-encoded)
     let client = KrakenSpotHttpClient::with_credentials(
         "test_api_key".to_string(),
@@ -103,9 +100,6 @@ async fn test_websocket_client_authenticate() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-
-    // Give server time to start
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Create WebSocket client with credentials (API secret must be base64-encoded)
     let config = KrakenDataClientConfig {
