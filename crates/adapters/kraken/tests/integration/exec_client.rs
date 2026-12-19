@@ -11731,6 +11731,84 @@ async fn test_futures_post_submit_lookup_failure_is_resolved_by_later_stream_acc
     }
 }
 
+/// An update of a trailing stop placed outside the client, taken from Kraken's documented
+/// `open_orders_snapshot`, reaches the engine as a stop-market order at its current trigger, and
+/// Kraken's documented cancel frame, which names only the order ID, closes it.
+#[rstest]
+#[tokio::test]
+async fn test_futures_external_trailing_stop_reports_as_a_stop_market_order_until_canceled() {
+    let (_client, mut rx, _cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let mut snapshot: Value = serde_json::from_str(&load_test_data(
+        "ws_futures_open_orders_snapshot_trailing_stop.json",
+    ))
+    .unwrap();
+    let mut order = snapshot["orders"][1].take();
+    assert_eq!(order["type"], "trailing_stop");
+    order["instrument"] = json!("PI_XBTUSD");
+    let update = json!({
+        "feed": "open_orders",
+        "order": order,
+        "is_cancel": false,
+        "reason": "new_placed_order_by_user",
+    });
+
+    state.ws_message_tx.send(update.to_string()).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await
+    {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            assert_eq!(
+                report.venue_order_id,
+                VenueOrderId::from("59302619-41d2-4f0b-941f-7e7914760ad3"),
+            );
+            assert_eq!(
+                (
+                    report.order_type,
+                    report.trigger_price,
+                    report.trigger_type,
+                    report.time_in_force,
+                ),
+                (
+                    OrderType::StopMarket,
+                    Some(Price::from("3200.1")),
+                    Some(TriggerType::MarkPrice),
+                    TimeInForce::Gtc,
+                ),
+            );
+        }
+        other => panic!("Expected an order status report, was {other:?}"),
+    }
+
+    let cancel = json!({
+        "feed": "open_orders",
+        "order_id": "59302619-41d2-4f0b-941f-7e7914760ad3",
+        "is_cancel": true,
+        "reason": "cancelled_by_user",
+    });
+    state.ws_message_tx.send(cancel.to_string()).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await
+    {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            assert_eq!(
+                (report.venue_order_id, report.order_status),
+                (
+                    VenueOrderId::from("59302619-41d2-4f0b-941f-7e7914760ad3"),
+                    OrderStatus::Canceled,
+                ),
+            );
+        }
+        other => panic!("Expected an order status report, was {other:?}"),
+    }
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_futures_structured_submit_rejection_emits_rejected() {

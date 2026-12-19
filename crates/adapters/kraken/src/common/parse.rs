@@ -1043,6 +1043,7 @@ pub(crate) fn parse_futures_order_type_time_in_force(
         | KrakenFuturesOrderType::StopLower
         | KrakenFuturesOrderType::TakeProfit
         | KrakenFuturesOrderType::StopLoss
+        | KrakenFuturesOrderType::TrailingStop
         | KrakenFuturesOrderType::Unknown => (TimeInForce::Gtc, false),
     }
 }

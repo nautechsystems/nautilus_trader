@@ -1299,6 +1299,10 @@ take these values as follows:
 A resting post-only order adopted from a report that does not state it keeps `GTC` and not post-only: no later
 report changes an adopted order's time in force or post-only flag.
 
+The order feed's own example also carries a `trailing_stop` order. The adapter submits no Futures trailing stops, but
+another client can, and a delta for one reports a `STOP_MARKET` order at its `stop_price`, the current trigger, as
+Spot reconciliation rebuilds a trailing stop as a stop.
+
 #### Order history and pricing
 
 The adapter reads order lifecycle events from
