@@ -2527,23 +2527,32 @@ impl KrakenFuturesHttpClient {
         )?;
 
         let response = self.inner.send_order_params(&params).await?;
+        let succeeded = response.result == KrakenApiResult::Success;
 
-        if response.result != KrakenApiResult::Success {
-            return Err(KrakenSubmitOrderError::Rejected {
-                reason: response
-                    .error
-                    .unwrap_or_else(|| "Unknown error".to_string()),
+        let Some(send_status) = response.send_status else {
+            if succeeded {
+                return Err(KrakenSubmitOrderError::MissingStatus.into());
             }
-            .into());
-        }
 
-        let send_status = response
-            .send_status
-            .ok_or(KrakenSubmitOrderError::MissingStatus)?;
+            return Err(match response.error.filter(|code| !code.is_empty()) {
+                Some(code) if is_futures_submit_error_rejection(&code) => {
+                    KrakenSubmitOrderError::Rejected { reason: code }.into()
+                }
+                Some(code) => KrakenHttpError::ApiError(vec![code]).into(),
+                None => KrakenHttpError::ApiError(vec![
+                    "send request failed without a reason".to_string(),
+                ])
+                .into(),
+            });
+        };
+
+        // An error result does not confirm the order, and a rejected order cannot take a fill, so a
+        // placed status in the one and a refusal beside an execution leave the outcome unknown
+        let refusable = !send_status.has_execution();
 
         match send_status.status.as_str() {
-            "placed" | "filled" => {}
-            "postWouldExecute" => {
+            "placed" | "filled" if succeeded => {}
+            "postWouldExecute" if refusable => {
                 let reason = send_status
                     .order_events
                     .as_ref()
@@ -2555,7 +2564,7 @@ impl KrakenFuturesHttpClient {
                 }
                 .into());
             }
-            status if is_futures_submit_rejection(status) => {
+            status if refusable && is_futures_submit_rejection(status) => {
                 return Err(KrakenSubmitOrderError::Rejected {
                     reason: status.to_string(),
                 }
@@ -3222,8 +3231,38 @@ pub(crate) fn order_identifier(
     }
 }
 
+/// Whether a send status states that the venue did not place the order.
+///
+/// The list holds the placement refusals Kraken lists in its send-order and batch-order
+/// documentation and, for `maxOpenInterestViolation`, in its Maker Protection guide. The
+/// documentation lists `marketIsPostOnly`, `wouldIncreasePriceDislocation` and
+/// `fixedLeverageTooHigh` without a description, but its order errors carry the same three
+/// conditions. `reduceOnlyWouldIncreasePosition` is the one status it does not list.
+///
+/// The statuses that answer an edit or a cancel are left out, and so is `partiallyFilled`, which
+/// the documentation lists without a description.
 pub(crate) fn is_futures_submit_rejection(status: &str) -> bool {
     matches!(
+        status,
+        "invalidSide"
+            | "invalidPrice"
+            | "selfFill"
+            | "tooManySmallOrders"
+            | "tooManyOrders"
+            | "maxPositionViolation"
+            | "maxOpenInterestViolation"
+            | "marketSuspended"
+            | "marketInactive"
+            | "marketIsPostOnly"
+            | "marketIsCancelOnly"
+            | "outsidePriceCollar"
+            | "wouldIncreasePriceDislocation"
+            | "wouldNotReducePosition"
+            | "fixedLeverageTooHigh"
+            | "makerProtectionOrderLimitExceeded"
+            | "wouldProcessAfterSpecifiedTime"
+            | "invalidDomainConfiguration"
+    ) || matches!(
         status.parse::<KrakenSendStatus>(),
         Ok(KrakenSendStatus::InsufficientAvailableFunds
             | KrakenSendStatus::InvalidOrderType
@@ -3237,6 +3276,21 @@ pub(crate) fn is_futures_submit_rejection(status: &str) -> bool {
             | KrakenSendStatus::ClientOrderIdTooLong
             | KrakenSendStatus::ClientOrderIdInvalid)
     )
+}
+
+/// Whether a Kraken Futures error code refuses an order request, so the venue did not place the
+/// order.
+///
+/// Every code that refuses an edit refuses an order too, and so do the codes stating that the
+/// account may not trade derivatives.
+fn is_futures_submit_error_rejection(code: &str) -> bool {
+    is_futures_modify_error_rejection(code)
+        || matches!(
+            code,
+            "accountVerificationIncomplete"
+                | "derivativesTermsNotAccepted"
+                | "investorTypeNotEligible"
+        )
 }
 
 /// Whether an edit status states that the venue did not apply the edit.
@@ -5456,8 +5510,8 @@ mod tests {
         response.to_string()
     }
 
-    /// The error response the edit API documents, carrying `code` as its error, or no code.
-    fn edit_error_response(code: Option<&str>) -> String {
+    /// The error response the edit and send APIs document, carrying `code` as its error, or no code.
+    fn venue_error_response(code: Option<&str>) -> String {
         let mut response = serde_json::json!({
             "result": "error",
             "serverTime": "2020-08-27T17:03:33.196Z",
@@ -5792,7 +5846,7 @@ mod tests {
     #[tokio::test]
     async fn test_modify_order_rejects_an_error_code_refusing_the_edit(#[case] code: &str) {
         let error = modify_order_answered_with(
-            edit_error_response(Some(code)),
+            venue_error_response(Some(code)),
             Some(DOCUMENTED_EDIT_ORDER_ID),
         )
         .await
@@ -5820,7 +5874,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let error =
-            modify_order_answered_with(edit_error_response(code), Some(DOCUMENTED_EDIT_ORDER_ID))
+            modify_order_answered_with(venue_error_response(code), Some(DOCUMENTED_EDIT_ORDER_ID))
                 .await
                 .unwrap_err();
 
@@ -6048,9 +6102,13 @@ mod tests {
         (response.to_string(), order_id, symbol)
     }
 
-    /// The report of a buy limit submitted on `symbol` to a venue answering the send with `send`
+    /// The outcome of a buy limit submitted on `symbol` to a venue answering the send with `send`
     /// and the open-order read with `open_orders`.
-    async fn submit_report(send: String, open_orders: String, symbol: &str) -> OrderStatusReport {
+    async fn submit_order_answered_with(
+        send: String,
+        open_orders: String,
+        symbol: &str,
+    ) -> anyhow::Result<OrderStatusReport> {
         use axum::{Router, http::header, routing::any};
 
         let app = Router::new()
@@ -6104,7 +6162,269 @@ mod tests {
                 false,
             )
             .await
-            .unwrap()
+    }
+
+    /// The error of an order submitted to a venue answering the send with `send`, which lists no
+    /// open order.
+    async fn submit_error(send: String) -> anyhow::Error {
+        submit_order_answered_with(
+            send,
+            r#"{"result":"success","openOrders":[]}"#.to_string(),
+            "PF_XBTUSD",
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// Kraken's documented rejected send response answering `result` with `status`, and with `code`
+    /// as its error.
+    fn send_response_with_status(result: &str, status: &str, code: Option<&str>) -> String {
+        let order_id = "614a5298-0071-450f-83c6-0617ce8c6bc4";
+        let mut response = serde_json::json!({
+            "result": result,
+            "sendStatus": {
+                "order_id": order_id,
+                "status": status,
+                "receivedTime": "2019-09-05T16:32:54.076Z",
+                "orderEvents": [{
+                    "type": "REJECT",
+                    "uid": order_id,
+                    "reason": "IOC_WOULD_NOT_EXECUTE",
+                    "order": {
+                        "orderId": order_id,
+                        "cliOrdId": null,
+                        "type": "lmt",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "quantity": 10000,
+                        "filled": 0,
+                        "limitPrice": 9400,
+                        "reduceOnly": true,
+                        "timestamp": "2019-09-05T16:32:54.076Z",
+                        "lastUpdateTimestamp": "2019-09-05T16:32:54.076Z",
+                    },
+                }],
+            },
+            "serverTime": "2019-09-05T16:32:54.077Z",
+        });
+
+        if let Some(code) = code {
+            response["error"] = serde_json::json!(code);
+        }
+        response.to_string()
+    }
+
+    /// A status stating the venue did not place the order rejects it.
+    #[rstest]
+    #[case::invalid_order_type("invalidOrderType")]
+    #[case::invalid_side("invalidSide")]
+    #[case::invalid_size("invalidSize")]
+    #[case::invalid_price("invalidPrice")]
+    #[case::insufficient_available_funds("insufficientAvailableFunds")]
+    #[case::self_fill("selfFill")]
+    #[case::too_many_small_orders("tooManySmallOrders")]
+    #[case::too_many_orders("tooManyOrders")]
+    #[case::max_position_violation("maxPositionViolation")]
+    #[case::max_open_interest_violation("maxOpenInterestViolation")]
+    #[case::market_suspended("marketSuspended")]
+    #[case::market_inactive("marketInactive")]
+    #[case::market_is_post_only("marketIsPostOnly")]
+    #[case::market_is_cancel_only("marketIsCancelOnly")]
+    #[case::outside_price_collar("outsidePriceCollar")]
+    #[case::would_increase_price_dislocation("wouldIncreasePriceDislocation")]
+    #[case::ioc_would_not_execute("iocWouldNotExecute")]
+    #[case::would_cause_liquidation("wouldCauseLiquidation")]
+    #[case::would_not_reduce_position("wouldNotReducePosition")]
+    #[case::reduce_only_would_increase_position("reduceOnlyWouldIncreasePosition")]
+    #[case::fixed_leverage_too_high("fixedLeverageTooHigh")]
+    #[case::maker_protection_order_limit_exceeded("makerProtectionOrderLimitExceeded")]
+    #[case::would_process_after_specified_time("wouldProcessAfterSpecifiedTime")]
+    #[case::invalid_domain_configuration("invalidDomainConfiguration")]
+    #[case::client_order_id_already_exist("clientOrderIdAlreadyExist")]
+    #[case::client_order_id_too_big("clientOrderIdTooBig")]
+    #[case::client_order_id_too_long("clientOrderIdTooLong")]
+    #[case::client_order_id_invalid("clientOrderIdInvalid")]
+    #[tokio::test]
+    async fn test_submit_order_rejects_a_refusal_status(#[case] status: &str) {
+        let error = submit_error(send_response_with_status("success", status, None)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// An error response carrying a status that refuses the order rejects it by that status,
+    /// whatever error code accompanies it.
+    #[rstest]
+    #[case::no_code("invalidPrice", None)]
+    #[case::with_a_refusal_code("invalidPrice", Some("invalidArgument"))]
+    #[case::with_an_unsettled_code("invalidPrice", Some("apiLimitExceeded"))]
+    #[case::cancel_only_both_forms("marketIsCancelOnly", Some("cancelOnly"))]
+    #[tokio::test]
+    async fn test_submit_order_error_response_rejects_a_refusal_status(
+        #[case] status: &str,
+        #[case] code: Option<&str>,
+    ) {
+        let error = submit_error(send_response_with_status("error", status, code)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A refused post-only order is rejected under the marker that flags the rejection as due to
+    /// post-only, whichever result accompanies the status.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_marks_a_post_only_refusal(
+        #[values("success", "error")] result: &str,
+    ) {
+        let error = submit_error(send_response_with_status(result, "postWouldExecute", None)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason })
+                    if reason.starts_with("POST_ONLY_REJECTED: ")
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A status that does not state a refused placement leaves the outcome unknown, and so does an
+    /// error result on a placed or filled order.
+    #[rstest]
+    #[case::partially_filled("success", "partiallyFilled", None)]
+    #[case::not_found("success", "notFound", None)]
+    #[case::edit_status("success", "orderForEditNotFound", None)]
+    #[case::undocumented("success", "processing", None)]
+    #[case::undocumented_with_an_error("error", "processing", Some("invalidArgument"))]
+    #[case::placed_with_an_error("error", "placed", None)]
+    #[case::filled_with_an_error("error", "filled", Some("Server Error"))]
+    #[tokio::test]
+    async fn test_submit_order_leaves_another_status_unknown(
+        #[case] result: &str,
+        #[case] status: &str,
+        #[case] code: Option<&str>,
+    ) {
+        let error = submit_error(send_response_with_status(result, status, code)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::UnknownStatus { status: unknown }) if unknown == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A refusal status beside an execution leaves the outcome unknown, since a rejected order could
+    /// not take the fill.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_leaves_a_refusal_after_an_execution_unknown(
+        #[values("selfFill", "iocWouldNotExecute", "postWouldExecute")] status: &str,
+        #[values("success", "error")] result: &str,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(DOCUMENTED_SEND_EXECUTED).unwrap();
+        response["result"] = serde_json::json!(result);
+        response["sendStatus"]["status"] = serde_json::json!(status);
+
+        let error = submit_error(response.to_string()).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::UnknownStatus { status: unknown }) if unknown == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// The documented error response rejects the order when its code refuses the request or the
+    /// account.
+    #[rstest]
+    #[case::invalid_argument("invalidArgument")]
+    #[case::required_argument_missing("requiredArgumentMissing")]
+    #[case::json_parse_error("Json Parse Error")]
+    #[case::not_found("notFound")]
+    #[case::market_unavailable("marketUnavailable")]
+    #[case::cancel_only("cancelOnly")]
+    #[case::authentication_error("authenticationError")]
+    #[case::nonce_below_threshold("nonceBelowThreshold")]
+    #[case::nonce_duplicate("nonceDuplicate")]
+    #[case::account_inactive("accountInactive")]
+    #[case::account_verification_incomplete("accountVerificationIncomplete")]
+    #[case::derivatives_terms_not_accepted("derivativesTermsNotAccepted")]
+    #[case::investor_type_not_eligible("investorTypeNotEligible")]
+    #[tokio::test]
+    async fn test_submit_order_rejects_an_error_code_refusing_the_order(#[case] code: &str) {
+        let error = submit_error(venue_error_response(Some(code))).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == code
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// The documented error response with any other code, or none, leaves the outcome unknown and
+    /// keeps the venue's code.
+    #[rstest]
+    #[case::rate_limited(Some("apiLimitExceeded"), "apiLimitExceeded")]
+    #[case::server_error(Some("Server Error"), "Server Error")]
+    #[case::unavailable(Some("Unavailable"), "Unavailable")]
+    #[case::unknown_error(Some("unknownError"), "unknownError")]
+    #[case::undocumented(Some("undocumentedError"), "undocumentedError")]
+    #[case::empty(Some(""), "send request failed without a reason")]
+    #[case::absent(None, "send request failed without a reason")]
+    #[tokio::test]
+    async fn test_submit_order_keeps_an_unsettled_error_code_as_an_api_error(
+        #[case] code: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let error = submit_error(venue_error_response(code)).await;
+
+        assert!(
+            error.downcast_ref::<KrakenSubmitOrderError>().is_none(),
+            "{error:#}"
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenHttpError>(),
+                Some(KrakenHttpError::ApiError(errors)) if errors == &[expected]
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A success response without a send status establishes nothing, so the outcome stays unknown.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_without_a_send_status_leaves_the_outcome_unknown() {
+        let error = submit_error(
+            r#"{"result":"success","serverTime":"2019-09-05T16:32:54.077Z"}"#.to_string(),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::MissingStatus)
+            ),
+            "{error:#}"
+        );
     }
 
     /// An open-orders response listing `order_id` on `symbol` with the order type `listed_as`.
@@ -6205,7 +6525,9 @@ mod tests {
             None => r#"{"result":"success","openOrders":[]}"#.to_string(),
         };
 
-        let report = submit_report(send, open_orders, &symbol).await;
+        let report = submit_order_answered_with(send, open_orders, &symbol)
+            .await
+            .unwrap();
 
         assert_eq!(report.venue_order_id.as_str(), order_id);
         if listed_as.is_some() {
