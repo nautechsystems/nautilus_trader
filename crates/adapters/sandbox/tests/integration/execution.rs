@@ -4077,6 +4077,52 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
 }
 
 #[rstest]
+fn test_sandbox_cleanup_preserves_instrument_for_routed_client(
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    setup_order_event_handler();
+
+    let mut harness = setup_binary_option_lifecycle_harness(
+        trader_id, account_id, "0xROUTED", "0xYES", "Yes", 100,
+    );
+    let venue = harness.instrument.id().venue;
+    let mut engine = ExecutionEngine::new(harness.test_clock.clone(), harness.cache.clone(), None);
+    let broker_id = ClientId::from("BROKER");
+    engine
+        .register_client(Box::new(StubExecutionClient::new(
+            broker_id,
+            AccountId::from("BROKER-001"),
+            Venue::from("BROKER"),
+            OmsType::Netting,
+            None,
+        )))
+        .unwrap();
+    engine.register_venue_routing(broker_id, venue).unwrap();
+
+    let timer_events = harness
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(60_000_000_001), true);
+
+    for handler in harness.test_clock.borrow().match_handlers(timer_events) {
+        handler.run();
+    }
+
+    assert_eq!(harness.client.matching_engine_count(), 0);
+    assert!(
+        harness
+            .cache
+            .borrow()
+            .instrument(&harness.instrument.id())
+            .is_some()
+    );
+
+    harness.client.stop().unwrap();
+}
+
+#[rstest]
 fn test_paper_binary_option_pending_resolution_then_close_settlement_via_data_engine(
     trader_id: TraderId,
     account_id: AccountId,

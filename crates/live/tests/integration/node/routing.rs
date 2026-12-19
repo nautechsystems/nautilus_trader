@@ -550,12 +550,14 @@ fn cash_account(account_id: AccountId, free: &str) -> AccountAny {
 }
 
 #[rstest]
-#[case::venue(false, false, true)]
-#[case::self_settling_venue(true, false, false)]
-#[case::shared_with_self_settling(true, true, true)]
+#[case::venue(false, false, false, true)]
+#[case::self_settling_venue(true, false, false, false)]
+#[case::shared_with_self_settling(true, true, false, true)]
+#[case::default_client_fallback(true, false, true, true)]
 fn test_execution_engine_subscribes_instrument_closes_for_non_self_settling_clients(
     #[case] self_settling: bool,
     #[case] add_live_client: bool,
+    #[case] add_default_fallback: bool,
     #[case] expected_settled: bool,
 ) {
     let instrument = InstrumentAny::BinaryOption(binary_option());
@@ -598,6 +600,42 @@ fn test_execution_engine_subscribes_instrument_closes_for_non_self_settling_clie
                 RoutingConfig {
                     venues: Some(vec![instrument.id().venue.to_string()]),
                     ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    if add_default_fallback {
+        let second = StubExecutionClient::new(
+            ClientId::from("CLIENT2"),
+            AccountId::from("CLIENT-002"),
+            instrument.id().venue,
+            OmsType::Netting,
+            None,
+        )
+        .with_settles_contract_expirations();
+        let default_live = StubExecutionClient::new(
+            ClientId::from("BROKER"),
+            AccountId::from("BROKER-001"),
+            Venue::from("BROKER"),
+            OmsType::Netting,
+            None,
+        );
+        builder = builder
+            .add_exec_client_with_routing(
+                Some("client2".to_string()),
+                Box::new(RoutingClientFactory(second)),
+                Box::new(RoutingClientConfig),
+                RoutingConfig::default(),
+            )
+            .unwrap()
+            .add_exec_client_with_routing(
+                Some("broker".to_string()),
+                Box::new(RoutingClientFactory(default_live)),
+                Box::new(RoutingClientConfig),
+                RoutingConfig {
+                    default: true,
+                    venues: None,
                 },
             )
             .unwrap();

@@ -1589,21 +1589,20 @@ impl SandboxInner {
             }) || cache.client_id_for_venue(&venue).is_some_and(|client_id| {
                 cache.account_id_for_client(client_id) != Some(&self.account_id)
             });
-            let has_other_orders = cache
-                .orders_open_refs(Some(&venue), Some(&instrument_id), None, None, None)
-                .into_iter()
-                .chain(cache.orders_inflight_refs(
-                    Some(&venue),
-                    Some(&instrument_id),
-                    None,
-                    None,
-                    None,
-                ))
-                .any(|order| order.account_id() != Some(self.account_id));
             !shares_venue
-                && !has_other_orders
                 && cache.instrument_close(&instrument_id).is_none()
                 && !cache.has_positions_open(Some(&venue), Some(&instrument_id), None, None, None)
+                && !cache
+                    .orders_open_refs(Some(&venue), Some(&instrument_id), None, None, None)
+                    .into_iter()
+                    .chain(cache.orders_inflight_refs(
+                        Some(&venue),
+                        Some(&instrument_id),
+                        None,
+                        None,
+                        None,
+                    ))
+                    .any(|order| order.account_id() != Some(self.account_id))
         };
 
         if can_purge_instrument {

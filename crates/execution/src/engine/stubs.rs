@@ -144,7 +144,7 @@ impl StubExecutionClient {
         self
     }
 
-    /// Configures this stub as a venue that settles expiring contracts itself.
+    /// Configures this stub as a client that settles expiring contracts itself.
     #[must_use]
     pub fn with_settles_contract_expirations(mut self) -> Self {
         self.settles_contract_expirations = true;

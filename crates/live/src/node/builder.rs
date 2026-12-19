@@ -728,6 +728,7 @@ impl LiveNodeBuilder {
         let mut venue_candidates = AHashMap::<Venue, Vec<_>>::new();
         let mut venues_explicit = AHashSet::new();
         let mut has_default_client = false;
+        let mut default_client_needs_close = false;
         let mut instrument_close_venues = AHashSet::new();
 
         for (name, factory) in &self.exec_client_factories {
@@ -758,6 +759,7 @@ impl LiveNodeBuilder {
                 if routing.default {
                     exec_engine.set_default_client(client_id)?;
                     has_default_client = true;
+                    default_client_needs_close = !client.settles_contract_expirations();
                 }
 
                 for venue_str in routing.venues.iter().flatten() {
@@ -778,6 +780,14 @@ impl LiveNodeBuilder {
             exec_clients.push(client);
 
             log::info!("Registered ExecutionClient-{client_id}");
+        }
+
+        if default_client_needs_close {
+            for (venue, candidates) in &venue_candidates {
+                if !venues_explicit.contains(venue) && candidates.len() > 1 {
+                    instrument_close_venues.insert(*venue);
+                }
+            }
         }
 
         Self::register_inferred_exec_routes(
