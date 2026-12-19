@@ -3808,7 +3808,6 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
         harness.cache.clone(),
         None,
     )));
-    ExecutionEngine::subscribe_venue_instrument_closes(&engine, venue);
 
     for (client_id, acct, self_settling) in [
         ("LIVE", live_account_id, false),
@@ -3948,7 +3947,7 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
         None,
     );
 
-    // Sandbox subscribes before ExecutionEngine, so it runs while POS-LIVE is still open
+    // Publish before subscribing ExecutionEngine so Sandbox runs while POS-LIVE is open
     publish_expired_close(
         &harness.test_clock,
         &harness.instrument,
@@ -3978,6 +3977,24 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
 
     assert_eq!(canceled_ids, vec![ClientOrderId::from("SANDBOX-INFLIGHT")]);
     assert_eq!(expiration_fills, vec![account_id]);
+    assert!(
+        harness
+            .cache
+            .borrow()
+            .position(&PositionId::from("POS-LIVE"))
+            .unwrap()
+            .is_open()
+    );
+
+    ExecutionEngine::subscribe_venue_instrument_closes(&engine, venue);
+    publish_expired_close(
+        &harness.test_clock,
+        &harness.instrument,
+        Price::from("1.000"),
+        200,
+    );
+
+    assert!(harness.rx.try_recv().is_err());
     assert!(
         harness
             .cache
