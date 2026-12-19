@@ -91,8 +91,8 @@ reports the redeemed funds.
 
 Backtests and sandbox paper trading keep the simulated venue's expiration handling instead. The matching
 engine closes positions with expiration fills, and those fills credit the simulated account. The live node
-does not apply engine settlement on a venue whose execution client settles expiring contracts itself, as the
-sandbox client does.
+does not apply engine settlement to accounts whose execution client settles expiring contracts itself, as
+the sandbox client does.
 
 ## Order fill aggregation
 

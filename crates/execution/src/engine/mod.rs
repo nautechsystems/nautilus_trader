@@ -271,8 +271,8 @@ impl ExecutionEngine {
     /// A `ContractExpired` close for a binary option settles every open position in that
     /// instrument at the close price, without an order or fill, except for accounts whose client
     /// settles contract expirations itself. The first close applied is authoritative. After
-    /// settlement, fills and fill voids for settled accounts still update their orders but no
-    /// longer change positions. Repeated subscriptions for the same venue are ignored.
+    /// settlement, fills and fill voids for engine-settled accounts still update their orders but
+    /// no longer change positions. Repeated subscriptions for the same venue are ignored.
     pub fn subscribe_venue_instrument_closes(engine: &Rc<RefCell<Self>>, venue: Venue) {
         if !engine.borrow_mut().instrument_close_venues.insert(venue) {
             return;
