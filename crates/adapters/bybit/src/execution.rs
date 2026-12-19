@@ -14,6 +14,10 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Live execution client implementation for the Bybit adapter.
+//!
+//! At finalization, the adapter drops out-of-window working reports that conflict with the cached
+//! order. Queued private events can still change the cache before live reconciliation applies a
+//! retained report.
 
 use std::{
     future::Future,
@@ -51,6 +55,7 @@ use nautilus_core::{
 };
 use nautilus_execution::reconciliation::{
     inferred_reconciliation_trade_ids, is_inferred_reconciliation_trade_id_format,
+    should_reconciliation_update,
 };
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControl,
@@ -1635,6 +1640,13 @@ impl ExecutionClient for BybitExecutionClient {
 
         let load_ids = self.config.load_ids.clone();
         let command = cmd.clone();
+        let (start, end) = (cmd.start, cmd.end);
+
+        let within_window = move |report: &OrderStatusReport| {
+            start.is_none_or(|start| report.ts_last >= start)
+                && end.is_none_or(|end| report.ts_last <= end)
+        };
+
         Some(ExecutionReportTask::new(
             async move {
                 let mut reports = collect_order_status_reports(
@@ -1648,13 +1660,7 @@ impl ExecutionClient for BybitExecutionClient {
                 .await?
                 .into_reports()?;
 
-                if let Some(start) = command.start {
-                    reports.retain(|report| report.ts_last >= start);
-                }
-
-                if let Some(end) = command.end {
-                    reports.retain(|report| report.ts_last <= end);
-                }
+                reports.retain(|report| !report.order_status.is_closed() || within_window(report));
 
                 let mut collected = Vec::with_capacity(reports.len());
                 for report in reports {
@@ -1673,7 +1679,13 @@ impl ExecutionClient for BybitExecutionClient {
             },
             move |collected| {
                 let mut reports = Vec::with_capacity(collected.len());
+
                 for (report, recovered) in collected {
+                    if !within_window(&report) {
+                        reports.extend(older_working_report(&core, &state, report));
+                        continue;
+                    }
+
                     if !dispatch_quote_market_rest_report(
                         &report,
                         recovered,
@@ -3801,6 +3813,38 @@ fn ensure_quote_history_is_native(order: &OrderAny) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn older_working_report(
+    core: &ExecutionClientCore,
+    state: &WsDispatchState,
+    report: OrderStatusReport,
+) -> Option<OrderStatusReport> {
+    if state.tracks_quote_market_order(&report) {
+        return None;
+    }
+
+    let order = core
+        .cache()
+        .cached_order_for_runtime_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+        )
+        .ok()?;
+
+    order
+        .is_none_or(|order| {
+            order.account_id() == Some(report.account_id)
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.is_open()
+                && order.status() == report.order_status
+                && order.quantity() == report.quantity
+                && order.filled_qty() == report.filled_qty
+                && !should_reconciliation_update(&order, &report)
+        })
+        .then_some(report)
+}
+
 fn cache_reconciliation_order_identity(
     account_id: AccountId,
     core: Option<&ExecutionClientCore>,
@@ -3954,7 +3998,7 @@ mod tests {
         cell::RefCell,
         rc::Rc,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
         thread,
@@ -7765,29 +7809,171 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
-    #[case::after_first(Some(1_761_355_905_607), None, vec!["open-order-2"])]
-    #[case::before_second(None, Some(1_761_355_905_608), vec!["open-order-1"])]
-    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606), vec!["open-order-1"])]
+    #[case::unbounded(None, None)]
+    #[case::after_first(Some(1_761_355_905_607), None)]
+    #[case::before_second(None, Some(1_761_355_905_608))]
+    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606))]
     #[tokio::test]
-    async fn test_bulk_report_task_preserves_window_and_fused_parity(
+    async fn test_bulk_report_keeps_working_orders_outside_window(
         #[case] start_ms: Option<u64>,
         #[case] end_ms: Option<u64>,
-        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
     ) {
         let orders = serde_json::from_str(&crate::common::testing::load_test_json(
             "http_get_orders_realtime.json",
         ))
         .unwrap();
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            end_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            vec!["open-order-1", "open-order-2"],
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[case::matching("3930.41", "0.002", true)]
+    #[case::price_changed("4000.00", "0.002", false)]
+    #[case::filled_qty_differs("3930.41", "0.001", false)]
+    #[tokio::test]
+    async fn test_bulk_report_checks_old_order_against_cache_at_finalization(
+        #[case] cached_price: Price,
+        #[case] cached_filled_qty: Quantity,
+        #[case] retains_report: bool,
+        #[values(false, true)] has_client_order_id: bool,
+    ) {
+        let mut orders: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        orders["result"]["list"].as_array_mut().unwrap().truncate(1);
+        orders["result"]["list"][0]["orderStatus"] = serde_json::json!("PartiallyFilled");
+        orders["result"]["list"][0]["cumExecQty"] = serde_json::json!("0.002");
+        if !has_client_order_id {
+            orders["result"]["list"][0]["orderLinkId"] = serde_json::json!("");
+        }
+
+        let (client, cache, server) = order_report_client(orders).await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let client_order_id = ClientOrderId::from("client-open-1");
+        let venue_order_id = VenueOrderId::from("open-order-1");
+        let cutoff = UnixNanos::from(1_761_355_905_606 * NANOSECONDS_IN_MILLISECOND + 1);
+
+        let command = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            cutoff,
+            true,
+            Some(instrument_id),
+            Some(cutoff),
+            None,
+            None,
+            None,
+        );
+
+        let task = client.generate_order_status_reports_task(&command).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.010"))
+            .price(cached_price)
+            .build();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, venue_order_id);
+        order.apply(accepted).unwrap();
+        let mut instrument = crypto_perpetual_ethusdt();
+        instrument.id = instrument_id;
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument.into(),
+            None,
+            None,
+            Some(Price::from("3930.41")),
+            Some(cached_filled_qty),
+            None,
+            None,
+            None,
+            Some(client.core.account_id),
+        );
+        order.apply(fill).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let reports = (task.finish)().unwrap();
+
+        let reported_ids: Vec<_> = reports.iter().map(|report| report.venue_order_id).collect();
+
+        let expected_ids = if retains_report {
+            vec![venue_order_id]
+        } else {
+            vec![]
+        };
+
+        assert_eq!(reported_ids, expected_ids);
+        assert!(
+            !client
+                .dispatch_state
+                .order_snapshots
+                .contains_key(&client_order_id)
+        );
+        server.abort();
+    }
+
+    const CANCELED_MS: u64 = 1_761_355_905_610;
+    const CANCELED_NS: u64 = CANCELED_MS * NANOSECONDS_IN_MILLISECOND;
+
+    #[rstest]
+    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
+    #[case::inside(Some(CANCELED_NS - 1), Some(CANCELED_NS + 1), vec!["open-order-1", "open-order-2"])]
+    #[case::inclusive(Some(CANCELED_NS), Some(CANCELED_NS), vec!["open-order-1", "open-order-2"])]
+    #[case::after_cancel(Some(CANCELED_NS + 1), None, vec!["open-order-1"])]
+    #[case::before_cancel(None, Some(CANCELED_NS - 1), vec!["open-order-1"])]
+    #[tokio::test]
+    async fn test_bulk_report_window_filters_only_closed_orders(
+        #[case] start: Option<u64>,
+        #[case] end: Option<u64>,
+        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
+    ) {
+        let mut orders: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        let canceled = &mut orders["result"]["list"][1];
+        canceled["orderStatus"] = serde_json::json!("Cancelled");
+        canceled["updatedTime"] = serde_json::json!(CANCELED_MS.to_string());
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start.map(UnixNanos::from),
+            end.map(UnixNanos::from),
+            expected,
+        )
+        .await;
+    }
+
+    async fn assert_bulk_report_ids(
+        orders: serde_json::Value,
+        open_only: bool,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        expected: Vec<&str>,
+    ) {
         let (client, _, server) = order_report_client(orders).await;
 
         let command = GenerateOrderStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
-            false,
+            open_only,
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
-            start_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
-            end_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
+            start,
+            end,
             None,
             None,
         );
@@ -7825,8 +8011,19 @@ mod tests {
         Rc<RefCell<Cache>>,
         tokio::task::JoinHandle<()>,
     ) {
+        order_report_client_with_routes(response, Router::new()).await
+    }
+
+    async fn order_report_client_with_routes(
+        response: serde_json::Value,
+        router: Router,
+    ) -> (
+        BybitExecutionClient,
+        Rc<RefCell<Cache>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let history = response.clone();
-        let router = Router::new()
+        let router = router
             .route(
                 "/v5/order/realtime",
                 get(move || std::future::ready(Json(response.clone()))),
@@ -8097,6 +8294,105 @@ mod tests {
             assert!(client.dispatch_state.venue_order_ids.is_empty());
         }
 
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::working_at_cutoff("mass_working", 0, true)]
+    #[case::working_before_cutoff("mass_working", 1, false)]
+    #[case::filled_before_cutoff("bulk", 1, false)]
+    #[tokio::test]
+    async fn test_bulk_report_quote_market_side_effects_respect_window(
+        #[case] route: &str,
+        #[case] cutoff_offset: u64,
+        #[case] emits_accepted: bool,
+    ) {
+        let cid = ClientOrderId::from("O-SPOT-QUOTE");
+        let venue_order_id = VenueOrderId::from("V-SPOT-QUOTE");
+        let (orders, executions) = quote_order_recovery_responses(
+            route,
+            cid,
+            venue_order_id,
+            Quantity::from("0.00346"),
+            false,
+        );
+        let execution_requests = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::clone(&execution_requests);
+        let router = Router::new().route(
+            "/v5/execution/list",
+            get(move || {
+                request_count.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Json(executions.clone()))
+            }),
+        );
+
+        let (mut client, _, server) = order_report_client_with_routes(orders, router).await;
+        let now = UnixNanos::default();
+        let instruments: BybitInstrumentSpotResponse =
+            serde_json::from_str(&load_test_json("http_get_instruments_spot.json")).unwrap();
+        let instrument = parse_spot_instrument(&instruments.result.list[1], now, now).unwrap();
+        let instrument_id = instrument.id();
+        client.http_client.cache_instrument(instrument);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(cid)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("6"))
+            .quote_quantity(true)
+            .side(OrderSide::Buy)
+            .build();
+        client
+            .dispatch_state
+            .track_quote_market_order(&order, BybitProductType::Spot);
+        client.dispatch_state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                instrument_id,
+                strategy_id: order.strategy_id(),
+                order_side: order.order_side(),
+                order_type: order.order_type(),
+                venue_position_id: None,
+            },
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let cutoff =
+            UnixNanos::from(1_761_355_905_606 * NANOSECONDS_IN_MILLISECOND + cutoff_offset);
+
+        let command = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            now,
+            true,
+            Some(instrument_id),
+            Some(cutoff),
+            None,
+            None,
+            None,
+        );
+
+        let reports = client
+            .generate_order_status_reports(&command)
+            .await
+            .unwrap();
+
+        assert!(reports.is_empty());
+        assert_eq!(execution_requests.load(Ordering::Relaxed), 0);
+
+        if emits_accepted {
+            let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected quote-market order acceptance");
+            };
+
+            assert_eq!(accepted.client_order_id, cid);
+            assert_eq!(accepted.venue_order_id, venue_order_id);
+            assert_eq!(accepted.account_id, client.core.account_id);
+        }
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         server.abort();
     }
 
