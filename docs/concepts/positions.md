@@ -63,17 +63,17 @@ position accounting.
 
 ```mermaid
 flowchart LR
-    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["All accounts"]
+    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["Engine-settled accounts"]
     Delivery["OptionDelivery"] --> Account["Reported account"]
     Report["FillReport<br/>is_settlement = true"] --> Account
     All --> Settle["Close positions<br/>and realize PnL"]
     Account --> Settle
 ```
 
-In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions only on venues
-served by the node's execution clients. Under that condition, it settles each open position in that instrument
-at the close price (such as `1` for a winning outcome and `0` for a losing one). For each position, the
-execution engine:
+In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions on venues
+with an engine-settled execution client. Under that condition, it settles each open position in that
+instrument for engine-settled accounts at the close price (such as `1` for a winning outcome and `0` for a
+losing one). For each position, the execution engine:
 
 - Closes the current cycle at the close price without creating an order or fill.
 - Books realized PnL for the settled quantity. Fill quantities and commissions stay as filled, so opening fees
@@ -81,9 +81,9 @@ execution engine:
 - Emits one `PositionClosed` with no closing order ID.
 
 The first close applied to an instrument is authoritative. A repeated or conflicting close, or a restart that
-restores the settled position, does not settle it again. After settlement, a fill or fill void for the
-instrument still updates its order but no longer changes positions. The engine logs a warning and emits no
-position event.
+restores the settled position, does not settle it again. After settlement, a fill or fill void for an
+engine-settled account on that instrument still updates its order but no longer changes positions. The engine
+logs a warning and emits no position event.
 
 Settlement does not redeem venue assets or change account balances. Venue account reports stay
 authoritative for cash, so an unredeemed payout counts toward account balances only once the venue
