@@ -42,7 +42,8 @@ use nautilus_common::{
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::{
-    engine::ExecutionEngine, reconciliation::generate_reconciliation_order_snapshot_events,
+    engine::{ExecutionEngine, config::ExecutionEngineConfig},
+    reconciliation::generate_reconciliation_order_snapshot_events,
 };
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -58,10 +59,7 @@ use nautilus_model::{
     events::{
         AccountState, OrderDeniedReason, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderUpdated,
-        order::{
-            OrderEventType,
-            spec::{OrderFillVoidedSpec, OrderFilledSpec},
-        },
+        order::spec::{OrderFillVoidedSpec, OrderFilledSpec, OrderUpdatedSpec},
     },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
@@ -70,7 +68,7 @@ use nautilus_model::{
     instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{
         LimitOrder, MarketOrder, Order, OrderAny, OrderList, OrderTestBuilder,
-        stubs::TestOrderEventStubs,
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
     },
     position::Position,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
@@ -7686,7 +7684,7 @@ async fn test_commission_failure_errors_direct_mass_and_targeted_rest_requests()
 #[case::external(false, false)]
 #[case::cached(true, false)]
 #[case::cached_partial(true, true)]
-fn test_inferred_fill_commission_failure_defers_and_recovers_once(
+fn test_status_waits_for_authoritative_fill_after_commission_failure(
     #[case] cached: bool,
     #[case] prior_fill: bool,
 ) {
@@ -7805,39 +7803,69 @@ fn test_inferred_fill_commission_failure_defers_and_recovers_once(
 
     let before = snapshot();
 
-    let failed = manager.reconcile_execution_mass_status(&mass, &engine);
-    assert!(failed.events.is_empty());
-    assert!(failed.external_orders.is_empty());
-    assert!(failed.unresolved_positions.is_empty());
-    assert_eq!(snapshot(), before);
+    let deferred = manager.reconcile_execution_mass_status(&mass, &engine);
+    assert!(deferred.unresolved_positions.is_empty());
 
+    if cached {
+        assert!(deferred.events.is_empty());
+        assert!(deferred.external_orders.is_empty());
+        assert_eq!(snapshot(), before);
+    } else {
+        assert!(matches!(
+            deferred.events.as_slice(),
+            [OrderEventAny::Accepted(_)]
+        ));
+        assert_eq!(deferred.external_orders.len(), 1);
+    }
+
+    // Even a valid fee schedule cannot turn a status-only report into a trade
     replace_fee_schedule(&cache, instrument_id, "0.07", "2");
-    let recovered = manager.reconcile_execution_mass_status(&mass, &engine);
-
-    assert_eq!(
-        recovered
+    let pending = snapshot();
+    assert!(
+        manager
+            .reconcile_execution_mass_status(&mass, &engine)
             .events
-            .iter()
-            .map(OrderEventAny::event_type)
-            .collect::<Vec<_>>(),
-        if cached {
-            vec![OrderEventType::Filled]
-        } else {
-            vec![OrderEventType::Accepted, OrderEventType::Filled]
-        }
+            .is_empty()
     );
+    assert_eq!(snapshot(), pending);
 
-    let fills = recovered
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            OrderEventAny::Filled(fill) => Some(fill),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let last_qty = Quantity::from(if prior_fill { "6.0000" } else { "10.0000" });
+    let last_px = Price::from(if prior_fill { "0.5000" } else { "0.4300" });
+    let commission = engine
+        .borrow()
+        .get_client(&POLYMARKET_CLIENT_ID)
+        .unwrap()
+        .calculate_commission(
+            cache.borrow().instrument(&instrument_id).unwrap(),
+            last_qty,
+            last_px,
+            LiquiditySide::Taker,
+        )
+        .unwrap()
+        .unwrap();
+    let trade_id = TradeId::from("T-RECOVERED-COMMISSION");
+    mass.add_fill_reports(vec![FillReport::new(
+        account_id,
+        instrument_id,
+        venue_order_id,
+        trade_id,
+        OrderSide::Buy,
+        last_qty,
+        last_px,
+        commission,
+        LiquiditySide::Taker,
+        cached.then_some(client_order_id),
+        None,
+        UnixNanos::from(2_000_000_000),
+        UnixNanos::from(3_000_000_000),
+        None,
+    )]);
 
-    assert_eq!(fills.len(), 1);
-    let fill = fills[0];
+    let recovered = manager.reconcile_execution_mass_status(&mass, &engine);
+    let [OrderEventAny::Filled(fill)] = recovered.events.as_slice() else {
+        panic!("expected one recovered fill, was {:?}", recovered.events);
+    };
+    assert_eq!(fill.trade_id, trade_id);
     assert_eq!(
         fill.trader_id,
         TraderId::from(if cached { "TESTER-001" } else { "TRADER-001" })
@@ -7853,14 +7881,8 @@ fn test_inferred_fill_commission_failure_defers_and_recovers_once(
     assert_eq!(fill.order_side, OrderSide::Buy);
     assert_eq!(fill.order_type, OrderType::Market);
     assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
-    assert_eq!(
-        fill.last_qty,
-        Quantity::from(if prior_fill { "6.0000" } else { "10.0000" })
-    );
-    assert_eq!(
-        fill.last_px,
-        Price::from(if prior_fill { "0.5000" } else { "0.4300" })
-    );
+    assert_eq!(fill.last_qty, last_qty);
+    assert_eq!(fill.last_px, last_px);
     assert_eq!(fill.currency, Currency::pUSD());
     assert_eq!(fill.ts_event, UnixNanos::from(2_000_000_000));
     assert_eq!(fill.ts_init, UnixNanos::default());
@@ -25060,6 +25082,220 @@ fn mark_pending(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, pending: Order
     };
 
     *order = cache.borrow_mut().update_order(&event).unwrap();
+}
+
+#[rstest]
+#[case::targeted(false, false, None)]
+#[case::startup(true, false, None)]
+#[case::startup_retained(true, true, None)]
+#[case::startup_bounded(true, false, Some(60))]
+#[tokio::test]
+async fn test_recovery_raises_signed_buy_before_confirmed_fill(
+    #[case] startup: bool,
+    #[case] retained: bool,
+    #[case] lookback: Option<u64>,
+) {
+    let state = TestServerState::default();
+    *state.orders_response_override.lock().await = Some(load_json("http_empty_page.json"));
+    *state.single_order_response.lock().await = Some(Value::Null);
+    *state.positions_response_override.lock().await = Some(json!([{
+        "token_id": TEST_TOKEN_ID,
+        "condition_id": TEST_CONDITION_ID,
+        "current_size": "5.4254",
+        "avg_price": "0.9989",
+    }]));
+    let mut trades = recovery_trades_response(DEFAULT_ACCEPTED_ORDER_ID, "5.425426", "0.999");
+    let match_secs = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000 - 60;
+    trades["data"][0]["match_time"] = json!(match_secs.to_string());
+    trades["data"][0]["last_update"] = json!((match_secs + 10).to_string());
+    let mut maker = load_json("http_trade_report.json")["maker_orders"][0].clone();
+    maker["matched_amount"] = json!("5.425426");
+    maker["price"] = json!("0.9989998942018562");
+    trades["data"][0]["maker_orders"] = json!([maker]);
+    *state.trades_response_override.lock().await = Some(trades);
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let account_id = AccountId::from("POLYMARKET-001");
+    let instrument_id =
+        InstrumentId::from(format!("{TEST_CONDITION_ID}-{TEST_TOKEN_ID}.POLYMARKET").as_str());
+    add_test_account_to_cache(&cache, account_id);
+    add_instrument_to_cache_with_tick_and_taker_fee(&cache, instrument_id, "0.001", 6, dec!(0.05));
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    client.on_instrument(instrument.clone());
+
+    let mut order = make_limit_order_at_price_and_quantity(
+        "O-RECOVERY-RAISE",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        TimeInForce::Ioc,
+        Price::from("0.999"),
+        Quantity::from("5.430000"),
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from(DEFAULT_ACCEPTED_ORDER_ID);
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+
+    // The venue match predates the local signing update by one second
+    let signed_at = UnixNanos::from((match_secs + 1) * 1_000_000_000);
+    let signed = OrderUpdatedSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .account_id(account_id)
+        .quantity(Quantity::from("5.425420"))
+        .maybe_price(order.price())
+        .ts_event(signed_at)
+        .ts_init(signed_at)
+        .build();
+    order.apply(OrderEventAny::Updated(signed)).unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        ))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*POLYMARKET_CLIENT_ID), false)
+        .unwrap();
+
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.quantity(), Quantity::from("5.425420"));
+
+    let trade_id = TradeId::from("trade-recovery");
+    let matched_at = UnixNanos::from(match_secs * 1_000_000_000);
+    let commission = Money::from("0.000270 pUSD");
+
+    if retained {
+        let prior = OrderFilledTestBuilder::new(&order, &instrument)
+            .trade_id(trade_id)
+            .position_id(PositionId::from("P-RETAINED"))
+            .last_qty(Quantity::from("5.425426"))
+            .last_px(Price::from("0.999"))
+            .commission(commission)
+            .liquidity_side(LiquiditySide::Taker)
+            .ts_event(matched_at)
+            .build();
+        let position = Position::new(&instrument, prior.into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut manager = ExecutionManager::new(
+        clock.clone(),
+        cache.clone(),
+        ExecutionManagerConfig {
+            open_check_missing_retries: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let config = ExecutionEngineConfig {
+        allow_overfills: false,
+        ..Default::default()
+    };
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), Some(config));
+
+    let (mass, events) = if startup {
+        let mass = client
+            .generate_mass_status(lookback)
+            .await
+            .unwrap()
+            .unwrap();
+        let reports = mass.order_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[&venue_order_id].client_order_id,
+            Some(client_order_id)
+        );
+        assert_eq!(mass.fill_reports()[&venue_order_id].len(), 1);
+        (Some(mass), Vec::new())
+    } else {
+        let events = manager.check_open_orders(&[&client]).await;
+        assert_eq!(state.single_order_get_count.load(Ordering::Acquire), 1);
+        (None, events)
+    };
+
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+
+    if let Some(mass) = &mass {
+        manager
+            .try_reconcile_execution_mass_status(mass, &engine)
+            .unwrap();
+    } else {
+        for event in &events {
+            assert!(manager.process_order_event(event, &engine), "{event:?}");
+        }
+    }
+
+    let recovered = cache.borrow().order_owned(&client_order_id).unwrap();
+    let history = recovered.events();
+    let [
+        OrderEventAny::Updated(raise),
+        OrderEventAny::Filled(execution),
+    ] = &history[order.events().len()..]
+    else {
+        panic!(
+            "expected quantity raise before fill, was {:?}",
+            &history[order.events().len()..]
+        );
+    };
+    assert_eq!(raise.quantity, Quantity::from("5.425426"));
+    assert_eq!(execution.last_qty, raise.quantity);
+    assert_eq!(execution.trade_id, trade_id);
+    assert_eq!(execution.ts_event, matched_at);
+    assert!(execution.ts_event < signed_at);
+    assert_eq!(execution.liquidity_side, LiquiditySide::Taker);
+    assert_eq!(execution.commission, Some(commission));
+    assert_eq!(recovered.status(), OrderStatus::Filled);
+    assert_eq!(recovered.quantity(), raise.quantity);
+    assert_eq!(recovered.filled_qty(), raise.quantity);
+
+    let before = reconciliation_events(&cache.borrow());
+
+    if let Some(mass) = &mass {
+        manager
+            .try_reconcile_execution_mass_status(mass, &engine)
+            .unwrap();
+    }
+
+    let mut engine = engine.into_inner();
+    let replay = engine
+        .get_client(&POLYMARKET_CLIENT_ID)
+        .unwrap()
+        .generate_fill_reports(
+            GenerateFillReportsBuilder::default()
+                .ts_init(UnixNanos::default())
+                .instrument_id(Some(instrument_id))
+                .venue_order_id(Some(venue_order_id))
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].trade_id, execution.trade_id);
+    engine.reconcile_fill_report(&replay[0]);
+    let cache = cache.borrow();
+    assert_eq!(reconciliation_events(&cache), before);
+    let positions = cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, raise.quantity);
+    assert_eq!(positions[0].commissions(), vec![commission]);
+    assert_eq!(positions[0].events.len(), 1);
 }
 
 #[rstest]

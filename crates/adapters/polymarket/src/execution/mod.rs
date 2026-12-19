@@ -385,6 +385,10 @@ impl ExecutionClient for PolymarketExecutionClient {
         crate::common::consts::POSITION_RECONCILIATION_TOLERANCE
     }
 
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
     fn allows_reconciliation_overfill(&self, order: &OrderAny, report: &FillReport) -> bool {
         order.order_side() == OrderSide::Buy
             && report.order_side == OrderSide::Buy

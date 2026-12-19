@@ -2090,9 +2090,10 @@ A position the Data API no longer reports stays open until a fill or settlement 
 
 ### Mass-status reconciliation
 
-Mass-status reconciliation pairs each order report with its venue fill reports. It applies the real fills
-first to preserve trade IDs and commissions, then infers only any residual quantity needed to reach the
-venue-reported status.
+Mass-status reconciliation pairs each order report with its venue fill reports to preserve trade IDs
+and commissions. Polymarket requires authoritative fills for all order status reconciliation. If the
+reported total exceeds the available fills, reconciliation waits for the missing trades before applying
+the dependent status transition. Position-only corrections are unchanged.
 
 Mass status caps REST matched quantity using fills already applied in core and authenticated
 `CONFIRMED` fill reports that pass settlement validation, counting each fill once. This prevents
@@ -2275,9 +2276,8 @@ result. See [settlement updates](#settlement-updates).
 
 #### Cumulative reports
 
-`filled_qty` is an order total, not a position delta. Reconciliation applies unseen fills and, where
-permitted, infers only the remaining positive difference. For example, a total of 7 against 5 already
-applied contributes at most the missing 2, not 7.
+`filled_qty` is an order total. Reconciliation applies unseen fills. For example, with 5 shares
+already applied and a reported total of 7, the remaining 2 need matching executions.
 
 A lower continuous order report does not by itself reverse applied fills. Fill void events and startup
 snapshot reconciliation provide correction paths, so the local total is not an irreversible floor.
@@ -2367,6 +2367,16 @@ first through an `OrderUpdated` event:
 | REST report with fills, or an execution-engine status report | The filled quantity exceeds the local order, including during a pending cancel or modify | Evidence-capped filled quantity, plus quantity voided without reopening |
 | Standalone fill report                                       | The order is not already filled                                                          | Filled quantity plus that fill                                          |
 
+For a targeted check, the live manager requests the missing fills even when the recovered status
+is `Filled`. A terminal quantity correction takes effect at recovery time, so a local signing
+update later than the venue match cannot mask it. The fill keeps its original match time.
+
+At startup, the CLOB can omit an order that the cache still shows as open. When confirmed fills
+on its current venue order ID exceed the available shares of a base-sized BUY, the adapter pairs
+those fills with a terminal order report. The manager raises the quantity before applying the
+fills and checks which trades the position already covers. Both paths retain venue trade IDs
+and commissions. Replaying a trade leaves the position and fees unchanged.
+
 A standalone fill keeps its trade ID and commission, and a replay does not apply it again. It
 covers a position-check fill and a fill reported with no captured order context. A status report
 for a modified order also includes quantity voided without reopening on earlier venue orders. A
@@ -2384,13 +2394,10 @@ The engine rejects:
 - A fill whose venue order ID is not one of the order's.
 - A later fill on an already filled order.
 
-These fills are rejected without a quantity raise:
+Two other cases leave the order quantity unchanged:
 
-- A startup fill for a cached order with no matching order report. The live manager applies it as
-  an order fill.
 - A position-check fill for an earlier venue order ID of a modified order. The manager holds it
   back because it does not match the order's current venue order ID.
-- A status-only report from the live manager.
 - A pending `Filled` report whose filled quantity does not exceed the local order. The fills apply
   against the unchanged quantity.
 

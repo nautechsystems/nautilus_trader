@@ -2755,7 +2755,7 @@ fn classify_unmapped_historical(
 }
 
 fn cap_order_reports_to_confirmed_fills<'a>(
-    order_reports: &mut [OrderStatusReport],
+    order_reports: &mut Vec<OrderStatusReport>,
     fill_reports: &[FillReport],
     settlement: &SettlementRegistry,
     orders: impl IntoIterator<Item = &'a OrderAny>,
@@ -2764,13 +2764,13 @@ fn cap_order_reports_to_confirmed_fills<'a>(
     let orders: Vec<_> = orders.into_iter().collect();
     let confirmed_by_order =
         settlement.report_filled_quantities(fill_reports, orders.iter().copied())?;
-    let current_orders: AHashMap<_, _> = orders
+    let mut current_orders: AHashMap<_, _> = orders
         .into_iter()
         .filter_map(|order| order.venue_order_id().map(|id| (id, order)))
         .collect();
     let mut missing_open_order_history = 0;
 
-    for report in order_reports {
+    for report in order_reports.iter_mut() {
         if is_bounded && report.order_status.is_open() {
             anyhow::ensure!(
                 confirmed_by_order
@@ -2787,9 +2787,11 @@ fn cap_order_reports_to_confirmed_fills<'a>(
 
         let zero = Quantity::zero(report.quantity.precision);
 
-        let cached_order = current_orders.get(&report.venue_order_id).filter(|order| {
-            order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
-        });
+        let cached_order = current_orders
+            .remove(&report.venue_order_id)
+            .filter(|order| {
+                order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
+            });
 
         let filled_before = cached_order.map_or(Ok(zero), |order| {
             apply_logical_order_quantity(report, order)
@@ -2807,7 +2809,76 @@ fn cap_order_reports_to_confirmed_fills<'a>(
         );
     }
 
+    append_cached_buy_overfills(
+        order_reports,
+        fill_reports,
+        current_orders,
+        &confirmed_by_order,
+    )?;
     Ok(missing_open_order_history)
+}
+
+// The CLOB omits closed orders. Pair each overfill with its cached order so the manager
+// can raise the quantity and check position coverage on the original fills
+fn append_cached_buy_overfills(
+    reports: &mut Vec<OrderStatusReport>,
+    fills: &[FillReport],
+    mut orders: AHashMap<VenueOrderId, &OrderAny>,
+    confirmed: &AHashMap<VenueOrderId, Decimal>,
+) -> anyhow::Result<()> {
+    // The confirmed total covers the whole venue leg. Every fill must match that leg
+    for fill in fills {
+        let id = fill.venue_order_id;
+        let Some(order) = orders.get(&id) else {
+            continue;
+        };
+
+        if !order.is_open()
+            || order.is_quote_quantity()
+            || !order.is_buy()
+            || fill.order_side != OrderSide::Buy
+            || order.account_id() != Some(fill.account_id)
+            || order.instrument_id() != fill.instrument_id
+            || fill
+                .client_order_id
+                .is_some_and(|client| client != order.client_order_id())
+        {
+            orders.remove(&id);
+        }
+    }
+
+    for fill in fills {
+        let id = fill.venue_order_id;
+        let (Some(order), Some(quantity)) = (orders.remove(&id), confirmed.get(&id)) else {
+            continue;
+        };
+
+        let (filled_before, _) =
+            venue_leg_filled_before_and_quantity(order, id, fill.last_qty.precision)?;
+        let filled = filled_before.as_decimal() + quantity;
+        let voided = order.non_reopened_voided_qty();
+
+        if filled <= order.filled_qty().as_decimal()
+            || filled + voided.as_decimal() <= order.quantity().as_decimal()
+        {
+            continue;
+        }
+
+        let mut report = order
+            .to_order_status_report(None)
+            .context("missing cached order identity")?;
+        report.order_status = OrderStatus::Filled;
+        report.filled_qty = Quantity::from_decimal(filled)?;
+        report.avg_px = None;
+        report.ts_init = fill.ts_init;
+        normalize_terminal_order_report_quantity(&mut report, voided);
+
+        if report.quantity > order.quantity() {
+            reports.push(report);
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn apply_logical_order_quantity(
@@ -2899,7 +2970,7 @@ pub(crate) fn normalize_terminal_order_report_quantity(
                 filled_and_voided,
                 report.filled_qty,
             );
-            report.quantity = filled_and_voided;
+            set_terminal_quantity(report, filled_and_voided);
         }
 
         return;
@@ -2913,8 +2984,15 @@ pub(crate) fn normalize_terminal_order_report_quantity(
             report.quantity,
             report.filled_qty,
         );
-        report.quantity = report.filled_qty;
+        set_terminal_quantity(report, report.filled_qty);
     }
+}
+
+// The correction occurs at recovery. Dating it at the match would let a later signing
+// update mask it during reconciliation. The FillReport keeps the venue match time
+fn set_terminal_quantity(report: &mut OrderStatusReport, quantity: Quantity) {
+    report.quantity = quantity;
+    report.ts_last = report.ts_last.max(report.ts_init);
 }
 
 #[cfg(test)]
@@ -4034,6 +4112,83 @@ mod tests {
     }
 
     #[rstest]
+    #[case::buy(OrderSide::Buy, false, "V-1", false, true)]
+    #[case::sell(OrderSide::Sell, false, "V-1", false, false)]
+    #[case::quote_buy(OrderSide::Buy, true, "V-1", false, false)]
+    #[case::different_venue_order(OrderSide::Buy, false, "V-2", false, false)]
+    #[case::already_filled(OrderSide::Buy, false, "V-1", true, false)]
+    fn startup_pairs_only_eligible_cached_buy_overfills(
+        #[case] side: OrderSide,
+        #[case] quote: bool,
+        #[case] venue_id: &str,
+        #[case] filled: bool,
+        #[case] eligible: bool,
+    ) {
+        use nautilus_model::orders::{
+            builder::OrderTestBuilder,
+            stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+        };
+
+        let instrument = test_instrument();
+        let ctx = test_fill_context();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(side)
+            .price(Price::from("0.50"))
+            .quantity(Quantity::from("5.425420"))
+            .quote_quantity(quote)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, ctx.account_id))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                ctx.account_id,
+                VenueOrderId::from("V-1"),
+            ))
+            .unwrap();
+
+        if filled {
+            order
+                .apply(OrderFilledTestBuilder::new(&order, &instrument).build())
+                .unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+        }
+
+        let mut first = window_fill(venue_id, side, dec!(3), dec!(0.50), 10);
+        first.account_id = ctx.account_id;
+        first.instrument_id = instrument.id();
+        let mut last = first.clone();
+        last.trade_id = TradeId::from("T-LAST");
+        last.last_qty = Quantity::from("2.425426");
+
+        let mut reports = Vec::new();
+        let fills = [first.clone(), first, last];
+        cap_order_reports_to_confirmed_fills(&mut reports, &fills, &ctx.settlement, [&order], true)
+            .unwrap();
+
+        if eligible {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].client_order_id, Some(order.client_order_id()));
+            assert_eq!(reports[0].order_status, OrderStatus::Filled);
+            assert_eq!(reports[0].quantity, Quantity::from("5.425426"));
+            assert_eq!(reports[0].filled_qty, reports[0].quantity);
+            cap_order_reports_to_confirmed_fills(
+                &mut reports,
+                &fills,
+                &ctx.settlement,
+                [&order],
+                true,
+            )
+            .unwrap();
+            assert_eq!(reports.len(), 1);
+        } else {
+            assert!(reports.is_empty());
+        }
+    }
+
+    #[rstest]
     fn caps_order_report_to_confirmed_companion_fills() {
         let account_id = AccountId::from("POLY-001");
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
@@ -4282,8 +4437,8 @@ mod tests {
             Quantity::from_decimal_dp(quantity, 6).unwrap(),
             Quantity::from_decimal_dp(filled_qty, 6).unwrap(),
             UnixNanos::default(),
-            UnixNanos::default(),
-            UnixNanos::default(),
+            UnixNanos::from(1),
+            UnixNanos::from(2),
             None,
         );
 
@@ -4294,6 +4449,8 @@ mod tests {
 
         assert_eq!(report.quantity.as_decimal(), expected_qty);
         assert_eq!(report.filled_qty.as_decimal(), filled_qty);
+        let expected_time = if quantity == expected_qty { 1 } else { 2 };
+        assert_eq!(report.ts_last, UnixNanos::from(expected_time));
     }
 
     fn cached_order(
