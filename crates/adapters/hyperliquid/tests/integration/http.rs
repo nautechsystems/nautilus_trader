@@ -2451,6 +2451,33 @@ async fn test_request_order_status_reports_aggregates_all_cached_dexs() {
 }
 
 #[rstest]
+#[case::default_dex_only(Vec::<String>::new(), vec!["1001"], 1)]
+#[case::one_builder_dex(vec!["xyz".to_string()], vec!["1001", "3003"], 2)]
+#[tokio::test]
+async fn test_request_order_status_reports_uses_configured_perp_dexes(
+    #[case] perp_dexes: Vec<String>,
+    #[case] expected_oids: Vec<&str>,
+    #[case] expected_requests: usize,
+) {
+    let state = TestServerState::default();
+    configure_open_order_responses(&state).await;
+    let addr = start_mock_server(state.clone()).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&perp_dexes)).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let reports = client
+        .request_order_status_reports("0xuser", None)
+        .await
+        .unwrap();
+
+    let oids: Vec<_> = reports.iter().map(|r| r.venue_order_id.as_str()).collect();
+    assert_eq!(oids, expected_oids);
+    assert_eq!(*state.request_count.lock().await, expected_requests);
+}
+
+#[rstest]
 #[case("flx:TEST-USD-PERP.HYPERLIQUID", "flx", "2002")]
 #[case("xyz:XYZ100-USD-PERP.HYPERLIQUID", "xyz", "3003")]
 #[tokio::test]
@@ -2574,6 +2601,111 @@ async fn test_request_position_status_reports_aggregates_all_cached_dexs() {
         rust_decimal_macros::dec!(0.3)
     );
     assert_eq!(*state.request_count.lock().await, 4);
+}
+
+#[rstest]
+#[case::default_dex_only(Vec::<String>::new(), vec!["BTC-USD-PERP.HYPERLIQUID"], 2)]
+#[case::one_builder_dex(
+    vec!["xyz".to_string()],
+    vec!["BTC-USD-PERP.HYPERLIQUID", "xyz:XYZ100-USD-PERP.HYPERLIQUID"],
+    3
+)]
+#[tokio::test]
+async fn test_request_position_status_reports_uses_configured_perp_dexes(
+    #[case] perp_dexes: Vec<String>,
+    #[case] expected_instruments: Vec<&str>,
+    #[case] expected_requests: usize,
+) {
+    let state = TestServerState::default();
+    configure_position_responses(&state).await;
+    *state.spot_clearinghouse_response.lock().await = Some(json!({"balances": []}));
+    let addr = start_mock_server(state.clone()).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&perp_dexes)).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let reports = client
+        .request_position_status_reports("0xuser", None)
+        .await
+        .unwrap();
+
+    let instruments: Vec<_> = reports.iter().map(|r| r.instrument_id).collect();
+    let expected: Vec<_> = expected_instruments
+        .into_iter()
+        .map(InstrumentId::from)
+        .collect();
+    assert_eq!(instruments, expected);
+    assert_eq!(*state.request_count.lock().await, expected_requests);
+}
+
+#[rstest]
+#[case::leading_whitespace(" xyz:XYZ100")]
+#[case::inner_whitespace("xyz :XYZ100")]
+#[case::empty_name("flx:")]
+#[case::double_colon("flx::XYZ100")]
+#[case::unlisted_other_dex("flx:XYZ100")]
+#[tokio::test]
+async fn test_request_reports_with_perp_dexes_fails_closed_on_unresolvable_coin(
+    #[case] coin: &str,
+) {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_dex_responses.lock().await = HashMap::from([(
+        "xyz".to_string(),
+        json!([open_order(coin, 3003, "25000.0", "0.30000")]),
+    )]);
+    *state.clearinghouse_dex_responses.lock().await = HashMap::from([(
+        "xyz".to_string(),
+        clearinghouse_position(coin, "-0.30000", "25000.0"),
+    )]);
+    *state.spot_clearinghouse_response.lock().await = Some(json!({"balances": []}));
+    let addr = start_mock_server(state).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&["xyz".to_string()])).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let order_err = client
+        .request_order_status_reports("0xuser", None)
+        .await
+        .expect_err("unresolvable open-order coin must fail the snapshot");
+    let position_err = client
+        .request_position_status_reports("0xuser", None)
+        .await
+        .expect_err("unresolvable position coin must fail the snapshot");
+
+    assert!(
+        matches!(order_err, Error::BadRequest(ref message) if message.contains("Open-order snapshot incomplete")),
+        "unexpected error: {order_err}",
+    );
+    assert!(
+        matches!(position_err, Error::BadRequest(ref message) if message.contains("Position snapshot incomplete")),
+        "unexpected error: {position_err}",
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_order_status_reports_with_perp_dexes_fails_on_undecodable_excluded_row() {
+    let mut excluded_order = open_order("flx:TEST", 3004, "100.0", "1.00000");
+    excluded_order["sz"] = json!("not-a-decimal");
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([excluded_order]));
+    let addr = start_mock_server(state).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&["xyz".to_string()])).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let err = client
+        .request_order_status_reports("0xuser", None)
+        .await
+        .expect_err("undecodable open-order row must fail the snapshot");
+
+    assert!(
+        matches!(err, Error::BadRequest(ref message) if message.contains("Open-order snapshot incomplete")),
+        "unexpected error: {err}",
+    );
 }
 
 #[rstest]
@@ -3337,6 +3469,105 @@ async fn test_request_historical_order_status_reports_fails_closed_on_unknown_in
     assert!(
         matches!(err, Error::BadRequest(ref message) if message.contains("Historical-order snapshot incomplete")),
         "unexpected error: {err}",
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_fill_reports_ignores_invalid_excluded_dex_row_and_validates_in_scope() {
+    let state = TestServerState::default();
+    *state.user_fills_response.lock().await = Some(json!([
+        {
+            "coin": "flx:TEST", "px": "100.0", "sz": "1.0", "side": "B",
+            "time": 1_700_000_000_000_u64, "startPosition": "0",
+            "dir": "Open Long", "closedPnl": "0", "hash": "0xaaaa",
+            "oid": 1001_u64, "crossed": true, "fee": "not-a-decimal", "tid": 1_u64,
+            "feeToken": "USDC",
+        },
+        {
+            "coin": "BTC", "px": "50000.0", "sz": "0.001", "side": "B",
+            "time": 1_700_000_000_001_u64, "startPosition": "0",
+            "dir": "Open Long", "closedPnl": "0", "hash": "0xbbbb",
+            "oid": 1002_u64, "crossed": true, "fee": "0.01", "tid": 2_u64,
+            "feeToken": "USDC",
+        },
+    ]));
+    let addr = start_mock_server(state.clone()).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&[])).unwrap();
+    cache_btc_instrument(&client);
+
+    let reports = client.request_fill_reports("0xuser", None).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("1002"));
+
+    // In-scope invalid row still fails
+    *state.user_fills_response.lock().await = Some(json!([
+        {
+            "coin": "BTC", "px": "50000.0", "sz": "0.001", "side": "B",
+            "time": 1_700_000_000_001_u64, "startPosition": "0",
+            "dir": "Open Long", "closedPnl": "0", "hash": "0xbbbb",
+            "oid": 1002_u64, "crossed": true, "fee": "not-a-decimal", "tid": 2_u64,
+            "feeToken": "USDC",
+        },
+    ]));
+    assert!(client.request_fill_reports("0xuser", None).await.is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_historical_order_status_reports_ignores_invalid_excluded_dex_row_and_validates_in_scope()
+ {
+    let state = TestServerState::default();
+    *state.historical_orders_response.lock().await = Some(json!([
+        {
+            "order": {
+                "coin": "flx:TEST", "side": "B", "limitPx": "100.0", "sz": "not-a-decimal",
+                "oid": 2001_u64, "timestamp": 1_700_000_000_000_u64, "origSz": "1.0",
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_001_u64,
+        },
+        {
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": "0",
+                "oid": 2002_u64, "timestamp": 1_700_000_000_000_u64, "origSz": "0.001",
+                "reduceOnly": false, "orderType": "Limit", "tif": "Gtc", "cloid": null,
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_001_u64,
+        },
+    ]));
+    let addr = start_mock_server(state.clone()).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&[])).unwrap();
+    cache_btc_instrument(&client);
+
+    let reports = client
+        .request_historical_order_status_reports("0xuser", None)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("2002"));
+
+    // In-scope invalid row still fails
+    *state.historical_orders_response.lock().await = Some(json!([
+        {
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": "not-a-decimal",
+                "oid": 2002_u64, "timestamp": 1_700_000_000_000_u64, "origSz": "0.001",
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_001_u64,
+        },
+    ]));
+    assert!(
+        client
+            .request_historical_order_status_reports("0xuser", None)
+            .await
+            .is_err()
     );
 }
 

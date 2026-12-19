@@ -167,6 +167,8 @@ class HyperliquidExecutionClientConfig:
     @property
     def scheduled_cancel_timeout_secs(self) -> int | None: ...
     @property
+    def perp_dexes(self) -> list[str] | None: ...
+    @property
     def has_proxy_url(self) -> bool: ...
     def __new__(
         cls,
@@ -190,6 +192,7 @@ class HyperliquidExecutionClientConfig:
         transport_backend: network.TransportBackend | None = None,
         scheduled_cancel_timeout_secs: int | None = None,
         product_types: typing.Sequence[HyperliquidProductType] | None = None,
+        perp_dexes: typing.Sequence[str] | None = None,
     ) -> HyperliquidExecutionClientConfig: ...
 
 @typing.final

@@ -134,6 +134,15 @@ impl TargetedOrderQuery {
     pub(crate) const fn client_order_id(&self) -> ClientOrderId {
         self.client_order_id
     }
+
+    // A supplied bulk report needs no status request, so only a pending request can be excluded
+    fn excludes_client(&self, client: &dyn ExecutionClient) -> bool {
+        self.report.is_none()
+            && self
+                .command
+                .instrument_id
+                .is_some_and(|instrument_id| !client.supports_order_status_query(instrument_id))
+    }
 }
 
 /// Targeted status query result with fills and coverage completeness.
@@ -159,6 +168,14 @@ impl TargetedOrderReportResult {
         self.coverage_complete = false;
         log::warn!(
             "Cannot run targeted order status query for {}: execution client {client_id} is unavailable",
+            self.client_order_id,
+        );
+    }
+
+    fn excluded_client(&mut self, client_id: ClientId) {
+        self.coverage_complete = false;
+        log::debug!(
+            "Skipping targeted order status query for {}: execution client {client_id} excludes the instrument",
             self.client_order_id,
         );
     }
@@ -342,6 +359,11 @@ pub(crate) async fn request_targeted_order_reports(
                 continue;
             };
 
+            if query.excludes_client(client) {
+                result.excluded_client(client_id);
+                continue;
+            }
+
             if request_count > 0 && !query_delay.is_zero() {
                 dst::time::sleep(query_delay).await;
             }
@@ -469,6 +491,11 @@ async fn collect_targeted_order_status(
             result.missing_client(client_id);
             continue;
         };
+
+        if query.excludes_client(client) {
+            result.excluded_client(client_id);
+            continue;
+        }
 
         if *request_count > 0 && !query_delay.is_zero() {
             dst::time::sleep(query_delay).await;
@@ -1193,6 +1220,7 @@ pub(super) mod tests {
             worker: bool,
             release_at: usize,
             release: Arc<tokio::sync::Notify>,
+            excluded: bool,
         }
 
         impl CollectionClient {
@@ -1252,6 +1280,10 @@ pub(super) mod tests {
 
         #[async_trait::async_trait(?Send)]
         impl ExecutionClient for CollectionClient {
+            fn supports_order_status_query(&self, _: InstrumentId) -> bool {
+                !self.excluded
+            }
+
             fn is_connected(&self) -> bool {
                 true
             }
@@ -1399,6 +1431,7 @@ pub(super) mod tests {
                 worker,
                 release_at,
                 release: Arc::new(tokio::sync::Notify::new()),
+                excluded: false,
             }
         }
 
@@ -1414,6 +1447,53 @@ pub(super) mod tests {
             madsim::time::advance(duration);
             #[cfg(not(all(feature = "simulation", madsim)))]
             tokio::time::advance(duration).await;
+        }
+
+        #[rstest]
+        #[cfg_attr(
+            not(all(feature = "simulation", madsim)),
+            tokio::test(start_paused = true)
+        )]
+        #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+        async fn test_targeted_collection_skips_excluded_client(
+            #[values(false, true)] worker: bool,
+        ) {
+            let state = CollectionState::default();
+            let mut excluded = client(&state, worker, 0);
+            excluded.id = ClientId::from("B");
+            excluded.excluded = true;
+            let mut covering = client(&state, worker, 0);
+            covering.report = None;
+            let clients = vec![excluded, covering]
+                .into_iter()
+                .map(|c| LiveExecutionClient::new(Box::new(c)))
+                .collect::<Vec<_>>();
+            let mut query = query();
+            query.responsible_clients = IndexSet::from([ClientId::from("B"), ClientId::from("A")]);
+            let results = Rc::new(RefCell::new(Vec::new()));
+
+            let completed = collect_targeted_order_reports(
+                vec![query],
+                clients,
+                Duration::ZERO,
+                dst::time::Instant::now() + Duration::from_secs(1),
+                results.clone(),
+            )
+            .await;
+
+            let requests = state
+                .events
+                .borrow()
+                .iter()
+                .map(|(kind, id, _)| (*kind, *id))
+                .collect::<Vec<_>>();
+            let results = results.borrow();
+            assert!(completed);
+            assert_eq!(requests, vec![("status", ClientId::from("A"))]);
+            assert_eq!(results.len(), 1);
+            assert!(results[0].report.is_none());
+            assert!(results[0].fills.is_empty());
+            assert!(!results[0].coverage_complete);
         }
 
         #[rstest]

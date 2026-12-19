@@ -87,8 +87,8 @@ use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::QuoteTick,
     enums::{
-        AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
-        PositionSide, TimeInForce, TriggerType,
+        AccountType, ContingencyType, CurrencyType, LiquiditySide, OmsType, OrderSide, OrderStatus,
+        OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
@@ -13421,6 +13421,126 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
 }
 
 #[rstest]
+#[case::historical_orders(true)]
+#[case::user_fills(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
+    #[case] saturate_historical_orders: bool,
+) {
+    let state = TestServerState::default();
+    *state.all_perp_metas_response.lock().await = Some(perp_metas([
+        builder_perp_meta("old", &["LIVE"]),
+        builder_perp_meta("xyz", &["ONE"]),
+    ]));
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}, {"name": "xyz"}]));
+
+    if saturate_historical_orders {
+        let mut rows: Vec<Value> = (0..1_999).map(|oid| historical_order("BTC", oid)).collect();
+        rows.push(historical_order("old:LIVE", 7_777));
+        *state.historical_orders_response.lock().await = Some(Value::Array(rows));
+        *state.user_fills_response.lock().await = Some(json!([user_fill("old:LIVE", 7_777)]));
+    } else {
+        let mut fills: Vec<Value> = (0..1_999).map(|oid| user_fill("BTC", oid)).collect();
+        fills.push(user_fill("old:LIVE", 7_777));
+        *state.user_fills_response.lock().await = Some(Value::Array(fills));
+        *state.historical_orders_response.lock().await =
+            Some(json!([historical_order("old:LIVE", 7_777)]));
+    }
+    state
+        .frontend_open_orders_dex_responses
+        .lock()
+        .await
+        .insert(
+            "old".to_string(),
+            json!([frontend_order("old:LIVE", 9_999)]),
+        );
+    state
+        .frontend_open_orders_dex_responses
+        .lock()
+        .await
+        .insert("xyz".to_string(), json!([frontend_order("xyz:ONE", 8_888)]));
+    state
+        .perp_clearinghouse_dex_responses
+        .lock()
+        .await
+        .insert("old".to_string(), clearinghouse_position("old:LIVE"));
+    state
+        .perp_clearinghouse_dex_responses
+        .lock()
+        .await
+        .insert("xyz".to_string(), clearinghouse_position("xyz:ONE"));
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(vec!["xyz".to_string()]);
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+    state.info_requests.lock().await.clear();
+
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status payload");
+    let requests = state.info_requests.lock().await.clone();
+
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.get("type") == Some(&json!("perpDexs"))),
+        "configured perp_dexes must skip perpDexs discovery at the history cap"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.get("dex") == Some(&json!("old"))),
+        "excluded builder dex must not be queried"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.get("dex") == Some(&json!("xyz")))
+            .count(),
+        2
+    );
+    assert!(
+        mass.order_reports()
+            .contains_key(&VenueOrderId::from("8888"))
+    );
+    assert!(
+        !mass
+            .order_reports()
+            .contains_key(&VenueOrderId::from("9999"))
+    );
+    assert!(
+        !mass
+            .order_reports()
+            .contains_key(&VenueOrderId::from("7777"))
+    );
+    assert!(
+        !mass
+            .fill_reports()
+            .contains_key(&VenueOrderId::from("7777"))
+    );
+    assert_eq!(
+        mass.fill_reports().len(),
+        if saturate_historical_orders { 0 } else { 1_999 }
+    );
+    assert!(
+        mass.position_reports()
+            .contains_key(&InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID"))
+    );
+    assert!(
+        !mass
+            .position_reports()
+            .contains_key(&InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID"))
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[case::fills_below_cap(false, 1_999)]
 #[case::fills_at_cap(false, 2_000)]
 #[case::historical_orders_below_cap(true, 1_999)]
@@ -17083,4 +17203,399 @@ async fn test_execution_product_scope_failed_cloid_is_not_absence(
         "outside execution product scope"
     }));
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::with_client_id(true)]
+#[case::without_client_id(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_perp_dexes_scope_treats_excluded_dex_as_outside_report_coverage(
+    #[case] record_excluded_client_id: bool,
+) {
+    let state = TestServerState::default();
+    *state.all_perp_metas_response.lock().await = Some(perp_metas([
+        builder_perp_meta("flx", &["TEST"]),
+        builder_perp_meta("xyz", &["ONE"]),
+    ]));
+    let default_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let allowed_builder_id = InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID");
+    let excluded_builder_id = InstrumentId::from("flx:TEST-USD-PERP.HYPERLIQUID");
+    *state.perp_clearinghouse_response.lock().await = Some(json!({"assetPositions": []}));
+    *state.historical_orders_response.lock().await =
+        Some(json!([historical_order("flx:TEST", 900_100)]));
+    state
+        .perp_clearinghouse_dex_responses
+        .lock()
+        .await
+        .insert("flx".to_string(), clearinghouse_position("flx:TEST"));
+
+    let addr = start_mock_server(state.clone()).await;
+    let excluded_instrument = InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(excluded_builder_id)
+            .raw_symbol(Symbol::new("flx:TEST"))
+            .base_currency(Currency::new("TEST", 8, 0, "TEST", CurrencyType::Crypto))
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(2)
+            .size_precision(5)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.00001"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap(),
+    );
+    // First establish a cached position on `flx:TEST` using an unrestricted client
+    let (mut original, _orig_rx, cache) = create_test_execution_client(addr);
+    add_test_perp_instrument_to_cache(&cache);
+    cache
+        .borrow_mut()
+        .add_instrument(excluded_instrument.clone())
+        .unwrap();
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    original.connect().await.unwrap();
+    let initial_mass = original.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(
+        initial_mass
+            .position_reports()
+            .contains_key(&excluded_builder_id)
+    );
+    original.disconnect().await.unwrap();
+
+    // Now simulate an excluded builder-dex order and covered default-dex order in cache
+    let excluded_order_id = ClientOrderId::from("O-EXCLUDED-DEX");
+    let mut excluded_accepted =
+        make_limit_order_on_instrument(excluded_order_id.as_str(), excluded_builder_id);
+    excluded_accepted
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            excluded_accepted.trader_id(),
+            excluded_accepted.strategy_id(),
+            excluded_accepted.instrument_id(),
+            excluded_accepted.client_order_id(),
+            VenueOrderId::from("900101"),
+            AccountId::from("HYPERLIQUID-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+        )))
+        .unwrap();
+
+    let covered_order = query_recovery_order();
+    let covered_order_id = covered_order.client_order_id();
+    let covered_oid = covered_order.venue_order_id().unwrap();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    let mut closed_btc = historical_order("BTC", covered_oid.as_str().parse().unwrap());
+    closed_btc["order"]["limitPx"] = json!("92000.00");
+    closed_btc["order"]["sz"] = json!("0.001");
+    closed_btc["order"]["origSz"] = json!("0.001");
+    closed_btc["status"] = json!("canceled");
+    *state.order_status_response.lock().await =
+        Some(json!({"status": "order", "order": closed_btc}));
+
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(vec!["xyz".to_string()]);
+    let core = ExecutionClientCore::new(
+        TraderId::from("TESTER-001"),
+        *HYPERLIQUID_CLIENT_ID,
+        *HYPERLIQUID_VENUE,
+        OmsType::Netting,
+        AccountId::from("HYPERLIQUID-001"),
+        AccountType::Margin,
+        None,
+        cache.clone(),
+    );
+    let mut client = HyperliquidExecutionClient::new(core, config).unwrap();
+    client.on_instrument(cache.borrow().instrument(&default_id).unwrap().clone());
+    client.on_instrument(excluded_instrument);
+
+    assert!(client.supports_order_status_query(default_id));
+    assert!(client.supports_order_status_query(allowed_builder_id));
+    assert!(!client.supports_order_status_query(excluded_builder_id));
+    assert!(client.provides_bulk_position_coverage(default_id));
+    assert!(client.provides_bulk_position_coverage(allowed_builder_id));
+    assert!(!client.provides_bulk_position_coverage(excluded_builder_id));
+
+    {
+        let mut cache_mut = cache.borrow_mut();
+        cache_mut
+            .add_order(
+                excluded_accepted,
+                None,
+                record_excluded_client_id.then_some(*HYPERLIQUID_CLIENT_ID),
+                false,
+            )
+            .unwrap();
+        cache_mut
+            .add_order(covered_order, None, Some(*HYPERLIQUID_CLIENT_ID), false)
+            .unwrap();
+        cache_mut.build_index();
+    }
+
+    let scoped_mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(
+        !scoped_mass
+            .position_reports()
+            .contains_key(&excluded_builder_id)
+    );
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+    let mut manager = ExecutionManager::new(
+        clock,
+        cache.clone(),
+        ExecutionManagerConfig {
+            open_check_open_only: false,
+            open_check_lookback_mins: None,
+            open_check_missing_retries: 1,
+            max_single_order_queries_per_cycle: 1,
+            single_order_query_delay_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Seed initial position in cache and check bulk position coverage
+    manager.reconcile_execution_mass_status(&initial_mass, &engine);
+    assert_eq!(
+        cache
+            .borrow()
+            .positions_open(None, Some(&excluded_builder_id), None, None, None)
+            .len(),
+        1
+    );
+
+    let pos_check =
+        manager.prepare_position_report_check(UUID4::new(), &engine.borrow().get_all_clients());
+    let pos_key = (excluded_builder_id, AccountId::from("HYPERLIQUID-001"));
+    assert!(matches!(
+        pos_check.client_coverage.get(&pos_key),
+        Some(ReportClientCoverage::Unavailable(_))
+    ));
+    manager.reconcile_execution_mass_status(&scoped_mass, &engine);
+    assert_eq!(
+        cache
+            .borrow()
+            .positions_open(None, Some(&excluded_builder_id), None, None, None)
+            .len(),
+        1
+    );
+
+    // Periodic open-order check: excluded dex order must spend 0 retries/query budget,
+    // leaving the single targeted query slot for the covered default-dex order
+    let mut engine = engine.into_inner();
+    state.info_requests.lock().await.clear();
+    let events = manager.check_open_orders(&engine.get_all_clients()).await;
+    for event in &events {
+        engine.process(event);
+    }
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected only covered order event: {events:?}"
+    );
+    assert!(matches!(
+        &events[0],
+        OrderEventAny::Canceled(canceled) if canceled.client_order_id == covered_order_id
+    ));
+    assert_eq!(manager.recon_check_retry_count(&excluded_order_id), 0);
+    assert_eq!(
+        cache.borrow().order(&excluded_order_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert_eq!(
+        cache.borrow().order(&covered_order_id).unwrap().status(),
+        OrderStatus::Canceled
+    );
+
+    let requests = state.info_requests.lock().await;
+    let status_oids: Vec<_> = requests
+        .iter()
+        .filter(|r| r["type"] == "orderStatus")
+        .map(|r| r["oid"].clone())
+        .collect();
+    assert_eq!(
+        status_oids,
+        vec![json!(covered_oid.as_str().parse::<u64>().unwrap())]
+    );
+    assert!(!requests.iter().any(|r| r.get("dex") == Some(&json!("flx"))));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_ignores_invalid_excluded_dex_history() {
+    let state = TestServerState::default();
+    let mut bad_excluded_fill = user_fill("flx:TEST", 2_001);
+    bad_excluded_fill["fee"] = json!("not-a-decimal");
+    *state.user_fills_response.lock().await =
+        Some(json!([bad_excluded_fill, user_fill("BTC", 1_001)]));
+
+    let mut bad_excluded_order = historical_order("flx:TEST", 2_001);
+    bad_excluded_order["order"]["sz"] = json!("not-a-decimal");
+    *state.historical_orders_response.lock().await =
+        Some(json!([bad_excluded_order, historical_order("BTC", 1_001)]));
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_perp_instrument_to_cache(&cache);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+    state.info_requests.lock().await.clear();
+
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status payload");
+    let requests = state.info_requests.lock().await.clone();
+
+    assert!(mass.reports_complete());
+    assert!(
+        mass.order_reports()
+            .contains_key(&VenueOrderId::from("1001"))
+    );
+    assert!(
+        !mass
+            .order_reports()
+            .contains_key(&VenueOrderId::from("2001"))
+    );
+    assert!(
+        mass.fill_reports()
+            .contains_key(&VenueOrderId::from("1001"))
+    );
+    assert!(
+        !mass
+            .fill_reports()
+            .contains_key(&VenueOrderId::from("2001"))
+    );
+    assert!(
+        mass.position_reports()
+            .contains_key(&InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+    );
+    assert!(!requests.iter().any(|r| r.get("dex") == Some(&json!("flx"))));
+}
+
+#[rstest]
+#[case::historical_orders(true)]
+#[case::user_fills(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_preserves_cap_detection_with_excluded_dex_rows(
+    #[case] saturate_historical_orders: bool,
+) {
+    let state = TestServerState::default();
+    let oldest_excluded_ms = 1_699_999_000_000_u64;
+
+    if saturate_historical_orders {
+        let mut rows: Vec<Value> = (0..1_999)
+            .map(|oid| {
+                let mut row = historical_order("flx:TEST", oid);
+                row["order"]["sz"] = json!("not-a-decimal");
+                row
+            })
+            .collect();
+        rows.push(historical_order("BTC", 1_001));
+        *state.historical_orders_response.lock().await = Some(Value::Array(rows));
+        *state.user_fills_response.lock().await = Some(json!([user_fill("BTC", 1_001)]));
+    } else {
+        let mut fills: Vec<Value> = (0..1_999)
+            .map(|oid| {
+                let mut fill = user_fill("flx:TEST", oid);
+                fill["fee"] = json!("not-a-decimal");
+                if oid == 0 {
+                    fill["time"] = json!(oldest_excluded_ms);
+                }
+                fill
+            })
+            .collect();
+        fills.push(user_fill("BTC", 1_001));
+        *state.user_fills_response.lock().await = Some(Value::Array(fills));
+        *state.historical_orders_response.lock().await =
+            Some(json!([historical_order("BTC", 1_001)]));
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_perp_instrument_to_cache(&cache);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+    state.info_requests.lock().await.clear();
+
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status payload");
+    let requests = state.info_requests.lock().await.clone();
+
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.get("type") == Some(&json!("perpDexs")))
+    );
+    assert!(!requests.iter().any(|r| r.get("dex") == Some(&json!("flx"))));
+    assert!(!mass.reports_complete());
+    assert!(
+        mass.order_reports()
+            .contains_key(&VenueOrderId::from("1001"))
+    );
+
+    if !saturate_historical_orders {
+        assert_eq!(
+            mass.lookback_start(),
+            Some(UnixNanos::from(oldest_excluded_ms * 1_000_000))
+        );
+    }
+}
+
+#[rstest]
+#[case::default_dex_bad_fill_fee(Vec::new(), "BTC", true, false, false)]
+#[case::allowed_dex_bad_fill_fee(vec!["xyz".to_string()], "xyz:ONE", true, false, false)]
+#[case::default_dex_bad_order_sz(Vec::new(), "BTC", false, true, false)]
+#[case::missing_coin_fill(Vec::new(), "BTC", true, false, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_validates_in_scope_and_unidentifiable_history(
+    #[case] perp_dexes: Vec<String>,
+    #[case] coin: &str,
+    #[case] corrupt_fill: bool,
+    #[case] corrupt_order: bool,
+    #[case] remove_fill_coin: bool,
+) {
+    let state = TestServerState::default();
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("xyz", &["ONE"])]));
+    let mut fill = user_fill(coin, 1_001);
+    if corrupt_fill {
+        fill["fee"] = json!("not-a-decimal");
+    }
+
+    if remove_fill_coin {
+        fill.as_object_mut().unwrap().remove("coin");
+    }
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+
+    let mut order = historical_order(coin, 1_001);
+    if corrupt_order {
+        order["order"]["sz"] = json!("not-a-decimal");
+    }
+    *state.historical_orders_response.lock().await = Some(json!([order]));
+
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(perp_dexes);
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_perp_instrument_to_cache(&cache);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    assert!(client.generate_mass_status(None).await.is_err());
 }
