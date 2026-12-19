@@ -56,7 +56,7 @@ use nautilus_execution::python::{
 };
 use nautilus_execution::{
     client::core::ExecutionClientCore,
-    engine::ExecutionEngine,
+    engine::{ExecutionEngine, stubs::StubExecutionClient},
     matching_engine::config::OrderPriorityResetPolicy,
     models::{
         fee::{
@@ -3790,7 +3790,101 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
         "Yes",
         100,
     );
+    let venue = harness.instrument.id().venue;
     let live_account_id = AccountId::from("POLYMARKET-LIVE-001");
+    let sweep_instrument = make_binary_option_instrument("0xSWEEP-OTHER", "0xYES", "Yes", 100);
+    harness
+        .cache
+        .borrow_mut()
+        .add_instrument(sweep_instrument.clone())
+        .unwrap();
+    harness
+        .client
+        .process_quote_tick(&create_binary_option_quote(sweep_instrument.id()))
+        .unwrap();
+
+    let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+        harness.test_clock.clone(),
+        harness.cache.clone(),
+        None,
+    )));
+    ExecutionEngine::subscribe_venue_instrument_closes(&engine, venue);
+
+    for (client_id, acct, self_settling) in [
+        ("LIVE", live_account_id, false),
+        ("SANDBOX", account_id, true),
+    ] {
+        let mut client = StubExecutionClient::new(
+            ClientId::from(client_id),
+            acct,
+            venue,
+            OmsType::Netting,
+            None,
+        );
+
+        if self_settling {
+            client = client.with_settles_contract_expirations();
+        }
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let state = AccountState::new(
+            acct,
+            AccountType::Cash,
+            vec![AccountBalance::new(
+                Money::from("1000.00 USDC"),
+                Money::from("0.00 USDC"),
+                Money::from("1000.00 USDC"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        harness
+            .cache
+            .borrow_mut()
+            .add_account(CashAccount::new(state, false, false).into())
+            .unwrap();
+    }
+
+    let add_cached_order = |instrument_id, acct, strategy, id: &str, kind, accept, client_id| {
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .strategy_id(StrategyId::from(strategy))
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00"))
+            .client_order_id(id.into())
+            .ts_init(UnixNanos::from(15));
+
+        if kind == OrderType::Limit {
+            builder.price(Price::from("0.100"));
+        }
+        let mut order = builder.build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, acct))
+            .unwrap();
+
+        if accept {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    acct,
+                    VenueOrderId::from(format!("V-{id}").as_str()),
+                ))
+                .unwrap();
+        }
+        harness
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, client_id, false)
+            .unwrap();
+        order
+    };
 
     for (acct, strategy, order_id, open_id, pos_id, accept) in [
         (
@@ -3810,34 +3904,15 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
             true,
         ),
     ] {
-        let mut order = OrderTestBuilder::new(OrderType::Limit)
-            .strategy_id(StrategyId::from(strategy))
-            .instrument_id(harness.instrument.id())
-            .side(OrderSide::Buy)
-            .price(Price::from("0.100"))
-            .quantity(Quantity::from("1.00"))
-            .client_order_id(order_id.into())
-            .ts_init(UnixNanos::from(15))
-            .build();
-        order
-            .apply(TestOrderEventStubs::submitted(&order, acct))
-            .unwrap();
-
-        if accept {
-            order
-                .apply(TestOrderEventStubs::accepted(
-                    &order,
-                    acct,
-                    VenueOrderId::from(format!("V-{order_id}").as_str()),
-                ))
-                .unwrap();
-        }
-        harness
-            .cache
-            .borrow_mut()
-            .add_order(order, None, None, false)
-            .unwrap();
-
+        add_cached_order(
+            harness.instrument.id(),
+            acct,
+            strategy,
+            order_id,
+            OrderType::Limit,
+            accept,
+            None,
+        );
         let fill_order = OrderTestBuilder::new(OrderType::Market)
             .strategy_id(StrategyId::from(strategy))
             .instrument_id(harness.instrument.id())
@@ -3846,7 +3921,7 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
             .client_order_id(open_id.into())
             .ts_init(UnixNanos::from(20))
             .build();
-        let OrderEventAny::Filled(mut fill) = TestOrderEventStubs::filled(
+        let OrderEventAny::Filled(fill) = TestOrderEventStubs::filled(
             &fill_order,
             &harness.instrument,
             Some(TradeId::from(open_id)),
@@ -3860,10 +3935,20 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
         ) else {
             unreachable!("expected Filled event");
         };
-        fill.account_id = acct;
         seed_binary_option_position_from_fill(&harness.cache, &harness.instrument, fill, pos_id);
     }
 
+    add_cached_order(
+        sweep_instrument.id(),
+        live_account_id,
+        "S-LIVE",
+        "LIVE-SWEEP-REST",
+        OrderType::Limit,
+        true,
+        None,
+    );
+
+    // Sandbox subscribes before ExecutionEngine, so it runs while POS-LIVE is still open
     publish_expired_close(
         &harness.test_clock,
         &harness.instrument,
@@ -3899,8 +3984,82 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
             .borrow()
             .position(&PositionId::from("POS-LIVE"))
             .unwrap()
+            .is_settled()
+    );
+    assert!(
+        harness
+            .cache
+            .borrow()
+            .position(&PositionId::from("POS-SANDBOX"))
+            .unwrap()
             .is_open()
     );
+
+    for event in &events {
+        if let ExecutionEvent::Order(order_event) = event {
+            engine.borrow_mut().process(order_event);
+        }
+    }
+
+    // Periodic sweep must retire the sandbox engine despite LIVE's open order without purging cache
+    let timer_events = harness
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(60_000_000_001), true);
+
+    for handler in harness.test_clock.borrow().match_handlers(timer_events) {
+        handler.run();
+    }
+
+    assert_eq!(harness.client.matching_engine_count(), 0);
+    {
+        let cache = harness.cache.borrow();
+        let sandbox_pos = cache.position(&PositionId::from("POS-SANDBOX")).unwrap();
+        assert!(sandbox_pos.is_closed());
+        assert!(!sandbox_pos.is_settled());
+        assert!(cache.instrument(&harness.instrument.id()).is_some());
+        assert!(cache.instrument_close(&harness.instrument.id()).is_some());
+        assert!(cache.instrument(&sweep_instrument.id()).is_some());
+        assert!(
+            cache
+                .order(&ClientOrderId::from("LIVE-REST"))
+                .unwrap()
+                .is_open()
+        );
+    }
+
+    // Late live fill must still be skipped because the shared instrument close survived cleanup
+    let late_live = add_cached_order(
+        harness.instrument.id(),
+        live_account_id,
+        "S-LIVE",
+        "LIVE-LATE",
+        OrderType::Market,
+        true,
+        Some(ClientId::from("LIVE")),
+    );
+    let late_fill = TestOrderEventStubs::filled(
+        &late_live,
+        &harness.instrument,
+        Some(TradeId::from("T-LIVE-LATE")),
+        Some(PositionId::from("POS-LIVE")),
+        Some(Price::from("0.500")),
+        None,
+        None,
+        Some(Money::zero(harness.instrument.quote_currency())),
+        None,
+        Some(live_account_id),
+    );
+    engine.borrow_mut().process(&late_fill);
+
+    let live_pos = harness
+        .cache
+        .borrow()
+        .position(&PositionId::from("POS-LIVE"))
+        .unwrap()
+        .cloned();
+    assert!(live_pos.is_closed());
+    assert_eq!(live_pos.buy_qty, Quantity::from("2.00"));
 
     harness.client.stop().unwrap();
 }
@@ -4507,15 +4666,17 @@ fn test_periodic_sweep_retains_expired_engine_with_open_order(
 
     // A limit order well below the bid rests unfilled, so the instrument expires carrying a
     // non-terminal order and no position.
-    let order = OrderTestBuilder::new(OrderType::Limit)
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(harness.instrument.id())
         .side(OrderSide::Buy)
         .price(Price::new(0.10, 3))
         .quantity(Quantity::from("1.00"))
         .client_order_id("RESTING-SWEEP".into())
         .ts_init(UnixNanos::from(10))
-        .submit(true)
         .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
     harness
         .cache
         .borrow_mut()
@@ -4795,15 +4956,17 @@ fn test_instrument_close_removes_resting_order_only_engine_before_cancel_event_a
     let venue = harness.instrument.id().venue;
     assert_eq!(harness.client.matching_engine_count(), 1);
 
-    let resting_order = OrderTestBuilder::new(OrderType::Limit)
+    let mut resting_order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(harness.instrument.id())
         .side(OrderSide::Buy)
         .price(Price::from("0.050"))
         .quantity(Quantity::from("1.00"))
         .client_order_id("REST-CLOSE-ONLY".into())
         .ts_init(UnixNanos::from(20))
-        .submit(true)
         .build();
+    resting_order
+        .apply(TestOrderEventStubs::submitted(&resting_order, account_id))
+        .unwrap();
     harness
         .cache
         .borrow_mut()
@@ -5178,15 +5341,17 @@ fn test_local_expiry_removes_resting_order_only_engine_before_cancel_event_appli
     let venue = harness.instrument.id().venue;
     assert_eq!(harness.client.matching_engine_count(), 1);
 
-    let resting_order = OrderTestBuilder::new(OrderType::Limit)
+    let mut resting_order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(harness.instrument.id())
         .side(OrderSide::Buy)
         .price(Price::from("0.050"))
         .quantity(Quantity::from("1.00"))
         .client_order_id("REST-LOCAL-ONLY".into())
         .ts_init(UnixNanos::from(20))
-        .submit(true)
         .build();
+    resting_order
+        .apply(TestOrderEventStubs::submitted(&resting_order, account_id))
+        .unwrap();
     harness
         .cache
         .borrow_mut()
@@ -5225,15 +5390,17 @@ fn test_local_expiry_removes_resting_order_only_engine_before_cancel_event_appli
         .borrow_mut()
         .advance_time(UnixNanos::from(200), true);
 
-    let probe_order = OrderTestBuilder::new(OrderType::Limit)
+    let mut probe_order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(harness.instrument.id())
         .side(OrderSide::Buy)
         .price(Price::from("0.050"))
         .quantity(Quantity::from("1.00"))
         .client_order_id("PROBE-LOCAL-ONLY".into())
         .ts_init(UnixNanos::from(200))
-        .submit(true)
         .build();
+    probe_order
+        .apply(TestOrderEventStubs::submitted(&probe_order, account_id))
+        .unwrap();
     harness
         .cache
         .borrow_mut()

@@ -553,7 +553,7 @@ fn cash_account(account_id: AccountId, free: &str) -> AccountAny {
 #[case::venue(false, false, true)]
 #[case::self_settling_venue(true, false, false)]
 #[case::shared_with_self_settling(true, true, true)]
-fn test_execution_engine_settles_instrument_closes_unless_venue_settles_itself(
+fn test_execution_engine_subscribes_instrument_closes_for_non_self_settling_clients(
     #[case] self_settling: bool,
     #[case] add_live_client: bool,
     #[case] expected_settled: bool,

@@ -1548,7 +1548,7 @@ impl SandboxInner {
             Some(&self.config.venue),
             Some(&instrument_id),
             None,
-            None,
+            Some(&self.account_id),
             None,
         )
     }
@@ -1566,23 +1566,49 @@ impl SandboxInner {
             return;
         }
 
-        let has_open_positions = self.cache.borrow().has_positions_open(
+        let has_own_open_positions = self.cache.borrow().has_positions_open(
             Some(&self.config.venue),
             Some(&instrument_id),
             None,
-            None,
+            Some(&self.account_id),
             None,
         );
 
-        if has_open_positions {
+        if has_own_open_positions {
             return;
         }
 
         self.matching_engines.remove(&instrument_id);
         self.awaiting_market_data.remove(&instrument_id);
-        self.cache
-            .borrow_mut()
-            .purge_instrument_skip_order_guard(instrument_id);
+
+        let can_purge_instrument = {
+            let cache = self.cache.borrow();
+            let venue = self.config.venue;
+            let shares_venue = cache.client_execution_settings().any(|(client_id, v, _)| {
+                v == venue && cache.account_id_for_client(&client_id) != Some(&self.account_id)
+            });
+            let has_other_orders = cache
+                .orders_open_refs(Some(&venue), Some(&instrument_id), None, None, None)
+                .into_iter()
+                .chain(cache.orders_inflight_refs(
+                    Some(&venue),
+                    Some(&instrument_id),
+                    None,
+                    None,
+                    None,
+                ))
+                .any(|order| order.account_id() != Some(self.account_id));
+            !shares_venue
+                && !has_other_orders
+                && cache.instrument_close(&instrument_id).is_none()
+                && !cache.has_positions_open(Some(&venue), Some(&instrument_id), None, None, None)
+        };
+
+        if can_purge_instrument {
+            self.cache
+                .borrow_mut()
+                .purge_instrument_skip_order_guard(instrument_id);
+        }
     }
 
     fn sync_expired_cleanup_many(&mut self, instrument_ids: &[InstrumentId]) {
