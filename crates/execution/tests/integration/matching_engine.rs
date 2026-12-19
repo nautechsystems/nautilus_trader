@@ -71,7 +71,10 @@ use nautilus_model::{
     events::{
         OrderEmulated, OrderEventAny, OrderEventType, OrderFilled, OrderRejected, OrderReleased,
         account::stubs::margin_account_state,
-        order::spec::{OrderEmulatedSpec, OrderFilledSpec, OrderRejectedSpec, OrderReleasedSpec},
+        order::spec::{
+            OrderEmulatedSpec, OrderFilledSpec, OrderPendingUpdateSpec, OrderRejectedSpec,
+            OrderReleasedSpec,
+        },
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -15236,124 +15239,18 @@ fn test_l1_queue_position_marketable_modify_fills_immediately(
     assert!(!engine.order_exists(client_order_id));
 }
 
-// An order amended to another price still behind the touch keeps waiting in
-// the queue at its new price: a trade at that price does not fill it, before
-// or after the touch reaches that price with visible size ahead of the order.
+// An order amended to another price still behind the touch waits in the queue
+// at its new price: a trade at that price does not fill it before the touch
+// reaches that price, nor while visible size is ahead of it, and it fills once
+// that size has traded. With deferred events the submit and the amend reach
+// the engine before `OrderAccepted` reaches the cache, as with
+// `use_message_queue=false`, and the result is the same.
 #[rstest]
-#[case::buy(OrderSide::Buy, "99.00", "98.00", ("98.00", "99.00"), AggressorSide::Sell)]
-#[case::sell(OrderSide::Sell, "102.00", "103.00", ("100.00", "103.00"), AggressorSide::Buy)]
-fn test_l1_queue_position_non_marketable_modify_stays_queued(
-    account_id: AccountId,
-    instrument_eth_usdt: InstrumentAny,
-    #[case] side: OrderSide,
-    #[case] resting_price: &str,
-    #[case] modified_price: &str,
-    #[case] bbo_at_modified_price: (&str, &str),
-    #[case] aggressor_side: AggressorSide,
-) {
-    let (mut engine, _cache, handler) = get_l1_queue_position_engine(instrument_eth_usdt.clone());
-
-    let quote = QuoteTick::new(
-        instrument_eth_usdt.id(),
-        Price::from("100.00"),
-        Price::from("101.00"),
-        Quantity::from("10.000"),
-        Quantity::from("10.000"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-    engine.process_quote_tick(&quote);
-
-    let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
-    let mut order = OrderTestBuilder::new(OrderType::Limit)
-        .instrument_id(instrument_eth_usdt.id())
-        .side(side)
-        .price(Price::from(resting_price))
-        .quantity(Quantity::from("5.000"))
-        .client_order_id(client_order_id)
-        .submit(true)
-        .build();
-    engine.process_order(&mut order, account_id);
-    clear_order_event_handler_messages(&handler);
-
-    let modify_command = ModifyOrder::new(
-        TraderId::test_default(),
-        Some(ClientId::from("CLIENT-001")),
-        StrategyId::test_default(),
-        instrument_eth_usdt.id(),
-        client_order_id,
-        None,
-        None,
-        Some(Price::from(modified_price)),
-        None,
-        UUID4::new(),
-        UnixNanos::from(1_u64),
-        None,
-        None, // correlation_id
-    );
-    engine.process_modify(&modify_command, account_id);
-
-    let events = get_order_event_handler_messages(&handler);
-    assert_eq!(events.len(), 1, "expected update only, was {events:?}");
-    assert!(matches!(events[0], OrderEventAny::Updated(_)));
-
-    // A trade at the order's price while the touch is still away from it: the
-    // order waits for a deferred snapshot at its new price, so it cannot fill
-    let trade = TradeTick::new(
-        instrument_eth_usdt.id(),
-        Price::from(modified_price),
-        Quantity::from("5.000"),
-        aggressor_side,
-        TradeId::new("1"),
-        UnixNanos::from(2_u64),
-        UnixNanos::from(2_u64),
-    );
-    engine.process_trade_tick(&trade);
-
-    let events = get_order_event_handler_messages(&handler);
-    assert_eq!(events.len(), 1, "expected no fill, was {events:?}");
-    assert!(engine.order_exists(client_order_id));
-
-    // The touch reaches the new price with 10 ahead of the order
-    let (bid, ask) = bbo_at_modified_price;
-    let quote = QuoteTick::new(
-        instrument_eth_usdt.id(),
-        Price::from(bid),
-        Price::from(ask),
-        Quantity::from("10.000"),
-        Quantity::from("10.000"),
-        UnixNanos::from(3_u64),
-        UnixNanos::from(3_u64),
-    );
-    engine.process_quote_tick(&quote);
-
-    // A trade at the order's price for less than the size ahead
-    let trade = TradeTick::new(
-        instrument_eth_usdt.id(),
-        Price::from(modified_price),
-        Quantity::from("5.000"),
-        aggressor_side,
-        TradeId::new("2"),
-        UnixNanos::from(4_u64),
-        UnixNanos::from(4_u64),
-    );
-    engine.process_trade_tick(&trade);
-
-    let events = get_order_event_handler_messages(&handler);
-    assert_eq!(events.len(), 1, "expected no fill, was {events:?}");
-    assert!(engine.order_exists(client_order_id));
-}
-
-// A submit and an amend from one callback can reach the engine before
-// `OrderAccepted` reaches the cache (`use_message_queue=false`). The amended
-// order still waits for its queue position at its new price, whether the move
-// is toward or away from the touch.
-#[rstest]
+#[case::buy_away(OrderSide::Buy, "99.00", "98.00", ("98.00", "99.00"), AggressorSide::Sell)]
 #[case::buy_toward(OrderSide::Buy, "98.00", "99.00", ("99.00", "100.00"), AggressorSide::Sell)]
-#[case::buy_away(OrderSide::Buy, "98.00", "97.00", ("97.00", "98.00"), AggressorSide::Sell)]
+#[case::sell_away(OrderSide::Sell, "102.00", "103.00", ("100.00", "103.00"), AggressorSide::Buy)]
 #[case::sell_toward(OrderSide::Sell, "103.00", "102.00", ("101.00", "102.00"), AggressorSide::Buy)]
-#[case::sell_away(OrderSide::Sell, "103.00", "104.00", ("103.00", "104.00"), AggressorSide::Buy)]
-fn test_l1_queue_position_modify_before_accepted_waits_at_new_price(
+fn test_l1_queue_position_non_marketable_modify_stays_queued(
     account_id: AccountId,
     instrument_eth_usdt: InstrumentAny,
     #[case] side: OrderSide,
@@ -15388,25 +15285,41 @@ fn test_l1_queue_position_modify_before_accepted_waits_at_new_price(
             .build();
         engine.process_order(&mut order, account_id);
 
-        let status = cache.borrow().order(&client_order_id).unwrap().status();
+        let cached = cache.borrow().order(&client_order_id).unwrap().clone();
         let expected_status = if defer_events {
             OrderStatus::Submitted
         } else {
             OrderStatus::Accepted
         };
-        assert_eq!(status, expected_status);
+        assert_eq!(cached.status(), expected_status);
+
+        // The strategy marks the order pending update before sending the command
+        let command_id = UUID4::new();
+        let mut pending_update = OrderPendingUpdateSpec::builder()
+            .trader_id(cached.trader_id())
+            .strategy_id(cached.strategy_id())
+            .instrument_id(cached.instrument_id())
+            .client_order_id(client_order_id)
+            .maybe_account_id(cached.account_id())
+            .maybe_venue_order_id(cached.venue_order_id())
+            .build();
+        pending_update.causation_id = Some(command_id);
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(pending_update))
+            .unwrap();
 
         let modify_command = ModifyOrder::new(
-            TraderId::test_default(),
+            cached.trader_id(),
             Some(ClientId::from("CLIENT-001")),
-            StrategyId::test_default(),
+            cached.strategy_id(),
             instrument_eth_usdt.id(),
             client_order_id,
             None,
             None,
             Some(Price::from(modified_price)),
             None,
-            UUID4::new(),
+            command_id,
             UnixNanos::from(1_u64),
             None,
             None, // correlation_id
@@ -15420,7 +15333,7 @@ fn test_l1_queue_position_modify_before_accepted_waits_at_new_price(
     assert!(matches!(events[1], OrderEventAny::Updated(_)));
 
     // A trade at the order's price while the touch is still away from it: the
-    // order waits for a deferred snapshot at its new price, so it cannot fill
+    // order waits for a deferred snapshot at its new price, so it cannot fill.
     let trade = TradeTick::new(
         instrument_eth_usdt.id(),
         Price::from(modified_price),
@@ -15470,6 +15383,29 @@ fn test_l1_queue_position_modify_before_accepted_waits_at_new_price(
     let events = get_order_event_handler_messages(&handler);
     assert_eq!(events.len(), 2, "expected no fill, was {events:?}");
     assert!(engine.order_exists(client_order_id));
+
+    // A trade at the order's price for the 5 still ahead and the order's 5
+    let trade = TradeTick::new(
+        instrument_eth_usdt.id(),
+        Price::from(modified_price),
+        Quantity::from("10.000"),
+        aggressor_side,
+        TradeId::new("3"),
+        UnixNanos::from(5_u64),
+        UnixNanos::from(5_u64),
+    );
+    run_with_dispatch(&mut engine, defer_events, |engine| {
+        engine.process_trade_tick(&trade);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(events.len(), 3, "expected one fill, was {events:?}");
+    let OrderEventAny::Filled(fill) = &events[2] else {
+        panic!("expected fill, was {:?}", events[2]);
+    };
+    assert_eq!(fill.last_px, Price::from(modified_price));
+    assert_eq!(fill.last_qty, Quantity::from("5.000"));
+    assert!(!engine.order_exists(client_order_id));
 }
 
 fn get_l3_queue_position_engine(
