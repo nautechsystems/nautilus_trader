@@ -56,6 +56,60 @@ use serde_json::Value;
 use crate::data_peer::Peer;
 
 #[tokio::test]
+async fn silent_websocket_disconnects_data_client() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let mut peer = Peer::new().await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let id = ids()[0];
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_trades(trades(id)).unwrap();
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        assert_eq!(definition(&mut events).await.id, id);
+
+        let first = peer.command().await;
+        let second = peer.command().await;
+        let mut channels = [
+            first["params"]["channels"][0].as_str().unwrap(),
+            second["params"]["channels"][0].as_str().unwrap(),
+        ];
+        channels.sort_unstable();
+        assert_eq!(channels, ["market_lifecycle_v2", "trade"]);
+
+        tokio::time::pause();
+        let silence = tokio::time::Instant::now();
+        tokio::time::sleep_until(silence + Duration::from_secs(29)).await;
+        assert!(
+            client.is_connected(),
+            "Disconnected before the receive timeout"
+        );
+        tokio::time::sleep_until(silence + Duration::from_secs(31)).await;
+        assert!(
+            client.is_disconnected(),
+            "Data client stayed connected to a silent peer after 31 seconds"
+        );
+        tokio::time::resume();
+
+        assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), peer.commands.recv())
+                .await
+                .is_err(),
+            "Data client redialed after the receive timeout"
+        );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let mut peer = Peer::new().await;
