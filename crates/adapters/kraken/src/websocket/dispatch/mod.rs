@@ -607,8 +607,13 @@ impl WsDispatchState {
 
     /// Moves the link of a venue order that closed to the record of closed orders.
     pub(crate) fn record_closed_order(&self, order_id: &str) {
-        if let Some((order_id, client_order_id)) = self.order_client_id_cache.remove(order_id) {
-            self.closed_orders.lock().insert(order_id, client_order_id);
+        // Recorded closed before the link goes, so a frame dispatched concurrently with the
+        // startup read finds the order in one of the two
+        if let Some(client_order_id) = self.lookup_order_client_id(order_id) {
+            self.closed_orders
+                .lock()
+                .insert(order_id.to_string(), client_order_id);
+            self.order_client_id_cache.remove(order_id);
         }
     }
 
