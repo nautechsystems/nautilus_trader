@@ -336,16 +336,12 @@ impl BookIntegrity {
         })
     }
 
-    pub(crate) fn reseed_tick_mismatch<'a>(
-        &self,
-        timestamp: UnixNanos,
-        prices: impl IntoIterator<Item = &'a str>,
-    ) -> bool {
-        self.expected_tick.is_some_and(|expected| {
-            expected.phase == TickCheckPhase::Reseeded
-                && timestamp == expected.ts_event
-                && prices_off_grid(expected.tick, prices)
-        })
+    pub(crate) fn reseed_tick(&self, timestamp: UnixNanos) -> Option<Decimal> {
+        self.expected_tick
+            .filter(|expected| {
+                expected.phase == TickCheckPhase::Reseeded && timestamp == expected.ts_event
+            })
+            .map(|expected| expected.tick)
     }
 
     pub(crate) fn quote_tick_mismatch(
@@ -461,15 +457,12 @@ impl BookIntegrity {
     }
 }
 
-pub(crate) fn prices_off_grid<'a>(
-    tick: Decimal,
-    prices: impl IntoIterator<Item = &'a str>,
-) -> bool {
+fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
     prices
         .into_iter()
         .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))
 }
 
-fn price_off_grid(price: Decimal, tick: Decimal) -> bool {
+pub(crate) fn price_off_grid(price: Decimal, tick: Decimal) -> bool {
     price.checked_rem(tick) != Some(Decimal::ZERO)
 }

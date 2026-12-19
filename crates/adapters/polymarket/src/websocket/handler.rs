@@ -448,7 +448,9 @@ impl FeedHandler {
 
         match self.channel {
             WsChannel::Market => {
-                if let Ok(msgs) = serde_json::from_str::<Vec<&RawValue>>(text) {
+                if text.trim_ascii_start().starts_with('[')
+                    && let Ok(msgs) = serde_json::from_str::<Vec<&RawValue>>(text)
+                {
                     msgs.into_iter()
                         .filter_map(|raw| match MarketWsMessage::parse(raw.get()) {
                             Ok(msg) => Some(PolymarketWsMessage::Market(msg)),

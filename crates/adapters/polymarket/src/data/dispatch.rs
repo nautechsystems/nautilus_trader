@@ -90,7 +90,7 @@ use super::{
 use crate::{
     book::{
         BookSequenceOutcome,
-        integrity::{BookIntegrity, BookPosition, SnapshotRejection, prices_off_grid},
+        integrity::{BookIntegrity, BookPosition, SnapshotRejection, price_off_grid},
     },
     common::{
         consts::{MARKET_VERSION_KEY, SUPPORTED_MARKET_VERSION},
@@ -116,7 +116,7 @@ use crate::{
             PolymarketTickSizeChange, PolymarketTrade, PolymarketWsMessage,
         },
         parse::{
-            parse_book_deltas, parse_book_snapshot, parse_price, parse_quantity,
+            parse_book_delta_with_price, parse_book_snapshot, parse_price, parse_quantity,
             parse_quote_from_best_bid_ask, parse_quote_from_price_change,
             parse_quote_from_snapshot, parse_timestamp_ms, parse_trade, verify_book_snapshot_hash,
         },
@@ -1858,37 +1858,49 @@ fn apply_book_changes(
         return Ok(None);
     };
 
-    if sequenced {
-        validate_sequenced_book_grid(ctx, instrument_id, changes)?;
-    }
+    let tick = if sequenced {
+        let Some(grid) = quote_grid(ctx, instrument_id) else {
+            anyhow::bail!("No instrument for sequenced book changes");
+        };
+        Some(grid.price_increment.as_decimal())
+    } else {
+        state.reseed_tick(ts_event)
+    };
 
     let mut parsed = Vec::with_capacity(changes.len());
+    let mut off_grid = false;
 
-    let results = parse_book_deltas(
-        changes,
-        instrument_id,
-        meta.price_precision,
-        meta.size_precision,
-        ts_event,
-        ts_init,
-    );
-    let prices = results
-        .iter()
-        .zip(changes)
-        .filter_map(|(result, change)| result.is_ok().then_some(change.price.as_str()));
-    let off_grid = !sequenced && state.reseed_tick_mismatch(ts_event, prices);
-
-    for result in results {
-        match result {
-            Ok(delta) => parsed.push(delta),
+    for quote in changes {
+        match parse_book_delta_with_price(
+            quote,
+            instrument_id,
+            meta.price_precision,
+            meta.size_precision,
+            ts_event,
+            ts_init,
+        ) {
+            Ok((price_dec, delta)) => {
+                if tick.is_some_and(|tick| price_off_grid(price_dec, tick)) {
+                    if sequenced {
+                        anyhow::bail!("Sequenced book changes do not match the current tick");
+                    }
+                    off_grid = true;
+                }
+                parsed.push(delta);
+            }
             Err(e) if sequenced || state.snapshot_verified() => return Err(e),
             Err(e) => log::error!("Failed to parse book delta for {instrument_id}: {e}"),
         }
     }
 
-    if parsed.is_empty() || off_grid {
+    if off_grid {
         return Ok(None);
     }
+
+    let Some(last) = parsed.last_mut() else {
+        return Ok(None);
+    };
+    last.flags |= RecordFlag::F_LAST as u8;
 
     let deltas = OrderBookDeltas::new(instrument_id, parsed);
 
@@ -1914,25 +1926,6 @@ fn apply_book_changes(
         meta.size_precision,
     );
     Ok(Some(deltas))
-}
-
-fn validate_sequenced_book_grid(
-    ctx: &WsMessageContext,
-    instrument_id: InstrumentId,
-    changes: &[&PolymarketQuote],
-) -> anyhow::Result<()> {
-    let Some(grid) = quote_grid(ctx, instrument_id) else {
-        anyhow::bail!("No instrument for sequenced book changes");
-    };
-
-    if prices_off_grid(
-        grid.price_increment.as_decimal(),
-        changes.iter().map(|change| change.price.as_str()),
-    ) {
-        anyhow::bail!("Sequenced book changes do not match the current tick");
-    }
-
-    Ok(())
 }
 
 // Effective-delta paths compare against the local book only when that mode is enabled
@@ -2164,6 +2157,7 @@ mod tests {
                 PolymarketMarketResolved, PolymarketQuote, PolymarketQuotes,
                 PolymarketTickSizeChange, PolymarketTrade,
             },
+            parse::parse_book_deltas,
             pool::{PolymarketMarketConnectionPool, PolymarketMarketPoolHandle},
         },
     };
