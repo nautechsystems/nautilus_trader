@@ -147,14 +147,17 @@ impl DataDelivery {
             let (bar, current) = component
                 .core()
                 .bar_warmup()
-                .take_replay(self.replay.as_ref()?)?;
+                .begin_replay(self.replay.as_ref()?)?;
             self.event = Some(DataEvent::Bar(bar));
             self.stage = DataStage::Indicators;
             replay_current = current;
         }
 
         let invocation = self.prepare_event(component, current, replay_current, maintain);
-        if invocation.is_none() && self.replay.is_some() {
+        if invocation.is_none()
+            && let Some(replay) = &self.replay
+        {
+            component.core().bar_warmup().finish_replay(replay);
             self.event = None;
         }
         invocation

@@ -7230,12 +7230,13 @@ fn handle_released_bar<T>(actor: &mut T, replay: &BarReplay)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    if let Some((bar, current)) = actor.core().bar_warmup.take_replay(replay) {
+    if let Some((bar, current)) = actor.core().bar_warmup.begin_replay(replay) {
         let stale = actor.core().stale_delivery;
         if !current {
             actor.core_mut().stale_delivery = true;
         }
         actor.handle_bar(&bar);
+        actor.core().bar_warmup.finish_replay(replay);
 
         // The groups below see the staleness of this callback, not of the bar
         actor.core_mut().stale_delivery = stale;

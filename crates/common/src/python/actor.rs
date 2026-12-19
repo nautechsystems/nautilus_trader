@@ -10425,6 +10425,48 @@ def released(first, last):
     }
 
     #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_bar_notifies_after_it(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_bar = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("on_bar_end", 4),))?;
+                PyResult::Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_LIVE")
+                .unwrap()
+                .call_method1("append", (join_from_bar,))
+                .unwrap();
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \
+                 ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
     #[case::bar("bar", 2, "[('response', True, None), ('indicator', 4), ('live', 4)]")]
     #[case::join_then_signal_from_response_hook(
         "response_join",
