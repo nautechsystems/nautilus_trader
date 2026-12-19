@@ -23,12 +23,13 @@ use nautilus_common::{
         GeneratePositionStatusReports, QueryOrder,
     },
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, params::Params, time::get_atomic_clock_realtime};
 use nautilus_kalshi::{
     common::consts::KALSHI_VENUE,
     config::KalshiExecutionClientConfig,
     execution::{KalshiExecutionClient, collect_snapshot},
     http::{
+        error::KalshiHttpError,
         models::{Event, Field, Fill, Market, MarketPosition, Order as VenueOrder},
         parse::parse_instrument,
         query::AccountQuery,
@@ -38,9 +39,12 @@ use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderAccepted, OrderCanceled, OrderEventAny},
-    identifiers::{AccountId, ClientId, ClientOrderId, Symbol, TradeId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId,
+    },
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, builder::OrderTestBuilder},
+    reports::OrderStatusReport,
     types::{Currency, Price, Quantity},
 };
 use rstest::rstest;
@@ -454,122 +458,407 @@ async fn invalid_snapshot_window_fails_before_any_request(
     );
 }
 
+const TARGETED_DIRECT: &str = "/custom/v3/portfolio/orders/order-a";
+const TARGETED_LIVE: &str = "/custom/v3/portfolio/orders?limit=1000&subaccount=0&exchange_index=3";
+const TARGETED_ARCHIVE: &str = "/custom/v3/historical/orders?limit=1000&subaccount=0";
+
 #[rstest]
-#[case("client_only")]
-#[case("venue_only")]
-#[case("both")]
-#[case("missing")]
-#[case("mismatch")]
-#[case("unknown_metadata")]
-#[case("external_unfilled")]
-#[case("ambiguous")]
-#[case("archive_only")]
-#[case("cached_client_only")]
-#[case("cached_both")]
+#[case::venue_only("venue_only", "")]
+#[case::both("both", "")]
+#[case::cached_client_only("cached_client_only", "")]
+#[case::cached_order_venue_id("cached_order_venue_id", "")]
+#[case::no_instrument_or_wire_client("no_instrument_or_wire_client", "")]
+#[case::wrong_venue("wrong_venue", "identity mismatch")]
+#[case::wrong_client("wrong_client", "identity mismatch")]
+#[case::wrong_instrument("wrong_instrument", "identity mismatch")]
+#[case::wrong_subaccount("wrong_subaccount", "subaccount mismatch")]
+#[case::wrong_shard("wrong_shard", "shard mismatch")]
+#[case::unauthorized("unauthorized", "HTTP 401")]
+#[case::malformed("malformed", "response decoding failed")]
+#[case::unknown_metadata("unknown_metadata", "not authoritative")]
+#[case::external_unfilled("external_unfilled", "not authoritative")]
+#[case::unproven_canceled_total("unproven_canceled_total", "not authoritative")]
 #[tokio::test]
-async fn targeted_report_distinguishes_absence_mismatch_and_unknown_authority(
-    #[case] mode: &'static str,
-) {
+async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut f = report_fixtures();
-        if mode == "external_unfilled" {
-            f["orders"]["orders"][0]["fill_count_fp"] = "0.00".into();
-        }
-
-        if matches!(mode, "cached_client_only" | "cached_both") {
-            f["orders"]["orders"][0]["client_order_id"] = "".into();
-        }
-
-        if mode == "ambiguous" {
-            let mut other = f["orders"]["orders"][0].clone();
-            other["order_id"] = "order-b".into();
-            f["orders"]["orders"].as_array_mut().unwrap().push(other);
+        let mut body = report_fixtures()["order"].clone();
+        match mode {
+            "cached_client_only" => body["order"]["client_order_id"] = "".into(),
+            "no_instrument_or_wire_client" => {
+                body["order"]["client_order_id"] = "".into();
+                body["order"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("subaccount_number");
+            }
+            "wrong_venue" => body["order"]["order_id"] = "other-order".into(),
+            "wrong_client" => body["order"]["client_order_id"] = "other-client".into(),
+            "wrong_instrument" => body["order"]["ticker"] = "OTHER-MARKET".into(),
+            "wrong_subaccount" => body["order"]["subaccount_number"] = 7.into(),
+            "wrong_shard" => body["order"]["exchange_index"] = 2.into(),
+            "malformed" => body["order"] = Value::Null,
+            "external_unfilled" => body["order"]["fill_count_fp"] = "0.00".into(),
+            "unproven_canceled_total" => {
+                body["order"]["status"] = "canceled".into();
+                body["order"]["remaining_count_fp"] = "0.00".into();
+            }
+            _ => {}
         }
 
         let (listener, address) = http::bind_peer(0).await;
+        let status = if mode == "unauthorized" { 401 } else { 200 };
+        let (completed, completion) = tokio::sync::oneshot::channel();
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
-            rest::reply(
-                &listener,
-                200,
-                f[if mode == "archive_only" {
-                    "empty_orders"
-                } else {
-                    "orders"
-                }]
-                .clone(),
-            )
-            .await;
-
-            rest::reply(&listener, 200, f["orders"].clone()).await;
+            let request = rest::reply(&listener, status, body).await;
+            assert_order_get(&request, TARGETED_DIRECT);
+            http::assert_no_connection(&listener, address, async { completion.await.unwrap() })
+                .await;
         });
 
-        let (client, instrument, _) = report_client(
+        let (client, instrument, cache) = report_client(
             address,
-            !matches!(mode, "unknown_metadata" | "external_unfilled"),
+            !matches!(
+                mode,
+                "unknown_metadata" | "external_unfilled" | "cached_order_venue_id" | "venue_only"
+            ),
             true,
         );
+        let client_a = ClientOrderId::from("client-a");
+        let order_a = VenueOrderId::from("order-a");
 
-        let client_order_id = match mode {
-            "venue_only" => None,
-            "missing" => Some(ClientOrderId::from("not-found")),
-            "mismatch" => Some(ClientOrderId::from("wrong-client")),
-            _ => Some(ClientOrderId::from("client-a")),
-        };
+        if matches!(mode, "venue_only" | "cached_order_venue_id") {
+            cache_report_order(
+                &mut cache.borrow_mut(),
+                instrument.id,
+                client_a,
+                (mode == "venue_only").then(|| client.client_id()),
+            );
+        }
 
-        let venue_order_id = match mode {
-            "client_only" | "cached_client_only" | "missing" => None,
-            _ => Some(VenueOrderId::from("order-a")),
-        };
+        if mode == "cached_order_venue_id" {
+            set_cached_report_venue(
+                &mut cache.borrow_mut(),
+                client_a,
+                order_a,
+                client.account_id(),
+            );
+            assert_eq!(cache.borrow().venue_order_id(&client_a), None);
+        }
 
         let command = GenerateOrderStatusReport::new(
             UUID4::new(),
             UnixNanos::from(1),
-            Some(instrument.id),
-            client_order_id,
-            venue_order_id,
+            (mode != "no_instrument_or_wire_client").then_some(instrument.id),
+            (mode != "venue_only").then_some(client_a),
+            (!matches!(mode, "cached_client_only" | "cached_order_venue_id")).then_some(order_a),
             None,
             None,
         );
 
         let result = client.generate_order_status_report(&command).await;
+        completed.send(()).unwrap();
+        peer.await.unwrap();
 
-        match mode {
-            "missing" => assert_eq!(result.unwrap(), None),
-            "ambiguous" => assert!(result.unwrap_err().to_string().contains("ambiguous")),
-            "mismatch" => assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("identity mismatch")
-            ),
-            "unknown_metadata" | "external_unfilled" => assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not authoritative")
-            ),
-            _ => {
-                let report = result.unwrap().unwrap();
-                assert_eq!(report.venue_order_id, VenueOrderId::from("order-a"));
-                assert_eq!(
-                    report.client_order_id,
-                    Some(ClientOrderId::from("client-a"))
-                );
-                assert_eq!(
-                    report.quantity.as_decimal(),
-                    "5.75".parse::<rust_decimal::Decimal>().unwrap()
-                );
-                assert!(report.post_only);
-            }
+        if error.is_empty() {
+            assert_targeted_report(&result.unwrap().unwrap(), instrument.id);
+        } else {
+            let actual = result.unwrap_err().to_string();
+            assert!(actual.contains(error), "{actual}");
         }
-
         assert!(!client.is_connected());
         assert!(!client.provides_bulk_position_coverage(instrument.id));
-        peer.await.unwrap();
     })
     .await
     .unwrap();
+}
+
+#[rstest]
+#[case::unresolved_unique("unresolved_unique", "")]
+#[case::unresolved_missing("unresolved_missing", "")]
+#[case::archive_only("archive_only", "")]
+#[case::direct_404_missing("direct_404_missing", "")]
+#[case::direct_404_ambiguous("direct_404_ambiguous", "ambiguous")]
+#[case::direct_404_venue_only_found("direct_404_venue_only_found", "")]
+#[case::direct_404_venue_only_missing("direct_404_venue_only_missing", "")]
+#[case::direct_404_wrong_venue("direct_404_wrong_venue", "identity mismatch")]
+#[case::direct_404_incomplete("direct_404_incomplete", "page budget exhausted")]
+#[tokio::test]
+async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut f = report_fixtures();
+        let direct = !mode.starts_with("unresolved_");
+        let mut replies = Vec::new();
+
+        if direct {
+            let body = if mode == "archive_only" {
+                serde_json::json!({"error": {"code": "not_found"}})
+            } else {
+                Value::Null
+            };
+            replies.push((TARGETED_DIRECT, 404, body));
+        }
+
+        let mut live = f["empty_orders"].clone();
+        let mut archive = f["empty_orders"].clone();
+        match mode {
+            "unresolved_unique" => live = f["orders"].clone(),
+            "unresolved_missing" => {
+                f["orders"]["orders"][0]["order_id"] = "order-b".into();
+                f["orders"]["orders"][0]["client_order_id"] = "other-client".into();
+                live = f["orders"].clone();
+            }
+            "direct_404_ambiguous"
+            | "direct_404_venue_only_found"
+            | "direct_404_venue_only_missing" => {
+                if mode != "direct_404_venue_only_missing" {
+                    live = f["orders"].clone();
+                }
+                let mut other = f["orders"]["orders"][0].clone();
+                other["order_id"] = "order-b".into();
+                other["status"] = "canceled".into();
+                other["remaining_count_fp"] = "0.00".into();
+                other["created_time"] = "2026-10-15T01:01:01Z".into();
+                other["last_update_time"] = "2026-10-15T07:07:07Z".into();
+                live["orders"].as_array_mut().unwrap().push(other);
+            }
+            "archive_only" => archive = f["orders"].clone(),
+            "direct_404_wrong_venue" => {
+                f["orders"]["orders"][0]["order_id"] = "order-b".into();
+                archive = f["orders"].clone();
+            }
+            "direct_404_incomplete" => {
+                archive = f["orders"].clone();
+                archive["cursor"] = "another-page".into();
+            }
+            _ => {}
+        }
+        replies.extend([(TARGETED_LIVE, 200, live), (TARGETED_ARCHIVE, 200, archive)]);
+
+        let (listener, address) = http::bind_peer(0).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            for (target, status, body) in replies {
+                let request = rest::reply(&listener, status, body).await;
+                assert_order_get(&request, target);
+            }
+            http::assert_no_connection(&listener, address, async { completion.await.unwrap() })
+                .await;
+        });
+
+        let (client, instrument, cache) = report_client(address, direct, true);
+        let client_order_id = "client-a".into();
+
+        if !direct {
+            cache_report_order(
+                &mut cache.borrow_mut(),
+                instrument.id,
+                client_order_id,
+                Some(client.client_id()),
+            );
+        }
+
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(instrument.id),
+            (!mode.starts_with("direct_404_venue_only_")).then_some(client_order_id),
+            direct.then(|| "order-a".into()),
+            Some(Params::new([("max_pages".into(), 1.into())].into())),
+            None,
+        );
+
+        let result = client.generate_order_status_report(&command).await;
+        completed.send(()).unwrap();
+        peer.await.unwrap();
+
+        if !error.is_empty() {
+            let actual = result.unwrap_err().to_string();
+            assert!(actual.contains(error), "{actual}");
+        } else if mode.ends_with("_missing") {
+            assert_eq!(result.unwrap(), None);
+        } else {
+            assert_targeted_report(&result.unwrap().unwrap(), instrument.id);
+        }
+        assert!(!client.is_connected());
+        assert!(!client.provides_bulk_position_coverage(instrument.id));
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::forward("client-a", "order-b")]
+#[case::reverse("other-client", "order-a")]
+#[case::cached_order("client-a", "order-a")]
+#[tokio::test]
+async fn targeted_report_rejects_conflicting_cache_before_http(
+    #[case] client_id: &str,
+    #[case] venue_id: &str,
+) {
+    let (listener, address) = http::bind_peer(0).await;
+    let (client, instrument, cache) = report_client(address, true, true);
+    let client_order_id = ClientOrderId::from(client_id);
+    if client_id == "client-a" && venue_id == "order-a" {
+        set_cached_report_venue(
+            &mut cache.borrow_mut(),
+            client_order_id,
+            "order-b".into(),
+            client.account_id(),
+        );
+    }
+    let command = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::from(1),
+        Some(instrument.id),
+        Some(client_order_id),
+        Some(venue_id.into()),
+        None,
+        None,
+    );
+    http::assert_no_connection(&listener, address, async {
+        let e = client
+            .generate_order_status_report(&command)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("identity mismatch"), "{e}");
+    })
+    .await;
+}
+
+#[rstest]
+#[case::unresolved_instrument(Some("OTHER-MARKET"), None, "TEST")]
+#[case::venue_only_account(None, Some("KALSHI-OTHER"), "TEST")]
+#[case::unresolved_route(None, None, "OTHER-CLIENT")]
+#[tokio::test]
+async fn targeted_report_rejects_conflicting_cache_scope_before_http(
+    #[case] requested_ticker: Option<&str>,
+    #[case] cached_account: Option<&str>,
+    #[case] cached_route: &str,
+) {
+    let (listener, address) = http::bind_peer(0).await;
+    let (client, instrument, cache) = report_client(address, false, true);
+    let client_order_id = ClientOrderId::from("client-a");
+    let venue_order_id = {
+        let mut cache = cache.borrow_mut();
+        cache_report_order(
+            &mut cache,
+            instrument.id,
+            client_order_id,
+            Some(ClientId::from(cached_route)),
+        );
+        cached_account.map(|account| {
+            let venue = VenueOrderId::from("order-a");
+            set_cached_report_venue(&mut cache, client_order_id, venue, AccountId::from(account));
+            cache
+                .add_venue_order_id(&client_order_id, &venue, false)
+                .unwrap();
+            venue
+        })
+    };
+    let command = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::from(1),
+        requested_ticker.map(|ticker| InstrumentId::new(Symbol::new(ticker), *KALSHI_VENUE)),
+        venue_order_id.is_none().then_some(client_order_id),
+        venue_order_id,
+        None,
+        None,
+    );
+    http::assert_no_connection(&listener, address, async {
+        let e = client
+            .generate_order_status_report(&command)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("cache identity mismatch"), "{e}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn targeted_report_propagates_transport_failure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (listener, address) = http::bind_peer(0).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = super::http_request::read_headers(&mut stream).await;
+                assert_order_get(&request, TARGETED_DIRECT);
+            }
+            http::assert_no_connection(&listener, address, async { completion.await.unwrap() })
+                .await;
+        });
+        let (client, instrument, _) = report_client(address, true, true);
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(instrument.id),
+            None,
+            Some("order-a".into()),
+            None,
+            None,
+        );
+        let e = client
+            .generate_order_status_report(&command)
+            .await
+            .unwrap_err();
+        completed.send(()).unwrap();
+        peer.await.unwrap();
+        assert!(
+            matches!(e.downcast_ref(), Some(KalshiHttpError::Transport(_))),
+            "{e}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_order_get(request: &str, target: &str) {
+    let mut words = request.lines().next().unwrap().split_whitespace();
+    assert_eq!(words.next(), Some("GET"));
+    assert_eq!(words.next(), Some(target));
+}
+
+fn set_cached_report_venue(
+    cache: &mut Cache,
+    client: ClientOrderId,
+    venue: VenueOrderId,
+    account: AccountId,
+) {
+    // Mutate the order in place to exercise its venue ID independently of the indexes
+    let mut order = cache.order_mut(&client).unwrap();
+    let accepted = OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client,
+        venue,
+        account,
+        UUID4::new(),
+        UnixNanos::from(2),
+        UnixNanos::from(3),
+        false,
+    );
+    order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+}
+
+fn assert_targeted_report(report: &OrderStatusReport, instrument: InstrumentId) {
+    assert_eq!(report.venue_order_id, VenueOrderId::from("order-a"));
+    assert_eq!(
+        report.client_order_id,
+        Some(ClientOrderId::from("client-a"))
+    );
+    assert_eq!(report.instrument_id, instrument);
+    assert_eq!(report.quantity, Quantity::from("5.75"));
+    assert_eq!(report.filled_qty, Quantity::from("2.75"));
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+    assert!(report.post_only);
 }
 
 #[tokio::test]
@@ -2162,6 +2451,24 @@ fn report_instrument() -> BinaryOption {
     parse_instrument(&market, &event, UnixNanos::from(1)).unwrap()
 }
 
+fn cache_report_order(
+    cache: &mut Cache,
+    instrument: InstrumentId,
+    client: ClientOrderId,
+    route: Option<ClientId>,
+) {
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument)
+        .client_order_id(client)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp("5.75".parse().unwrap(), 2).unwrap())
+        .price(Price::from_decimal_dp("0.123401".parse().unwrap(), 6).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .post_only(true)
+        .build();
+    cache.add_order(order, None, route, false).unwrap();
+}
+
 fn report_client(
     address: std::net::SocketAddr,
     known: bool,
@@ -2177,26 +2484,16 @@ fn report_client(
     }
 
     if known {
-        let order = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(instrument.id)
-            .client_order_id(ClientOrderId::from("client-a"))
-            .side(OrderSide::Sell)
-            .quantity(Quantity::from_decimal_dp("5.75".parse().unwrap(), 2).unwrap())
-            .price(Price::from_decimal_dp("0.123401".parse().unwrap(), 6).unwrap())
-            .time_in_force(TimeInForce::Gtc)
-            .post_only(true)
-            .build();
+        let mut cache = cache.borrow_mut();
+        let client = ClientOrderId::from("client-a");
+        cache_report_order(
+            &mut cache,
+            instrument.id,
+            client,
+            Some(ClientId::from("TEST")),
+        );
         cache
-            .borrow_mut()
-            .add_order(order, None, Some(ClientId::from("TEST")), false)
-            .unwrap();
-        cache
-            .borrow_mut()
-            .add_venue_order_id(
-                &ClientOrderId::from("client-a"),
-                &VenueOrderId::from("order-a"),
-                false,
-            )
+            .add_venue_order_id(&client, &VenueOrderId::from("order-a"), false)
             .unwrap();
     }
 
