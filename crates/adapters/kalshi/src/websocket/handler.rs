@@ -794,7 +794,25 @@ impl KalshiWsHandler {
             return true;
         }
 
-        self.error(&format!("Kalshi WebSocket protocol error {}", msg.code));
+        // A nonterminal ticker subscribe rejection fails only its pending topic.
+        // Emitting KalshiWsEvent::Error here would gap every healthy book.
+        let ticker_rejection = !terminal
+            && pending.is_some_and(|pending| {
+                matches!(
+                    pending.operation,
+                    KalshiOperation::Subscribe {
+                        channels: [super::messages::KalshiChannel::Ticker],
+                        ..
+                    }
+                )
+            });
+        let message = format!("Kalshi WebSocket protocol error {}", msg.code);
+
+        if ticker_rejection {
+            log::warn!("{message}");
+        } else {
+            self.error(&message);
+        }
 
         if terminal {
             self.recover();
@@ -956,8 +974,8 @@ mod tests {
                 tests::{shared, transport_config},
             },
             messages::{
-                KalshiChannel, KalshiDataMessage, KalshiOperation, KalshiSubscription,
-                KalshiUpdated, KalshiWsMessage,
+                KalshiChannel, KalshiDataMessage, KalshiOperation, KalshiServerError,
+                KalshiSubscription, KalshiUpdated, KalshiWsMessage,
             },
         },
     };
@@ -1913,6 +1931,250 @@ mod tests {
                 "cancelled request waited for the native command timeout"
             );
             assert!(active);
+        })
+        .await
+        .unwrap();
+    }
+
+    fn protocol_error(id: u64, sid: Option<u64>, code: u32) -> TransportMessage {
+        let message = match code {
+            9 => "Authentication required",
+            10 => "Channel error",
+            18 => "Command timeout",
+            _ => panic!("unsupported test error code {code}"),
+        };
+        let mut frame = serde_json::json!({
+            "type": "error",
+            "id": id,
+            "msg": {"code": code, "msg": message}
+        });
+
+        if let Some(sid) = sid {
+            frame["sid"] = serde_json::json!(sid);
+        }
+
+        TransportMessage::Text(frame.to_string().into_bytes().into())
+    }
+
+    fn confirmed_book(handler: &mut KalshiWsHandler) -> (KalshiSubscription, String) {
+        let book = KalshiSubscription {
+            channel: KalshiChannel::OrderbookDelta,
+            market_tickers: vec!["MARKET-A".into(), "MARKET-B".into()],
+        };
+        let topic = book.topic();
+        handler.shared.subscriptions.add_reference(&topic);
+        handler.shared.subscriptions.mark_subscribe(&topic);
+        handler
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .desired
+            .insert(topic.clone(), book.clone());
+        handler.shared.subscriptions.confirm_subscribe(&topic);
+        handler.active.insert(
+            topic.clone(),
+            super::ActiveSubscription {
+                sid: 7,
+                args: book.clone(),
+            },
+        );
+        handler.sequences.insert(7, 4);
+        (book, topic)
+    }
+
+    #[tokio::test]
+    async fn rejected_ticker_fails_only_that_topic() {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = accept_async(stream).await.unwrap();
+
+                while let Some(Ok(Message::Text(text))) = ws_client.next().await {
+                    commands_tx.send(text.to_string()).unwrap();
+                }
+            });
+            let (shared, mut events) = shared(config.clone());
+            shared.auth.succeed();
+            let (ws_client, receiver) = reconnected_transport(&config, 0).await;
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+            let (book, book_topic) = confirmed_book(&mut handler);
+            let ticker = KalshiSubscription {
+                channel: KalshiChannel::Ticker,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            let ticker_topic = ticker.topic();
+            handler.shared.subscriptions.add_reference(&ticker_topic);
+            handler.shared.subscriptions.mark_subscribe(&ticker_topic);
+            handler
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(ticker_topic.clone(), ticker.clone());
+            assert!(
+                handler
+                    .send(
+                        ticker_topic.clone(),
+                        KalshiOperation::Subscribe {
+                            channels: [ticker.channel],
+                            market_tickers: ticker.market_tickers.clone(),
+                            use_yes_price: None,
+                            send_initial_snapshot: Some(true),
+                        },
+                        Some(ticker.clone()),
+                    )
+                    .await
+            );
+            let _ = commands.recv().await.unwrap();
+
+            handler.epoch = 1;
+            handler.frame(0, protocol_error(1, None, 18)).await;
+            assert!(handler.pending.contains_key(&1));
+            assert!(handler.blocked.is_empty());
+            assert!(events.try_recv().is_err());
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+
+            handler.epoch = 0;
+            handler.frame(0, protocol_error(1, Some(7), 18)).await;
+            assert!(handler.pending.contains_key(&1));
+            assert!(handler.blocked.is_empty());
+            assert!(events.try_recv().is_err());
+            assert_eq!(
+                handler.shared.subscriptions.pending_subscribe_topics(),
+                vec![ticker_topic.clone()]
+            );
+
+            handler.frame(0, protocol_error(1, None, 18)).await;
+            assert!(handler.pending.is_empty());
+            assert_eq!(
+                handler.blocked.get(&ticker_topic),
+                Some(&Some(ticker.clone()))
+            );
+            assert!(handler.shared.auth.is_authenticated());
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+            assert!(handler.active.contains_key(&book_topic));
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Message {
+                    generation: 0,
+                    message: KalshiWsMessage::Error {
+                        id: Some(1),
+                        sid: None,
+                        msg: KalshiServerError {
+                            code: 18,
+                            msg: "Command timeout".into(),
+                        },
+                    },
+                }
+            );
+            assert!(events.try_recv().is_err());
+            let mut topics = handler.shared.subscriptions.all_topics();
+            let mut expected = vec![book.topic(), ticker_topic.clone()];
+            expected.sort();
+            topics.sort();
+            assert_eq!(topics, expected);
+            assert_eq!(
+                handler.shared.subscriptions.pending_subscribe_topics(),
+                vec![ticker_topic.clone()]
+            );
+
+            handler.frame(0, protocol_error(1, None, 18)).await;
+            assert!(events.try_recv().is_err());
+            assert_eq!(handler.blocked.get(&ticker_topic), Some(&Some(ticker)));
+            assert!(handler.pending.is_empty());
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+            assert!(handler.active.contains_key(&book_topic));
+            ws_client.disconnect().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::authentication_required(9)]
+    #[case::channel_error(10)]
+    #[tokio::test]
+    async fn terminal_protocol_errors_stay_connection_wide(#[case] code: u32) {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = accept_async(stream).await.unwrap();
+                let _ = ws_client.next().await;
+                let _ = ws_client.next().await;
+            });
+            let (shared, mut events) = shared(config.clone());
+            shared.auth.succeed();
+            let (ws_client, receiver) = reconnected_transport(&config, 0).await;
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+            let (_book, book_topic) = confirmed_book(&mut handler);
+            let ticker = KalshiSubscription {
+                channel: KalshiChannel::Ticker,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            let ticker_topic = ticker.topic();
+            handler
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(ticker_topic.clone(), ticker.clone());
+            assert!(
+                handler
+                    .send(
+                        ticker_topic.clone(),
+                        KalshiOperation::Subscribe {
+                            channels: [ticker.channel],
+                            market_tickers: ticker.market_tickers.clone(),
+                            use_yes_price: None,
+                            send_initial_snapshot: Some(true),
+                        },
+                        Some(ticker),
+                    )
+                    .await
+            );
+
+            handler.frame(0, protocol_error(1, None, code)).await;
+            assert!(!handler.shared.auth.is_authenticated());
+            assert!(handler.pending.is_empty());
+            assert!(handler.blocked.is_empty());
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+            assert!(handler.active.contains_key(&book_topic));
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Error {
+                    generation: 0,
+                    message: format!("Kalshi WebSocket protocol error {code}"),
+                }
+            );
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Message {
+                    message: KalshiWsMessage::Error { .. },
+                    ..
+                }
+            ));
+            ws_client.disconnect().await;
+            peer.await.unwrap();
         })
         .await
         .unwrap();

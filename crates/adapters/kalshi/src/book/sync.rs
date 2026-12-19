@@ -2294,14 +2294,18 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test]
-    async fn non_book_rejection_does_not_block_book_recovery() {
+    async fn ticker_rejection_keeps_both_books_and_applies_the_next_deltas() {
         time::timeout(Duration::from_secs(8), async {
             let mut peer = peer::Peer::new().await;
-            let instrument = instrument();
-            let id = instrument.id;
-            let instruments = HashMap::from([(id, instrument)]);
-            let books = BookSyncTracker::new(&[id], Duration::from_secs(10));
-            books.subscribe(id, None).unwrap();
+            let first = instrument();
+            let first_id = first.id;
+            let mut second = first.clone();
+            second.id = InstrumentId::from("MARKET-B.KALSHI");
+            let second_id = second.id;
+            let instruments = HashMap::from([(first_id, first), (second_id, second)]);
+            let books = BookSyncTracker::new(&[first_id, second_id], Duration::from_secs(10));
+            books.subscribe(first_id, None).unwrap();
+            books.subscribe(second_id, None).unwrap();
             let (ws_client, mut input) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
             books.replay(&ws_client).unwrap();
             ws_client.connect().await.unwrap();
@@ -2309,16 +2313,30 @@ mod tests {
             let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
             let sender = sender.into();
             let now = UnixNanos::from(9);
+            let mut snapshots = 0;
 
-            loop {
+            while snapshots < 2 {
                 books
                     .event(&input.recv().await.unwrap(), &instruments, &sender, now)
                     .unwrap();
 
                 if output.try_recv().is_ok() {
-                    break;
+                    snapshots += 1;
                 }
             }
+
+            while let Ok(event) = input.try_recv() {
+                books.event(&event, &instruments, &sender, now).unwrap();
+                let _ = output.try_recv();
+            }
+
+            let before = book_phases(&books);
+            assert!(
+                before
+                    .values()
+                    .all(|phase| matches!(phase, BookPhase::Synced(_))),
+                "both books are confirmed before the ticker rejection: {before:?}"
+            );
 
             peer.confirm
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2328,59 +2346,254 @@ mod tests {
                     market_tickers: vec!["MARKET-A".into()],
                 })
                 .unwrap();
-
             let rejected = peer.command().await;
             assert_eq!(rejected["params"]["channels"][0], "ticker");
-            let mut frame = serde_json::from_str::<Value>(include_str!(
-                "../../test_data/websocket_messages.json"
-            ))
-            .unwrap()["command_rate_limit"]
-                .clone();
-            frame["id"] = serde_json::json!(rejected["id"]);
+            let rejected_id = rejected["id"].as_u64().unwrap();
+            let frame = serde_json::json!({
+                "type": "error",
+                "id": rejected_id,
+                "msg": {"code": 18, "msg": "Command timeout"}
+            });
             peer.actions.send(("raw".into(), frame)).unwrap();
 
             loop {
                 let event = input.recv().await.unwrap();
+                let ticker_failure = matches!(
+                    &event,
+                    KalshiWsEvent::Message {
+                        message: KalshiWsMessage::Error { id: Some(id), .. },
+                        ..
+                    } if *id == rejected_id
+                );
+
+                if let KalshiWsEvent::Error { message, .. } = &event {
+                    panic!("ticker rejection became connection-wide: {message}");
+                }
+
                 books.event(&event, &instruments, &sender, now).unwrap();
 
-                if matches!(event, KalshiWsEvent::Error { .. }) {
+                if ticker_failure {
                     break;
                 }
             }
 
+            assert_eq!(book_phases(&books), before);
+            assert!(
+                peer.commands.try_recv().is_err(),
+                "ticker rejection resent a book subscription"
+            );
+
+            let sid = books.state.lock().unwrap().sid.unwrap();
+            let mut sequence = 2;
+
+            for (ticker, id) in [("MARKET-A", first_id), ("MARKET-B", second_id)] {
+                sequence += 1;
+                let mut payload = fixtures()["steps"][0].clone();
+                payload["market_ticker"] = ticker.into();
+                peer.actions
+                    .send((
+                        "raw".into(),
+                        serde_json::json!({
+                            "type": "orderbook_delta",
+                            "sid": sid,
+                            "seq": sequence,
+                            "sending_ts_ms": 1_700_000_000_123_u64,
+                            "msg": payload
+                        }),
+                    ))
+                    .unwrap();
+
+                loop {
+                    let event = input.recv().await.unwrap();
+                    assert!(
+                        !matches!(event, KalshiWsEvent::Error { .. }),
+                        "healthy delta became a connection error: {event:?}"
+                    );
+                    books.event(&event, &instruments, &sender, now).unwrap();
+
+                    if let Ok(DataEvent::Data(Data::BookDeltas(batch))) = output.try_recv() {
+                        assert_eq!(batch.instrument_id, id);
+                        assert_eq!(batch.sequence, sequence);
+                        assert_eq!(batch.deltas.len(), 1);
+                        assert_eq!(batch.deltas[0].action, BookAction::Update);
+                        assert_eq!(batch.deltas[0].order.side, Some(OrderSide::Buy));
+                        assert_eq!(
+                            batch.deltas[0].order.price.as_decimal(),
+                            decimal("0.123456")
+                        );
+                        assert_eq!(batch.deltas[0].order.size.as_decimal(), decimal("9.75"));
+                        assert!(
+                            peer.commands.try_recv().is_err(),
+                            "contiguous delta resent a book subscription"
+                        );
+                        break;
+                    }
+                }
+            }
+
+            assert_eq!(
+                book_phases(&books).get(&first_id),
+                Some(&BookPhase::Synced(3))
+            );
+            assert_eq!(
+                book_phases(&books).get(&second_id),
+                Some(&BookPhase::Synced(4))
+            );
+            let tasks = TaskGroup::new();
+            books.monitor(&ws_client, &tasks.spawner().unwrap());
+            assert_eq!(
+                book_phases(&books).get(&first_id),
+                Some(&BookPhase::Synced(3))
+            );
+            assert_eq!(
+                book_phases(&books).get(&second_id),
+                Some(&BookPhase::Synced(4))
+            );
+            assert!(
+                peer.commands.try_recv().is_err(),
+                "monitor resent a book subscription after the ticker rejection"
+            );
             assert!(!ws_client.is_active());
             peer.confirm
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let tasks = TaskGroup::new();
+
+            // Both books share this SID, so 5 is the next value after MARKET-B.
+            // Skipping one would gap every book on the SID.
+            let mut payload = fixtures()["steps"][0].clone();
+            payload["market_ticker"] = "MARKET-A".into();
+            payload["delta_fp"] = Value::from("-100.00");
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "orderbook_delta",
+                        "sid": sid,
+                        "seq": 5,
+                        "sending_ts_ms": 1_700_000_000_123_u64,
+                        "msg": payload
+                    }),
+                ))
+                .unwrap();
+
+            loop {
+                let event = input.recv().await.unwrap();
+                assert!(
+                    !matches!(
+                        event,
+                        KalshiWsEvent::Error { .. } | KalshiWsEvent::BookSequenceGap { .. }
+                    ),
+                    "contiguous invalid delta disturbed every book on the shared SID: {event:?}"
+                );
+                let saw_delta = matches!(
+                    event,
+                    KalshiWsEvent::Message {
+                        message: KalshiWsMessage::OrderbookDelta(_),
+                        ..
+                    }
+                );
+                books.event(&event, &instruments, &sender, now).unwrap();
+
+                if saw_delta {
+                    break;
+                }
+            }
+
+            assert!(output.try_recv().is_err());
+            assert_eq!(
+                book_phases(&books).get(&first_id),
+                Some(&BookPhase::Recovering)
+            );
+            assert_eq!(
+                book_phases(&books).get(&second_id),
+                Some(&BookPhase::Synced(4))
+            );
             books.monitor(&ws_client, &tasks.spawner().unwrap());
             let extra = books
                 .state
                 .lock()
                 .unwrap()
                 .books
-                .get_mut(&id)
+                .get_mut(&first_id)
                 .unwrap()
                 .sync
                 .claim();
-            assert!(
-                extra.is_none(),
-                "unrelated command rejection prevented the book recovery owner"
+
+            if let Some(owner) = extra {
+                owner.cancellation.cancel();
+                panic!("invalid size left MARKET-A without an exclusive recovery owner");
+            }
+
+            assert_eq!(
+                book_phases(&books).get(&second_id),
+                Some(&BookPhase::Synced(4))
             );
             let request = peer.command().await;
+            assert_eq!(request["cmd"], "update_subscription");
             assert_eq!(request["params"]["action"], "get_snapshot");
+            assert_eq!(request["params"]["sid"], sid);
+            assert_eq!(
+                request["params"]["market_tickers"],
+                serde_json::json!(["MARKET-A"])
+            );
+            assert!(
+                peer.commands.try_recv().is_err(),
+                "recovery also targeted MARKET-B"
+            );
+            let request_id = request["id"].as_u64().unwrap();
 
             loop {
-                books
-                    .event(&input.recv().await.unwrap(), &instruments, &sender, now)
-                    .unwrap();
+                let event = input.recv().await.unwrap();
+                assert!(
+                    !matches!(
+                        event,
+                        KalshiWsEvent::Error { .. } | KalshiWsEvent::BookSequenceGap { .. }
+                    ),
+                    "replacement snapshot disturbed the other book: {event:?}"
+                );
+                let correlated = match &event {
+                    KalshiWsEvent::Message {
+                        message: KalshiWsMessage::OrderbookSnapshot(data),
+                        ..
+                    } => {
+                        assert_eq!(data.id, Some(request_id));
+                        assert_eq!(data.sid, sid);
+                        assert_eq!(data.seq, Some(6));
+                        assert_eq!(data.msg["market_ticker"].as_str(), Some("MARKET-A"));
+                        true
+                    }
+                    _ => false,
+                };
+                books.event(&event, &instruments, &sender, now).unwrap();
 
                 if let Ok(DataEvent::Data(Data::BookDeltas(batch))) = output.try_recv() {
-                    assert_eq!(batch.sequence, 2);
+                    assert!(
+                        correlated,
+                        "published book output was not the replacement snapshot"
+                    );
+                    assert_eq!(batch.instrument_id, first_id);
+                    assert_eq!(batch.sequence, 6);
+                    assert_eq!(
+                        batch.flags,
+                        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+                    );
                     break;
                 }
             }
 
+            assert_eq!(
+                book_phases(&books).get(&first_id),
+                Some(&BookPhase::Synced(6))
+            );
+            assert_eq!(
+                book_phases(&books).get(&second_id),
+                Some(&BookPhase::Synced(4))
+            );
             assert!(!ws_client.is_active());
+            assert!(
+                peer.commands.try_recv().is_err(),
+                "replacement snapshot resent a book subscription"
+            );
+
             books.stop(false);
             tasks.begin_shutdown();
             tasks
@@ -2391,6 +2604,17 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    fn book_phases(books: &BookSyncTracker) -> BTreeMap<InstrumentId, BookPhase<u64>> {
+        books
+            .state
+            .lock()
+            .unwrap()
+            .books
+            .iter()
+            .map(|(id, book)| (*id, *book.sync.phase()))
+            .collect()
     }
 
     #[rstest]
@@ -2614,6 +2838,68 @@ mod tests {
         ));
         assert!(!owners[1].gate.lock().is_closed());
         assert!(!owners[1].cancellation.is_cancelled());
+    }
+
+    #[rstest]
+    fn connection_wide_error_stops_every_healthy_book() {
+        let instrument = instrument();
+        let id = instrument.id;
+        let mut other = instrument.clone();
+        other.id = InstrumentId::from("MARKET-B.KALSHI");
+        let other_id = other.id;
+        let instruments = HashMap::from([(id, instrument), (other_id, other)]);
+        let books = BookSyncTracker::new(&[id, other_id], Duration::from_secs(10));
+        books.state.lock().unwrap().running = true;
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let now = UnixNanos::from(9);
+        books.subscribe(id, None).unwrap();
+        books.subscribe(other_id, None).unwrap();
+        books
+            .event(&subscribed(0, 7), &instruments, &sender, now)
+            .unwrap();
+
+        for (seq, ticker) in [(1, "MARKET-A"), (2, "MARKET-B")] {
+            books
+                .event(&snapshot_ticker(0, seq, ticker), &instruments, &sender, now)
+                .unwrap();
+            assert_eq!(batch(&mut output).sequence, seq);
+        }
+
+        books
+            .event(
+                &KalshiWsEvent::Error {
+                    generation: 0,
+                    message: "Kalshi WebSocket protocol error 9".into(),
+                },
+                &instruments,
+                &sender,
+                now,
+            )
+            .unwrap();
+
+        assert!(
+            book_phases(&books)
+                .values()
+                .all(|phase| matches!(phase, BookPhase::Recovering))
+        );
+        books
+            .event(
+                &delta_ticker(0, 3, 7, "MARKET-A", fixtures()["steps"][0].clone()),
+                &instruments,
+                &sender,
+                now,
+            )
+            .unwrap();
+        books
+            .event(
+                &delta_ticker(0, 4, 7, "MARKET-B", fixtures()["steps"][0].clone()),
+                &instruments,
+                &sender,
+                now,
+            )
+            .unwrap();
+        assert!(output.try_recv().is_err());
     }
 
     #[rstest]
