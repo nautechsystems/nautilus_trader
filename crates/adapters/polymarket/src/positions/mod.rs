@@ -506,18 +506,28 @@ impl PolymarketPositionClient {
         metadata: &str,
     ) -> Result<PolymarketPositionTransaction> {
         let mut submission = self.submission.lock().await;
+        let mut previous_state = None;
+        let mut expired_unknown = false;
+
         if let Some(previous) = submission.as_ref() {
-            let Some(transaction_id) = previous.transaction_id.as_deref() else {
+            if let Some(transaction_id) = previous.transaction_id.as_deref() {
+                let transaction = self.relayer.get_transaction(transaction_id).await?;
+                if !transaction.state.is_terminal() {
+                    return Err(Error::exchange(format!(
+                        "Deposit Wallet transaction {transaction_id} is still pending"
+                    )));
+                }
+                previous_state = Some(transaction.state);
+            } else if self
+                .wallet
+                .is_expired_unused(self.deposit_wallet, previous.nonce, previous.deadline)
+                .await?
+            {
+                expired_unknown = true;
+            } else {
                 return Err(Error::exchange(
                     "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations",
                 ));
-            };
-
-            let transaction = self.relayer.get_transaction(transaction_id).await?;
-            if !transaction.state.is_terminal() {
-                return Err(Error::exchange(format!(
-                    "Deposit Wallet transaction {transaction_id} is still pending"
-                )));
             }
         }
 
@@ -525,16 +535,40 @@ impl PolymarketPositionClient {
             .wallet
             .verify(self.signer.address(), self.deposit_wallet)
             .await?;
-        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
 
-        if let Some(previous) = submission.as_ref()
-            && nonce <= previous.nonce
-        {
-            return Err(Error::exchange(
-                "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations",
-            ));
+        if let Some(previous) = submission.as_ref() {
+            let can_release = if expired_unknown {
+                nonce >= previous.nonce
+            } else if nonce <= previous.nonce {
+                nonce == previous.nonce
+                    && matches!(
+                        previous_state,
+                        Some(RelayerTransactionState::Failed | RelayerTransactionState::Invalid)
+                    )
+                    && self
+                        .wallet
+                        .is_expired_unused(self.deposit_wallet, previous.nonce, previous.deadline)
+                        .await?
+            } else {
+                false
+            };
+
+            if can_release {
+                log::info!(
+                    "Releasing expired Deposit Wallet reservation: wallet={:#x}, nonce={}, deadline={}",
+                    self.deposit_wallet,
+                    previous.nonce,
+                    previous.deadline,
+                );
+                *submission = None;
+            } else if expired_unknown || nonce <= previous.nonce {
+                return Err(Error::exchange(
+                    "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations",
+                ));
+            }
         }
 
+        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
         let deadline = now.saturating_add(U256::from(self.deadline_secs));
 
         let wallet_calls: Vec<_> = calls
@@ -554,6 +588,7 @@ impl PolymarketPositionClient {
         )?;
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: None,
         });
 
@@ -588,6 +623,7 @@ impl PolymarketPositionClient {
 
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: Some(transaction_id.clone()),
         });
 
@@ -608,6 +644,7 @@ enum PositionMarket {
 #[derive(Debug)]
 struct WalletSubmission {
     nonce: U256,
+    deadline: U256,
     transaction_id: Option<String>,
 }
 

@@ -18,13 +18,13 @@
 use std::{collections::HashMap, fmt::Debug};
 
 use alloy::{sol, sol_types::SolCall};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use nautilus_core::string::secret::REDACTED;
 use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
     websocket::proxy::ProxyUrl,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::{
@@ -81,7 +81,7 @@ impl WalletVerifier {
     }
 
     pub(super) async fn verify(&self, signer: Address, wallet: Address) -> Result<U256> {
-        let code = self
+        let code: Bytes = self
             .rpc("eth_getCode", json!([format!("{wallet:#x}"), "latest"]))
             .await?;
 
@@ -129,9 +129,36 @@ impl WalletVerifier {
             return Err(Error::bad_request("Deposit Wallet signer is not its owner"));
         }
 
-        let nonce = self.call(wallet, nonceCall {}.abi_encode()).await?;
-        nonceCall::abi_decode_returns_validate(&nonce)
-            .map_err(|e| Error::decode(format!("Invalid Deposit Wallet nonce: {e}")))
+        self.nonce_at(wallet, json!("latest")).await
+    }
+
+    pub(super) async fn is_expired_unused(
+        &self,
+        wallet: Address,
+        nonce: U256,
+        deadline: U256,
+    ) -> Result<bool> {
+        let block: RpcBlock = self
+            .rpc("eth_getBlockByNumber", json!(["finalized", false]))
+            .await?;
+
+        if block.hash.is_zero() {
+            return Err(Error::decode(
+                "Polygon RPC returned an empty finalized block hash",
+            ));
+        }
+
+        if block.timestamp <= deadline {
+            return Ok(false);
+        }
+
+        let finalized_nonce = self
+            .nonce_at(
+                wallet,
+                json!({"blockHash": format!("{:#x}", block.hash), "requireCanonical": true}),
+            )
+            .await?;
+        Ok(finalized_nonce == nonce)
     }
 
     pub(super) async fn verify_v2_split(&self, owner: Address, amount: U256) -> Result<()> {
@@ -230,14 +257,35 @@ impl WalletVerifier {
             .map_err(|e| Error::decode(format!("Invalid Deposit Wallet prediction: {e}")))
     }
 
-    async fn call(&self, target: Address, data: Vec<u8>) -> Result<Bytes> {
-        self.rpc("eth_call", json!([
-            {"to": format!("{target:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(data))},
-            "latest"
-        ])).await
+    async fn nonce_at(&self, wallet: Address, block: serde_json::Value) -> Result<U256> {
+        let nonce = self
+            .call_at(wallet, nonceCall {}.abi_encode(), block)
+            .await?;
+        nonceCall::abi_decode_returns_validate(&nonce)
+            .map_err(|e| Error::decode(format!("Invalid Deposit Wallet nonce: {e}")))
     }
 
-    async fn rpc(&self, method: &str, params: serde_json::Value) -> Result<Bytes> {
+    async fn call(&self, target: Address, data: Vec<u8>) -> Result<Bytes> {
+        self.call_at(target, data, json!("latest")).await
+    }
+
+    async fn call_at(
+        &self,
+        target: Address,
+        data: Vec<u8>,
+        block: serde_json::Value,
+    ) -> Result<Bytes> {
+        self.rpc(
+            "eth_call",
+            json!([
+                {"to": format!("{target:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(data))},
+                block
+            ]),
+        )
+        .await
+    }
+
+    async fn rpc<T: DeserializeOwned>(&self, method: &str, params: serde_json::Value) -> Result<T> {
         let body = serde_json::to_vec(
             &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
         )?;
@@ -262,7 +310,7 @@ impl WalletVerifier {
             ));
         }
 
-        let response: RpcResponse = serde_json::from_slice(&response.body)
+        let response: RpcResponse<T> = serde_json::from_slice(&response.body)
             .map_err(|_| Error::decode("Polygon RPC returned an invalid response"))?;
 
         if response.jsonrpc != "2.0" || response.id != 1 {
@@ -295,10 +343,16 @@ impl Debug for WalletVerifier {
 }
 
 #[derive(Deserialize)]
-struct RpcResponse {
+struct RpcBlock {
+    hash: B256,
+    timestamp: U256,
+}
+
+#[derive(Deserialize)]
+struct RpcResponse<T> {
     jsonrpc: String,
     id: u64,
-    result: Option<Bytes>,
+    result: Option<T>,
     error: Option<serde_json::Value>,
 }
 
