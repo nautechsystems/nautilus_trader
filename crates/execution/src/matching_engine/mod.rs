@@ -3314,12 +3314,12 @@ impl OrderMatchingEngine {
 
         self.sync_core_entry(&refreshed, reset_priority);
 
-        // Gate on `is_closed`, not `is_open`: an amend can arrive while the
-        // cache still holds the order in `Submitted`, as in `sync_core_entry`
-        let reset_queue = match self.config.order_priority_reset_policy {
-            OrderPriorityResetPolicy::PriceChange => price_changed && !refreshed.is_closed(),
-            _ => reset_priority && !refreshed.is_closed(),
-        };
+        // Gate on not closed: the cache may still hold an accepted order in `Submitted`
+        let reset_queue = !refreshed.is_closed()
+            && match self.config.order_priority_reset_policy {
+                OrderPriorityResetPolicy::PriceChange => price_changed,
+                _ => reset_priority,
+            };
 
         if reset_queue
             && self.config.queue_position
