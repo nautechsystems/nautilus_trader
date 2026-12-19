@@ -252,10 +252,12 @@ reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexe
 - `["xyz", ...]`: covers the default dex plus the named builder dexes.
 
 Excluded builder dexes are treated as outside the client's order-query and bulk position coverage
-(`supports_order_status_query` and `provides_bulk_position_coverage` return `False`), so cached
+(`supports_order_status_query` and `provides_bulk_position_coverage` return `false`), so cached
 orders and positions on excluded dexes are preserved across periodic checks and their absence from a
 scoped sweep does not mark them closed. Before narrowing `perp_dexes`, resolve all outstanding
-orders on builder dexes that will fall outside the new allowlist.
+orders on builder dexes that will fall outside the new allowlist. Excluded orders can remain live at
+the venue while the client rejects their order commands and ignores their execution reports,
+including during startup and reconnect recovery.
 
 :::note
 Perpetuals are quoted and settled in their dex's collateral token: USDC for standard
@@ -421,6 +423,8 @@ and each unique HIP-3 dex named by the wallet's recent historical orders or fill
 - If either history response reaches its 2,000-record limit, reconciliation instead queries every
   dex returned by the venue's current perp dex list so bounded history cannot hide older open
   orders or positions.
+- With [`perp_dexes`](#builder-dex-scope-perp_dexes) set, reconciliation queries the default dex and
+  the listed builder dexes instead, including when history reaches the limit.
 - Position reconciliation also includes spot holdings.
 
 The returned mass status records its coverage under the
@@ -482,6 +486,8 @@ cached perpetual instruments:
   queries only that dex.
 - A standard perpetual filter queries only the default dex.
 - Spot and outcome position filters keep their existing spot-only routing.
+- With [`perp_dexes`](#builder-dex-scope-perp_dexes) set, unfiltered requests query the default dex
+  and the listed builder dexes instead.
 - If a required request fails, the request returns an error instead of a partial snapshot. The same applies if
   a venue row cannot be decoded, resolved to an instrument, or converted into a report. Fill and
   historical-order report requests fail the same way.
@@ -2268,6 +2274,7 @@ with the original request ID when their HTTP request fails or the client shuts d
 | Option                          | Default           | Description                                                                                                                                |
 | ------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `product_types`                 | All               | Execution products: `PERP`, `SPOT`, `OUTCOME`; Python accepts `None` for all. See [Execution product scope](#execution-product-scope).     |
+| `perp_dexes`                    | `None`            | Builder dexes in perp execution scope; `[]` keeps only the default dex. See [Builder dex scope](#builder-dex-scope-perp_dexes).            |
 | `account_id`                    | `HYPERLIQUID-001` | Nautilus account ID.                                                                                                                       |
 | `private_key`                   | `None`            | EVM key; reads `HYPERLIQUID_PK` or `HYPERLIQUID_TESTNET_PK` when omitted.                                                                  |
 | `vault_address`                 | `None`            | Vault address; reads `HYPERLIQUID_VAULT` or `HYPERLIQUID_TESTNET_VAULT` when omitted.                                                      |

@@ -2605,9 +2605,9 @@ impl ExecutionManager {
 
         if client_ids.is_empty() {
             ReportClientCoverage::Unresolved
-        } else if clients.iter().any(|client| {
-            client_ids.contains(&client.client_id())
-                && !client.supports_order_status_query(instrument_id)
+        } else if client_ids.iter().all(|client_id| {
+            report_client(clients, *client_id)
+                .is_some_and(|client| !client.supports_order_status_query(instrument_id))
         }) {
             ReportClientCoverage::Unavailable(client_ids)
         } else {
@@ -11467,7 +11467,21 @@ pub(crate) mod tests {
         }
 
         struct OrderCoverageStubClient {
+            client_id: ClientId,
+            excludes_spot: bool,
+            finds_order: bool,
             targeted_queries: Rc<RefCell<Vec<ClientOrderId>>>,
+        }
+
+        impl OrderCoverageStubClient {
+            fn new(client_id: &str, excludes_spot: bool, finds_order: bool) -> Self {
+                Self {
+                    client_id: ClientId::from(client_id),
+                    excludes_spot,
+                    finds_order,
+                    targeted_queries: Rc::new(RefCell::new(Vec::new())),
+                }
+            }
         }
 
         #[async_trait::async_trait(?Send)]
@@ -11477,7 +11491,7 @@ pub(crate) mod tests {
             }
 
             fn client_id(&self) -> ClientId {
-                ClientId::from("BYBIT")
+                self.client_id
             }
 
             fn account_id(&self) -> AccountId {
@@ -11497,7 +11511,7 @@ pub(crate) mod tests {
             }
 
             fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
-                !instrument_id.symbol.as_str().ends_with("-SPOT")
+                !(self.excludes_spot && instrument_id.symbol.as_str().ends_with("-SPOT"))
             }
 
             fn generate_account_state(
@@ -11538,8 +11552,10 @@ pub(crate) mod tests {
                 let Some(instrument_id) = cmd.instrument_id else {
                     return Ok(None);
                 };
-                if !self.supports_order_status_query(instrument_id) {
-                    anyhow::bail!("unsupported instrument {instrument_id}");
+
+                // Answers empty for excluded instruments, like a venue that finds no order
+                if !self.finds_order || !self.supports_order_status_query(instrument_id) {
+                    return Ok(None);
                 }
 
                 Ok(Some(OrderStatusReport::new(
@@ -11621,9 +11637,9 @@ pub(crate) mod tests {
                 account_id,
             );
 
-            let client = LiveExecutionClient::new(Box::new(OrderCoverageStubClient {
-                targeted_queries: Rc::new(RefCell::new(Vec::new())),
-            }));
+            let client = LiveExecutionClient::new(Box::new(OrderCoverageStubClient::new(
+                "BYBIT", true, true,
+            )));
             let client: &dyn ExecutionClient = &client;
             let check = manager.prepare_open_order_report_check(UUID4::new(), &[client]);
             let client_id = ClientId::from("BYBIT");
@@ -11685,10 +11701,7 @@ pub(crate) mod tests {
             assert!(cache.borrow().client_id(&excluded_id).is_none());
             assert!(cache.borrow().client_id(&covered_id).is_none());
 
-            let targeted_queries = Rc::new(RefCell::new(Vec::new()));
-            let client = OrderCoverageStubClient {
-                targeted_queries: targeted_queries.clone(),
-            };
+            let client = OrderCoverageStubClient::new("BYBIT", true, true);
             let events = manager.check_open_orders(&[&client]).await;
 
             assert_eq!(
@@ -11701,7 +11714,65 @@ pub(crate) mod tests {
                 OrderEventAny::Canceled(canceled) if canceled.client_order_id == covered_id
             ));
             assert_eq!(manager.recon_check_retry_count(&excluded_id), 0);
-            assert_eq!(*targeted_queries.borrow(), vec![covered_id]);
+            assert_eq!(*client.targeted_queries.borrow(), vec![covered_id]);
+        }
+
+        #[rstest]
+        #[case::terminal_status(true)]
+        #[case::empty_result(false)]
+        #[tokio::test]
+        async fn test_check_open_orders_queries_covering_client_for_partially_covered_unowned_order(
+            #[case] finds_order: bool,
+        ) {
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let mut manager = ExecutionManager::new(
+                clock,
+                cache.clone(),
+                ExecutionManagerConfig {
+                    open_check_open_only: false,
+                    open_check_lookback_mins: None,
+                    open_check_missing_retries: 1,
+                    single_order_query_delay_ms: 0,
+                    open_check_threshold_ns: DurationNanos::ZERO,
+                    ..Default::default()
+                },
+            )
+            .expect("valid config");
+
+            let instrument = test_bybit_spot_instrument();
+            cache
+                .borrow_mut()
+                .add_instrument(instrument.clone())
+                .unwrap();
+            let client_order_id = ClientOrderId::from("O-PARTIAL-UNOWNED");
+            insert_unowned_open_limit_order(
+                &cache,
+                client_order_id,
+                VenueOrderId::from("V-PARTIAL-UNOWNED"),
+                instrument.id(),
+                AccountId::from("TEST-001"),
+            );
+
+            let excluding = OrderCoverageStubClient::new("BYBIT-PERP", true, true);
+            let covering = OrderCoverageStubClient::new("BYBIT", false, finds_order);
+            let events = manager.check_open_orders(&[&excluding, &covering]).await;
+
+            let canceled_ids = events
+                .iter()
+                .map(|event| match event {
+                    OrderEventAny::Canceled(canceled) => Some(canceled.client_order_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let expected_canceled_ids = if finds_order {
+                vec![Some(client_order_id)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(canceled_ids, expected_canceled_ids, "{events:?}");
+            assert!(excluding.targeted_queries.borrow().is_empty());
+            assert_eq!(*covering.targeted_queries.borrow(), vec![client_order_id]);
         }
     }
 }

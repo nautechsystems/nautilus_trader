@@ -87,8 +87,8 @@ use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::QuoteTick,
     enums::{
-        AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
-        PositionSide, TimeInForce, TriggerType,
+        AccountType, ContingencyType, CurrencyType, LiquiditySide, OmsType, OrderSide, OrderStatus,
+        OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
@@ -13433,6 +13433,7 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
         builder_perp_meta("xyz", &["ONE"]),
     ]));
     *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}, {"name": "xyz"}]));
+
     if saturate_historical_orders {
         let mut rows: Vec<Value> = (0..1_999).map(|oid| historical_order("BTC", oid)).collect();
         rows.push(historical_order("old:LIVE", 7_777));
@@ -17233,13 +17234,7 @@ async fn test_perp_dexes_scope_treats_excluded_dex_as_outside_report_coverage(
         CryptoPerpetual::builder()
             .instrument_id(excluded_builder_id)
             .raw_symbol(Symbol::new("flx:TEST"))
-            .base_currency(Currency::new(
-                "TEST",
-                8,
-                0,
-                "TEST",
-                nautilus_model::enums::CurrencyType::Crypto,
-            ))
+            .base_currency(Currency::new("TEST", 8, 0, "TEST", CurrencyType::Crypto))
             .quote_currency(Currency::USD())
             .settlement_currency(Currency::USDC())
             .is_inverse(false)
@@ -17553,6 +17548,7 @@ async fn test_generate_mass_status_preserves_cap_detection_with_excluded_dex_row
         mass.order_reports()
             .contains_key(&VenueOrderId::from("1001"))
     );
+
     if !saturate_historical_orders {
         assert_eq!(
             mass.lookback_start(),
@@ -17581,6 +17577,7 @@ async fn test_generate_mass_status_validates_in_scope_and_unidentifiable_history
     if corrupt_fill {
         fill["fee"] = json!("not-a-decimal");
     }
+
     if remove_fill_coin {
         fill.as_object_mut().unwrap().remove("coin");
     }

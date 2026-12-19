@@ -178,9 +178,10 @@ pub trait ExecutionClient {
 
     /// Returns whether this client supports targeted order status queries for the instrument.
     ///
-    /// Defaults to `true`. When `false`, periodic open-order checks skip missing-order retries
-    /// and targeted status queries for orders this client is responsible for on the instrument.
-    /// The node still requests bulk reports.
+    /// Defaults to `true`. When `false`, periodic open-order checks send this client no targeted
+    /// status queries for the instrument, and an empty result from other responsible clients
+    /// leaves the order unresolved. Orders whose responsible clients all return `false` skip
+    /// missing-order retries. The node still requests bulk reports.
     ///
     /// Overrides must match the instrument scope of [`Self::generate_order_status_report`].
     fn supports_order_status_query(&self, _instrument_id: InstrumentId) -> bool {

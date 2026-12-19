@@ -2640,6 +2640,75 @@ async fn test_request_position_status_reports_uses_configured_perp_dexes(
 }
 
 #[rstest]
+#[case::leading_whitespace(" xyz:XYZ100")]
+#[case::inner_whitespace("xyz :XYZ100")]
+#[case::empty_name("flx:")]
+#[case::double_colon("flx::XYZ100")]
+#[case::unlisted_other_dex("flx:XYZ100")]
+#[tokio::test]
+async fn test_request_reports_with_perp_dexes_fails_closed_on_unresolvable_coin(
+    #[case] coin: &str,
+) {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_dex_responses.lock().await = HashMap::from([(
+        "xyz".to_string(),
+        json!([open_order(coin, 3003, "25000.0", "0.30000")]),
+    )]);
+    *state.clearinghouse_dex_responses.lock().await = HashMap::from([(
+        "xyz".to_string(),
+        clearinghouse_position(coin, "-0.30000", "25000.0"),
+    )]);
+    *state.spot_clearinghouse_response.lock().await = Some(json!({"balances": []}));
+    let addr = start_mock_server(state).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&["xyz".to_string()])).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let order_err = client
+        .request_order_status_reports("0xuser", None)
+        .await
+        .expect_err("unresolvable open-order coin must fail the snapshot");
+    let position_err = client
+        .request_position_status_reports("0xuser", None)
+        .await
+        .expect_err("unresolvable position coin must fail the snapshot");
+
+    assert!(
+        matches!(order_err, Error::BadRequest(ref message) if message.contains("Open-order snapshot incomplete")),
+        "unexpected error: {order_err}",
+    );
+    assert!(
+        matches!(position_err, Error::BadRequest(ref message) if message.contains("Position snapshot incomplete")),
+        "unexpected error: {position_err}",
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_order_status_reports_with_perp_dexes_fails_on_undecodable_excluded_row() {
+    let mut excluded_order = open_order("flx:TEST", 3004, "100.0", "1.00000");
+    excluded_order["sz"] = json!("not-a-decimal");
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([excluded_order]));
+    let addr = start_mock_server(state).await;
+
+    let mut client = create_domain_client(&addr);
+    client.set_perp_dexes(Some(&["xyz".to_string()])).unwrap();
+    cache_reconciliation_perps(&client);
+
+    let err = client
+        .request_order_status_reports("0xuser", None)
+        .await
+        .expect_err("undecodable open-order row must fail the snapshot");
+
+    assert!(
+        matches!(err, Error::BadRequest(ref message) if message.contains("Open-order snapshot incomplete")),
+        "unexpected error: {err}",
+    );
+}
+
+#[rstest]
 #[case(
     "flx:TEST-USD-PERP.HYPERLIQUID",
     "flx",
