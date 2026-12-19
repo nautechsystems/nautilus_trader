@@ -1891,6 +1891,7 @@ impl KrakenFuturesHttpClient {
                             | KrakenFuturesOrderType::StopLower
                             | KrakenFuturesOrderType::StopLoss
                             | KrakenFuturesOrderType::TakeProfit
+                            | KrakenFuturesOrderType::TrailingStop
                     )
                     && order.status == KrakenFuturesOrderStatus::Untouched
                     && order.reduce_only == Some(true);
