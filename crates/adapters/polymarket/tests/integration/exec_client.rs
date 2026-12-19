@@ -7863,7 +7863,7 @@ fn test_status_waits_for_authoritative_fill_after_commission_failure(
 
     let recovered = manager.reconcile_execution_mass_status(&mass, &engine);
     let [OrderEventAny::Filled(fill)] = recovered.events.as_slice() else {
-        panic!("expected one recovered fill, got {:?}", recovered.events);
+        panic!("expected one recovered fill, was {:?}", recovered.events);
     };
     assert_eq!(fill.trade_id, trade_id);
     assert_eq!(
@@ -25249,7 +25249,7 @@ async fn test_recovery_raises_signed_buy_before_confirmed_fill(
     ] = &history[order.events().len()..]
     else {
         panic!(
-            "expected quantity raise before fill, got {:?}",
+            "expected quantity raise before fill, was {:?}",
             &history[order.events().len()..]
         );
     };
