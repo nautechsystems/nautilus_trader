@@ -8529,14 +8529,19 @@ async fn test_futures_mass_status_skips_an_unsized_trigger_only_on_a_flat_contra
     #[case] positions_fixture: Option<&str>,
     #[case] history_row: bool,
     #[case] expected: UnsizedTrigger,
-    #[values("take_profit", "trailing_stop")] order_type: &str,
+    #[values(
+        ("take_profit", OrderType::MarketIfTouched),
+        ("trailing_stop", OrderType::StopMarket)
+    )]
+    trigger: (&str, OrderType),
 ) {
+    let (kraken_type, order_type) = trigger;
     let (client, _rx, _cache, state) =
         connected_client_with_command_responses(CommandResponses::default()).await;
-    *state.futures_open_orders_json.lock().await = Some(
-        load_test_data("http_futures_open_orders_unsized_trigger.json")
-            .replace(r#""take_profit""#, &format!(r#""{order_type}""#)),
-    );
+    let open_orders = load_test_data("http_futures_open_orders_unsized_trigger.json")
+        .replace(r#""take_profit""#, &format!(r#""{kraken_type}""#));
+    assert!(open_orders.contains(&format!(r#""orderType": "{kraken_type}""#)));
+    *state.futures_open_orders_json.lock().await = Some(open_orders);
 
     if let Some(fixture) = positions_fixture {
         *state.futures_open_positions_json.lock().await = Some(load_test_data(fixture));
@@ -8574,7 +8579,14 @@ async fn test_futures_mass_status_skips_an_unsized_trigger_only_on_a_flat_contra
             let report = order_reports
                 .get(&VenueOrderId::from("V-TRIGGER"))
                 .expect("the sized trigger is reported");
-            assert_eq!(report.quantity, Quantity::from(quantity));
+            assert_eq!(
+                (
+                    report.quantity,
+                    report.order_type,
+                    report.trigger_price.map(|price| price.as_decimal()),
+                ),
+                (Quantity::from(quantity), order_type, Some(dec!(30000))),
+            );
         }
         UnsizedTrigger::FailsTheRead => {
             let error =
