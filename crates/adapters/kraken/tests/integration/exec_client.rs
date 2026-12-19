@@ -7150,6 +7150,119 @@ async fn test_spot_new_order_reusing_a_rejected_cl_ord_id_takes_its_own_fill() {
     assert_eq!(reusing.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
 }
 
+/// A quote-quantity order restored with its venue order ID leaves a newer order alone when Kraken
+/// replays its `canceled` frame, echoing the `cl_ord_id` both IDs shorten to, while the newer order
+/// awaits its REST reply: the newer order takes only its own frames.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_quote_quantity_orders_replayed_cancel_leaves_a_newer_order_alone() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let restored_id = ClientOrderId::from("O-20260514-120000-001-001-1");
+    let newer_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&newer_id);
+    assert_eq!(truncate_cl_ord_id(&restored_id), cl_ord_id);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::QuoteQuantity,
+        restored_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let canceled = |cl_ord_id: Option<&str>| {
+        captured_restored_order_frame(4, |exec| {
+            exec["symbol"] = json!(instrument.id().symbol.as_str());
+
+            if let Some(cl_ord_id) = cl_ord_id {
+                exec["cl_ord_id"] = json!(cl_ord_id);
+            }
+        })
+    };
+    state.ws_message_tx.send(canceled(None)).unwrap();
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&restored_id)
+                .is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+    assert!(closed, "routed {:?}", harness.routed());
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrder",
+        canceled(Some(&cl_ord_id)),
+        released,
+    )
+    .await;
+    state.command_responses.lock().await.submit =
+        OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ONEWVO-BBBBB-BBBBBB"]}}"#);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(newer_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from_decimal_dp(dec!(0.1), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+
+    harness.submit_via_risk(&order);
+    // The server pushes the replayed cancel once the submit request arrives and holds its reply
+    wait_until_async(
+        || async {
+            !state
+                .ws_message_before_response
+                .lock()
+                .await
+                .contains_key("/0/private/AddOrder")
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    release.send(()).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+
+    for frame in restored_order_placement_frames(&instrument, &cl_ord_id) {
+        let mut frame: Value = serde_json::from_str(&frame).unwrap();
+        let exec = &mut frame["data"][0];
+        exec["order_id"] = json!(REUSING_VENUE_ORDER_ID);
+
+        if exec.get("order_qty").is_some() {
+            exec["order_qty"] = json!(0.1);
+            exec["side"] = json!("buy");
+        }
+        state.ws_message_tx.send(frame.to_string()).unwrap();
+    }
+    let accepted = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&newer_id)
+                .is_some_and(|order| order.status() == OrderStatus::Accepted)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    assert!(accepted, "routed {:?}", harness.routed());
+    let newer = cache.order(&newer_id).unwrap();
+    assert_eq!(
+        (event_types(&newer), newer.venue_order_id()),
+        (
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+            ],
+            Some(VenueOrderId::from(REUSING_VENUE_ORDER_ID)),
+        ),
+    );
+    assert_order_status(&cache, &restored_id, OrderStatus::Canceled);
+}
+
 /// A quote-quantity order this client submits under the shortened `cl_ord_id` of its closed order
 /// reports under its client order ID and at its own quantity, although dispatch does not track it
 /// and the closed order's late frames state the closed order's quantity.

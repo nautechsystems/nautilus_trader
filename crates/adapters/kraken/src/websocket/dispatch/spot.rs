@@ -3206,17 +3206,23 @@ mod tests {
     }
 
     /// An order this client submits again under the ID of its filled order dispatches as tracked at
-    /// its new venue order ID, whether or not the REST reply links it first, while late frames of
-    /// either venue order dispatch nothing.
+    /// its new venue order ID, whether the filled order was submitted in this session or restored,
+    /// and whether or not the REST reply links the new order first, while late frames of either
+    /// venue order dispatch nothing.
     #[rstest]
     fn test_order_resubmitted_under_a_filled_orders_id_dispatches_as_tracked(
         #[values(FirstClose::TradeThenFilled, FirstClose::Trade, FirstClose::Filled)]
         close: FirstClose,
+        #[values(false, true)] restored: bool,
         #[values(false, true)] reply_first: bool,
         #[values(false, true)] past_capacity: bool,
     ) {
         let (emitter, mut rx) = emitter(true);
-        let (state, cid) = tracked_state(OrderType::Limit, None);
+        let (state, cid) = if restored {
+            restored_state()
+        } else {
+            tracked_state(OrderType::Limit, None)
+        };
 
         for frame in close.frames() {
             dispatch(&frame, &state, &emitter);
