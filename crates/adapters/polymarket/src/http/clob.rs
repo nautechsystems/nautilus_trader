@@ -399,6 +399,11 @@ impl PolymarketClobHttpClient {
                     &response.body,
                     rate_limit_headers.has_signer_headers(),
                 ))
+            } else if response.status.as_u16() == 425 {
+                Err(Error::too_early_from_body(
+                    rate_limit_headers.retry_after_ms(),
+                    &response.body,
+                ))
             } else {
                 Err(classify_error(response.status.as_u16(), &response.body))
             }

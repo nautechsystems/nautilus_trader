@@ -902,12 +902,16 @@ fn is_fak_unfilled(reason: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, sync::atomic::AtomicUsize, task::Poll};
+    use std::{
+        collections::VecDeque, future::Future, sync::atomic::AtomicUsize, task::Poll,
+        time::Duration,
+    };
 
     use ahash::AHashSet;
     use axum::{
         Router,
-        http::StatusCode,
+        http::{HeaderValue, StatusCode, header::RETRY_AFTER},
+        response::IntoResponse,
         routing::{delete, post},
     };
     use nautilus_core::string::secret::SecretString;
@@ -932,6 +936,8 @@ mod tests {
         },
         signing::eip712::OrderSigner,
     };
+
+    const MATCHING_ENGINE_RESTART_BODY: &str = r#"{"error":"matching engine restarting"}"#;
 
     #[rstest]
     fn test_plan_market_buy_uses_book_tick_and_fee_bound() {
@@ -1199,10 +1205,188 @@ mod tests {
         assert_eq!(cancels.load(Ordering::Relaxed), 1);
     }
 
+    #[rstest]
+    #[case::delay(Some("1.5"), Some(Duration::from_millis(1_500)))]
+    #[case::missing(None, None)]
+    #[case::non_numeric(Some("soon"), None)]
+    #[tokio::test]
+    async fn test_too_early_batch_submit_carries_retry_after_without_retrying(
+        #[case] retry_after: Option<&'static str>,
+        #[case] expected: Option<Duration>,
+    ) {
+        let (url, bodies, server) = serve_order_replies(vec![(
+            StatusCode::TOO_EARLY,
+            retry_after,
+            MATCHING_ENGINE_RESTART_BODY.to_string(),
+        )])
+        .await;
+        let submitter = submission_test_client(
+            url,
+            format!("too-early-batch-{retry_after:?}"),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+        );
+
+        let error = post_submission(&submitter, "batch").await.unwrap_err();
+        server.abort();
+        let error = error.downcast_ref::<Error>().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "HTTP error 425: matching engine restarting"
+        );
+        assert_eq!(error.retry_after(), expected);
+        assert_eq!(bodies.lock().len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_too_early_retry_resends_request_after_delay(
+        #[values("limit", "market", "cancel", "cancel_market", "cancel_batch")] kind: &str,
+    ) {
+        let accepted = if kind.starts_with("cancel") {
+            include_str!("../../test_data/http_cancel_response_ok.json")
+        } else {
+            include_str!("../../test_data/http_order_response_ok.json")
+        };
+
+        let (url, bodies, server) = serve_order_replies(vec![
+            (
+                StatusCode::TOO_EARLY,
+                Some("1.5"),
+                MATCHING_ENGINE_RESTART_BODY.to_string(),
+            ),
+            (StatusCode::OK, None, accepted.to_string()),
+        ])
+        .await;
+
+        // A 1.5 s venue delay exceeds the 1 s attempt timeout, so only the retry delay can honor it
+        let submitter = submission_test_client_with_retry(
+            url,
+            format!("too-early-retry-{kind}"),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+            RetryConfig {
+                max_retries: 1,
+                initial_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                operation_timeout_ms: Some(1_000),
+                max_elapsed_ms: Some(10_000),
+                ..RetryConfig::default()
+            },
+        );
+
+        let venue_order_id = "0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678";
+
+        let result = match kind {
+            "cancel" => submitter
+                .cancel_order(venue_order_id)
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            "cancel_market" => submitter
+                .cancel_market_orders("12345")
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            "cancel_batch" => submitter
+                .cancel_orders(&[venue_order_id])
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            _ => post_submission(&submitter, kind).await,
+        };
+
+        server.abort();
+        let bodies = bodies.lock();
+
+        result.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_too_early_after_ambiguous_submit_stays_unknown_beyond_retry_budget(
+        #[values("limit", "market")] kind: &str,
+    ) {
+        let (url, bodies, server) = serve_order_replies(vec![
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                r#"{"error":"internal error"}"#.to_string(),
+            ),
+            (
+                StatusCode::TOO_EARLY,
+                Some("60"),
+                MATCHING_ENGINE_RESTART_BODY.to_string(),
+            ),
+        ])
+        .await;
+
+        let submitter = submission_test_client_with_retry(
+            url,
+            format!("too-early-ambiguous-{kind}"),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+            RetryConfig {
+                max_retries: 2,
+                initial_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                operation_timeout_ms: Some(1_000),
+                max_elapsed_ms: Some(10_000),
+                ..RetryConfig::default()
+            },
+        );
+
+        let error = post_submission(&submitter, kind).await.unwrap_err();
+        server.abort();
+        let bodies = bodies.lock();
+
+        if kind == "market" {
+            let unknown = error.downcast_ref::<UnknownSubmitError>().unwrap();
+            assert_eq!(unknown.reason, "HTTP error 425: matching engine restarting");
+            assert_eq!(
+                unknown.expected_venue_order_id,
+                VenueOrderId::from(
+                    "0x1111111111111111111111111111111111111111111111111111111111111111"
+                )
+            );
+            assert_eq!(unknown.expected_base_qty, dec!(50));
+        } else {
+            assert_eq!(
+                error.to_string(),
+                "transport error: submit outcome unknown after an earlier attempt: HTTP error 425: matching engine restarting"
+            );
+        }
+
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
     fn submission_test_client(
         url: String,
         address: String,
         settlement: Arc<SettlementRegistry>,
+    ) -> OrderSubmitter {
+        submission_test_client_with_retry(
+            url,
+            address,
+            settlement,
+            RetryConfig {
+                max_retries: 1,
+                initial_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                ..RetryConfig::default()
+            },
+        )
+    }
+
+    fn submission_test_client_with_retry(
+        url: String,
+        address: String,
+        settlement: Arc<SettlementRegistry>,
+        retry_config: RetryConfig,
     ) -> OrderSubmitter {
         let credential = Credential::new(
             SecretString::from("test-key"),
@@ -1224,18 +1408,7 @@ mod tests {
             PolymarketSignatureType::Eoa,
         ));
 
-        OrderSubmitter::new(
-            http_client,
-            builder,
-            RetryConfig {
-                max_retries: 1,
-                initial_delay_ms: 1,
-                max_delay_ms: 1,
-                jitter_ms: 0,
-                ..RetryConfig::default()
-            },
-            settlement,
-        )
+        OrderSubmitter::new(http_client, builder, retry_config, settlement)
     }
 
     async fn post_submission(submitter: &OrderSubmitter, kind: &str) -> anyhow::Result<()> {
@@ -1275,6 +1448,45 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    async fn serve_order_replies(
+        replies: Vec<(StatusCode, Option<&'static str>, String)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let received = bodies.clone();
+        let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+
+        let handler = move |body: String| {
+            received.lock().push(body);
+            let reply = replies.lock().pop_front();
+            async move {
+                let Some((status, retry_after, body)) = reply else {
+                    return (StatusCode::NOT_IMPLEMENTED, "no reply scripted").into_response();
+                };
+
+                let mut response = (status, body).into_response();
+                if let Some(retry_after) = retry_after {
+                    response
+                        .headers_mut()
+                        .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+                }
+
+                response
+            }
+        };
+
+        let server = tokio::spawn(async move {
+            let router = Router::new()
+                .route("/order", post(handler.clone()).delete(handler.clone()))
+                .route("/orders", post(handler.clone()).delete(handler.clone()))
+                .route("/cancel-market-orders", delete(handler));
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        (format!("http://{address}"), bodies, server)
     }
 
     #[rstest]

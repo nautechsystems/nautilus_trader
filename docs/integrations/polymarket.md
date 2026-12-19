@@ -1229,7 +1229,10 @@ normalized reason sets `OrderRejected.due_post_only=true`. Other post-only error
 
 #### Retry classification
 
-Retry-managed single-order submit and cancel requests use the configured backoff for retryable responses.
+Retry-managed requests (single-order submits and cancels, cancel-market requests, and batch-cancel
+chunks) use the configured backoff for retryable responses. When a 425 or 429 response carries a numeric
+`Retry-After`, the retry waits at least that delay. If that wait does not fit in the remaining
+180-second retry budget, the retries stop with that response.
 
 | HTTP status                          | Retried | Submit result       | Notes                                                                                                                                |
 | ------------------------------------ | ------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1249,7 +1252,7 @@ becoming a terminal rejection.
 
 Cancel classification uses the same evidence classes. A non-retryable client or API error after the
 cancel is sent, or a local failure that proves the cancel was never transmitted, emits
-`OrderCancelRejected`. HTTP 425, headerless 429, and 5xx leave the cancel in flight.
+`OrderCancelRejected`. HTTP 425, 429 without signer-limiter headers, and 5xx leave the cancel in flight.
 
 #### Unknown-outcome reconciliation
 
@@ -3291,10 +3294,10 @@ the current tier's burst.
 or indebted bucket's wait. The adapter logs `Poly-RateLimit-Warning` responses with the endpoint,
 token cost, tier, remaining balance, and reset time.
 
-A `429 Too Many Requests` response with `Retry-After` blocks the applicable bucket for at least that
-delay before retry. Without `Retry-After`, the retry manager uses its configured exponential
-backoff. Submit classification of 425 and 429 is in
-[Definitive and ambiguous outcomes](#definitive-and-ambiguous-outcomes).
+A trading response with a numeric `Retry-After` blocks later requests in the applicable bucket for at
+least that delay. Without `Retry-After`, the retry manager uses its configured exponential backoff.
+[Retry classification](#retry-classification) covers retry delays and the submit and cancel results
+for 425 and 429.
 
 ### Selected IP-based REST limits
 
@@ -3423,9 +3426,9 @@ Class/struct: `PolymarketExecutionClientConfig`.
 | `base_url_gamma`                                    | `None`                | Override the Gamma endpoint used to load wallet instruments during connect.                                           |
 | `proxy_url`                                         | `None`                | HTTP or HTTPS proxy for every execution transport.                                                                    |
 | `http_timeout_secs`                                 | `60`                  | HTTP timeout in seconds.                                                                                              |
-| `max_retries`                                       | `3`                   | Retries for single-order submit/cancel requests and for each batch-cancel chunk.                                      |
+| `max_retries`                                       | `3`                   | Retries for single-order submit/cancel requests, cancel-market requests, and each batch-cancel chunk.                 |
 | `retry_delay_initial_ms`                            | `1,000`               | Initial retry delay in milliseconds.                                                                                  |
-| `retry_delay_max_ms`                                | `10,000`              | Maximum retry delay in milliseconds.                                                                                  |
+| `retry_delay_max_ms`                                | `10,000`              | Maximum backoff delay in milliseconds. A longer `Retry-After` still applies.                                          |
 | `heartbeat_enabled`                                 | `false`               | Send an authenticated order-safety heartbeat immediately after execution readiness and every five seconds thereafter. |
 | `transport_backend`                                 | `Sockudo`             | WebSocket transport implementation.                                                                                   |
 | `instrument_config`                                 | `None`                | Same `PolymarketInstrumentProviderConfig` as the data client. Unmapped records use its `load_ids`.                    |

@@ -34,6 +34,7 @@ Released on TBD (UTC).
 - Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
 - Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
 - Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
+- Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
 
 ### Security
 
@@ -92,6 +93,7 @@ Released on TBD (UTC).
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
 - Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
 - Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
+- Fixed Polymarket retries counting HTTP 425 `Retry-After` waits against the request timeout
 
 ### Internal Improvements
 

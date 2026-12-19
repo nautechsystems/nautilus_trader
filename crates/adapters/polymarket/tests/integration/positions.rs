@@ -2036,6 +2036,7 @@ async fn test_rpc_response_errors_do_not_expose_provider_text(
             Error::Http {
                 status: actual,
                 message,
+                ..
             } => {
                 assert_eq!(*actual, status);
                 assert_eq!(message, "Polygon RPC request failed");

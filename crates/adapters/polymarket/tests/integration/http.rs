@@ -867,6 +867,7 @@ async fn test_get_version_preserves_http_error() {
         Error::Http {
             status: 503,
             ref message,
+            ..
         } if message == "version unavailable"
     ));
 }
@@ -1037,7 +1038,7 @@ async fn test_authenticated_requests_reject_redirects(
             result.unwrap();
         } else {
             assert!(
-                matches!(result, Err(Error::Http { status: actual, message }) if actual == status && message == "redirect refused")
+                matches!(result, Err(Error::Http { status: actual, message, .. }) if actual == status && message == "redirect refused")
             );
         }
     }
@@ -2074,6 +2075,7 @@ async fn test_gamma_http_error_preserves_status_and_clean_reason() {
         Error::Http {
             status: 403,
             message,
+            ..
         } if message == "Gamma request forbidden"
     ));
     assert!(error.is_auth_error());
@@ -5443,6 +5445,7 @@ async fn test_data_api_http_error_preserves_status_and_clean_reason() {
         Error::Http {
             status: 404,
             message,
+            ..
         } if message == "Data API market not found"
     ));
     assert!(!error.is_retryable());

@@ -74,7 +74,11 @@ pub enum Error {
     Decode(String),
 
     #[error("HTTP error {status}: {message}")]
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("URL parse error: {0}")]
     UrlParse(#[from] url::ParseError),
@@ -154,6 +158,15 @@ impl Error {
         Self::Http {
             status,
             message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn too_early_from_body(retry_after_ms: Option<u64>, body: &[u8]) -> Self {
+        Self::Http {
+            status: 425,
+            message: venue_error_message(body),
+            retry_after_ms,
         }
     }
 
@@ -216,6 +229,10 @@ impl Error {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimit {
+                retry_after_ms: Some(retry_after_ms),
+                ..
+            }
+            | Self::Http {
                 retry_after_ms: Some(retry_after_ms),
                 ..
             } => Some(Duration::from_millis(*retry_after_ms)),
