@@ -4012,6 +4012,7 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
     }
 
     assert_eq!(harness.client.matching_engine_count(), 0);
+    assert!(harness.rx.try_recv().is_err());
     {
         let cache = harness.cache.borrow();
         let sandbox_pos = cache.position(&PositionId::from("POS-SANDBOX")).unwrap();
@@ -4023,6 +4024,12 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
         assert!(
             cache
                 .order(&ClientOrderId::from("LIVE-REST"))
+                .unwrap()
+                .is_open()
+        );
+        assert!(
+            cache
+                .order(&ClientOrderId::from("LIVE-SWEEP-REST"))
                 .unwrap()
                 .is_open()
         );
@@ -4052,14 +4059,19 @@ fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
     );
     engine.borrow_mut().process(&late_fill);
 
-    let live_pos = harness
-        .cache
-        .borrow()
-        .position(&PositionId::from("POS-LIVE"))
-        .unwrap()
-        .cloned();
-    assert!(live_pos.is_closed());
-    assert_eq!(live_pos.buy_qty, Quantity::from("2.00"));
+    {
+        let cache = harness.cache.borrow();
+        let live_positions = cache.positions(
+            None,
+            Some(&harness.instrument.id()),
+            None,
+            Some(&live_account_id),
+            None,
+        );
+        assert_eq!(live_positions.len(), 1);
+        assert!(live_positions[0].is_closed());
+        assert_eq!(live_positions[0].buy_qty, Quantity::from("2.00"));
+    }
 
     harness.client.stop().unwrap();
 }

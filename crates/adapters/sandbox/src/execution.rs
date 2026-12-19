@@ -1586,6 +1586,8 @@ impl SandboxInner {
             let venue = self.config.venue;
             let shares_venue = cache.client_execution_settings().any(|(client_id, v, _)| {
                 v == venue && cache.account_id_for_client(&client_id) != Some(&self.account_id)
+            }) || cache.client_id_for_venue(&venue).is_some_and(|client_id| {
+                cache.account_id_for_client(client_id) != Some(&self.account_id)
             });
             let has_other_orders = cache
                 .orders_open_refs(Some(&venue), Some(&instrument_id), None, None, None)
