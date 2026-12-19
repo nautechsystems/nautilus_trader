@@ -25188,7 +25188,8 @@ fn test_reduce_only_oto_fresh_position_tracks_parent_and_exit_fills(
             .collect::<Vec<_>>(),
         vec![
             (OrderEventType::Filled, exit_id),
-            (OrderEventType::Canceled, sibling_id)
+            (OrderEventType::Canceled, sibling_id),
+            (OrderEventType::Canceled, entry_id)
         ],
     );
     {
@@ -25318,7 +25319,8 @@ fn test_reduce_only_oto_fresh_position_closes_within_one_bar(
             (OrderEventType::Updated, BRACKET_SL_ID.into()),
             (OrderEventType::Updated, BRACKET_TP_ID.into()),
             (OrderEventType::Filled, BRACKET_TP_ID.into()),
-            (OrderEventType::Canceled, BRACKET_SL_ID.into())
+            (OrderEventType::Canceled, BRACKET_SL_ID.into()),
+            (OrderEventType::Canceled, BRACKET_ENTRY_ID.into())
         ]
     );
     {
@@ -25347,36 +25349,18 @@ fn test_reduce_only_oto_fresh_position_closes_within_one_bar(
         );
     }
 
+    // The canceled entry cannot fill again into a position without exits
     clear_order_event_handler_messages(&handler);
     run_with_dispatch(&mut engine, deferred, |engine| engine.process_bar(&bar));
-    let events = get_order_event_handler_messages(&handler);
-    assert_eq!(events.len(), 1);
-
-    let OrderEventAny::Filled(fill) = &events[0] else {
-        panic!("Expected the working parent to fill again");
-    };
-
-    assert_eq!(fill.client_order_id, ClientOrderId::from(BRACKET_ENTRY_ID));
-    assert_eq!(fill.last_qty, Quantity::from("2.000"));
+    assert_eq!(
+        get_order_event_handler_messages(&handler),
+        Vec::<OrderEventAny>::new()
+    );
     let cache = cache.borrow();
     let positions = cache.positions(None, Some(&instrument_eth_usdt.id()), None, None, None);
     assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].side, PositionSide::Long);
-    assert_eq!(positions[0].quantity, Quantity::from("2.000"));
-    assert_eq!(
-        cache
-            .order(&ClientOrderId::from(BRACKET_TP_ID))
-            .unwrap()
-            .status(),
-        OrderStatus::Filled
-    );
-    assert_eq!(
-        cache
-            .order(&ClientOrderId::from(BRACKET_SL_ID))
-            .unwrap()
-            .status(),
-        OrderStatus::Canceled
-    );
+    assert_eq!(positions[0].side, PositionSide::Flat);
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "2.000");
 }
 
 #[rstest]
@@ -25659,7 +25643,8 @@ fn test_reduce_only_fill_resize_cancels_ouo_peer_without_surplus_update(
         vec![
             (OrderEventType::Updated, tp_id),
             (OrderEventType::Filled, tp_id),
-            (OrderEventType::Canceled, sl_id)
+            (OrderEventType::Canceled, sl_id),
+            (OrderEventType::Canceled, BRACKET_ENTRY_ID.into())
         ]
     );
 
@@ -25944,6 +25929,7 @@ fn test_reduce_only_oto_deferred_netting_preserves_existing_exposure(
             (OrderEventType::Updated, BRACKET_TP_ID.into()),
             (OrderEventType::Filled, BRACKET_TP_ID.into()),
             (OrderEventType::Canceled, BRACKET_SL_ID.into()),
+            (OrderEventType::Canceled, BRACKET_ENTRY_ID.into()),
         ]
     );
     assert_eq!(
@@ -27036,6 +27022,222 @@ fn test_reduce_only_oto_exits_track_position_through_entry_modify_and_cancel(
     let cache = cache.borrow();
     assert_bracket_entry(&cache, OrderStatus::Canceled, "8.000");
     assert_bracket_exits(&cache, &handler, OrderStatus::Accepted, "8.000");
+}
+
+// An exit that flattens the position cancels the entry's remainder, whose fills would otherwise
+// open a position without exits
+#[rstest]
+fn test_reduce_only_oto_exit_flattening_position_cancels_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[values(false, true)] deferred: bool,
+    #[values(false, true)] stop: bool,
+) {
+    let orders = bracket_orders(
+        &instrument_eth_usdt,
+        "10.000",
+        "1500.00",
+        TimeInForce::Gtc,
+        true,
+    );
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        oms_type,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, orders.to_vec());
+    let exit_price = if stop { "50.00" } else { "3000.00" };
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        add_then_remove_liquidity(
+            engine,
+            &instrument_eth_usdt,
+            OrderSide::Sell,
+            "1500.00",
+            "4.000",
+            1,
+        );
+        add_then_remove_liquidity(
+            engine,
+            &instrument_eth_usdt,
+            OrderSide::Buy,
+            exit_price,
+            "20.000",
+            2,
+        );
+        add_then_remove_liquidity(
+            engine,
+            &instrument_eth_usdt,
+            OrderSide::Sell,
+            "1500.00",
+            "6.000",
+            3,
+        );
+    });
+
+    let summary = event_summary(&handler);
+    let cache = cache.borrow();
+    let positions = cache.positions(None, Some(&instrument_eth_usdt.id()), None, None, None);
+    assert_eq!(positions.len(), 1, "{summary:?}");
+    assert_eq!(positions[0].side, PositionSide::Flat, "{summary:?}");
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+    assert!(
+        cache.orders_open(None, None, None, None, None).is_empty(),
+        "{summary:?}"
+    );
+}
+
+// An exit on another instrument keeps the entry working until it closes
+#[rstest]
+fn test_reduce_only_oto_exit_flattening_position_with_exit_on_another_instrument(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    account_id: AccountId,
+    #[values(false, true)] cancel_other_exit: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let other = other_instrument(crypto_perpetual_ethusdt);
+    let other_exit = exit_on_another_instrument(&other, OrderType::Limit).build();
+    let local_exit_id = ClientOrderId::from(BRACKET_SL_ID);
+    let mut local_exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("3000.00"))
+        .quantity(Quantity::from("10.000"))
+        .reduce_only(true)
+        .client_order_id(local_exit_id)
+        .parent_order_id(ClientOrderId::from(BRACKET_ENTRY_ID))
+        .submit(true)
+        .build();
+    let (mut engine, cache, _handler) = bracket_engine(&instrument, engine_config());
+    cache.borrow_mut().add_instrument(other.clone()).unwrap();
+    let mut other_engine = CachingEngine {
+        engine: OrderMatchingEngine::new(
+            other.clone(),
+            2,
+            FillModelHandle::default(),
+            FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+            BookType::L2_MBP,
+            OmsType::Netting,
+            AccountType::Cash,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            engine_config(),
+        ),
+        cache: cache.clone(),
+    };
+    let matching_orders = MatchingOrders::default();
+    engine.set_matching_orders(matching_orders.clone());
+    other_engine.set_matching_orders(matching_orders.clone());
+    let mut entry = oto_entry(
+        &instrument,
+        vec![local_exit_id, other_exit.client_order_id()],
+    );
+    cache_order(&cache, &other_exit);
+    cache_order(&cache, &local_exit);
+    engine.process_order(&mut entry, account_id);
+    engine.process_order(&mut local_exit, account_id);
+
+    add_then_remove_liquidity(
+        &mut engine,
+        &instrument,
+        OrderSide::Sell,
+        "1500.00",
+        "4.000",
+        1,
+    );
+    route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
+    submit_exit_on_another_instrument(&mut other_engine, &cache, account_id, None);
+    route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
+
+    if cancel_other_exit {
+        other_engine.process_cancel(&cancel_bracket_order(&other, BRACKET_TP_ID), account_id);
+        route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
+    }
+    add_then_remove_liquidity(
+        &mut engine,
+        &instrument,
+        OrderSide::Buy,
+        "3000.00",
+        "20.000",
+        2,
+    );
+    route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
+    add_then_remove_liquidity(
+        &mut engine,
+        &instrument,
+        OrderSide::Sell,
+        "1500.00",
+        "6.000",
+        3,
+    );
+    route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
+
+    let cache = cache.borrow();
+    if cancel_other_exit {
+        assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+    } else {
+        assert_bracket_entry(&cache, OrderStatus::Filled, "10.000");
+    }
+}
+
+// A fill-or-kill entry fills in full even when an exit closes its first fill mid-sweep
+#[rstest]
+fn test_reduce_only_oto_exit_flattening_position_keeps_fok_entry_whole(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[values(false, true)] deferred: bool,
+) {
+    let orders = bracket_orders(
+        &instrument_eth_usdt,
+        "10.000",
+        "3001.00",
+        TimeInForce::Fok,
+        true,
+    );
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        oms_type,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+
+    for (side, price, size, order_id) in [
+        (OrderSide::Sell, "3000.50", "4.000", 1),
+        (OrderSide::Sell, "3001.00", "6.000", 2),
+        (OrderSide::Buy, "3000.00", "20.000", 3),
+    ] {
+        engine
+            .process_order_book_delta(&book_delta(
+                &instrument_eth_usdt,
+                BookAction::Add,
+                side,
+                price,
+                size,
+                order_id,
+            ))
+            .unwrap();
+    }
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        submit_orders(engine, account_id, orders.to_vec());
+    });
+
+    let summary = event_summary(&handler);
+    let cache = cache.borrow();
+    assert_bracket_entry(&cache, OrderStatus::Filled, "10.000");
+    assert_eq!(
+        cache
+            .order(&ClientOrderId::from(BRACKET_TP_ID))
+            .unwrap()
+            .status(),
+        OrderStatus::Filled,
+        "{summary:?}"
+    );
 }
 
 // Full trigger holds the exits for a complete fill, which a cancel or an IOC remainder rules out;
