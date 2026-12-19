@@ -839,8 +839,8 @@ An in-scope open order or position that cannot be resolved to an instrument or p
 fails the read on both clients. Omitting it would tell reconciliation that the venue
 never held that order or position.
 
-Futures makes one exception: an untouched reduce-only stop or take-profit can have no
-unfilled size until it fires. If its contract has no open position from which to size
+Futures makes one exception: an untouched reduce-only stop, trailing stop, or take-profit can
+have no unfilled size until it fires. If its contract has no open position from which to size
 it, the read skips the order and its history rows with a warning and marks the set
 incomplete. A failed open-position read fails the order read too. A single-order status
 lookup for that trigger fails while it is skipped, so reconciliation defers it.
