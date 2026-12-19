@@ -590,14 +590,16 @@ fn submit_market_open_order(
     client_order_id: &str,
     ts_init: u64,
 ) {
-    let order = OrderTestBuilder::new(OrderType::Market)
+    let mut order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id())
         .side(OrderSide::Buy)
         .quantity(Quantity::from("1.00"))
         .client_order_id(client_order_id.into())
         .ts_init(UnixNanos::from(ts_init))
-        .submit(true)
         .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, client.account_id()))
+        .unwrap();
     cache
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
@@ -3770,6 +3772,137 @@ fn test_paper_binary_option_pending_resolution_then_close_settlement(
         seen_expiration_fill,
         "expected EXPIRATION fill after publishing InstrumentClose to sandbox paper lane"
     );
+}
+
+#[rstest]
+fn test_sandbox_expiry_preserves_other_account_orders_and_positions(
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    setup_order_event_handler();
+
+    let mut harness = setup_binary_option_lifecycle_harness(
+        trader_id,
+        account_id,
+        "0xISOLATE",
+        "0xYES",
+        "Yes",
+        100,
+    );
+    let live_account_id = AccountId::from("POLYMARKET-LIVE-001");
+
+    for (acct, strategy, order_id, open_id, pos_id, accept) in [
+        (
+            account_id,
+            "S-SANDBOX",
+            "SANDBOX-INFLIGHT",
+            "SANDBOX-OPEN",
+            "POS-SANDBOX",
+            false,
+        ),
+        (
+            live_account_id,
+            "S-LIVE",
+            "LIVE-REST",
+            "LIVE-OPEN",
+            "POS-LIVE",
+            true,
+        ),
+    ] {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(StrategyId::from(strategy))
+            .instrument_id(harness.instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("0.100"))
+            .quantity(Quantity::from("1.00"))
+            .client_order_id(order_id.into())
+            .ts_init(UnixNanos::from(15))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, acct))
+            .unwrap();
+
+        if accept {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    acct,
+                    VenueOrderId::from(format!("V-{order_id}").as_str()),
+                ))
+                .unwrap();
+        }
+        harness
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let fill_order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(StrategyId::from(strategy))
+            .instrument_id(harness.instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .client_order_id(open_id.into())
+            .ts_init(UnixNanos::from(20))
+            .build();
+        let OrderEventAny::Filled(mut fill) = TestOrderEventStubs::filled(
+            &fill_order,
+            &harness.instrument,
+            Some(TradeId::from(open_id)),
+            Some(PositionId::from(pos_id)),
+            Some(Price::from("0.410")),
+            None,
+            None,
+            Some(Money::zero(harness.instrument.quote_currency())),
+            None,
+            Some(acct),
+        ) else {
+            unreachable!("expected Filled event");
+        };
+        fill.account_id = acct;
+        seed_binary_option_position_from_fill(&harness.cache, &harness.instrument, fill, pos_id);
+    }
+
+    publish_expired_close(
+        &harness.test_clock,
+        &harness.instrument,
+        Price::from("1.000"),
+        200,
+    );
+
+    let events: Vec<ExecutionEvent> = std::iter::from_fn(|| harness.rx.try_recv().ok()).collect();
+    let canceled_ids: Vec<ClientOrderId> = events
+        .iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Canceled(c)) => Some(c.client_order_id),
+            _ => None,
+        })
+        .collect();
+    let expiration_fills: Vec<AccountId> = events
+        .iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Filled(f))
+                if f.client_order_id.as_str().starts_with("EXPIRATION-") =>
+            {
+                Some(f.account_id)
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(canceled_ids, vec![ClientOrderId::from("SANDBOX-INFLIGHT")]);
+    assert_eq!(expiration_fills, vec![account_id]);
+    assert!(
+        harness
+            .cache
+            .borrow()
+            .position(&PositionId::from("POS-LIVE"))
+            .unwrap()
+            .is_open()
+    );
+
+    harness.client.stop().unwrap();
 }
 
 #[rstest]

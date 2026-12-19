@@ -34,7 +34,7 @@ use nautilus_model::{
         PositionSide, RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{OrderEventAny, OrderEventType, OrderReleased},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
     instruments::{
         Instrument, InstrumentAny,
         stubs::{
@@ -2969,6 +2969,51 @@ fn assert_option_settlement_error(
             .quantity,
         Quantity::from(quantity),
     );
+}
+
+#[rstest]
+fn test_option_expiry_skips_other_account_positions() {
+    let underlying = InstrumentAny::Equity(equity_aapl());
+    let mut option = option_contract_appl();
+    option.underlying_instrument_id = Some(underlying.id());
+    option.option_kind = OptionKind::Call;
+    option.strike_price = Price::from("150.00");
+    option.settlement_type = Some(SettlementType::Cash);
+    let instrument = InstrumentAny::OptionContract(option);
+    let mut engine = option_settlement_engine(instrument.clone(), underlying, "2");
+
+    let sandbox_account = AccountId::from("SANDBOX-001");
+    let (_, mut sandbox_fill) = pending_position_fill(
+        &instrument,
+        PositionId::from("SANDBOX-OPTION-POSITION"),
+        "OPEN-SANDBOX",
+        OrderSide::Buy,
+        "1",
+    );
+    sandbox_fill.account_id = sandbox_account;
+    sandbox_fill.strategy_id = StrategyId::from("S-SANDBOX");
+    engine
+        .cache
+        .borrow_mut()
+        .add_position(&Position::new(&instrument, sandbox_fill), OmsType::Netting)
+        .unwrap();
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&events);
+    engine.set_account_id(sandbox_account);
+    engine.set_event_handler(Rc::new(move |event| captured.borrow_mut().push(event)));
+
+    assert!(engine.process_option_expiry(2.into()).unwrap());
+
+    let fill_accounts: Vec<AccountId> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.account_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fill_accounts, vec![sandbox_account]);
 }
 
 #[rstest]

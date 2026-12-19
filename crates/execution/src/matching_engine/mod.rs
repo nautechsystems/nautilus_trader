@@ -134,6 +134,7 @@ pub struct OrderMatchingEngine {
     last_bar_trade: Option<(Price, Quantity)>,
     execution_bar_types: IndexMap<InstrumentId, BarType>,
     execution_bar_deltas: IndexMap<BarType, SignedDuration>,
+    account_id: Option<AccountId>,
     account_ids: IndexMap<TraderId, AccountId>,
     pending_fills: IndexMap<TradeId, PendingFill>,
     post_match_order_ids: IndexSet<ClientOrderId>,
@@ -238,6 +239,7 @@ impl OrderMatchingEngine {
             last_bar_trade: None,
             execution_bar_types: IndexMap::new(),
             execution_bar_deltas: IndexMap::new(),
+            account_id: None,
             account_ids: IndexMap::new(),
             pending_fills: IndexMap::new(),
             post_match_order_ids: IndexSet::new(),
@@ -309,6 +311,11 @@ impl OrderMatchingEngine {
     /// re-entrancy panics.
     pub fn set_event_handler(&mut self, handler: Rc<dyn Fn(OrderEventAny)>) {
         self.event_handler = Some(handler);
+    }
+
+    /// Sets the account ID used to scope expiration order and position queries.
+    pub const fn set_account_id(&mut self, account_id: AccountId) {
+        self.account_id = Some(account_id);
     }
 
     /// Attaches the venue's shared state for submits awaiting receipt.
@@ -2161,7 +2168,13 @@ impl OrderMatchingEngine {
                 order_ids.insert(order_info.client_order_id);
             }
 
-            for order in cache.orders(None, Some(&instrument_id), None, None, None) {
+            for order in cache.orders(
+                None,
+                Some(&instrument_id),
+                None,
+                self.account_id.as_ref(),
+                None,
+            ) {
                 if order.is_open() || order.is_inflight() {
                     order_ids.insert(order.client_order_id());
                 }
@@ -2279,7 +2292,13 @@ impl OrderMatchingEngine {
         )> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, Some(&instrument_id), None, None, None)
+                .positions_open(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    self.account_id.as_ref(),
+                    None,
+                )
                 .into_iter()
                 .filter_map(|pos| {
                     OrderCore::closing_side(pos.side).map(|closing_side| {

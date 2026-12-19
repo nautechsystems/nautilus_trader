@@ -550,10 +550,12 @@ fn cash_account(account_id: AccountId, free: &str) -> AccountAny {
 }
 
 #[rstest]
-#[case::venue(false, true)]
-#[case::self_settling_venue(true, false)]
+#[case::venue(false, false, true)]
+#[case::self_settling_venue(true, false, false)]
+#[case::shared_with_self_settling(true, true, true)]
 fn test_execution_engine_settles_instrument_closes_unless_venue_settles_itself(
     #[case] self_settling: bool,
+    #[case] add_live_client: bool,
     #[case] expected_settled: bool,
 ) {
     let instrument = InstrumentAny::BinaryOption(binary_option());
@@ -570,7 +572,7 @@ fn test_execution_engine_settles_instrument_closes_unless_venue_settles_itself(
         client = client.with_settles_contract_expirations();
     }
 
-    let node = LiveNodeBuilder::new(TraderId::test_default(), Environment::Live)
+    let mut builder = LiveNodeBuilder::new(TraderId::test_default(), Environment::Live)
         .unwrap()
         .add_exec_client_with_routing(
             Some("client".to_string()),
@@ -578,9 +580,30 @@ fn test_execution_engine_settles_instrument_closes_unless_venue_settles_itself(
             Box::new(RoutingClientConfig),
             RoutingConfig::default(),
         )
-        .unwrap()
-        .build()
         .unwrap();
+
+    if add_live_client {
+        let live = StubExecutionClient::new(
+            ClientId::from("LIVE"),
+            AccountId::from("LIVE-001"),
+            instrument.id().venue,
+            OmsType::Netting,
+            None,
+        );
+        builder = builder
+            .add_exec_client_with_routing(
+                Some("live".to_string()),
+                Box::new(RoutingClientFactory(live)),
+                Box::new(RoutingClientConfig),
+                RoutingConfig {
+                    venues: Some(vec![instrument.id().venue.to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let node = builder.build().unwrap();
     node.kernel()
         .cache
         .borrow_mut()

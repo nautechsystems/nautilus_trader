@@ -516,6 +516,31 @@ fn fill_binary_order(
     price: &str,
     ts_event: u64,
 ) -> OrderAny {
+    fill_binary_order_for_account(
+        engine,
+        instrument,
+        AccountId::test_default(),
+        strategy_id,
+        order_id,
+        side,
+        quantity,
+        price,
+        ts_event,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn fill_binary_order_for_account(
+    engine: &Rc<RefCell<ExecutionEngine>>,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    strategy_id: &str,
+    order_id: &str,
+    side: OrderSide,
+    quantity: &str,
+    price: &str,
+    ts_event: u64,
+) -> OrderAny {
     let order = OrderTestBuilder::new(OrderType::Market)
         .trader_id(TraderId::test_default())
         .strategy_id(StrategyId::from(strategy_id))
@@ -537,7 +562,7 @@ fn fill_binary_order(
         instrument.id(),
         order.client_order_id(),
         venue_order_id,
-        AccountId::test_default(),
+        account_id,
         TradeId::from(format!("T-{order_id}").as_str()),
         side,
         OrderType::Market,
@@ -551,13 +576,10 @@ fn fill_binary_order(
     fill.ts_event = UnixNanos::from(ts_event);
 
     let mut engine = engine.borrow_mut();
-    engine.process(&TestOrderEventStubs::submitted(
-        &order,
-        AccountId::test_default(),
-    ));
+    engine.process(&TestOrderEventStubs::submitted(&order, account_id));
     engine.process(&TestOrderEventStubs::accepted(
         &order,
-        AccountId::test_default(),
+        account_id,
         venue_order_id,
     ));
     engine.process(&OrderEventAny::Filled(fill));
@@ -1336,6 +1358,106 @@ fn test_cached_close_without_settlement_subscription_leaves_fills_applied() {
     ));
     assert!(position.is_open());
     assert_eq!(position.quantity, Quantity::from("10.00"));
+}
+
+#[rstest]
+fn test_instrument_close_skips_self_settling_account_and_allows_its_fills() {
+    let (engine, instrument) = binary_settlement_engine(true);
+    let venue = instrument.id().venue;
+    let live_account = AccountId::test_default();
+    let sandbox_account = AccountId::from("SANDBOX-001");
+    engine
+        .borrow()
+        .cache()
+        .borrow_mut()
+        .add_account(cash_account_for(sandbox_account).into())
+        .unwrap();
+    engine
+        .borrow_mut()
+        .register_client(Box::new(StubExecutionClient::new(
+            ClientId::from("LIVE"),
+            live_account,
+            venue,
+            OmsType::Netting,
+            None,
+        )))
+        .unwrap();
+    engine
+        .borrow_mut()
+        .register_client(Box::new(
+            StubExecutionClient::new(
+                ClientId::from("SANDBOX"),
+                sandbox_account,
+                venue,
+                OmsType::Netting,
+                None,
+            )
+            .with_settles_contract_expirations(),
+        ))
+        .unwrap();
+
+    fill_binary_order_for_account(
+        &engine,
+        &instrument,
+        live_account,
+        "S-LIVE",
+        "O-LIVE-OPEN",
+        OrderSide::Buy,
+        "10.00",
+        "0.400",
+        100,
+    );
+    fill_binary_order_for_account(
+        &engine,
+        &instrument,
+        sandbox_account,
+        "S-SANDBOX",
+        "O-SANDBOX-OPEN",
+        OrderSide::Buy,
+        "10.00",
+        "0.400",
+        100,
+    );
+
+    publish_contract_expired(&instrument, "1.000");
+
+    let live_pos = netting_position(&engine, &instrument, "S-LIVE").unwrap();
+    let sandbox_pos = netting_position(&engine, &instrument, "S-SANDBOX").unwrap();
+    assert!(live_pos.is_closed());
+    assert!(live_pos.is_settled());
+    assert!(sandbox_pos.is_open());
+    assert!(!sandbox_pos.is_settled());
+
+    fill_binary_order_for_account(
+        &engine,
+        &instrument,
+        live_account,
+        "S-LIVE",
+        "O-LIVE-LATE",
+        OrderSide::Buy,
+        "5.00",
+        "0.500",
+        350,
+    );
+    fill_binary_order_for_account(
+        &engine,
+        &instrument,
+        sandbox_account,
+        "S-SANDBOX",
+        "O-SANDBOX-CLOSE",
+        OrderSide::Sell,
+        "10.00",
+        "1.000",
+        350,
+    );
+
+    let live_pos = netting_position(&engine, &instrument, "S-LIVE").unwrap();
+    let sandbox_pos = netting_position(&engine, &instrument, "S-SANDBOX").unwrap();
+    assert!(live_pos.is_closed());
+    assert_eq!(live_pos.buy_qty, Quantity::from("10.00"));
+    assert!(sandbox_pos.is_closed());
+    assert!(!sandbox_pos.is_settled());
+    assert_eq!(sandbox_pos.sell_qty, Quantity::from("10.00"));
 }
 
 #[rstest]

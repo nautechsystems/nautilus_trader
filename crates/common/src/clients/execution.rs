@@ -193,10 +193,10 @@ pub trait ExecutionClient {
         true
     }
 
-    /// Returns whether this client's venue settles expiring contracts itself, such as a
+    /// Returns whether this client settles expiring contracts itself, such as a
     /// simulated venue that closes positions with expiration fills.
     ///
-    /// The execution engine does not apply `InstrumentClose` settlement for such a venue.
+    /// The execution engine does not apply `InstrumentClose` settlement for this client's account.
     fn settles_contract_expirations(&self) -> bool {
         false
     }

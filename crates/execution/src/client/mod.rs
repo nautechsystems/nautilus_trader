@@ -44,6 +44,7 @@ pub struct ExecutionClientAdapter {
     pub venue: Venue,
     pub account_id: AccountId,
     pub oms_type: OmsType,
+    pub(crate) settles_contract_expirations: bool,
 }
 
 impl Deref for ExecutionClientAdapter {
@@ -79,6 +80,7 @@ impl ExecutionClientAdapter {
         let venue = client.venue();
         let account_id = client.account_id();
         let oms_type = client.oms_type();
+        let settles_contract_expirations = client.settles_contract_expirations();
 
         Self {
             client,
@@ -86,6 +88,7 @@ impl ExecutionClientAdapter {
             venue,
             account_id,
             oms_type,
+            settles_contract_expirations,
         }
     }
 

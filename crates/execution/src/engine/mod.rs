@@ -269,10 +269,10 @@ impl ExecutionEngine {
     /// Subscribes to instrument closes for a venue via the message bus.
     ///
     /// A `ContractExpired` close for a binary option settles every open position in that
-    /// instrument at the close price, without an order or fill. The first close applied is
-    /// authoritative. After settlement, fills and fill voids for the instrument still update
-    /// their orders but no longer change positions. Repeated subscriptions for the same venue are
-    /// ignored.
+    /// instrument at the close price, without an order or fill, except for accounts whose client
+    /// settles contract expirations itself. The first close applied is authoritative. After
+    /// settlement, fills and fill voids for settled accounts still update their orders but no
+    /// longer change positions. Repeated subscriptions for the same venue are ignored.
     pub fn subscribe_venue_instrument_closes(engine: &Rc<RefCell<Self>>, venue: Venue) {
         if !engine.borrow_mut().instrument_close_venues.insert(venue) {
             return;
@@ -4622,17 +4622,26 @@ impl ExecutionEngine {
         }
     }
 
+    fn account_settles_contract_expirations(&self, account_id: AccountId) -> bool {
+        self.clients
+            .values()
+            .any(|client| client.account_id == account_id && client.settles_contract_expirations)
+    }
+
     fn settle_instrument_close(&self, close: &InstrumentClose) {
         let instrument_id = close.instrument_id;
 
-        let settled =
-            match settlement::settle_instrument_close(&mut self.cache.borrow_mut(), *close) {
-                Ok(settled) => settled,
-                Err(e) => {
-                    log::error!("Cannot settle {instrument_id}: {e}");
-                    return;
-                }
-            };
+        let settled = match settlement::settle_instrument_close_filtered(
+            &mut self.cache.borrow_mut(),
+            *close,
+            |account_id| !self.account_settles_contract_expirations(account_id),
+        ) {
+            Ok(settled) => settled,
+            Err(e) => {
+                log::error!("Cannot settle {instrument_id}: {e}");
+                return;
+            }
+        };
 
         let Some(close) = settlement::settlement_close(&self.cache.borrow(), &instrument_id) else {
             return;
@@ -4698,8 +4707,8 @@ impl ExecutionEngine {
         self.publish_position_events(position_events);
     }
 
-    // Only venues this engine settles count, so a close cached without that subscription,
-    // such as in a backtest, leaves fills applying to positions.
+    // Only venues and accounts this engine settles count, so a close cached without that
+    // subscription (such as in a backtest) or for a self-settling client leaves fills applying.
     fn skips_settled_position_change(
         &self,
         kind: &str,
@@ -4709,7 +4718,8 @@ impl ExecutionEngine {
     ) -> bool {
         let cache = self.cache.borrow();
         let is_settled = (self.instrument_close_venues.contains(&instrument_id.venue)
-            && settlement::settlement_close(&cache, &instrument_id).is_some())
+            && settlement::settlement_close(&cache, &instrument_id).is_some()
+            && !self.account_settles_contract_expirations(account_id))
             || settlement::option_is_settled(&cache, account_id, instrument_id);
 
         if is_settled {

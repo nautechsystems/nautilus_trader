@@ -1384,6 +1384,7 @@ impl SandboxInner {
                 engine.set_event_handler(handler.clone());
             }
 
+            engine.set_account_id(self.account_id);
             engine.set_inflight_orders(self.inflight_orders.clone());
             engine.set_matching_orders(self.matching_orders.clone());
             self.matching_engines.insert(instrument_id, engine);

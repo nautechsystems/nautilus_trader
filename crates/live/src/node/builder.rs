@@ -728,8 +728,7 @@ impl LiveNodeBuilder {
         let mut venue_candidates = AHashMap::<Venue, Vec<_>>::new();
         let mut venues_explicit = AHashSet::new();
         let mut has_default_client = false;
-        let mut instrument_venues = AHashSet::new();
-        let mut self_settling_venues = AHashSet::new();
+        let mut instrument_close_venues = AHashSet::new();
 
         for (name, factory) in &self.exec_client_factories {
             let Some(config) = self.exec_client_configs.get(name) else {
@@ -765,17 +764,15 @@ impl LiveNodeBuilder {
                     let route_venue = Venue::new(venue_str.as_str());
                     exec_engine.register_venue_routing(client_id, route_venue)?;
                     venues_explicit.insert(route_venue);
-                    instrument_venues.insert(route_venue);
-                    if client.settles_contract_expirations() {
-                        self_settling_venues.insert(route_venue);
+                    if !client.settles_contract_expirations() {
+                        instrument_close_venues.insert(route_venue);
                     }
                 }
             }
 
             venue_candidates.entry(venue).or_default().push(client_id);
-            instrument_venues.insert(venue);
-            if client.settles_contract_expirations() {
-                self_settling_venues.insert(venue);
+            if !client.settles_contract_expirations() {
+                instrument_close_venues.insert(venue);
             }
 
             exec_clients.push(client);
@@ -790,10 +787,8 @@ impl LiveNodeBuilder {
             has_default_client,
         )?;
 
-        for venue in instrument_venues {
-            if !self_settling_venues.contains(&venue) {
-                ExecutionEngine::subscribe_venue_instrument_closes(&kernel.exec_engine, venue);
-            }
+        for venue in instrument_close_venues {
+            ExecutionEngine::subscribe_venue_instrument_closes(&kernel.exec_engine, venue);
         }
 
         Ok(exec_clients)

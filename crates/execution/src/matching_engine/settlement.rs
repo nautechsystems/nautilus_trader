@@ -43,7 +43,13 @@ impl OrderMatchingEngine {
         let positions: Vec<Position> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, Some(&instrument_id), None, None, None)
+                .positions_open(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    self.account_id.as_ref(),
+                    None,
+                )
                 .into_iter()
                 .map(|p| p.cloned())
                 .collect()

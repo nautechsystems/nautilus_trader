@@ -96,6 +96,14 @@ pub fn settle_instrument_close(
     cache: &mut Cache,
     close: InstrumentClose,
 ) -> anyhow::Result<Vec<(Position, Quantity)>> {
+    settle_instrument_close_filtered(cache, close, |_| true)
+}
+
+pub(super) fn settle_instrument_close_filtered(
+    cache: &mut Cache,
+    close: InstrumentClose,
+    mut should_settle: impl FnMut(AccountId) -> bool,
+) -> anyhow::Result<Vec<(Position, Quantity)>> {
     let instrument_id = close.instrument_id;
 
     if close.close_type != InstrumentCloseType::ContractExpired
@@ -125,6 +133,7 @@ pub fn settle_instrument_close(
     let positions = cache
         .positions_open_refs(None, Some(&instrument_id), None, None, None)
         .iter()
+        .filter(|position| should_settle(position.account_id))
         .map(|position| (position.id, position.quantity))
         .collect();
 
