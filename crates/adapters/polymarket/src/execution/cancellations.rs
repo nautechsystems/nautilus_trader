@@ -31,7 +31,10 @@ use super::{
 use crate::{
     common::{consts::CANCEL_ALREADY_DONE, enums::PolymarketSignerType},
     execution::{context::OrderContextRegistry, types::classify_http_command_failure},
-    http::{error::sanitize_error_text, query::CancelResponse},
+    http::{
+        error::{Error, sanitize_error_text},
+        query::CancelResponse,
+    },
     websocket::dispatch::WsDispatchState,
 };
 
@@ -297,12 +300,10 @@ impl PolymarketExecutionClient {
             let _cancel_guard = cancel_guard;
 
             let response = if let Some(asset_id) = asset_id {
-                submitter.cancel_market_orders(&asset_id).await.map_err(|e| CancelOrdersError {
-                    response: Box::default(),
-                    error: e,
-                    failed_range: 0..orders.len(),
-                    attempted_end: orders.len(),
-                })
+                submitter
+                    .cancel_market_orders(&asset_id)
+                    .await
+                    .map_err(|e| market_cancel_failure(e, orders.len()))
             } else {
                 let order_ids: Vec<_> = orders.iter().map(|(id, _, _)| id.as_str()).collect();
                 submitter.cancel_orders(&order_ids).await
@@ -537,6 +538,11 @@ fn process_cancel_chunk_failure(
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
 ) {
+    let not_sent = matches!(
+        classify_http_command_failure(&failure.error),
+        CommandFailure::NotSent(_)
+    );
+
     for (index, (venue_order_id, order, command_id)) in orders.iter().enumerate() {
         if index < failure.failed_range.start {
             process_cancel_result(
@@ -551,17 +557,8 @@ fn process_cancel_chunk_failure(
             continue;
         }
 
-        if index >= failure.attempted_end {
-            emitter.emit_order_cancel_denied(
-                order,
-                "Cancel not sent because an earlier chunk failed",
-                clock.get_time_ns(),
-                Some(*command_id),
-            );
-            continue;
-        }
-
-        if index < failure.failed_range.end {
+        let attempted = index < failure.attempted_end;
+        if index < failure.failed_range.end && !(not_sent && attempted) {
             apply_cancel_http_failure(
                 &failure.error,
                 order,
@@ -570,13 +567,35 @@ fn process_cancel_chunk_failure(
                 clock,
                 *command_id,
             );
-        } else {
+        } else if attempted {
             log::warn!(
-                "Cancel outcome unknown for {} ({}), awaiting reconciliation after a smaller retry failed",
+                "Cancel outcome unknown for {} ({}), awaiting reconciliation after an earlier attempt was sent",
                 order.client_order_id(),
                 venue_order_id,
             );
+        } else {
+            emitter.emit_order_cancel_denied(
+                order,
+                "Cancel not sent because an earlier chunk failed",
+                clock.get_time_ns(),
+                Some(*command_id),
+            );
         }
+    }
+}
+
+// A market-wide cancel covers every order, so its single request decides whether any was sent
+fn market_cancel_failure(error: Error, order_count: usize) -> CancelOrdersError {
+    let attempted_end = match classify_http_command_failure(&error) {
+        CommandFailure::NotSent(_) => 0,
+        _ => order_count,
+    };
+
+    CancelOrdersError {
+        response: Box::default(),
+        error,
+        failed_range: 0..order_count,
+        attempted_end,
     }
 }
 
@@ -760,7 +779,7 @@ mod tests {
             response: Box::default(),
             error,
             failed_range: 0..2,
-            attempted_end: 2,
+            attempted_end: if not_sent { 0 } else { 2 },
         };
 
         let (emitter, mut receiver) = test_emitter();
@@ -832,6 +851,65 @@ mod tests {
         assert_eq!(
             event.reason.as_str(),
             "Cancel not sent because an earlier chunk failed"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::not_sent(
+        Error::not_sent("/cancel-market-orders cancel wait exceeds the budget"),
+        0
+    )]
+    #[case::ambiguous(Error::Timeout, 2)]
+    fn test_market_cancel_failure_marks_orders_attempted_only_when_sent(
+        #[case] error: Error,
+        #[case] expected_attempted_end: usize,
+    ) {
+        let failure = market_cancel_failure(error, 2);
+
+        assert_eq!(failure.failed_range, 0..2);
+        assert_eq!(failure.attempted_end, expected_attempted_end);
+    }
+
+    #[rstest]
+    fn test_not_sent_chunk_keeps_orders_from_earlier_sent_request_in_flight() {
+        let (order, venue) = open_limit();
+        let causes = [UUID4::new(), UUID4::new()];
+
+        let orders = [
+            (venue, order.clone(), causes[0]),
+            (venue, order.clone(), causes[1]),
+        ];
+
+        let failure = CancelOrdersError {
+            response: Box::default(),
+            error: crate::http::error::Error::not_sent(
+                "/orders cancel rate-limit wait of 300000ms exceeds the remaining 180000ms budget",
+            ),
+            failed_range: 0..2,
+            attempted_end: 1,
+        };
+
+        let (emitter, mut receiver) = test_emitter();
+        process_cancel_chunk_failure(
+            &failure,
+            &orders,
+            &OrderContextRegistry::default(),
+            &emitter,
+            get_atomic_clock_realtime(),
+        );
+
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("expected denial for the order no request carried");
+        };
+
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(event.causation_id, Some(causes[1]));
+        assert_eq!(
+            event.reason.as_str(),
+            "not sent: /orders cancel rate-limit wait of 300000ms exceeds the remaining 180000ms budget"
         );
         assert!(receiver.try_recv().is_err());
     }

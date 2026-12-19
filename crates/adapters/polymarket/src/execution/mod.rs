@@ -193,7 +193,7 @@ impl PolymarketExecutionClient {
             max_delay_ms: config.retry_delay_max_ms,
             backoff_factor: 2.0,
             jitter_ms: 1_000,
-            operation_timeout_ms: Some(config.http_timeout_secs * 1_000),
+            operation_timeout_ms: None,
             immediate_first: false,
             max_elapsed_ms: Some(180_000),
         };

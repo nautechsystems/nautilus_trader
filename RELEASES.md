@@ -38,6 +38,7 @@ Released on TBD (UTC).
 - Changed Lighter `NautilusWsMessage`, `LighterWsChannel`, and `LighterWsChannelKind`. Handle `BinaryOptionMarketStats`
 - Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
 - Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
+- Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
 
 ### Security
 
@@ -97,6 +98,8 @@ Released on TBD (UTC).
 - Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
 - Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
 - Fixed Polymarket retries counting HTTP 425 `Retry-After` waits against the request timeout
+- Fixed Polymarket rate-limit waits leaving unsent orders and cancels with unknown outcomes
+- Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
 
 ### Internal Improvements
 
@@ -142,6 +145,7 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
+- Updated Polymarket rate-limit docs for Data API v2, WebSocket connections, and the tier multiplier
 
 ### Deprecations
 

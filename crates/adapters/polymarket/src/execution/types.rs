@@ -34,7 +34,10 @@ use crate::{
 pub(crate) fn classify_http_command_failure(error: &Error) -> CommandFailure {
     if error.is_submit_outcome_unknown() {
         CommandFailure::ambiguous(error.strategy_reason())
-    } else if matches!(error, Error::BurstExceeded { .. } | Error::UrlParse(_)) {
+    } else if matches!(
+        error,
+        Error::BurstExceeded { .. } | Error::UrlParse(_) | Error::NotSent(_)
+    ) {
         CommandFailure::not_sent(error.strategy_reason())
     } else {
         CommandFailure::venue_rejected(error.strategy_reason())
@@ -115,15 +118,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_classify_burst_exceeded_is_not_sent() {
-        let error = Error::BurstExceeded {
-            endpoint: "/orders",
-            token_cost: 100,
-            tier: "legacy".to_string(),
-            bucket: "order".to_string(),
-            burst: 10,
-        };
-
+    #[case::burst_exceeded(Error::BurstExceeded {
+        endpoint: "/orders",
+        token_cost: 100,
+        tier: "legacy".to_string(),
+        bucket: "order".to_string(),
+        burst: 10,
+    })]
+    #[case::not_sent(Error::not_sent("/order order rate-limit wait exceeds the budget"))]
+    fn test_classify_local_failure_is_not_sent(#[case] error: Error) {
         assert!(matches!(
             classify_http_command_failure(&error),
             CommandFailure::NotSent(_)

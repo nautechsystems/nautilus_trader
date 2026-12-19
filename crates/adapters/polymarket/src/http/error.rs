@@ -85,6 +85,9 @@ pub enum Error {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("not sent: {0}")]
+    NotSent(String),
 }
 
 impl Error {
@@ -144,6 +147,10 @@ impl Error {
 
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self::BadRequest(msg.into())
+    }
+
+    pub fn not_sent(msg: impl Into<String>) -> Self {
+        Self::NotSent(msg.into())
     }
 
     pub fn exchange(msg: impl Into<String>) -> Self {
@@ -217,7 +224,8 @@ impl Error {
             | Self::BadRequest(_)
             | Self::BurstExceeded { .. }
             | Self::Exchange(_)
-            | Self::UrlParse(_) => false,
+            | Self::UrlParse(_)
+            | Self::NotSent(_) => false,
         }
     }
 

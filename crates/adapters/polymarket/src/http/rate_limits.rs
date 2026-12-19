@@ -14,6 +14,9 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Trading rate limits for the Polymarket CLOB API.
+//!
+//! An acquire with a deadline returns [`Error::NotSent`] instead of starting a wait that would not
+//! end before the deadline, and debits no tokens.
 
 use std::{
     collections::HashMap,
@@ -232,6 +235,7 @@ impl PolymarketRateLimiter {
         endpoint: &'static str,
         bucket: TradingBucket,
         cost: u32,
+        deadline: Option<Instant>,
     ) -> Result<()> {
         if cost == 0 {
             return Err(Error::bad_request(format!(
@@ -256,21 +260,36 @@ impl PolymarketRateLimiter {
                     });
                 }
 
-                let bucket = state.bucket_mut(bucket);
-                let blocked_for = bucket
+                let bucket_state = state.bucket_mut(bucket);
+                let blocked_for = bucket_state
                     .blocked_until
                     .and_then(|blocked_until| blocked_until.checked_duration_since(now))
                     .unwrap_or_default();
 
-                let token_wait = if bucket.tokens >= f64::from(cost) {
+                let token_wait = if bucket_state.tokens >= f64::from(cost) {
                     Duration::ZERO
                 } else {
-                    Duration::from_secs_f64((f64::from(cost) - bucket.tokens) / limits.rate)
+                    Duration::try_from_secs_f64(
+                        (f64::from(cost) - bucket_state.tokens) / limits.rate,
+                    )
+                    .unwrap_or(Duration::MAX)
                 };
 
                 let wait = blocked_for.max(token_wait);
+
+                if let Some(deadline) = deadline {
+                    let remaining = deadline.saturating_duration_since(now);
+                    if wait >= remaining {
+                        return Err(Error::not_sent(format!(
+                            "{endpoint} {bucket} rate-limit wait of {}ms exceeds the remaining {}ms budget",
+                            wait.as_millis(),
+                            remaining.as_millis(),
+                        )));
+                    }
+                }
+
                 if wait.is_zero() {
-                    bucket.tokens -= f64::from(cost);
+                    bucket_state.tokens -= f64::from(cost);
                     return Ok(());
                 }
 
@@ -558,7 +577,7 @@ mod tests {
         let other = PolymarketRateLimiter::for_signer("0xother-signer-separation");
 
         first
-            .acquire("/orders", TradingBucket::Order, 10)
+            .acquire("/orders", TradingBucket::Order, 10, None)
             .await
             .unwrap();
 
@@ -609,11 +628,11 @@ mod tests {
         let limiter = PolymarketRateLimiter::for_signer("0xweighted-batches");
 
         limiter
-            .acquire("/orders", TradingBucket::Order, 15)
+            .acquire("/orders", TradingBucket::Order, 15, None)
             .await
             .unwrap();
         limiter
-            .acquire("/orders", TradingBucket::Cancel, 7)
+            .acquire("/orders", TradingBucket::Cancel, 7, None)
             .await
             .unwrap();
 
@@ -627,11 +646,11 @@ mod tests {
     async fn test_stale_remaining_header_cannot_credit_spent_tokens() {
         let limiter = PolymarketRateLimiter::for_signer("0xstale-remaining");
         limiter
-            .acquire("/order", TradingBucket::Order, 1)
+            .acquire("/order", TradingBucket::Order, 1, None)
             .await
             .unwrap();
         limiter
-            .acquire("/order", TradingBucket::Order, 1)
+            .acquire("/order", TradingBucket::Order, 1, None)
             .await
             .unwrap();
         let current = RateLimitHeaders::parse(&header_map(&[(HEADER_RATE_LIMIT_REMAINING, "58")]));
@@ -652,7 +671,7 @@ mod tests {
     async fn test_response_tier_updates_both_bucket_limits() {
         let limiter = PolymarketRateLimiter::for_signer("0xtier-update");
         limiter
-            .acquire("/order", TradingBucket::Order, 1)
+            .acquire("/order", TradingBucket::Order, 1, None)
             .await
             .unwrap();
         let headers = RateLimitHeaders::parse(&header_map(&[
@@ -734,7 +753,7 @@ mod tests {
             .await;
 
         let started = tokio::time::Instant::now();
-        let acquire = limiter.acquire("/order", TradingBucket::Cancel, 1);
+        let acquire = limiter.acquire("/order", TradingBucket::Cancel, 1, None);
         tokio::pin!(acquire);
         assert!(futures_util::poll!(&mut acquire).is_pending());
 
@@ -751,7 +770,7 @@ mod tests {
         let standard = PolymarketRateLimiter::for_signer("0xpost-cancel-standard");
         let empty = RateLimitHeaders::default();
         standard
-            .acquire("/cancel-all", TradingBucket::Cancel, 1)
+            .acquire("/cancel-all", TradingBucket::Cancel, 1, None)
             .await
             .unwrap();
         standard
@@ -802,12 +821,12 @@ mod tests {
     async fn test_standard_order_burst_is_all_or_nothing() {
         let limiter = PolymarketRateLimiter::for_signer("0xorder-burst");
         limiter
-            .acquire("/orders", TradingBucket::Order, 60)
+            .acquire("/orders", TradingBucket::Order, 60, None)
             .await
             .unwrap();
 
         let started = tokio::time::Instant::now();
-        let acquire = limiter.acquire("/order", TradingBucket::Order, 1);
+        let acquire = limiter.acquire("/order", TradingBucket::Order, 1, None);
         tokio::pin!(acquire);
         assert!(futures_util::poll!(&mut acquire).is_pending());
 
@@ -818,7 +837,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(25));
 
         let error = limiter
-            .acquire("/orders", TradingBucket::Order, 61)
+            .acquire("/orders", TradingBucket::Order, 61, None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -840,7 +859,7 @@ mod tests {
             .await;
 
         let started = tokio::time::Instant::now();
-        let acquire = limiter.acquire("/order", TradingBucket::Order, 1);
+        let acquire = limiter.acquire("/order", TradingBucket::Order, 1, None);
         tokio::pin!(acquire);
         assert!(futures_util::poll!(&mut acquire).is_pending());
 
@@ -849,5 +868,73 @@ mod tests {
 
         acquire.await.unwrap();
         assert_eq!(started.elapsed(), Duration::from_millis(2_000));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_acquire_waits_when_block_ends_before_deadline() {
+        let limiter = PolymarketRateLimiter::for_signer("0xblock-before-deadline");
+        let headers = RateLimitHeaders::parse(&header_map(&[(HEADER_RETRY_AFTER, "2")]));
+        limiter
+            .observe_response("/order", TradingBucket::Order, 1, 0, &headers, true)
+            .await;
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(2_001);
+        limiter
+            .acquire("/order", TradingBucket::Order, 1, Some(deadline))
+            .await
+            .unwrap();
+
+        assert_eq!(started.elapsed(), Duration::from_millis(2_000));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_acquire_fails_without_debit_when_wait_reaches_deadline() {
+        let limiter = PolymarketRateLimiter::for_signer("0xblock-at-deadline");
+        let headers = RateLimitHeaders::parse(&header_map(&[(HEADER_RETRY_AFTER, "2")]));
+        limiter
+            .observe_response("/order", TradingBucket::Order, 1, 0, &headers, true)
+            .await;
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(2_000);
+        let error = limiter
+            .acquire("/order", TradingBucket::Order, 1, Some(deadline))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "not sent: /order order rate-limit wait of 2000ms exceeds the remaining 2000ms budget"
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(limiter.state.lock().await.order.tokens, 60.0);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_acquire_with_unbounded_cancel_debt_fails_before_deadline() {
+        let limiter = PolymarketRateLimiter::for_signer("0xunbounded-cancel-debt");
+        let headers =
+            RateLimitHeaders::parse(&header_map(&[(HEADER_RATE_LIMIT_REMAINING, "-1e300")]));
+        limiter
+            .observe_response("/order", TradingBucket::Cancel, 1, 0, &headers, false)
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let error = limiter
+            .acquire("/order", TradingBucket::Cancel, 1, Some(deadline))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "not sent: /order cancel rate-limit wait of {}ms exceeds the remaining 180000ms budget",
+                Duration::MAX.as_millis()
+            )
+        );
     }
 }

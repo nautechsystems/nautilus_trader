@@ -1089,12 +1089,15 @@ endpoint's 1,000-ID limit and the signer's current cancellation burst. A signer 
 Standard 120-token burst, and a tier reported by one response applies to the next new chunk.
 
 Each chunk retries independently with the same order IDs unless a lower reported tier requires smaller chunks.
+A venue rejection of such a smaller chunk emits `OrderCancelRejected`, even when the earlier, larger
+attempt had an unknown outcome.
 Confirmed cancellations override conflicting rejection reasons for the same ID.
 
 If a chunk fails, results from earlier completed chunks still apply. For the remaining orders:
 
-- **Failed chunk**: Failures proven not sent emit `OrderCancelDenied`; venue rejections emit
-  `OrderCancelRejected`. Ambiguous failures leave cancels in flight.
+- **Failed chunk**: A failure proven not sent emits `OrderCancelDenied`, unless an earlier sent attempt
+  included the order; that cancel stays in flight. Venue rejections emit `OrderCancelRejected`, unless
+  an earlier attempt for the chunk has an unknown outcome. Ambiguous failures leave cancels in flight.
 - **Beyond the failed chunk**: Cancels stay in flight if an earlier, larger attempt included those orders.
 - **Never attempted**: Orders receive `OrderCancelDenied` with the actual command ID and a local not-sent reason.
 
@@ -1234,6 +1237,24 @@ chunks) use the configured backoff for retryable responses. When a 425 or 429 re
 `Retry-After`, the retry waits at least that delay. If that wait does not fit in the remaining
 180-second retry budget, the retries stop with that response.
 
+**Local rate-limit waits**: The [per-signer limits](#per-signer-clob-trading-limits) can hold a
+request before the adapter sends it. This applies to retry-managed requests and to batch
+`POST /orders` requests.
+
+- **HTTP timeout**: The wait does not count against `http_timeout_secs`, which applies to each
+  request after the adapter sends it.
+- **Retry budget**: The 180-second retry budget also limits the wait. If the wait cannot end before
+  the budget expires, the adapter fails the request at once without sending it.
+- **Submit**: A submit that fails this way emits `OrderRejected`. It remains `Submitted` if an earlier
+  attempt has an unknown outcome.
+- **Cancel**: A cancel that fails this way emits `OrderCancelDenied`. It stays in flight if an earlier
+  attempt has an unknown outcome, or if an earlier sent batch attempt included the order.
+- **Modify**: A cancel leg that fails this way emits `OrderModifyDenied`, and the order stays open. A
+  replacement that fails this way emits `OrderModifyRejected`, and the order closes as canceled.
+- **Sent requests**: If the budget expires while a sent retry-managed request awaits its response, the
+  submit remains `Submitted` and the cancel stays in flight. Only `http_timeout_secs` limits a sent
+  batch `POST /orders` request.
+
 | HTTP status                          | Retried | Submit result       | Notes                                                                                                                                |
 | ------------------------------------ | ------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 425                                  | Yes     | Remains `Submitted` | Too Early does not prove rejection.                                                                                                  |
@@ -1250,9 +1271,12 @@ retry delay. See Polymarket's [restricted trading modes](https://docs.polymarket
 A malformed successful submit response also remains unknown and enters reconciliation instead of
 becoming a terminal rejection.
 
-Cancel classification uses the same evidence classes. A non-retryable client or API error after the
-cancel is sent, or a local failure that proves the cancel was never transmitted, emits
-`OrderCancelRejected`. HTTP 425, 429 without signer-limiter headers, and 5xx leave the cancel in flight.
+Cancel classification uses the same evidence classes. A non-retryable client or API error, or a final
+429 with signer-limiter headers, emits `OrderCancelRejected`. A local failure that proves the adapter
+never sent the cancel emits `OrderCancelDenied`. HTTP 425, 429 without signer-limiter headers, and 5xx
+leave the cancel in flight. After an earlier attempt with an unknown outcome, a later rejection or local
+failure also leaves the cancel in flight, except after a tier-driven split in a
+[batch cancel](#batch-cancel).
 
 #### Unknown-outcome reconciliation
 
@@ -3266,6 +3290,14 @@ both buckets, while an unknown tier is logged and ignored.
 | Diamond  | $5M+                |                   525 |         787 |                  1,050 |        1,575 | No                      |
 | Elite    | $10M+               |                   600 |         900 |                  1,200 |        1,800 | No                      |
 
+Polymarket also applies a global rate-limit multiplier, which `GET /v1/user/rate-limit-tier` reports.
+It scales each tier's order rate, order burst, and cancel rate, rounding down to a minimum of 1. Cancel
+burst stays unscaled. As of 2026-12-19, the multiplier is 1.0, so the table values apply unchanged.
+
+The adapter does not read the multiplier. If Polymarket lowers it, the venue can return 429 for
+requests that the local buckets admit, and the adapter follows the
+[rate-limit response](#rate-limit-responses) headers.
+
 #### Request token costs
 
 Covered requests consume:
@@ -3279,8 +3311,9 @@ Covered requests consume:
 | Cancellation | `DELETE /cancel-all`           | 1 plus successful cancellations          |
 | Cancellation | `DELETE /cancel-market-orders` | 1 plus successful matching cancellations |
 
-A request waits for its full token cost. The adapter rejects it locally only if that cost exceeds
-the current tier's burst.
+A request waits for its full token cost. The adapter rejects it locally if that cost exceeds the
+current tier's burst, or if an execution command's wait cannot end within its retry budget (see
+[Retry classification](#retry-classification)).
 
 - Before each new `DELETE /orders` chunk, the adapter caps its size at the smaller of 1,000 IDs and
   the current tier's burst.
@@ -3301,7 +3334,7 @@ for 425 and 429.
 
 ### Selected IP-based REST limits
 
-Polymarket changes these quotas over time. As of 2026-08-04, the official limits are:
+Polymarket changes these quotas over time. As of 2026-12-19, the official limits are:
 
 | Endpoint                            | Burst (10s) | Sustained (10 min) | Notes                                       |
 | ----------------------------------- | ----------- | ------------------ | ------------------------------------------- |
@@ -3319,16 +3352,19 @@ Polymarket changes these quotas over time. As of 2026-08-04, the official limits
 | Gamma general                       | 4,000       | -                  | Aggregate across Gamma endpoints.           |
 | Gamma `/markets`                    | 300         | -                  | Market metadata.                            |
 | Gamma `/events`                     | 500         | -                  | Event metadata.                             |
-| Data general                        | 1,000       | -                  | Aggregate across Data API endpoints.        |
-| Data `/trades`                      | 200         | -                  | Trade history.                              |
-| Data `/positions`                   | 150         | -                  | Current positions.                          |
+| Data v2 general                     | 800         | -                  | Aggregate across Data API `/v2` endpoints.  |
+| Data `/v2/trades`                   | 300         | -                  | Trade history.                              |
+| Data `/v2/positions`                | 200         | -                  | Current positions.                          |
 
 ### WebSocket limits
 
-The WebSocket quotas are not part of the published REST rate-limits table. The adapter enforces
-`ws_max_subscriptions` (default 200) by sharding subscriptions across a pool of market connections. The
-adapter also paces PolyBolt subscription and unsubscription requests under a shared quota. See
-[Subscriptions, snapshots, and reconnects](#subscriptions-snapshots-and-reconnects).
+- **CLOB connections**: Polymarket publishes no application-level connection limit for the CLOB
+  `/ws/market` and `/ws/user` channels that the adapter uses. Only the beta CLOB channels have
+  connection limits.
+- **CLOB subscriptions**: The adapter enforces `ws_max_subscriptions` (default 200) by sharding
+  subscriptions across a pool of market connections. See [Subscription limits](#subscription-limits).
+- **PolyBolt**: The adapter paces subscription and unsubscription requests under a shared quota. See
+  [Request pacing and close codes](#request-pacing-and-close-codes).
 
 :::warning
 Exceeding the IP-based limits triggers Cloudflare throttling. Requests are queued using sliding

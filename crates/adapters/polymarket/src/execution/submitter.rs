@@ -20,6 +20,12 @@
 //!
 //! Uses [`RetryManager`] from `nautilus-network` with exponential backoff for
 //! transient HTTP failures (timeouts, 5xx, rate limits).
+//!
+//! The retry manager runs without a per-attempt operation timeout, so a local rate-limit wait
+//! cannot consume one; the CLOB HTTP client timeout bounds each request once it is sent. The
+//! retry budget (`max_elapsed_ms`) also bounds local waits, and a request whose wait cannot end
+//! within it fails as not sent. A command fails as not sent only when none of its requests
+//! reached the HTTP client, or when every attempt that did was definitively rejected.
 
 use std::{
     ops::Range,
@@ -27,6 +33,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -58,7 +65,7 @@ use crate::{
         enums::{PolymarketOrderSide, PolymarketOrderType, PolymarketSignatureType},
     },
     http::{
-        clob::PolymarketClobHttpClient,
+        clob::{PolymarketClobHttpClient, TradingDispatch},
         error::{Error, Result as HttpResult, sanitize_error_text, standalone_ioc_submit_error},
         models::{ClobBookLevel, ClobMarketOrderBook, PolymarketOpenOrder, PolymarketOrder},
         query::{CancelMarketOrdersParams, CancelResponse, OrderResponse},
@@ -102,6 +109,7 @@ pub(crate) struct OrderSubmitter {
     http_client: PolymarketClobHttpClient,
     order_builder: Arc<PolymarketOrderBuilder>,
     retry_manager: Arc<RetryManager<Error>>,
+    max_elapsed: Option<Duration>,
     settlement: Arc<SettlementRegistry>,
 }
 
@@ -109,12 +117,16 @@ impl OrderSubmitter {
     pub(crate) fn new(
         http_client: PolymarketClobHttpClient,
         order_builder: Arc<PolymarketOrderBuilder>,
-        retry_config: RetryConfig,
+        mut retry_config: RetryConfig,
         settlement: Arc<SettlementRegistry>,
     ) -> Self {
+        // Local rate-limit waits run inside each attempt, so an attempt timeout would cut them
+        retry_config.operation_timeout_ms = None;
+
         Self {
             http_client,
             order_builder,
+            max_elapsed: retry_config.max_elapsed_ms.map(Duration::from_millis),
             retry_manager: Arc::new(RetryManager::new(retry_config)),
             settlement,
         }
@@ -254,6 +266,7 @@ impl OrderSubmitter {
 
         let http_client = self.http_client.clone();
         let saw_unknown_outcome = Arc::new(AtomicBool::new(false));
+        let dispatch = self.start_dispatch();
 
         let response = match self
             .retry_manager
@@ -263,6 +276,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let poly_order = poly_order.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+                    let dispatch = &dispatch;
 
                     async move {
                         let result = http_client
@@ -272,6 +286,7 @@ impl OrderSubmitter {
                                 false,
                                 Error::from_status_code,
                                 || self.ensure_submission_allowed(),
+                                dispatch,
                             )
                             .await;
 
@@ -283,7 +298,7 @@ impl OrderSubmitter {
                     }
                 },
                 |e| e.is_retryable(),
-                |e| submit_retry_error(e, &saw_unknown_outcome),
+                |e| submit_retry_error(e, &saw_unknown_outcome, dispatch.dispatched()),
             )
             .retry_delay(&Error::retry_after)
             .execute()
@@ -336,6 +351,8 @@ impl OrderSubmitter {
     pub(crate) async fn cancel_order(&self, venue_order_id: &str) -> HttpResult<CancelResponse> {
         let http_client = self.http_client.clone();
         let order_id = venue_order_id.to_string();
+        let saw_unknown_outcome = AtomicBool::new(false);
+        let dispatch = self.start_dispatch();
 
         self.retry_manager
             .invocation(
@@ -343,14 +360,24 @@ impl OrderSubmitter {
                 || {
                     let http_client = http_client.clone();
                     let order_id = order_id.clone();
-                    async move { http_client.cancel_order(&order_id).await }
+                    let saw_unknown_outcome = &saw_unknown_outcome;
+                    let dispatch = &dispatch;
+                    async move {
+                        let result = http_client.cancel_order_tracked(&order_id, dispatch).await;
+                        if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
+                            saw_unknown_outcome.store(true, Ordering::Release);
+                        }
+
+                        result
+                    }
                 },
                 |e| e.is_retryable(),
-                |e| Error::transport(e.to_string()),
+                |e| retry_error(&e, dispatch.dispatched()),
             )
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .map_err(|e| cancel_failure(e, saw_unknown_outcome.load(Ordering::Acquire)))
             .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
@@ -358,6 +385,8 @@ impl OrderSubmitter {
     pub(crate) async fn cancel_market_orders(&self, asset_id: &str) -> HttpResult<CancelResponse> {
         let http_client = self.http_client.clone();
         let asset_id = asset_id.to_string();
+        let saw_unknown_outcome = AtomicBool::new(false);
+        let dispatch = self.start_dispatch();
 
         self.retry_manager
             .invocation(
@@ -365,22 +394,33 @@ impl OrderSubmitter {
                 || {
                     let http_client = http_client.clone();
                     let asset_id = asset_id.clone();
+                    let saw_unknown_outcome = &saw_unknown_outcome;
+                    let dispatch = &dispatch;
 
                     async move {
-                        http_client
-                            .cancel_market_orders(CancelMarketOrdersParams {
-                                market: None,
-                                asset_id: Some(asset_id),
-                            })
-                            .await
+                        let params = CancelMarketOrdersParams {
+                            market: None,
+                            asset_id: Some(asset_id),
+                        };
+
+                        let result = http_client
+                            .cancel_market_orders_tracked(params, dispatch)
+                            .await;
+
+                        if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
+                            saw_unknown_outcome.store(true, Ordering::Release);
+                        }
+
+                        result
                     }
                 },
                 |e| e.is_retryable(),
-                |e| Error::transport(e.to_string()),
+                |e| retry_error(&e, dispatch.dispatched()),
             )
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .map_err(|e| cancel_failure(e, saw_unknown_outcome.load(Ordering::Acquire)))
             .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
@@ -443,7 +483,8 @@ impl OrderSubmitter {
     ) -> (HttpResult<CancelResponse>, bool) {
         let http_client = self.http_client.clone();
         let order_ids = order_ids.to_vec();
-        let attempted = AtomicBool::new(false);
+        let saw_unknown_outcome = AtomicBool::new(false);
+        let dispatch = self.start_dispatch();
 
         let result = self
             .retry_manager
@@ -452,31 +493,33 @@ impl OrderSubmitter {
                 || {
                     let http_client = http_client.clone();
                     let order_ids = order_ids.clone();
-                    let attempted = &attempted;
+                    let saw_unknown_outcome = &saw_unknown_outcome;
+                    let dispatch = &dispatch;
 
                     async move {
                         let refs: Vec<&str> = order_ids.iter().map(String::as_str).collect();
-                        let result = http_client.cancel_orders(&refs).await;
-
-                        if !matches!(result, Err(Error::BurstExceeded { .. })) {
-                            attempted.store(true, Ordering::Release);
+                        let result = http_client.cancel_orders_tracked(&refs, dispatch).await;
+                        if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
+                            saw_unknown_outcome.store(true, Ordering::Release);
                         }
 
                         result
                     }
                 },
                 |e| e.is_retryable(),
-                |e| {
-                    attempted.store(true, Ordering::Release);
-                    Error::transport(e.to_string())
-                },
+                |e| retry_error(&e, dispatch.dispatched()),
             )
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .map_err(|e| match e {
+                // The caller cancels the same orders again in a smaller chunk
+                Error::BurstExceeded { .. } => e,
+                e => cancel_failure(e, saw_unknown_outcome.load(Ordering::Acquire)),
+            })
             .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled));
 
-        (result, attempted.load(Ordering::Acquire))
+        (result, dispatch.dispatched())
     }
 
     /// Fetches a single order by its venue order ID from the CLOB REST API.
@@ -579,6 +622,7 @@ impl OrderSubmitter {
     ) -> crate::http::error::Result<OrderResponse> {
         let http_client = self.http_client.clone();
         let saw_unknown_outcome = Arc::new(AtomicBool::new(false));
+        let dispatch = self.start_dispatch();
 
         let classify_error = if standalone
             && submission.order_type == PolymarketOrderType::FAK
@@ -597,6 +641,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let submission = submission.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+                    let dispatch = &dispatch;
 
                     async move {
                         let result = http_client
@@ -606,6 +651,7 @@ impl OrderSubmitter {
                                 submission.post_only,
                                 classify_error,
                                 || self.ensure_submission_allowed(),
+                                dispatch,
                             )
                             .await;
 
@@ -617,7 +663,7 @@ impl OrderSubmitter {
                     }
                 },
                 |e| e.is_retryable(),
-                |e| submit_retry_error(e, &saw_unknown_outcome),
+                |e| submit_retry_error(e, &saw_unknown_outcome, dispatch.dispatched()),
             )
             .retry_delay(&Error::retry_after)
             .execute()
@@ -668,8 +714,9 @@ impl OrderSubmitter {
         // Do not retry batch submits automatically.
         // A transport timeout can race with server-side acceptance and resubmit
         // the whole batch without an idempotency key we can verify here.
+        let dispatch = self.start_dispatch();
         self.http_client
-            .post_orders_guarded(&order_refs, || self.ensure_submission_allowed())
+            .post_orders_guarded(&order_refs, || self.ensure_submission_allowed(), &dispatch)
             .await
     }
 
@@ -677,6 +724,13 @@ impl OrderSubmitter {
         self.settlement
             .ensure_submission_allowed()
             .map_err(|e| Error::bad_request(e.to_string()))
+    }
+
+    fn start_dispatch(&self) -> TradingDispatch {
+        let deadline = self
+            .max_elapsed
+            .and_then(|max_elapsed| tokio::time::Instant::now().checked_add(max_elapsed));
+        TradingDispatch::new(deadline)
     }
 }
 
@@ -855,18 +909,41 @@ pub(super) fn submit_response_unknown_reason(
     }
 }
 
-fn submit_retry_error(error: RetryError, saw_unknown_outcome: &AtomicBool) -> Error {
+fn submit_retry_error(
+    error: RetryError,
+    saw_unknown_outcome: &AtomicBool,
+    dispatched: bool,
+) -> Error {
     match error {
-        RetryError::OperationTimeout { .. } => {
+        RetryError::OperationTimeout { .. } if dispatched => {
             saw_unknown_outcome.store(true, Ordering::Release);
             Error::Timeout
         }
-        error @ RetryError::ElapsedBudgetExceeded { .. } => {
+        error @ RetryError::ElapsedBudgetExceeded { .. } if dispatched => {
             saw_unknown_outcome.store(true, Ordering::Release);
             Error::transport(error.to_string())
         }
         error @ RetryError::InvalidConfiguration { .. } => Error::bad_request(error.to_string()),
-        error => Error::transport(error.to_string()),
+        error => retry_error(&error, dispatched),
+    }
+}
+
+fn retry_error(error: &RetryError, dispatched: bool) -> Error {
+    if dispatched {
+        Error::transport(error.to_string())
+    } else {
+        Error::not_sent(error.to_string())
+    }
+}
+
+// An earlier attempt may have canceled the order, so a later definitive failure stays ambiguous
+fn cancel_failure(error: Error, saw_unknown_outcome: bool) -> Error {
+    if saw_unknown_outcome && !error.is_submit_outcome_unknown() {
+        Error::transport(format!(
+            "cancel outcome unknown after an earlier attempt: {error}"
+        ))
+    } else {
+        error
     }
 }
 
@@ -932,7 +1009,9 @@ mod tests {
         execution::settlement::registry::tests::force_trade_fault,
         http::{
             models::ClobBookLevel,
-            rate_limits::{PolymarketRateLimiter, RateLimitHeaders, TradingBucket},
+            rate_limits::{
+                HEADER_RETRY_AFTER, PolymarketRateLimiter, RateLimitHeaders, TradingBucket,
+            },
         },
         signing::eip712::OrderSigner,
     };
@@ -1259,7 +1338,6 @@ mod tests {
         ])
         .await;
 
-        // A 1.5 s venue delay exceeds the 1 s attempt timeout, so only the retry delay can honor it
         let submitter = submission_test_client_with_retry(
             url,
             format!("too-early-retry-{kind}"),
@@ -1269,33 +1347,12 @@ mod tests {
                 initial_delay_ms: 1,
                 max_delay_ms: 1,
                 jitter_ms: 0,
-                operation_timeout_ms: Some(1_000),
                 max_elapsed_ms: Some(10_000),
                 ..RetryConfig::default()
             },
         );
 
-        let venue_order_id = "0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678";
-
-        let result = match kind {
-            "cancel" => submitter
-                .cancel_order(venue_order_id)
-                .await
-                .map(drop)
-                .map_err(anyhow::Error::from),
-            "cancel_market" => submitter
-                .cancel_market_orders("12345")
-                .await
-                .map(drop)
-                .map_err(anyhow::Error::from),
-            "cancel_batch" => submitter
-                .cancel_orders(&[venue_order_id])
-                .await
-                .map(drop)
-                .map_err(anyhow::Error::from),
-            _ => post_submission(&submitter, kind).await,
-        };
-
+        let result = send_command(&submitter, kind).await;
         server.abort();
         let bodies = bodies.lock();
 
@@ -1332,7 +1389,6 @@ mod tests {
                 initial_delay_ms: 1,
                 max_delay_ms: 1,
                 jitter_ms: 0,
-                operation_timeout_ms: Some(1_000),
                 max_elapsed_ms: Some(10_000),
                 ..RetryConfig::default()
             },
@@ -1361,6 +1417,274 @@ mod tests {
 
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0], bodies[1]);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limit_block_longer_than_request_timeouts_still_sends(
+        #[values("limit", "market", "batch", "cancel", "cancel_market", "cancel_batch")] kind: &str,
+    ) {
+        let accepted = if kind.starts_with("cancel") {
+            include_str!("../../test_data/http_cancel_response_ok.json").to_string()
+        } else if kind == "batch" {
+            let accepted = include_str!("../../test_data/http_order_response_ok.json");
+            format!("[{accepted},{accepted}]")
+        } else {
+            include_str!("../../test_data/http_order_response_ok.json").to_string()
+        };
+
+        let (url, bodies, server) =
+            serve_order_replies(vec![(StatusCode::OK, None, accepted)]).await;
+        let signer = format!("long-block-{kind}");
+        let submitter = budget_test_client(url, &signer, Some(1_000));
+        block_trading_bucket(&signer, kind, "120").await;
+
+        let started = tokio::time::Instant::now();
+        let result = send_command(&submitter, kind).await;
+        server.abort();
+
+        result.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(120));
+        assert_eq!(bodies.lock().len(), 1);
+    }
+
+    #[rstest]
+    #[case::limit("limit", "/order order")]
+    #[case::market("market", "/order order")]
+    #[case::batch("batch", "/orders order")]
+    #[case::cancel("cancel", "/order cancel")]
+    #[case::cancel_market("cancel_market", "/cancel-market-orders cancel")]
+    #[case::cancel_batch("cancel_batch", "/orders cancel")]
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limit_block_past_retry_budget_is_not_sent(
+        #[case] kind: &str,
+        #[case] endpoint_bucket: &str,
+    ) {
+        let (url, bodies, server) = serve_order_replies(Vec::new()).await;
+        let signer = format!("budget-block-{kind}");
+        let submitter = budget_test_client(url, &signer, None);
+        block_trading_bucket(&signer, kind, "300").await;
+
+        let started = tokio::time::Instant::now();
+        let error = send_command(&submitter, kind).await.unwrap_err();
+        server.abort();
+
+        let expected = format!(
+            "not sent: {endpoint_bucket} rate-limit wait of 300000ms exceeds the remaining 180000ms budget"
+        );
+
+        if kind == "cancel_batch" {
+            let failure = error.downcast_ref::<CancelOrdersError>().unwrap();
+            assert_eq!(failure.error.to_string(), expected);
+            assert_eq!(failure.failed_range, 0..1);
+            assert_eq!(failure.attempted_end, 0);
+        } else {
+            let error = error.downcast_ref::<Error>().unwrap();
+            assert_eq!(error.to_string(), expected);
+            assert!(matches!(error, Error::NotSent(_)));
+        }
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(bodies.lock().is_empty());
+    }
+
+    #[rstest]
+    #[case::limit("limit", "/order order")]
+    #[case::market("market", "/order order")]
+    #[case::cancel("cancel", "/order cancel")]
+    #[case::cancel_market("cancel_market", "/cancel-market-orders cancel")]
+    #[case::cancel_batch("cancel_batch", "/orders cancel")]
+    #[tokio::test(start_paused = true)]
+    async fn test_not_sent_retry_after_ambiguous_attempt_stays_unknown(
+        #[case] kind: &str,
+        #[case] endpoint_bucket: &str,
+    ) {
+        let (url, bodies, server) = serve_order_replies(vec![(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("300"),
+            r#"{"error":"internal error"}"#.to_string(),
+        )])
+        .await;
+        let submitter = budget_test_client(url, &format!("ambiguous-block-{kind}"), None);
+
+        let error = send_command(&submitter, kind).await.unwrap_err();
+        server.abort();
+
+        let not_sent = format!(
+            "not sent: {endpoint_bucket} rate-limit wait of 299999ms exceeds the remaining 179999ms budget"
+        );
+
+        match kind {
+            "market" => {
+                let unknown = error.downcast_ref::<UnknownSubmitError>().unwrap();
+                assert_eq!(unknown.reason, not_sent);
+            }
+            "limit" => assert_eq!(
+                error.to_string(),
+                format!(
+                    "transport error: submit outcome unknown after an earlier attempt: {not_sent}"
+                )
+            ),
+            "cancel_batch" => {
+                let failure = error.downcast_ref::<CancelOrdersError>().unwrap();
+                assert_eq!(
+                    failure.error.to_string(),
+                    format!(
+                        "transport error: cancel outcome unknown after an earlier attempt: {not_sent}"
+                    )
+                );
+                assert_eq!(failure.failed_range, 0..1);
+                assert_eq!(failure.attempted_end, 1);
+            }
+            _ => assert_eq!(
+                error.to_string(),
+                format!(
+                    "transport error: cancel outcome unknown after an earlier attempt: {not_sent}"
+                )
+            ),
+        }
+
+        assert_eq!(bodies.lock().len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_definitive_cancel_retry_after_ambiguous_attempt_stays_unknown(
+        #[values("cancel", "cancel_market", "cancel_batch")] kind: &str,
+    ) {
+        let (url, bodies, server) = serve_order_replies(vec![
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                r#"{"error":"internal error"}"#.to_string(),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                None,
+                r#"{"error":"invalid order id"}"#.to_string(),
+            ),
+        ])
+        .await;
+        let submitter = budget_test_client(url, &format!("ambiguous-then-rejected-{kind}"), None);
+
+        let error = send_command(&submitter, kind).await.unwrap_err();
+        server.abort();
+
+        let expected = "transport error: cancel outcome unknown after an earlier attempt: HTTP error 400: invalid order id";
+
+        if kind == "cancel_batch" {
+            let failure = error.downcast_ref::<CancelOrdersError>().unwrap();
+            assert_eq!(failure.error.to_string(), expected);
+            assert_eq!(failure.failed_range, 0..1);
+            assert_eq!(failure.attempted_end, 1);
+        } else {
+            assert_eq!(error.to_string(), expected);
+        }
+
+        assert_eq!(bodies.lock().len(), 2);
+    }
+
+    #[rstest]
+    #[case::limit(
+        "limit",
+        "transport error: submit outcome unknown after an earlier attempt: transport error: Retry budget exceeded (1/2)"
+    )]
+    #[case::market("market", "transport error: Retry budget exceeded (1/2)")]
+    #[case::cancel("cancel", "transport error: Retry budget exceeded (1/2)")]
+    #[case::cancel_market("cancel_market", "transport error: Retry budget exceeded (1/2)")]
+    #[case::cancel_batch("cancel_batch", "transport error: Retry budget exceeded (1/2)")]
+    #[tokio::test(start_paused = true)]
+    async fn test_budget_expiry_during_sent_request_stays_unknown(
+        #[case] kind: &str,
+        #[case] expected: &str,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+
+        let server = tokio::spawn(async move {
+            let handler = move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                std::future::pending::<StatusCode>()
+            };
+
+            let router = Router::new()
+                .route("/order", post(handler.clone()).delete(handler.clone()))
+                .route("/orders", delete(handler.clone()))
+                .route("/cancel-market-orders", delete(handler));
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        // The 1 s budget expires before the 5 s HTTP timeout while the venue holds the request
+        let submitter = submission_test_client_with_retry(
+            format!("http://{address}"),
+            format!("in-flight-budget-{kind}"),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+            RetryConfig {
+                max_retries: 1,
+                initial_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                max_elapsed_ms: Some(1_000),
+                ..RetryConfig::default()
+            },
+        );
+
+        let error = send_command(&submitter, kind).await.unwrap_err();
+        server.abort();
+
+        match kind {
+            "market" => {
+                let unknown = error.downcast_ref::<UnknownSubmitError>().unwrap();
+                assert_eq!(unknown.reason, expected);
+            }
+            "cancel_batch" => {
+                let failure = error.downcast_ref::<CancelOrdersError>().unwrap();
+                assert_eq!(failure.error.to_string(), expected);
+                assert_eq!(failure.failed_range, 0..1);
+                assert_eq!(failure.attempted_end, 1);
+            }
+            _ => assert_eq!(error.to_string(), expected),
+        }
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    fn budget_test_client(
+        url: String,
+        signer: &str,
+        operation_timeout_ms: Option<u64>,
+    ) -> OrderSubmitter {
+        submission_test_client_with_retry(
+            url,
+            signer.to_string(),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+            RetryConfig {
+                max_retries: 1,
+                initial_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                operation_timeout_ms,
+                max_elapsed_ms: Some(180_000),
+                ..RetryConfig::default()
+            },
+        )
+    }
+
+    async fn block_trading_bucket(signer: &str, kind: &str, retry_after: &str) {
+        let bucket = if kind.starts_with("cancel") {
+            TradingBucket::Cancel
+        } else {
+            TradingBucket::Order
+        };
+
+        let headers = RateLimitHeaders::parse(
+            &[(HEADER_RETRY_AFTER.to_string(), retry_after.to_string())].into(),
+        );
+        PolymarketRateLimiter::for_signer(signer)
+            .observe_response("/order", bucket, 0, 0, &headers, false)
+            .await;
     }
 
     fn submission_test_client(
@@ -1448,6 +1772,29 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    async fn send_command(submitter: &OrderSubmitter, kind: &str) -> anyhow::Result<()> {
+        let venue_order_id = "0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678";
+
+        match kind {
+            "cancel" => submitter
+                .cancel_order(venue_order_id)
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            "cancel_market" => submitter
+                .cancel_market_orders("12345")
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            "cancel_batch" => submitter
+                .cancel_orders(&[venue_order_id])
+                .await
+                .map(drop)
+                .map_err(anyhow::Error::from),
+            _ => post_submission(submitter, kind).await,
+        }
     }
 
     async fn serve_order_replies(
@@ -1586,12 +1933,7 @@ mod tests {
 
         assert_eq!(error.failed_range, 0..expected_end);
         assert_eq!(error.attempted_end, expected_end);
-
-        if operation_timeout {
-            assert!(matches!(error.error, Error::Transport(_)));
-        } else {
-            assert!(matches!(error.error, Error::Http { status: 400, .. }));
-        }
+        assert!(matches!(error.error, Error::Http { status: 400, .. }));
 
         assert!(error.response.canceled.is_empty());
         assert!(error.response.not_canceled.is_empty());
@@ -1850,7 +2192,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::operation_timeout(RetryError::OperationTimeout { timeout_ms: 500 }, true, true, true)]
+    #[case::operation_timeout(
+        RetryError::OperationTimeout { timeout_ms: 500 },
+        true,
+        true,
+        "timeout"
+    )]
     #[case::elapsed_budget(
         RetryError::ElapsedBudgetExceeded {
             attempt: 2,
@@ -1858,32 +2205,49 @@ mod tests {
             last_error: None,
         },
         true,
-        false,
-        true
+        true,
+        "transport error: Retry budget exceeded (2/3)"
     )]
+    #[case::canceled(RetryError::Canceled, true, false, "transport error: canceled")]
+    #[case::operation_timeout_not_dispatched(
+        RetryError::OperationTimeout { timeout_ms: 500 },
+        false,
+        false,
+        "not sent: Timed out after 500ms"
+    )]
+    #[case::elapsed_budget_not_dispatched(
+        RetryError::ElapsedBudgetExceeded {
+            attempt: 1,
+            max_attempts: 3,
+            last_error: None,
+        },
+        false,
+        false,
+        "not sent: Retry budget exceeded (1/3)"
+    )]
+    #[case::canceled_not_dispatched(RetryError::Canceled, false, false, "not sent: canceled")]
     #[case::invalid_configuration(
         RetryError::InvalidConfiguration {
             message: "invalid".to_string(),
         },
         false,
         false,
-        false
+        "bad request: Invalid configuration: invalid"
     )]
     fn test_submit_retry_error_tracks_ambiguous_control_errors(
         #[case] retry_error: RetryError,
+        #[case] dispatched: bool,
         #[case] expected_unknown: bool,
-        #[case] expected_timeout: bool,
-        #[case] expected_error_unknown: bool,
+        #[case] expected_error: &str,
     ) {
         let saw_unknown_outcome = AtomicBool::new(false);
 
-        let error = submit_retry_error(retry_error, &saw_unknown_outcome);
+        let error = submit_retry_error(retry_error, &saw_unknown_outcome, dispatched);
 
         assert_eq!(
             saw_unknown_outcome.load(Ordering::Acquire),
             expected_unknown
         );
-        assert_eq!(matches!(error, Error::Timeout), expected_timeout);
-        assert_eq!(error.is_submit_outcome_unknown(), expected_error_unknown);
+        assert_eq!(error.to_string(), expected_error);
     }
 }
