@@ -1690,35 +1690,67 @@ impl Trader {
     ///
     /// # Errors
     ///
-    /// Returns an error if any component fails to dispose or the cache is already borrowed while
-    /// retiring a strategy.
+    /// Returns an error if any component fails to dispose or retire. Attempts every component
+    /// before returning.
     pub fn dispose_components(&mut self) -> anyhow::Result<()> {
-        for actor_id in self.actor_ids.clone() {
-            log::debug!("Disposing actor {actor_id}");
-            self.retire_actor(actor_id)?;
-        }
+        let mut errors = Vec::new();
+        self.retire_components(self.actor_ids.clone(), Self::retire_actor, &mut errors);
+        self.retire_components(
+            self.strategy_ids.clone(),
+            Self::retire_strategy,
+            &mut errors,
+        );
+        self.retire_components(
+            self.exec_algorithm_ids.clone(),
+            Self::retire_exec_algorithm,
+            &mut errors,
+        );
 
-        for strategy_id in self.strategy_ids.clone() {
-            log::debug!("Disposing strategy {strategy_id}");
-            self.retire_strategy(strategy_id)?;
-        }
+        if self.actor_ids.is_empty()
+            && self.strategy_ids.is_empty()
+            && self.exec_algorithm_ids.is_empty()
+        {
+            // Clocks created for components which never completed registration
+            for clock in self.clocks.values() {
+                clock.borrow_mut().cancel_timers();
+            }
 
-        for exec_algorithm_id in self.exec_algorithm_ids.clone() {
-            log::debug!("Disposing execution algorithm {exec_algorithm_id}");
-            self.retire_exec_algorithm(exec_algorithm_id)?;
-        }
-
-        // Clocks created for components which never completed registration
-        for clock in self.clocks.values() {
-            clock.borrow_mut().cancel_timers();
-        }
-
-        if !self.clocks.is_empty() {
             self.clocks.clear();
             self.clocks_snapshot.take();
         }
 
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("Failed to dispose trader components: {}", errors.join("; "))
+        }
+    }
+
+    fn retire_components<I>(
+        &mut self,
+        ids: Vec<I>,
+        retire: fn(&mut Self, I) -> anyhow::Result<()>,
+        errors: &mut Vec<String>,
+    ) where
+        I: Copy + Into<ComponentId>,
+    {
+        for id in ids {
+            let component = id.into();
+            let state = component_state(&component.inner());
+            log::debug!("Disposing component {component}");
+
+            if let Err(e) = retire(self, id) {
+                errors.push(format!("{component}: {e:#}"));
+
+                // Faulted retirement releases the registration without rerunning on_dispose
+                if state.is_ok_and(|state| state != ComponentState::Faulted)
+                    && component_state(&component.inner()).ok() == Some(ComponentState::Faulted)
+                    && let Err(e) = retire(self, id)
+                {
+                    errors.push(format!("{component} retirement: {e:#}"));
+                }
+            }
+        }
     }
 
     /// Clears all registered strategies, disposing each and removing their clocks.
@@ -7860,6 +7892,117 @@ class StateComponent:
             ComponentState::Faulted,
             "a failed disposal faults the component rather than reaching Disposed",
         );
+    }
+
+    #[rstest]
+    fn test_dispose_components_retires_all_component_types_after_a_failed_hook() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        let first = ActorId::from("Dispose-Failing-Actor");
+        let second = ActorId::from("Dispose-Later-Actor");
+        for id in [first, second] {
+            let mut actor = TestDataActor::new(DataActorConfig {
+                actor_id: Some(id),
+                ..Default::default()
+            });
+
+            actor.fail_dispose = id == first;
+            trader.add_actor(actor).unwrap();
+        }
+
+        let strategy_id = StrategyId::from("Dispose-Later-001");
+        let algorithm_id = ExecAlgorithmId::from("Dispose-Later-Algorithm");
+        trader
+            .add_strategy(TestStrategy::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        trader
+            .add_exec_algorithm(TestExecutionAlgorithm::new(ExecutionAlgorithmConfig {
+                exec_algorithm_id: Some(algorithm_id),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        let error = trader.dispose_components().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to dispose trader components: Dispose-Failing-Actor: test actor dispose failure",
+        );
+        assert!(trader.actor_ids().is_empty());
+        assert!(trader.strategy_ids().is_empty());
+        assert!(trader.exec_algorithm_ids().is_empty());
+        assert!(trader.get_component_clocks().is_empty());
+
+        for id in [
+            first.inner(),
+            second.inner(),
+            strategy_id.inner(),
+            algorithm_id.inner(),
+        ] {
+            assert!(!actor_exists(&id));
+            assert!(get_component(&id).is_none());
+        }
+    }
+
+    #[rstest]
+    fn test_dispose_components_reports_one_retirement_error_for_an_already_faulted_strategy() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache.clone(),
+            portfolio,
+        );
+
+        let id = StrategyId::from("Faulted-001");
+        trader
+            .add_strategy(TestStrategy::new(StrategyConfig {
+                strategy_id: Some(id),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        start_component(&id.inner()).unwrap();
+        get_actor_unchecked::<TestStrategy>(&id.inner())
+            .fault()
+            .unwrap();
+
+        let cache_borrow = cache.borrow();
+        let error = trader.dispose_components().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to dispose trader components: Faulted-001: Cannot clear external order claims: RefCell already borrowed",
+        );
+        assert_eq!(trader.strategy_ids(), vec![id]);
+        assert_eq!(
+            component_state(&id.inner()).unwrap(),
+            ComponentState::Faulted
+        );
+
+        drop(cache_borrow);
+        trader.dispose_components().unwrap();
+
+        assert!(trader.strategy_ids().is_empty());
+        assert!(get_component(&id.inner()).is_none());
     }
 
     #[rstest]

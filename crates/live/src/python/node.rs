@@ -1163,15 +1163,15 @@ impl PyLiveNode {
     /// so a `try`/`finally` cleanup that outlives the run disposes it as usual.
     ///
     /// Disposal attempts all teardown steps even if one fails. A stop error takes precedence over
-    /// a Python client cleanup error. If either occurs alongside a writer close error, the raised
-    /// exception carries the close error in `__cause__`.
+    /// a Python client cleanup error. If either occurs alongside a kernel disposal error, the
+    /// raised exception carries the kernel error in `__cause__`.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The node is busy servicing another call.
     /// - Stopping the node fails.
-    /// - Closing the streaming writer fails.
+    /// - Kernel disposal fails, including a component hook or streaming writer close failure.
     /// - Cleaning up Python clients fails.
     #[pyo3(name = "dispose")]
     fn py_dispose(&self, py: Python<'_>) -> PyResult<()> {
@@ -2785,7 +2785,7 @@ mod tests {
     use async_trait::async_trait;
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::{DataActor, registry::try_get_actor_unchecked},
+        actor::{DataActor, DataActorConfig, DataActorCore, registry::try_get_actor_unchecked},
         cache::{
             CacheConfig, CacheView,
             database::{CacheDatabaseAdapter, CacheDatabaseFactory},
@@ -2804,6 +2804,7 @@ mod tests {
             BusMessage, MessageBusBacking, MessageBusBackingFactory, MessageBusConfig,
             MessagingSwitchboard, get_message_bus, publish_quote, switchboard,
         },
+        nautilus_actor,
         python::{
             actor::{PyDataActor, PyDataActorInner},
             cache::get_global_cache_database_factory_registry,
@@ -4942,10 +4943,12 @@ class InvalidOmsConfig:
     }
 
     #[rstest]
-    #[case::stop_only(false)]
-    #[case::stop_and_close(true)]
+    #[case::stop_only(false, false)]
+    #[case::stop_and_close(true, false)]
+    #[case::stop_close_and_hook(true, true)]
     fn test_py_dispose_disposes_kernel_after_stop_error(
         #[case] overlap: bool,
+        #[case] fail_hook: bool,
         quote_audusd: QuoteTick,
     ) {
         Python::initialize();
@@ -4997,6 +5000,17 @@ class InvalidOmsConfig:
         }
 
         let node = builder.build().map(PyLiveNode::new).unwrap();
+        if fail_hook {
+            node.node_mut()
+                .unwrap()
+                .add_actor(FailingDisposeActor {
+                    core: DataActorCore::new(DataActorConfig {
+                        actor_id: Some(ActorId::from("DISPOSE-HOOK")),
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+        }
 
         let dispose_result = Python::attach(|py| {
             get_runtime()
@@ -5040,12 +5054,30 @@ class InvalidOmsConfig:
                 cause.contains("would create non-disjoint intervals"),
                 "{cause}"
             );
+            assert_eq!(
+                cause.contains("DISPOSE-HOOK: disposal hook failed"),
+                fail_hook,
+                "{cause}"
+            );
         } else {
             assert!(cause.is_none());
         }
 
         assert_eq!(dispose_count.load(Ordering::Relaxed), 1);
         assert!(!node.node_mut().unwrap().is_running());
+    }
+
+    #[derive(Debug)]
+    struct FailingDisposeActor {
+        core: DataActorCore,
+    }
+
+    nautilus_actor!(FailingDisposeActor);
+
+    impl DataActor for FailingDisposeActor {
+        fn on_dispose(&mut self) -> anyhow::Result<()> {
+            anyhow::bail!("disposal hook failed")
+        }
     }
 
     #[rstest]

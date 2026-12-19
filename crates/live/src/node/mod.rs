@@ -531,10 +531,18 @@ impl LiveNode {
         let _ = self.try_dispose();
     }
 
-    pub(crate) fn try_dispose(&mut self) -> anyhow::Result<()> {
+    /// Disposes the live node and returns any kernel disposal error after cleanup.
+    ///
+    /// Call [`Self::stop`] on a running node before disposal to process residual trading events
+    /// and disconnect clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`NautilusKernel::try_dispose`] fails.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         self.close_external_ingress();
         self.handle.set_stopped();
-        let close_result = self.kernel.try_dispose();
+        let dispose_result = self.kernel.try_dispose();
         drop(self.runner.take());
         self.pending = PendingEvents::default();
 
@@ -546,7 +554,7 @@ impl LiveNode {
             log::error!("Failed to clear callback dispatch during disposal: {e}");
         }
 
-        close_result
+        dispose_result
     }
 
     async fn process_runner_until(&mut self, deadline: dst::time::Instant) -> usize {
@@ -1072,7 +1080,7 @@ impl LiveNode {
             anyhow::bail!("Already running");
         }
 
-        if self.runner.is_none() {
+        if !self.has_runner() {
             anyhow::bail!("Runner already consumed - run() called twice");
         }
 
@@ -1090,27 +1098,32 @@ impl LiveNode {
     ) -> anyhow::Result<()> {
         tokio::pin!(stop_signal);
 
-        let cache_result = complete_before_signal(stop_signal.as_mut(), async {
-            let result = self.prepare_cache().await;
-
-            if owns_signals {
-                // Give an already-queued signal a chance to wake the node after synchronous cache work
-                dst::task::yield_now().await;
-            }
-
-            result
-        })
-        .await;
-
-        match cache_result {
-            Some(result) => result?,
-            None => return self.abort_before_run_startup().await,
-        }
-
         let mut ingress = StartupIngress::default();
 
         let runner = {
-            let startup = RunStartupGuard { node: self };
+            let mut startup = RunStartupGuard {
+                node: self,
+                preparing_cache: true,
+            };
+
+            let cache_result = complete_before_signal(stop_signal.as_mut(), async {
+                let result = startup.node.prepare_cache().await;
+
+                if owns_signals {
+                    // Give an already-queued signal a chance to wake the node after synchronous cache work
+                    dst::task::yield_now().await;
+                }
+
+                result
+            })
+            .await;
+
+            match cache_result {
+                Some(result) => result?,
+                None => return startup.node.abort_before_run_startup().await,
+            }
+
+            startup.preparing_cache = false;
             startup
                 .node
                 .start_node(stop_signal.as_mut(), Some(&mut ingress))
@@ -1903,6 +1916,12 @@ impl LiveNode {
     #[must_use]
     pub const fn has_pending_cache_database(&self) -> bool {
         self.cache_database_factory.is_some()
+    }
+
+    /// Returns whether the runner is still available for [`Self::run_with_mode`].
+    #[must_use]
+    pub const fn has_runner(&self) -> bool {
+        self.runner.is_some()
     }
 
     /// Constructs the configured cache database backing and installs it on the kernel cache.
@@ -3335,12 +3354,15 @@ async fn recv_external_msgbus_message(
 // A cancelled run owns its receivers and buffered messages even before the loop starts
 struct RunStartupGuard<'a> {
     node: &'a mut LiveNode,
+    preparing_cache: bool,
 }
 
 impl Drop for RunStartupGuard<'_> {
     fn drop(&mut self) {
-        drop(self.node.runner.take());
-        self.node.pending = PendingEvents::default();
+        if !self.preparing_cache || self.node.handle.should_stop() {
+            drop(self.node.runner.take());
+            self.node.pending = PendingEvents::default();
+        }
     }
 }
 
@@ -6900,6 +6922,60 @@ mod tests {
         }
 
         assert_eq!(errors, expected);
+    }
+
+    #[rstest]
+    fn test_try_dispose_reports_hook_failure_after_releasing_components() {
+        let mut node = LiveNode::build("ComponentDisposalNode".to_string(), None).unwrap();
+        let first = ActorId::from("DISPOSE-FIRST");
+        let second = ActorId::from("DISPOSE-SECOND");
+        let calls = Rc::new(RefCell::new(Vec::new()));
+
+        for id in [first, second] {
+            node.add_actor(DisposalActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(id),
+                    ..Default::default()
+                }),
+                calls: Rc::clone(&calls),
+                fail: id == first,
+            })
+            .unwrap();
+        }
+
+        assert!(node.has_runner());
+        let error = node.try_dispose().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Error disposing trader: Failed to dispose trader components: DISPOSE-FIRST: disposal hook failed",
+        );
+        assert_eq!(*calls.borrow(), [first, second]);
+        assert_eq!(Rc::strong_count(&calls), 1);
+        assert!(node.kernel.trader().borrow().actor_ids().is_empty());
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(!node.has_runner());
+
+        node.try_dispose().unwrap();
+
+        assert_eq!(*calls.borrow(), [first, second]);
+    }
+
+    #[derive(Debug)]
+    struct DisposalActor {
+        core: DataActorCore,
+        calls: Rc<RefCell<Vec<ActorId>>>,
+        fail: bool,
+    }
+
+    nautilus_actor!(DisposalActor);
+
+    impl DataActor for DisposalActor {
+        fn on_dispose(&mut self) -> anyhow::Result<()> {
+            self.calls.borrow_mut().push(self.core.actor_id());
+            anyhow::ensure!(!self.fail, "disposal hook failed");
+            Ok(())
+        }
     }
 
     #[tokio::test]

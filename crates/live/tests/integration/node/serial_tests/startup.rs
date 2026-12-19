@@ -17,6 +17,10 @@ use indexmap::IndexMap;
 #[cfg(not(madsim))]
 use nautilus_common::messages::ExecutionReport;
 use nautilus_common::{
+    cache::{
+        CacheConfig,
+        database::{CacheDatabaseAdapter, CacheDatabaseFactory},
+    },
     live::runner::get_system_event_sender,
     messages::{
         SystemEvent,
@@ -645,14 +649,7 @@ mod signals {
         time::Instant,
     };
 
-    use nautilus_common::{
-        cache::{
-            CacheConfig,
-            database::{CacheDatabaseAdapter, CacheDatabaseFactory},
-        },
-        runner::get_data_cmd_sender,
-        testing::wait_until_async,
-    };
+    use nautilus_common::{runner::get_data_cmd_sender, testing::wait_until_async};
 
     use super::*;
     use crate::dispatch_fixtures::{stub_data_command, stub_data_event};
@@ -946,7 +943,13 @@ mod signals {
         node.run().await.unwrap();
 
         assert_eq!(node.state(), NodeState::Stopped);
+        assert!(!node.has_runner());
         assert!(closed.get());
+        let error = node.run().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Runner already consumed - run() called twice",
+        );
 
         if pending {
             assert_eq!(node.kernel().ts_started(), None);
@@ -1162,6 +1165,74 @@ async fn test_integrated_startup_drop_closes_receivers() {
         "Runner already consumed - run() called twice"
     );
     node.dispose();
+}
+
+#[rstest]
+#[case::retry(false)]
+#[case::stop_requested(true)]
+#[tokio::test]
+async fn test_hosted_run_after_cache_preparation_drop(#[case] stop_requested: bool) {
+    let config = LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    };
+
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .with_cache_database_factory(Box::new(RetryCacheFactory::default()))
+        .build()
+        .unwrap();
+    let handle = node.handle();
+    let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(handle.state(), NodeState::Idle);
+
+    if stop_requested {
+        handle.stop();
+    }
+
+    drop(run);
+
+    assert!(node.has_pending_cache_database());
+    assert_eq!(node.has_runner(), !stop_requested);
+
+    if stop_requested {
+        let error = node.run_with_mode(NodeRunMode::Hosted).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Runner already consumed - run() called twice",
+        );
+        assert!(node.has_pending_cache_database());
+        assert_eq!(node.state(), NodeState::Idle);
+    } else {
+        run_until_started(&mut node, NodeRunMode::Hosted).await;
+        assert!(!node.has_pending_cache_database());
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    node.dispose();
+}
+
+#[derive(Debug, Default)]
+struct RetryCacheFactory {
+    attempted: AtomicBool,
+}
+
+#[async_trait]
+impl CacheDatabaseFactory for RetryCacheFactory {
+    async fn create(
+        &self,
+        _: TraderId,
+        _: UUID4,
+        _: CacheConfig,
+    ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
+        if !self.attempted.swap(true, Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
+
+        let (database, _) = TestCacheDatabaseControl::create();
+        Ok(Box::new(database))
+    }
 }
 
 #[rstest]

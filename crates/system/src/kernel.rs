@@ -1158,30 +1158,33 @@ impl NautilusKernel {
     ///
     /// # Errors
     ///
-    /// Returns an error if [`Self::close_streaming_writer`] fails. The kernel releases its remaining
-    /// resources before returning the error.
+    /// Returns an error if trader shutdown, state collection, component disposal, or closing the
+    /// streaming writer fails. The kernel attempts the remaining cleanup before returning.
     pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
         log::info!("Disposing");
 
+        let mut errors = Vec::new();
         let trader_state = self.trader.borrow().state();
         match trader_state {
             ComponentState::Running | ComponentState::Stopping | ComponentState::Stopped => {
                 let shutdown = self.begin_trader_shutdown();
                 if let Err(e) = self.finish_trader_shutdown(shutdown, false) {
-                    log::error!("Failed to complete trader shutdown: {e}");
+                    errors.push(format!("Failed to complete trader shutdown: {e:#}"));
                 }
             }
             ComponentState::Starting => {
                 if let Err(e) = self.stop_trader_after_start_failure() {
-                    log::error!("Error stopping partial trader start during disposal: {e:?}");
+                    errors.push(format!(
+                        "Error stopping partial trader start during disposal: {e:#}"
+                    ));
                 }
             }
             _ => {}
         }
 
         if let Err(e) = self.save_trader_state() {
-            log::error!("Error saving trader state during disposal: {e:?}");
+            errors.push(format!("Error saving trader state during disposal: {e:#}"));
         }
 
         {
@@ -1189,13 +1192,18 @@ impl NautilusKernel {
             if trader.state() == ComponentState::PreInitialized
                 && let Err(e) = trader.initialize()
             {
-                log::error!("Error initializing trader for disposal: {e:?}");
+                errors.push(format!("Error initializing trader for disposal: {e:#}"));
             }
 
-            if !trader.is_disposed()
-                && let Err(e) = trader.dispose()
-            {
-                log::error!("Error disposing trader: {e:?}");
+            let disposal = match trader.state() {
+                ComponentState::Disposed => Ok(()),
+                // A faulted trader cannot enter the disposal transition again
+                ComponentState::Faulted => trader.dispose_components(),
+                _ => trader.dispose(),
+            };
+
+            if let Err(e) = disposal {
+                errors.push(format!("Error disposing trader: {e:#}"));
             }
         }
 
@@ -1226,7 +1234,20 @@ impl NautilusKernel {
         get_message_bus().borrow_mut().dispose();
 
         log::info!("Disposed");
-        close_result
+
+        for error in &errors {
+            log::error!("{error}");
+        }
+
+        if errors.is_empty() {
+            return close_result;
+        }
+
+        if let Err(e) = close_result {
+            errors.push(format!("{e:#}"));
+        }
+
+        anyhow::bail!("{}", errors.join("; "))
     }
 
     /// Reopens the configured streaming writer after [`Self::close_streaming_writer`].
