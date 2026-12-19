@@ -535,7 +535,6 @@ impl PolymarketPositionClient {
             .wallet
             .verify(self.signer.address(), self.deposit_wallet)
             .await?;
-        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
 
         if let Some(previous) = submission.as_ref() {
             let can_release = if expired_unknown {
@@ -569,6 +568,7 @@ impl PolymarketPositionClient {
             }
         }
 
+        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
         let deadline = now.saturating_add(U256::from(self.deadline_secs));
 
         let wallet_calls: Vec<_> = calls
