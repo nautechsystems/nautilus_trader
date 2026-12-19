@@ -715,8 +715,9 @@ submitted ID.
 ### Submission coordination
 
 Clients in the same process share submission state for each wallet. A later operation requires a matching
-terminal Relayer result and an advanced wallet nonce. A failed or invalid operation that does not advance
-the nonce remains blocked.
+terminal Relayer result and an advanced wallet nonce, or an automatic [expiry check](#expiry-checks)
+after the signed deadline passes on a finalized Polygon block. A failed or invalid operation that does not
+advance the nonce remains blocked until then.
 
 After signing, the client records a reservation before sending the batch. An HTTP rejection, timeout,
 cancellation, or response without a transaction ID then blocks further operations for that wallet, even
@@ -782,8 +783,12 @@ and obtain that same block's timestamp. Require both:
 Elapsed local time is insufficient. An advanced nonce requires inspection of the transaction that consumed it.
 It does not establish failure.
 
-The client does not perform these recovery checks or release a reservation automatically. Consult
-the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
+When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_INVALID` submission whose
+nonce has not advanced, the client automatically runs this check on the next operation using
+`eth_getBlockByNumber("finalized", false)` and a canonical `eth_call` pinned to that finalized block hash.
+It releases the expired reservation only when both conditions hold and fails closed on RPC errors or a
+changed nonce. Manual verification remains necessary across process restarts or for unverified contracts.
+Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
 the deployed contracts and the [JSON-RPC reference](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 for block-specific calls.
 
