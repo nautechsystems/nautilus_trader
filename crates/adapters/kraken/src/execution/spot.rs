@@ -249,6 +249,11 @@ impl KrakenSpotExecutionClient {
         // order "open" forever. These orders instead flow through the
         // untracked path and the engine reconciles them from status reports.
         if order.is_quote_quantity() {
+            self.ws_dispatch_state
+                .record_untracked_submission(order.client_order_id());
+            // The base quantity of an earlier order under the ID is not this order's
+            self.order_qty_cache
+                .remove(&truncate_cl_ord_id(&order.client_order_id()));
             return;
         }
         self.ws_dispatch_state.register_identity(

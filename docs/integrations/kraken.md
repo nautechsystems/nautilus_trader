@@ -741,6 +741,20 @@ ID for it, or includes an error for it. The executions stream or reconciliation
 resolves those orders. When the response reports a batch failure without a result
 array or any per-order results, each order is rejected with Kraken's error.
 
+Kraken's later executions frames for an order can omit its symbol and `cl_ord_id`. The adapter
+resolves them through the order's venue order ID, which the order's REST reply or a frame echoing
+its `cl_ord_id` links to the order. A tracked order's link lasts until its `filled`, `canceled`, or
+`expired` frame, however many orders the account places meanwhile. An order that a trade completes
+or that a REST read reports closed keeps its link for its later frames, and the client keeps the
+latest 10,000 such links together with those of orders it does not track.
+
+Kraken requires a `cl_ord_id` to be unique only among open orders, so a new venue order can reuse
+the ID of an order that has closed, shortened or not. Unless this client submitted the new order, its
+frames report without the client order ID until it closes, so its fills apply to the order holding its
+own venue order ID and leave the closed order alone. The client recognizes such an order by the latest
+10,000 orders that closed since it started. It does not track its own quote-quantity orders, so an
+order reusing the ID of one still reports under that ID.
+
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
 `SubmitOrder`, `ModifyOrder`, `CancelOrder`, `SubmitOrderList`, or

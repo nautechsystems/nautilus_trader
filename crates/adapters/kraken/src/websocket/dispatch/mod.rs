@@ -45,10 +45,10 @@ use std::{
     },
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use indexmap::IndexSet;
-use nautilus_common::cache::fifo::FifoCacheMap;
+use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -218,11 +218,15 @@ impl StartupReadState {
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
-    /// Client order IDs for which an `OrderAccepted` event has been emitted,
-    /// including restored orders the cache holds as accepted.
+    /// Client order IDs of tracked orders for which an `OrderAccepted` event
+    /// has been emitted, including restored orders the cache holds as accepted.
+    ///
+    /// Not bounded, since an accepted order's amendments dispatch as updates
+    /// only while it is marked. `cleanup_terminal` removes the order's entry.
     pub emitted_accepted: DashSet<ClientOrderId>,
-    /// Client order IDs for which an `OrderTriggered` event has been emitted,
-    /// including restored orders the cache holds as triggered.
+    /// Client order IDs of tracked orders for which an `OrderTriggered` event
+    /// has been emitted, including restored orders the cache holds as
+    /// triggered. Held as long as `emitted_accepted`.
     emitted_triggered: DashSet<ClientOrderId>,
     /// Client order IDs that have reached the filled terminal state.
     pub filled_orders: DashSet<ClientOrderId>,
@@ -268,13 +272,35 @@ pub struct WsDispatchState {
     /// venue order keeps the client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
     ///
-    /// Eviction policy matches `order_symbol_cache`: cleared on terminal
-    /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Removed on terminal exec types, for a restored order the startup read
+    /// reports closed, and for a venue order linked to another order's client
+    /// order ID. A tracked open order's entry is not bounded, since its frames
+    /// that omit `cl_ord_id` resolve only through it. `bounded_links` bounds
+    /// the entries of untracked and closed orders.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
     /// Venue order ID of each active order the Spot client restored with one, keyed by client
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
-    /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// apart from the order's own. Removed when this client submits the ID again. Bounded by
+    /// `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
+    /// The Spot orders that closed latest, so a frame of a venue order that reuses the client order
+    /// ID of one is told apart from a late frame of a closed one.
+    closed_orders: Mutex<ClosedOrders>,
+    /// Venue order IDs, oldest first, whose entry in `order_client_id_cache` serves an order
+    /// dispatch does not track or the late frames of a closed one. Beyond `DEDUP_CAPACITY` the
+    /// oldest entry and its link are removed.
+    bounded_links: Mutex<IndexSet<String>>,
+    /// Venue order IDs of the Spot orders that dispatch reports without the client order ID their
+    /// frames echo, because the ID is another order's.
+    ///
+    /// Removed on terminal exec types. Not bounded, since nothing else keeps an open order apart
+    /// from the order its frames echo once `closed_orders` evicts that order.
+    reusing_venue_order_ids: DashSet<String>,
+    /// Client order IDs this client last submitted for an order dispatch does not track, so a frame
+    /// of that order keeps an ID that an earlier order closed under. An entry outlives its order,
+    /// since the ID can be submitted again before the earlier order's last frame arrives. Beyond
+    /// `DEDUP_CAPACITY` the oldest submission is evicted.
+    untracked_submissions: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
     /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
     /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
@@ -360,6 +386,38 @@ impl Drop for StartupReadEnd<'_> {
     }
 }
 
+/// Venue order IDs of the `DEDUP_CAPACITY` Spot orders that closed latest.
+#[derive(Debug, Default)]
+struct ClosedOrders {
+    /// The venue order IDs by the client order ID each order closed under.
+    order_ids: AHashMap<ClientOrderId, AHashSet<String>>,
+    /// The closes, oldest first.
+    closes: VecDeque<(ClientOrderId, String)>,
+}
+
+impl ClosedOrders {
+    fn record(&mut self, client_order_id: ClientOrderId, order_id: &str) {
+        let order_ids = self.order_ids.entry(client_order_id).or_default();
+
+        if !order_ids.insert(order_id.to_string()) {
+            return;
+        }
+        self.closes
+            .push_back((client_order_id, order_id.to_string()));
+
+        if self.closes.len() > DEDUP_CAPACITY
+            && let Some((oldest, order_id)) = self.closes.pop_front()
+            && let Some(order_ids) = self.order_ids.get_mut(&oldest)
+        {
+            order_ids.remove(&order_id);
+
+            if order_ids.is_empty() {
+                self.order_ids.remove(&oldest);
+            }
+        }
+    }
+}
+
 impl Default for WsDispatchState {
     fn default() -> Self {
         Self {
@@ -370,6 +428,10 @@ impl Default for WsDispatchState {
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
             restored_venue_order_ids: DashMap::new(),
+            closed_orders: Mutex::new(ClosedOrders::default()),
+            bounded_links: Mutex::new(IndexSet::new()),
+            reusing_venue_order_ids: DashSet::default(),
+            untracked_submissions: Mutex::new(FifoCache::new()),
             restored_orders: DashSet::default(),
             sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
@@ -397,6 +459,8 @@ impl WsDispatchState {
     /// submission time, before any WebSocket events for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.delta_snapshots.remove(&client_order_id);
+        self.untracked_submissions.lock().remove(&client_order_id);
+        self.restored_venue_order_ids.remove(&client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
@@ -490,14 +554,12 @@ impl WsDispatchState {
     /// which allowed concurrent emitters to both observe `false` from
     /// `contains` and then both insert + emit duplicate `OrderAccepted` events.
     pub fn insert_accepted(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_accepted);
         self.emitted_accepted.insert(cid)
     }
 
     /// Atomically marks an `OrderTriggered` event as emitted for this order, returning whether it
     /// was newly marked.
     pub(crate) fn insert_triggered(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_triggered);
         self.emitted_triggered.insert(cid)
     }
 
@@ -565,7 +627,6 @@ impl WsDispatchState {
         if self.order_client_id_cache.contains_key(order_id) {
             return;
         }
-        self.evict_map_if_full(&self.order_client_id_cache);
         self.order_client_id_cache
             .entry(order_id.to_string())
             .or_insert(client_order_id);
@@ -579,9 +640,44 @@ impl WsDispatchState {
     }
 
     /// Removes any cached `ClientOrderId` for a venue `order_id`. Called when
-    /// the order reaches a terminal state on the executions stream.
+    /// the order reaches a terminal state, or when the ID is another order's.
     pub fn forget_order_client_id(&self, order_id: &str) {
         self.order_client_id_cache.remove(order_id);
+        self.bounded_links.lock().shift_remove(order_id);
+    }
+
+    /// Bounds the link of a venue order dispatch does not track or that has closed, removing the
+    /// oldest such link beyond `DEDUP_CAPACITY`.
+    pub(crate) fn bound_link(&self, order_id: &str) {
+        let mut links = self.bounded_links.lock();
+
+        if links.contains(order_id) {
+            return;
+        }
+
+        if links.len() >= DEDUP_CAPACITY
+            && let Some(oldest) = links.shift_remove_index(0)
+        {
+            self.order_client_id_cache.remove(&oldest);
+        }
+        links.insert(order_id.to_string());
+    }
+
+    /// Records a Spot venue order that dispatch reports without the client order ID it echoes.
+    pub(crate) fn record_reusing_venue_order_id(&self, order_id: &str) {
+        self.reusing_venue_order_ids.insert(order_id.to_string());
+    }
+
+    /// Returns whether dispatch reports the frames of a Spot venue order without the client order
+    /// ID they echo.
+    pub(crate) fn is_reusing_venue_order_id(&self, order_id: &str) -> bool {
+        self.reusing_venue_order_ids.contains(order_id)
+    }
+
+    /// Forgets a Spot venue order that dispatch reported without its client order ID, once it
+    /// closes.
+    pub(crate) fn forget_reusing_venue_order_id(&self, order_id: &str) {
+        self.reusing_venue_order_ids.remove(order_id);
     }
 
     /// Records the venue order ID of an active order the Spot client restores.
@@ -606,6 +702,60 @@ impl WsDispatchState {
             .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
     }
 
+    /// Records the venue order ID that a Spot order closed at.
+    pub(crate) fn record_closed_venue_order_id(
+        &self,
+        client_order_id: ClientOrderId,
+        order_id: &str,
+    ) {
+        self.closed_orders.lock().record(client_order_id, order_id);
+    }
+
+    /// Returns whether an order closed under `cid` at the venue order ID `order_id`.
+    pub(crate) fn is_closed_venue_order(&self, cid: &ClientOrderId, order_id: &str) -> bool {
+        self.closed_orders
+            .lock()
+            .order_ids
+            .get(cid)
+            .is_some_and(|order_ids| order_ids.contains(order_id))
+    }
+
+    /// Records a submission of this client for an order dispatch does not track.
+    pub(crate) fn record_untracked_submission(&self, client_order_id: ClientOrderId) {
+        self.restored_venue_order_ids.remove(&client_order_id);
+        let mut submissions = self.untracked_submissions.lock();
+        submissions.remove(&client_order_id);
+        submissions.add(client_order_id);
+    }
+
+    /// Returns whether the latest submission of this client under a client order ID is an order
+    /// dispatch still tracks or never tracked.
+    pub(crate) fn is_submitted(&self, client_order_id: &ClientOrderId) -> bool {
+        self.order_identities.contains_key(client_order_id)
+            || self.untracked_submissions.lock().contains(client_order_id)
+    }
+
+    /// Returns whether orders closed under `cid`, none of them at the venue order ID `order_id`.
+    pub(crate) fn is_closed_at_other_venue_order(
+        &self,
+        cid: &ClientOrderId,
+        order_id: &str,
+    ) -> bool {
+        self.closed_orders
+            .lock()
+            .order_ids
+            .get(cid)
+            .is_some_and(|order_ids| !order_ids.contains(order_id))
+    }
+
+    /// Returns whether `cid` is the client order ID of another order than the Spot venue order
+    /// `order_id`: one restored or closed at another venue order ID, with no later submission of
+    /// this client under the ID.
+    pub(crate) fn is_id_of_other_venue_order(&self, cid: &ClientOrderId, order_id: &str) -> bool {
+        self.is_restored_at_other_venue_order(cid, order_id)
+            || (self.is_closed_at_other_venue_order(cid, order_id) && !self.is_submitted(cid))
+    }
+
     /// Records the Kraken order type of a venue `order_id` if not already present.
     pub(crate) fn record_venue_order_type(&self, order_id: &str, order_type: KrakenOrderType) {
         self.venue_order_types
@@ -613,7 +763,8 @@ impl WsDispatchState {
             .or_insert(order_type);
     }
 
-    /// Records types from the open-order rows and forgets those with terminal REST evidence.
+    /// Records types from the open-order rows and forgets those with terminal REST evidence,
+    /// recording the close under the client order ID and bounding the link.
     pub(crate) fn record_order_report_types(
         &self,
         open_order_types: &[(VenueOrderId, KrakenOrderType)],
@@ -627,7 +778,13 @@ impl WsDispatchState {
             .iter()
             .filter(|report| report.order_status.is_closed())
         {
-            self.forget_venue_order_type(report.venue_order_id.as_str());
+            let order_id = report.venue_order_id.as_str();
+            self.forget_venue_order_type(order_id);
+
+            if let Some(cid) = self.lookup_order_client_id(order_id) {
+                self.record_closed_venue_order_id(cid, order_id);
+                self.bound_link(order_id);
+            }
         }
     }
 
@@ -1164,6 +1321,132 @@ mod tests {
             set.contains(&overflow),
             "the overflow entry was inserted after eviction",
         );
+    }
+
+    /// Beyond capacity the record of closed orders evicts the earliest close, whether the closes
+    /// share a client order ID or not, and forgets an ID with its last close. Recording a close
+    /// again neither adds nor refreshes it.
+    #[rstest]
+    fn test_closed_orders_evict_the_earliest_close(#[values(false, true)] shared_id: bool) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REUSED");
+        let other = |i: usize| {
+            if shared_id {
+                cid
+            } else {
+                ClientOrderId::new(format!("O-{i}"))
+            }
+        };
+        state.record_closed_venue_order_id(cid, "V-0");
+
+        for i in 1..DEDUP_CAPACITY {
+            state.record_closed_venue_order_id(other(i), &format!("V-{i}"));
+        }
+        state.record_closed_venue_order_id(cid, "V-0");
+        let before = state.is_closed_venue_order(&cid, "V-0");
+        state.record_closed_venue_order_id(cid, "V-LATEST");
+        state.record_closed_venue_order_id(ClientOrderId::new("O-LATEST"), "V-LAST");
+
+        assert!(before);
+        assert!(!state.is_closed_venue_order(&cid, "V-0"));
+        assert!(!state.is_closed_venue_order(&other(1), "V-1"));
+        assert!(state.is_closed_at_other_venue_order(&cid, "V-NEW"));
+        assert_eq!(
+            state.is_closed_at_other_venue_order(&other(1), "V-NEW"),
+            shared_id
+        );
+        assert!(
+            (2..DEDUP_CAPACITY).all(|i| state.is_closed_venue_order(&other(i), &format!("V-{i}")))
+        );
+    }
+
+    /// Beyond capacity the bounded links retire oldest first, while the links of tracked open
+    /// orders stay.
+    #[rstest]
+    fn test_bounded_links_retire_oldest_first() {
+        let state = WsDispatchState::new();
+        let open = ClientOrderId::new("O-OPEN");
+        state.cache_order_client_id("V-OPEN", open);
+        state.cache_order_client_id("V-CLOSED", ClientOrderId::new("O-CLOSED"));
+        state.bound_link("V-CLOSED");
+
+        for i in 1..DEDUP_CAPACITY {
+            let order_id = format!("V-{i}");
+            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
+            state.bound_link(&order_id);
+        }
+        let before = state.lookup_order_client_id("V-CLOSED");
+        state.cache_order_client_id("V-LATEST", ClientOrderId::new("O-LATEST"));
+        state.bound_link("V-LATEST");
+
+        assert_eq!(before, Some(ClientOrderId::new("O-CLOSED")));
+        assert_eq!(state.lookup_order_client_id("V-CLOSED"), None);
+        assert_eq!(state.lookup_order_client_id("V-OPEN"), Some(open));
+        assert_eq!(
+            state.lookup_order_client_id("V-1"),
+            Some(ClientOrderId::new("O-1"))
+        );
+    }
+
+    /// A REST report of a closed order records the close under its client order ID and leaves its
+    /// link for the order's late frames until the link retires with the other bounded links, while
+    /// an order reported open keeps its link and counts as open.
+    #[rstest]
+    fn test_closed_report_records_the_close_and_bounds_the_link(
+        #[values(false, true)] tracked: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let closed = ClientOrderId::new("O-CLOSED");
+        let open = ClientOrderId::new("O-OPEN");
+
+        if tracked {
+            state.register_identity(closed, make_identity());
+        }
+        state.cache_order_client_id("V-CLOSED", closed);
+        state.cache_order_client_id("V-OPEN", open);
+        let reports: Vec<_> = [
+            ("V-CLOSED", OrderStatus::Canceled),
+            ("V-OPEN", OrderStatus::Accepted),
+        ]
+        .into_iter()
+        .map(|(order_id, status)| {
+            let mut report = venue_report(status, "1.0");
+            report.venue_order_id = VenueOrderId::from(order_id);
+            report
+        })
+        .collect();
+
+        state.record_order_report_types(&[], &reports);
+        let before = state.lookup_order_client_id("V-CLOSED");
+        assert!(state.is_closed_venue_order(&closed, "V-CLOSED"));
+        assert!(!state.is_closed_venue_order(&open, "V-OPEN"));
+
+        for i in 0..DEDUP_CAPACITY {
+            let order_id = format!("V-{i}");
+            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
+            state.bound_link(&order_id);
+        }
+
+        assert_eq!(before, Some(closed));
+        assert_eq!(state.lookup_order_client_id("V-CLOSED"), None);
+        assert_eq!(state.lookup_order_client_id("V-OPEN"), Some(open));
+    }
+
+    /// A client order ID submitted again counts as the latest, however long ago it was first used.
+    #[rstest]
+    fn test_untracked_submissions_evict_the_earliest_submission() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REUSED");
+        state.record_untracked_submission(cid);
+
+        for i in 1..DEDUP_CAPACITY {
+            state.record_untracked_submission(ClientOrderId::new(format!("O-{i}")));
+        }
+        state.record_untracked_submission(cid);
+        state.record_untracked_submission(ClientOrderId::new("O-LATEST"));
+
+        assert!(state.is_submitted(&cid));
+        assert!(!state.is_submitted(&ClientOrderId::new("O-1")));
     }
 
     /// Beyond capacity the shape cache evicts only its oldest entry, not every shape it holds.

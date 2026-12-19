@@ -6978,6 +6978,210 @@ async fn test_spot_new_order_reusing_a_restored_cl_ord_id_keeps_its_venue_order_
     );
 }
 
+/// A new venue order whose frames echo the `cl_ord_id` of an order filled in the session takes its
+/// own fill under its own venue order ID, and leaves the filled order alone.
+#[rstest]
+#[tokio::test]
+async fn test_spot_new_order_reusing_a_filled_cl_ord_id_takes_its_own_fill() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    state.command_responses.lock().await.submit =
+        OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ORESTO-AAAAA-AAAAAA"]}}"#);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from_decimal_dp(dec!(0.1), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    harness.submit_via_risk(&order);
+    wait_for_count(&state.submit_request_count, 1).await;
+    let mut trade: Value =
+        serde_json::from_str(&restored_order_trade_frame(&instrument, Some(&cl_ord_id))).unwrap();
+    let exec = &mut trade["data"][0];
+    exec["exec_id"] = json!("TFIRST-FILLX-AAAAAA");
+    exec["side"] = json!("buy");
+    exec["last_qty"] = json!(0.1);
+    exec["cum_qty"] = json!(0.1);
+    exec["cost"] = json!(2659.99);
+    exec["cum_cost"] = json!(2659.99);
+    let filled = captured_restored_order_frame(4, |exec| {
+        exec["order_status"] = json!("filled");
+        exec["exec_type"] = json!("filled");
+        exec["cum_qty"] = json!(0.1);
+    });
+
+    for frame in [trade.to_string(), filled] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Filled)
+        })
+        .await;
+    assert!(closed, "routed {:?}", harness.routed());
+    let filled_events = event_types(&harness.cache().borrow().order(&client_order_id).unwrap());
+    let [snapshot, trade, canceled] = reusing_order_frames(&instrument, &cl_ord_id);
+
+    reconnect_with_snapshot(&state, snapshot).await;
+
+    for frame in [trade, canceled] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let reusing_id = ClientOrderId::from(REUSING_VENUE_ORDER_ID);
+    let canceled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&reusing_id)
+                .is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    assert!(canceled, "routed {:?}", harness.routed());
+    let first = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (event_types(&first), first.venue_order_id()),
+        (
+            filled_events,
+            Some(VenueOrderId::from(RESTORED_VENUE_ORDER_ID)),
+        ),
+    );
+    let reusing = cache.order(&reusing_id).unwrap();
+    assert_eq!(
+        (
+            reusing.venue_order_id(),
+            reusing.quantity().as_decimal(),
+            reusing.filled_qty().as_decimal(),
+        ),
+        (
+            Some(VenueOrderId::from(REUSING_VENUE_ORDER_ID)),
+            dec!(0.8),
+            dec!(0.4),
+        ),
+    );
+    assert_eq!(reusing.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
+}
+
+/// A quote-quantity order this client submits under the ID of its closed order reports under that
+/// ID and at its own quantity, although dispatch does not track it and the closed order's last
+/// frame arrives late.
+#[rstest]
+#[tokio::test]
+async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under_it(
+    #[values("canceled", "filled")] close: &str,
+    #[values(false, true)] earlier_is_quote_quantity: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let client_order_id = ClientOrderId::from("O-REUSED");
+    let cached_order = |is_quote_quantity: bool| {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(btcusdt_spot_instrument().id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10"))
+            .quote_quantity(is_quote_quantity)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+        order
+    };
+    // A quote-quantity order's frames omit its base quantity
+    let order_qty = (!earlier_is_quote_quantity).then_some(10.0);
+    let frame = |order_id: &str, exec_type: &str, order_status: &str, filled: f64| {
+        external_btc_frame(json!({
+            "order_id": order_id,
+            "order_qty": if order_id == RESTORED_VENUE_ORDER_ID { order_qty } else { None },
+            "cl_ord_id": client_order_id.as_str(),
+            "exec_type": exec_type,
+            "order_status": order_status,
+            "order_type": "market",
+            "cum_qty": filled,
+            "last_qty": filled,
+            "last_price": 70000.0,
+            "exec_id": format!("T-{order_id}"),
+            "time_in_force": "GTC",
+        }))
+    };
+    client
+        .submit_order(submit_order_command(&cached_order(
+            earlier_is_quote_quantity,
+        )))
+        .unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+    state
+        .ws_message_tx
+        .send(frame(
+            RESTORED_VENUE_ORDER_ID,
+            if close == "filled" { "trade" } else { close },
+            close,
+            10.0,
+        ))
+        .unwrap();
+    recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Canceled(_) | OrderEventAny::Filled(_))
+                | ExecutionEvent::Report(ExecutionReport::Order(_))
+        )
+    })
+    .await;
+
+    client
+        .submit_order(submit_order_command(&cached_order(true)))
+        .unwrap();
+    wait_for_count(&state.submit_request_count, 2).await;
+
+    for message in [
+        frame(RESTORED_VENUE_ORDER_ID, "trade", "filled", 10.0),
+        frame(RESTORED_VENUE_ORDER_ID, close, close, 10.0),
+        frame(REUSING_VENUE_ORDER_ID, "trade", "filled", 4.0),
+    ] {
+        state.ws_message_tx.send(message).unwrap();
+    }
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(report))
+            if report.venue_order_id == VenueOrderId::from(REUSING_VENUE_ORDER_ID))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+        panic!("expected the order's report, was {event:?}");
+    };
+    assert_eq!(
+        (
+            report.client_order_id,
+            report.order_status,
+            report.quantity,
+            report.filled_qty,
+        ),
+        (
+            Some(client_order_id),
+            OrderStatus::Filled,
+            Quantity::from("4"),
+            Quantity::from("4"),
+        ),
+    );
+}
+
 /// When an open-order check reads a restored order's open row, which states a filled quantity,
 /// relative to the trade that filled it.
 #[derive(Clone, Copy, Debug)]
