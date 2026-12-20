@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
+use nautilus_common::cache::fifo::FifoCacheMap;
 use nautilus_core::UUID4;
 use nautilus_model::{
     enums::OrderSide,
@@ -118,11 +119,20 @@ impl BinaryOptionCollateralLedger {
         positions: &[LighterBinaryOptionPosition],
         is_snapshot: bool,
     ) {
+        self.apply_positions_with_skipped(positions, is_snapshot, &[]);
+    }
+
+    pub(crate) fn apply_positions_with_skipped(
+        &self,
+        positions: &[LighterBinaryOptionPosition],
+        is_snapshot: bool,
+        skipped_market_ids: &[i64],
+    ) {
         let mut inner = self.inner.lock();
         inner.positions_malformed_snapshot = false;
         let mut affected = AHashSet::with_capacity(positions.len());
         if is_snapshot {
-            clear_snapshot_positions(&mut inner, &mut affected);
+            clear_snapshot_positions(&mut inner, skipped_market_ids, &mut affected);
         }
 
         for pos in positions {
@@ -141,7 +151,7 @@ impl BinaryOptionCollateralLedger {
         }
 
         let mut affected = AHashSet::new();
-        clear_snapshot_positions(&mut inner, &mut affected);
+        clear_snapshot_positions(&mut inner, &[], &mut affected);
         for market_id in affected {
             let _ = recompute_market(&mut inner, market_id);
         }
@@ -154,7 +164,7 @@ impl BinaryOptionCollateralLedger {
         inner.positions_malformed_snapshot = false;
 
         let mut affected = AHashSet::new();
-        clear_snapshot_positions(&mut inner, &mut affected);
+        clear_snapshot_positions(&mut inner, &[], &mut affected);
 
         let external_keys: Vec<(CollateralOrderKey, i64)> = inner
             .order_markets
@@ -184,6 +194,71 @@ impl BinaryOptionCollateralLedger {
 
         let mut inner = self.inner.lock();
         inner.pending_reconnect_streams &= !bit;
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by binary option settlement and cost checks in follow-up work"
+        )
+    )]
+    pub(crate) fn position_entry_quote(&self, market_id: i64) -> Option<Decimal> {
+        let inner = self.inner.lock();
+        inner
+            .markets
+            .get(&market_id)
+            .filter(|market| !market.position.is_zero())
+            .map(|market| market.entry_quote)
+    }
+
+    pub(crate) fn reconcile_open_orders_snapshot(
+        &self,
+        present_keys: &AHashSet<CollateralOrderKey>,
+        present_venue_ids: &AHashSet<VenueOrderId>,
+    ) {
+        if self.active_orders.load(Ordering::Acquire) == 0 {
+            return;
+        }
+
+        let mut inner = self.inner.lock();
+
+        let stale_keys: Vec<(CollateralOrderKey, i64)> = inner
+            .markets
+            .iter()
+            .flat_map(|(&market_id, market)| {
+                market.orders.iter().filter_map(move |(&key, order)| {
+                    if order.kind != CollateralOrderKind::Resting {
+                        return None;
+                    }
+
+                    // Preserve unconfirmed local creates until their sendTx/delayed probe resolves
+                    if matches!(key, CollateralOrderKey::Local(_)) && order.venue_order_id.is_none()
+                    {
+                        return None;
+                    }
+
+                    let present = present_keys.contains(&key)
+                        || order
+                            .venue_order_id
+                            .is_some_and(|voi| present_venue_ids.contains(&voi));
+                    (!present).then_some((key, market_id))
+                })
+            })
+            .collect();
+
+        let mut affected_markets = AHashSet::new();
+
+        for (key, market_id) in stale_keys {
+            detach_order_locked(&mut inner, key, market_id);
+            affected_markets.insert(market_id);
+        }
+
+        for market_id in affected_markets {
+            let _ = recompute_market(&mut inner, market_id);
+        }
+
+        self.sync_active_count(&inner);
     }
 
     pub(crate) fn clear_external_orders(&self) {
@@ -244,6 +319,7 @@ impl BinaryOptionCollateralLedger {
             inner.positions_malformed_snapshot,
             request.instrument_id,
         )?;
+        inner.terminal_orders.remove(&key);
         let required_before = inner.total_required;
         let previous = insert_order_raw(&mut inner, key, entry);
 
@@ -458,15 +534,13 @@ impl BinaryOptionCollateralLedger {
         }
 
         if !update.is_open || update.remaining_qty <= Decimal::ZERO {
-            if let Some((ext_key, ext_mid)) = external_to_remove {
-                remove_order_locked(&mut inner, ext_key, ext_mid);
-            }
-
-            if let Some(existing_market) = inner.order_markets.get(&update.key).copied() {
-                remove_order_locked(&mut inner, update.key, existing_market);
-            }
-
+            record_terminal_order_locked(&mut inner, update, external_to_remove);
             self.sync_active_count(&inner);
+            return;
+        }
+
+        // Reject stale open REST/WS rows for orders already observed terminal
+        if is_terminal_order(&inner, update) {
             return;
         }
 
@@ -559,6 +633,7 @@ struct CollateralOrder {
 #[derive(Debug, Default)]
 struct MarketCollateral {
     position: Decimal,
+    entry_quote: Decimal,
     orders: AHashMap<CollateralOrderKey, CollateralOrder>,
     required: Decimal,
 }
@@ -598,7 +673,9 @@ fn check_reconnect_ready(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+const TERMINAL_ORDER_CACHE_CAPACITY: usize = 4_096;
+
+#[derive(Debug)]
 struct CollateralInner {
     venue_free_usdc: Option<Decimal>,
     pending_reconnect_streams: u8,
@@ -606,7 +683,23 @@ struct CollateralInner {
     markets: AHashMap<i64, MarketCollateral>,
     order_markets: AHashMap<CollateralOrderKey, i64>,
     venue_keys: AHashMap<VenueOrderId, CollateralOrderKey>,
+    terminal_orders: FifoCacheMap<CollateralOrderKey, (), TERMINAL_ORDER_CACHE_CAPACITY>,
     total_required: Decimal,
+}
+
+impl Default for CollateralInner {
+    fn default() -> Self {
+        Self {
+            venue_free_usdc: None,
+            pending_reconnect_streams: 0,
+            positions_malformed_snapshot: false,
+            markets: AHashMap::new(),
+            order_markets: AHashMap::new(),
+            venue_keys: AHashMap::new(),
+            terminal_orders: FifoCacheMap::new(),
+            total_required: Decimal::ZERO,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -628,10 +721,19 @@ struct ModifyTargetSetup {
     seeded_new: bool,
 }
 
-fn clear_snapshot_positions(inner: &mut CollateralInner, affected: &mut AHashSet<i64>) {
+fn clear_snapshot_positions(
+    inner: &mut CollateralInner,
+    skipped_market_ids: &[i64],
+    affected: &mut AHashSet<i64>,
+) {
     for (&market_id, market) in &mut inner.markets {
-        if !market.position.is_zero() {
+        if skipped_market_ids.contains(&market_id) {
+            continue;
+        }
+
+        if !market.position.is_zero() || !market.entry_quote.is_zero() {
             market.position = Decimal::ZERO;
+            market.entry_quote = Decimal::ZERO;
             affected.insert(market_id);
         }
     }
@@ -642,10 +744,23 @@ fn apply_position_entry(
     pos: &LighterBinaryOptionPosition,
     affected: &mut AHashSet<i64>,
 ) {
+    if (pos.sign != 1 && pos.sign != -1)
+        || pos.size < Decimal::ZERO
+        || pos.entry_quote < Decimal::ZERO
+    {
+        return;
+    }
+
     let signed = if pos.size.is_zero() {
         Decimal::ZERO
     } else {
         Decimal::from(pos.sign) * pos.size
+    };
+
+    let entry_quote = if signed.is_zero() {
+        Decimal::ZERO
+    } else {
+        pos.entry_quote
     };
 
     if signed.is_zero() && !inner.markets.contains_key(&pos.market_id) {
@@ -653,8 +768,9 @@ fn apply_position_entry(
     }
 
     let market = inner.markets.entry(pos.market_id).or_default();
-    if market.position != signed {
+    if market.position != signed || market.entry_quote != entry_quote {
         market.position = signed;
+        market.entry_quote = entry_quote;
         affected.insert(pos.market_id);
     }
 }
@@ -876,7 +992,7 @@ fn restore_order_raw(
     }
 }
 
-fn remove_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, market_id: i64) {
+fn detach_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, market_id: i64) {
     inner.order_markets.remove(&key);
     if let Some(removed) = inner
         .markets
@@ -887,8 +1003,41 @@ fn remove_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, mar
     {
         inner.venue_keys.remove(&voi);
     }
+}
 
+fn remove_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, market_id: i64) {
+    detach_order_locked(inner, key, market_id);
     let _ = recompute_market(inner, market_id);
+}
+
+fn record_terminal_order_locked(
+    inner: &mut CollateralInner,
+    update: CollateralOrderUpdate,
+    external_to_remove: Option<(CollateralOrderKey, i64)>,
+) {
+    inner.terminal_orders.insert(update.key, ());
+    if let Some(voi) = update.venue_order_id {
+        inner
+            .terminal_orders
+            .insert(CollateralOrderKey::External(voi), ());
+    }
+
+    if let Some((ext_key, ext_mid)) = external_to_remove {
+        remove_order_locked(inner, ext_key, ext_mid);
+    }
+
+    if let Some(existing_market) = inner.order_markets.get(&update.key).copied() {
+        remove_order_locked(inner, update.key, existing_market);
+    }
+}
+
+fn is_terminal_order(inner: &CollateralInner, update: CollateralOrderUpdate) -> bool {
+    inner.terminal_orders.contains_key(&update.key)
+        || update.venue_order_id.is_some_and(|voi| {
+            inner
+                .terminal_orders
+                .contains_key(&CollateralOrderKey::External(voi))
+        })
 }
 
 fn rollback_modify_setup(
@@ -2334,5 +2483,278 @@ mod tests {
 
         assert_eq!(ledger.market_required(4206), dec!(0));
         assert_eq!(ledger.total_required(), dec!(0));
+    }
+
+    #[rstest]
+    fn test_position_entry_quote_preserved_across_updates_and_cleared_on_close() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("100"));
+
+        ledger.apply_positions(
+            &[LighterBinaryOptionPosition {
+                market_id: 4206,
+                sign: -1,
+                size: dec!(100),
+                entry_quote: dec!(35),
+                avg_entry_price: dec!(0.35),
+            }],
+            true,
+        );
+
+        assert_eq!(ledger.position_entry_quote(4206), Some(dec!(35)));
+
+        // Partial reduction updates preserved entry quote.
+        ledger.apply_positions(
+            &[LighterBinaryOptionPosition {
+                market_id: 4206,
+                sign: -1,
+                size: dec!(40),
+                entry_quote: dec!(14),
+                avg_entry_price: dec!(0.35),
+            }],
+            false,
+        );
+
+        assert_eq!(ledger.position_entry_quote(4206), Some(dec!(14)));
+
+        // Reversal to long YES replaces entry quote.
+        ledger.apply_positions(
+            &[LighterBinaryOptionPosition {
+                market_id: 4206,
+                sign: 1,
+                size: dec!(20),
+                entry_quote: dec!(13),
+                avg_entry_price: dec!(0.65),
+            }],
+            false,
+        );
+
+        assert_eq!(ledger.position_entry_quote(4206), Some(dec!(13)));
+
+        // Explicit zero clears entry quote.
+        ledger.apply_positions(
+            &[LighterBinaryOptionPosition {
+                market_id: 4206,
+                sign: 1,
+                size: dec!(0),
+                entry_quote: dec!(0),
+                avg_entry_price: dec!(0),
+            }],
+            false,
+        );
+
+        assert_eq!(ledger.position_entry_quote(4206), None);
+    }
+
+    #[rstest]
+    fn test_reconcile_open_orders_snapshot_prunes_confirmed_resting_and_preserves_delayed_taker() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("200"));
+
+        // 1. Confirmed local resting order (expired while disconnected) -> should be pruned.
+        let expired_cloid = ClientOrderId::from("BO-RESTING-EXPIRED");
+        let expired_voi = VenueOrderId::from("9001");
+        ledger
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: expired_cloid,
+                instrument_id: instrument_id(4206),
+                market_id: 4206,
+                side: OrderSide::Buy,
+                quantity: dec!(100),
+                price: dec!(0.60),
+                full_payout: dec!(1),
+                is_resting: true,
+            })
+            .unwrap();
+
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::Local(expired_cloid),
+            venue_order_id: Some(expired_voi),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(100),
+            price: dec!(0.60),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 1_000,
+            is_resting: true,
+            is_open: true,
+        });
+
+        // 2. Confirmed local resting order still open in snapshot -> should be retained.
+        let open_cloid = ClientOrderId::from("BO-RESTING-OPEN");
+        let open_voi = VenueOrderId::from("9002");
+        ledger
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: open_cloid,
+                instrument_id: instrument_id(4207),
+                market_id: 4207,
+                side: OrderSide::Buy,
+                quantity: dec!(50),
+                price: dec!(0.40),
+                full_payout: dec!(1),
+                is_resting: true,
+            })
+            .unwrap();
+
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::Local(open_cloid),
+            venue_order_id: Some(open_voi),
+            market_id: 4207,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(50),
+            price: dec!(0.40),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 1_000,
+            is_resting: true,
+            is_open: true,
+        });
+
+        // 3. In-flight delayed taker (Immediate) reservation -> must NOT be pruned.
+        let taker_cloid = ClientOrderId::from("BO-TAKER-DELAYED");
+        ledger
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: taker_cloid,
+                instrument_id: instrument_id(4208),
+                market_id: 4208,
+                side: OrderSide::Buy,
+                quantity: dec!(50),
+                price: dec!(0.50),
+                full_payout: dec!(1),
+                is_resting: false,
+            })
+            .unwrap();
+
+        // 4. Unconfirmed in-flight local resting create (venue_order_id = None) -> must NOT be pruned.
+        let unconfirmed_cloid = ClientOrderId::from("BO-RESTING-UNCONFIRMED");
+        ledger
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: unconfirmed_cloid,
+                instrument_id: instrument_id(4209),
+                market_id: 4209,
+                side: OrderSide::Buy,
+                quantity: dec!(20),
+                price: dec!(0.50),
+                full_payout: dec!(1),
+                is_resting: true,
+            })
+            .unwrap();
+
+        assert_eq!(ledger.total_required(), dec!(115));
+
+        let present_keys = AHashSet::new();
+        let present_venue_ids = AHashSet::from([open_voi]);
+        ledger.reconcile_open_orders_snapshot(&present_keys, &present_venue_ids);
+
+        // Expired confirmed resting order (60 USDC) pruned; open (20) + taker (25) + unconfirmed (10) = 55 remain.
+        assert_eq!(ledger.market_required(4206), dec!(0));
+        assert_eq!(ledger.market_required(4207), dec!(20));
+        assert_eq!(ledger.market_required(4208), dec!(25));
+        assert_eq!(ledger.market_required(4209), dec!(10));
+        assert_eq!(ledger.total_required(), dec!(55));
+
+        // A subsequent valid open WS update for an order omitted from an earlier reconnect snapshot
+        // can still restore its reserve rather than being permanently banned.
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::Local(expired_cloid),
+            venue_order_id: Some(expired_voi),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(100),
+            price: dec!(0.60),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 1_500,
+            is_resting: true,
+            is_open: true,
+        });
+
+        assert_eq!(ledger.market_required(4206), dec!(60));
+        assert_eq!(ledger.total_required(), dec!(115));
+    }
+
+    #[rstest]
+    fn test_apply_positions_with_skipped_preserves_skipped_holding_and_entry_quote() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.apply_positions(
+            &[
+                LighterBinaryOptionPosition {
+                    market_id: 4206,
+                    sign: 1,
+                    size: dec!(100),
+                    entry_quote: dec!(65),
+                    avg_entry_price: dec!(0.65),
+                },
+                LighterBinaryOptionPosition {
+                    market_id: 4207,
+                    sign: -1,
+                    size: dec!(50),
+                    entry_quote: dec!(20),
+                    avg_entry_price: dec!(0.40),
+                },
+            ],
+            true,
+        );
+
+        // Snapshot skips market 4206 (e.g., unparsable row) while clearing 4207.
+        ledger.apply_positions_with_skipped(&[], true, &[4206]);
+
+        assert_eq!(ledger.position_entry_quote(4206), Some(dec!(65)));
+        assert_eq!(ledger.position_entry_quote(4207), None);
+    }
+
+    #[rstest]
+    fn test_stale_open_order_update_after_terminal_does_not_restore_reserve() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("100.000000"));
+
+        let cloid = ClientOrderId::from("BO-STALE-OPEN");
+        let voi = VenueOrderId::from("9101");
+        ledger
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: cloid,
+                instrument_id: instrument_id(4206),
+                market_id: 4206,
+                side: OrderSide::Buy,
+                quantity: dec!(50),
+                price: dec!(0.60),
+                full_payout: dec!(1),
+                is_resting: true,
+            })
+            .unwrap();
+
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::Local(cloid),
+            venue_order_id: Some(voi),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: Decimal::ZERO,
+            price: dec!(0.60),
+            full_payout: dec!(1),
+            order_version: Some(2),
+            updated_at_ns: 2_000,
+            is_resting: true,
+            is_open: false,
+        });
+
+        assert_eq!(ledger.total_required(), Decimal::ZERO);
+
+        // Stale REST open row arriving after WS cancellation must not recreate the reserve.
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::Local(cloid),
+            venue_order_id: Some(voi),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(50),
+            price: dec!(0.60),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 1_000,
+            is_resting: true,
+            is_open: true,
+        });
+
+        assert_eq!(ledger.total_required(), Decimal::ZERO);
     }
 }

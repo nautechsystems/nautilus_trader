@@ -634,9 +634,12 @@ impl LighterDataClient {
                             // own clone of the WebSocket and routes them.
                             Some(
                                 NautilusWsMessage::ExecutionReports(_)
+                                | NautilusWsMessage::AccountOrdersSnapshot(_)
                                 | NautilusWsMessage::PositionSnapshot { .. }
                                 | NautilusWsMessage::PositionUpdate { .. }
-                                | NautilusWsMessage::BinaryOptionPositions { .. }
+                                | NautilusWsMessage::BinaryOptionPositionSnapshot { .. }
+                                | NautilusWsMessage::BinaryOptionPositionUpdate { .. }
+                                | NautilusWsMessage::BinaryOptionPositionMalformed { .. }
                                 | NautilusWsMessage::AccountState(_)
                                 | NautilusWsMessage::AccountTx { .. }
                                 | NautilusWsMessage::SendTxAck { .. }

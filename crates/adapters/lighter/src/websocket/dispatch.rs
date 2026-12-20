@@ -67,14 +67,14 @@ use crate::{
     },
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient},
-        models::LighterOrder,
+        models::{LighterOrder, LighterTrade},
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
             LighterAccountOrdersQuery,
         },
     },
     signing::{auth_token::build_auth_token_for, nonce::NonceManager, tx::MAX_ORDER_VERSION},
-    websocket::parse::{ParsedOrderEvent, parse_ws_order_status_report},
+    websocket::parse::{ParsedOrderEvent, parse_lighter_trade_id, parse_ws_order_status_report},
 };
 
 /// Default GTC order lifetime when the caller did not specify an
@@ -1166,10 +1166,62 @@ impl VenueOrderBinding {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PositionSnapshotCoverage {
+    pub(crate) perp: Option<AHashSet<i64>>,
+    pub(crate) bo: Option<AHashSet<i64>>,
+}
+
+impl PositionSnapshotCoverage {
+    pub(crate) fn covers_market(&self, market_id: i64, is_bo: bool) -> bool {
+        let skipped = if is_bo { &self.bo } else { &self.perp };
+        skipped
+            .as_ref()
+            .is_some_and(|skipped| !skipped.contains(&market_id))
+    }
+
+    pub(crate) fn is_complete_unscoped(&self, binary_options_enabled: bool) -> bool {
+        let perp_complete = self.perp.as_ref().is_some_and(|skipped| skipped.is_empty());
+        if binary_options_enabled {
+            perp_complete && self.bo.as_ref().is_some_and(|skipped| skipped.is_empty())
+        } else {
+            perp_complete
+        }
+    }
+
+    pub(crate) fn mark_market_skipped(&mut self, market_id: i64, is_bo: bool) {
+        let skipped = if is_bo { &mut self.bo } else { &mut self.perp };
+        if let Some(set) = skipped.as_mut() {
+            set.insert(market_id);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-struct PositionSnapshot {
+struct ProductPositionState {
     reports: AHashMap<InstrumentId, PositionStatusReport>,
     skipped_market_ids: Option<AHashSet<i64>>,
+}
+
+#[derive(Debug, Default)]
+struct PositionSnapshot {
+    perp: ProductPositionState,
+    bo: ProductPositionState,
+}
+
+#[derive(Debug)]
+struct BinaryOptionSettlementReceipts {
+    trade_ids: FifoCacheMap<TradeId, (), REPLAY_CACHE_CAPACITY>,
+    markets: FifoCacheMap<i64, (), REPLAY_CACHE_CAPACITY>,
+}
+
+impl Default for BinaryOptionSettlementReceipts {
+    fn default() -> Self {
+        Self {
+            trade_ids: FifoCacheMap::new(),
+            markets: FifoCacheMap::new(),
+        }
+    }
 }
 
 /// Per-client WebSocket dispatch state.
@@ -1237,6 +1289,7 @@ pub(crate) struct WsDispatchState {
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
     pub(crate) bo_collateral: Arc<BinaryOptionCollateralLedger>,
+    bo_settlement_receipts: Arc<Mutex<BinaryOptionSettlementReceipts>>,
 }
 
 type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
@@ -1463,6 +1516,7 @@ impl WsDispatchState {
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
             bo_collateral: Arc::new(BinaryOptionCollateralLedger::new()),
+            bo_settlement_receipts: Arc::new(Mutex::new(BinaryOptionSettlementReceipts::default())),
         }
     }
 
@@ -3405,6 +3459,25 @@ impl WsDispatchState {
         self.resolve_live_order_cloid(raw_client_id, venue_order_id)
     }
 
+    pub(crate) fn resolve_client_order_index_for_market(
+        &self,
+        index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: Option<InstrumentId>,
+    ) -> Option<ClientOrderId> {
+        if let Some(cloid) = self.resolve_client_order_index_for_venue(index, venue_order_id) {
+            return Some(cloid);
+        }
+
+        let instrument_id = instrument_id?;
+        let cloid = self.cloid_map.get(&index).map(|entry| *entry.value())?;
+        self.order_identity(&cloid)
+            .is_some_and(|identity| {
+                identity.instrument_id == instrument_id && identity.venue_order_id().is_none()
+            })
+            .then_some(cloid)
+    }
+
     pub(crate) fn resolve_client_order_index_for_venue(
         &self,
         index: i64,
@@ -3721,15 +3794,27 @@ impl WsDispatchState {
         self.bo_collateral.apply_positions(&[], true);
         self.bo_collateral.clear_external_orders();
         let mut snapshot = self.position_snapshot.lock();
-        snapshot.reports.clear();
-        snapshot.skipped_market_ids = None;
+        snapshot.perp.reports.clear();
+        snapshot.perp.skipped_market_ids = None;
+        snapshot.bo.reports.clear();
+        snapshot.bo.skipped_market_ids = None;
+        let mut settlements = self.bo_settlement_receipts.lock();
+        settlements.trade_ids.clear();
+        settlements.markets.clear();
     }
 
     pub(crate) fn invalidate_position_snapshot(&self) {
-        self.position_snapshot.lock().skipped_market_ids = None;
+        let mut snapshot = self.position_snapshot.lock();
+        snapshot.perp.skipped_market_ids = None;
+        snapshot.bo.skipped_market_ids = None;
     }
 
-    /// Replace the cache and coverage from an `account_all_positions` snapshot
+    pub(crate) fn invalidate_bo_position_snapshot(&self) {
+        self.position_snapshot.lock().bo.skipped_market_ids = None;
+        self.startup_evidence_changed.notify_waiters();
+    }
+
+    /// Replace the perpetual cache and coverage from an `account_all_positions` snapshot
     /// and return the instrument ids that were present before but absent
     /// after. The caller is expected to emit a flat
     /// [`PositionStatusReport`] for each removed instrument; otherwise the
@@ -3744,13 +3829,13 @@ impl WsDispatchState {
         skipped_market_ids: &[i64],
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
-        let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
-        snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        let removed = replace_position_reports(&mut snapshot.perp.reports, reports, retained);
+        snapshot.perp.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
         self.startup_evidence_changed.notify_waiters();
         removed
     }
 
-    /// Apply live position updates without evicting instruments omitted from the frame.
+    /// Apply live perpetual position updates without evicting instruments omitted from the frame.
     /// The caller must emit a flat report for every returned removed instrument.
     pub(crate) fn apply_position_update(
         &self,
@@ -3760,9 +3845,9 @@ impl WsDispatchState {
         skipped_market_ids: &[i64],
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
-        let removed = update_position_reports(&mut snapshot.reports, reports, closed);
+        let removed = update_position_reports(&mut snapshot.perp.reports, reports, closed);
 
-        if let Some(skipped) = snapshot.skipped_market_ids.as_mut() {
+        if let Some(skipped) = snapshot.perp.skipped_market_ids.as_mut() {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
             }
@@ -3774,16 +3859,82 @@ impl WsDispatchState {
         removed
     }
 
-    /// Snapshot cached position reports and their coverage under one lock.
+    // Replaces binary option cache and coverage without affecting perpetual state
+    pub(crate) fn replace_bo_position_snapshot(
+        &self,
+        reports: &[PositionStatusReport],
+        retained: &[InstrumentId],
+        skipped_market_ids: &[i64],
+    ) -> Vec<InstrumentId> {
+        let mut snapshot = self.position_snapshot.lock();
+        let removed = replace_position_reports(&mut snapshot.bo.reports, reports, retained);
+        snapshot.bo.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        self.startup_evidence_changed.notify_waiters();
+        removed
+    }
+
+    // Applies live binary option updates; only explicit closures remove cached entries
+    pub(crate) fn apply_bo_position_update(
+        &self,
+        reports: &[PositionStatusReport],
+        closed: &[InstrumentId],
+        covered_market_ids: &[i64],
+        skipped_market_ids: &[i64],
+    ) -> Vec<InstrumentId> {
+        let mut snapshot = self.position_snapshot.lock();
+        let removed = update_position_reports(&mut snapshot.bo.reports, reports, closed);
+
+        if let Some(skipped) = snapshot.bo.skipped_market_ids.as_mut() {
+            for market_id in covered_market_ids {
+                skipped.remove(market_id);
+            }
+
+            skipped.extend(skipped_market_ids.iter().copied());
+        }
+
+        self.startup_evidence_changed.notify_waiters();
+        removed
+    }
+
+    pub(crate) fn record_binary_option_settlement_receipt(&self, trade: &LighterTrade) -> bool {
+        let Ok(trade_id) = parse_lighter_trade_id(trade) else {
+            return false;
+        };
+
+        let mut settlements = self.bo_settlement_receipts.lock();
+        settlements.markets.insert(trade.market_id, ());
+
+        if settlements.trade_ids.contains_key(&trade_id) {
+            return false;
+        }
+
+        settlements.trade_ids.insert(trade_id, ());
+        true
+    }
+
+    pub(crate) fn has_binary_option_settlement_receipt(&self, market_id: i64) -> bool {
+        self.bo_settlement_receipts
+            .lock()
+            .markets
+            .contains_key(&market_id)
+    }
+
+    /// Snapshot cached position reports and product-independent coverage under one lock.
     pub(crate) fn snapshot_positions_with_coverage(
         &self,
-    ) -> (Vec<PositionStatusReport>, Option<AHashSet<i64>>) {
+    ) -> (Vec<PositionStatusReport>, PositionSnapshotCoverage) {
         let snapshot = self.position_snapshot.lock();
+        let mut reports =
+            Vec::with_capacity(snapshot.perp.reports.len() + snapshot.bo.reports.len());
+        reports.extend(snapshot.perp.reports.values().cloned());
+        reports.extend(snapshot.bo.reports.values().cloned());
 
-        (
-            snapshot.reports.values().cloned().collect(),
-            snapshot.skipped_market_ids.clone(),
-        )
+        let coverage = PositionSnapshotCoverage {
+            perp: snapshot.perp.skipped_market_ids.clone(),
+            bo: snapshot.bo.skipped_market_ids.clone(),
+        };
+
+        (reports, coverage)
     }
 }
 
@@ -7251,7 +7402,7 @@ mod tests {
 
         let (reports, coverage) = state.snapshot_positions_with_coverage();
         assert!(reports.is_empty());
-        assert_eq!(coverage, None);
+        assert_eq!(coverage, PositionSnapshotCoverage::default());
     }
 
     #[rstest]
@@ -7343,35 +7494,38 @@ mod tests {
     fn position_snapshot_coverage_requires_current_complete_market_row() {
         let state = WsDispatchState::new();
 
-        assert_eq!(state.snapshot_positions_with_coverage().1, None);
+        assert_eq!(state.snapshot_positions_with_coverage().1.perp, None);
+        assert_eq!(state.snapshot_positions_with_coverage().1.bo, None);
 
         state.replace_position_snapshot(&[], &[], &[]);
         assert_eq!(
-            state.snapshot_positions_with_coverage().1,
+            state.snapshot_positions_with_coverage().1.perp,
             Some(AHashSet::new()),
         );
+        assert_eq!(state.snapshot_positions_with_coverage().1.bo, None);
 
         state.replace_position_snapshot(&[], &[], &[0]);
         assert_eq!(
-            state.snapshot_positions_with_coverage().1,
+            state.snapshot_positions_with_coverage().1.perp,
             Some(AHashSet::from_iter([0])),
         );
 
         state.apply_position_update(&[], &[], &[0], &[1]);
         assert_eq!(
-            state.snapshot_positions_with_coverage().1,
+            state.snapshot_positions_with_coverage().1.perp,
             Some(AHashSet::from_iter([1])),
         );
 
         state.apply_position_update(&[], &[], &[1], &[]);
         assert_eq!(
-            state.snapshot_positions_with_coverage().1,
+            state.snapshot_positions_with_coverage().1.perp,
             Some(AHashSet::new()),
         );
 
         state.invalidate_position_snapshot();
         state.apply_position_update(&[], &[], &[0], &[]);
-        assert_eq!(state.snapshot_positions_with_coverage().1, None);
+        assert_eq!(state.snapshot_positions_with_coverage().1.perp, None);
+        assert_eq!(state.snapshot_positions_with_coverage().1.bo, None);
     }
 
     #[rstest]
@@ -7385,7 +7539,7 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].instrument_id, initial.instrument_id);
         assert_eq!(reports[0].quantity, initial.quantity);
-        assert_eq!(coverage, Some(AHashSet::from_iter([1])));
+        assert_eq!(coverage.perp, Some(AHashSet::from_iter([1])));
 
         let updated = stub_position_report("ETH-PERP.LIGHTER", "2.0");
         state.apply_position_update(std::slice::from_ref(&updated), &[], &[1], &[2]);
@@ -7394,7 +7548,64 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].instrument_id, updated.instrument_id);
         assert_eq!(reports[0].quantity, updated.quantity);
-        assert_eq!(coverage, Some(AHashSet::from_iter([2])));
+        assert_eq!(coverage.perp, Some(AHashSet::from_iter([2])));
+    }
+
+    #[rstest]
+    fn position_snapshot_tracks_perp_and_bo_coverage_independently() {
+        let state = WsDispatchState::new();
+        let perp = stub_position_report("ETH-PERP.LIGHTER", "1.0");
+        let bo_a = stub_position_report("BTC-UPDOWN-15M-4206-BO.LIGHTER", "10.0");
+        let bo_b = stub_position_report("ETH-UPDOWN-15M-4207-BO.LIGHTER", "5.0");
+
+        // Perp snapshot alone does not establish BO coverage.
+        state.replace_position_snapshot(std::slice::from_ref(&perp), &[], &[]);
+        let (_, cov) = state.snapshot_positions_with_coverage();
+        assert!(cov.covers_market(0, false));
+        assert!(!cov.covers_market(4206, true));
+        assert!(cov.is_complete_unscoped(false));
+        assert!(!cov.is_complete_unscoped(true));
+
+        // BO snapshot with skipped market 4208 leaves BO incomplete without poisoning perp.
+        state.replace_bo_position_snapshot(&[bo_a.clone(), bo_b.clone()], &[], &[4208]);
+        let (reports, cov) = state.snapshot_positions_with_coverage();
+        assert_eq!(reports.len(), 3);
+        assert!(cov.covers_market(0, false));
+        assert!(cov.covers_market(4206, true));
+        assert!(!cov.covers_market(4208, true));
+        assert!(!cov.is_complete_unscoped(true));
+
+        // Incremental BO update retains omitted market bo_b and clears skipped market 4208.
+        let bo_a_reduced = stub_position_report("BTC-UPDOWN-15M-4206-BO.LIGHTER", "4.0");
+        let removed = state.apply_bo_position_update(
+            std::slice::from_ref(&bo_a_reduced),
+            &[],
+            &[4206, 4208],
+            &[],
+        );
+        assert!(removed.is_empty());
+        let (reports, cov) = state.snapshot_positions_with_coverage();
+        assert_eq!(reports.len(), 3);
+        assert!(cov.is_complete_unscoped(true));
+
+        // Malformed BO invalidates only BO coverage; perp stays intact.
+        state.invalidate_bo_position_snapshot();
+        let (reports, cov) = state.snapshot_positions_with_coverage();
+        assert_eq!(reports.len(), 3);
+        assert!(cov.covers_market(0, false));
+        assert!(!cov.covers_market(4206, true));
+
+        // Explicit closure removes bo_a while retaining bo_b.
+        let removed = state.apply_bo_position_update(&[], &[bo_a.instrument_id], &[4206], &[]);
+        assert_eq!(removed, vec![bo_a.instrument_id]);
+
+        // Empty authoritative BO snapshot evicts bo_b without touching perp.
+        let removed = state.replace_bo_position_snapshot(&[], &[], &[]);
+        assert_eq!(removed, vec![bo_b.instrument_id]);
+        let (reports, cov) = state.snapshot_positions_with_coverage();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].instrument_id, perp.instrument_id);
+        assert!(cov.is_complete_unscoped(true));
     }
 
     #[rstest]

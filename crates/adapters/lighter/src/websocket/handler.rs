@@ -41,13 +41,17 @@ use nautilus_live::book::{
     recovery::{BookRecoveryOutcome, BookRecoveryState},
     snapshot::{PendingSnapshot, SnapshotGate},
 };
-use nautilus_model::{identifiers::AccountId, instruments::InstrumentAny, types::Currency};
+use nautilus_model::{
+    identifiers::AccountId, instruments::InstrumentAny, reports::PositionStatusReport,
+    types::Currency,
+};
 use nautilus_network::{
     RECONNECTED,
     error::SendError,
     retry::{RetryManager, create_websocket_retry_manager},
     websocket::{SubscriptionState, WebSocketClient},
 };
+use rust_decimal::Decimal;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -64,9 +68,9 @@ use super::{
         SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
-        parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
-        parse_ws_mark_price_update, parse_ws_position_status_report, parse_ws_quote_tick,
-        parse_ws_spot_index_price_update, parse_ws_trade_tick,
+        parse_ws_bar, parse_ws_binary_option_position_status_report, parse_ws_funding_rate_update,
+        parse_ws_index_price_update, parse_ws_mark_price_update, parse_ws_position_status_report,
+        parse_ws_quote_tick, parse_ws_spot_index_price_update, parse_ws_trade_tick,
     },
 };
 use crate::{
@@ -1393,6 +1397,7 @@ impl FeedHandler {
             | LighterWsFrame::AccountMarketSnapshot { .. }
             | LighterWsFrame::AccountMarket { .. } => true,
             LighterWsFrame::AccountOrders { .. }
+            | LighterWsFrame::AccountAllOrdersSnapshot { .. }
             | LighterWsFrame::AccountAllOrders { .. }
             | LighterWsFrame::AccountTx { .. }
             | LighterWsFrame::AccountAllTradesSnapshot { .. }
@@ -1447,6 +1452,13 @@ impl FeedHandler {
             } => self.handle_trades(&trades, &liquidation_trades, ts_init),
             LighterWsFrame::AccountTxSubscribed { .. } => Vec::new(),
             LighterWsFrame::AccountTx { channel, txs } => self.handle_account_tx(channel, txs),
+            LighterWsFrame::AccountAllOrdersSnapshot { ref orders, .. } => {
+                let mut msgs = self.handle_account_orders_snapshot(orders);
+                msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
+                    AccountStream::Orders,
+                ));
+                msgs
+            }
             LighterWsFrame::AccountOrders { ref orders, .. }
             | LighterWsFrame::AccountAllOrders { ref orders, .. } => {
                 let mut msgs = self.handle_account_orders(orders, ts_init);
@@ -1460,14 +1472,16 @@ impl FeedHandler {
             // we drop the snapshot to avoid re-emitting prior executions as
             // fresh fill reports on every reconnect (HTTP reconciliation
             // owns historical state recovery).
-            LighterWsFrame::AccountAllTradesSnapshot { .. } => {
+            LighterWsFrame::AccountAllTradesSnapshot { ref trades, .. } => {
                 log::debug!(
-                    "Skipping Lighter account_all_trades snapshot frame; \
+                    "Skipping regular fills in Lighter account_all_trades snapshot; \
                      reconcile historical fills via HTTP",
                 );
-                vec![NautilusWsMessage::AccountStreamFirstFrame(
+                let mut msgs = self.handle_account_trades_snapshot(trades.iter());
+                msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Trades,
-                )]
+                ));
+                msgs
             }
             LighterWsFrame::AccountAllTrades { ref trades, .. } => {
                 let mut msgs = self.handle_account_trades(trades.values().flatten(), ts_init);
@@ -1484,9 +1498,11 @@ impl FeedHandler {
                 let mut msgs =
                     self.handle_account_positions(positions, ts_init, PositionFrameType::Snapshot);
 
-                if let Some(msg) = self
-                    .handle_account_bo_positions(bo_positions.as_ref(), PositionFrameType::Snapshot)
-                {
+                if let Some(msg) = self.handle_account_bo_positions(
+                    bo_positions.as_ref(),
+                    ts_init,
+                    PositionFrameType::Snapshot,
+                ) {
                     msgs.push(msg);
                 }
 
@@ -1503,9 +1519,11 @@ impl FeedHandler {
                 let mut msgs =
                     self.handle_account_positions(positions, ts_init, PositionFrameType::Update);
 
-                if let Some(msg) = self
-                    .handle_account_bo_positions(bo_positions.as_ref(), PositionFrameType::Update)
-                {
+                if let Some(msg) = self.handle_account_bo_positions(
+                    bo_positions.as_ref(),
+                    ts_init,
+                    PositionFrameType::Update,
+                ) {
                     msgs.push(msg);
                 }
 
@@ -2116,17 +2134,11 @@ impl FeedHandler {
         emitted
     }
 
-    fn handle_account_orders(
+    fn collect_account_orders(
         &self,
         orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
-        _ts_init: UnixNanos,
-    ) -> Vec<NautilusWsMessage> {
-        if self.exec_account.is_none() {
-            log::debug!("Lighter account_orders frame skipped: no execution context set");
-            return Vec::new();
-        }
-
-        let mut reports = Vec::new();
+    ) -> Vec<LighterOrder> {
+        let mut collected = Vec::new();
 
         for orders in orders_by_market.values() {
             for order in orders {
@@ -2143,15 +2155,86 @@ impl FeedHandler {
                     continue;
                 }
 
-                reports.push(ExecutionReport::Order(order.clone()));
+                collected.push(order.clone());
             }
         }
+
+        collected
+    }
+
+    fn handle_account_orders_snapshot(
+        &self,
+        orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
+    ) -> Vec<NautilusWsMessage> {
+        if self.exec_account.is_none() {
+            log::debug!("Lighter account_orders snapshot skipped: no execution context set");
+            return Vec::new();
+        }
+
+        let orders = self.collect_account_orders(orders_by_market);
+        vec![NautilusWsMessage::AccountOrdersSnapshot(orders)]
+    }
+
+    fn handle_account_orders(
+        &self,
+        orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
+        _ts_init: UnixNanos,
+    ) -> Vec<NautilusWsMessage> {
+        if self.exec_account.is_none() {
+            log::debug!("Lighter account_orders frame skipped: no execution context set");
+            return Vec::new();
+        }
+
+        let reports: Vec<ExecutionReport> = self
+            .collect_account_orders(orders_by_market)
+            .into_iter()
+            .map(ExecutionReport::Order)
+            .collect();
 
         if reports.is_empty() {
             Vec::new()
         } else {
             vec![NautilusWsMessage::ExecutionReports(reports)]
         }
+    }
+
+    fn handle_account_trades_snapshot<'a>(
+        &self,
+        trades: impl IntoIterator<Item = &'a LighterTrade>,
+    ) -> Vec<NautilusWsMessage> {
+        let Some((_account_id, account_index)) = self.exec_account else {
+            return Vec::new();
+        };
+
+        let reports: Vec<ExecutionReport> = trades
+            .into_iter()
+            .filter(|trade| {
+                (trade.bid_account_id == account_index || trade.ask_account_id == account_index)
+                    && trade.trade_type == LighterTradeType::MarketSettlement
+                    && self.is_binary_option_trade_row(trade)
+            })
+            .cloned()
+            .map(ExecutionReport::Settlement)
+            .collect();
+
+        if reports.is_empty() {
+            Vec::new()
+        } else {
+            vec![NautilusWsMessage::ExecutionReports(reports)]
+        }
+    }
+
+    fn is_binary_option_trade_row(&self, trade: &LighterTrade) -> bool {
+        let is_bo_trade = trade
+            .market_kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+        is_bo_trade
+            || self
+                .instruments
+                .get(&trade.market_id)
+                .as_deref()
+                .is_some_and(|inst| matches!(inst, InstrumentAny::BinaryOption(_)))
     }
 
     fn handle_account_trades<'a>(
@@ -2167,18 +2250,34 @@ impl FeedHandler {
         let mut reports = Vec::new();
 
         for trade in trades {
-            if !self.instruments.contains_key(&trade.market_id) {
-                log::debug!(
-                    "No instrument cached for Lighter account trade market_id={}",
-                    trade.market_id,
-                );
-                continue;
-            }
-
             // The venue shares the channel with crossed pairs the account is
             // not part of; gate the cheap account check at the handler so
             // unrelated traffic never reaches the execution consumer.
             if trade.bid_account_id != account_index && trade.ask_account_id != account_index {
+                continue;
+            }
+
+            let is_bo_trade = trade
+                .market_kind
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+            let cached_instrument = self.instruments.get(&trade.market_id);
+            let is_bo_instrument = cached_instrument
+                .as_deref()
+                .is_some_and(|inst| matches!(inst, InstrumentAny::BinaryOption(_)));
+
+            if trade.trade_type == LighterTradeType::MarketSettlement
+                && (is_bo_trade || is_bo_instrument)
+            {
+                reports.push(ExecutionReport::Settlement(trade.clone()));
+                continue;
+            }
+
+            if cached_instrument.is_none() {
+                log::debug!(
+                    "No instrument cached for Lighter account trade market_id={}",
+                    trade.market_id,
+                );
                 continue;
             }
 
@@ -2265,34 +2364,143 @@ impl FeedHandler {
         bo_positions: Option<
             &LighterBinaryOptionPositions<AHashMap<Ustr, LighterBinaryOptionPosition>>,
         >,
+        ts_init: UnixNanos,
         frame_type: PositionFrameType,
     ) -> Option<NautilusWsMessage> {
-        self.exec_account?;
+        let (account_id, _) = self.exec_account?;
         let is_snapshot = matches!(frame_type, PositionFrameType::Snapshot);
 
-        match bo_positions {
-            Some(LighterBinaryOptionPositions::Positions(map)) => {
-                if !is_snapshot && map.is_empty() {
-                    return None;
-                }
-
-                let positions = map.values().cloned().collect();
-                Some(NautilusWsMessage::BinaryOptionPositions {
-                    positions: Some(positions),
-                    is_snapshot,
-                })
-            }
-            Some(LighterBinaryOptionPositions::Malformed(_)) => {
+        let map = match bo_positions? {
+            LighterBinaryOptionPositions::Positions(map) => map,
+            LighterBinaryOptionPositions::Malformed(_) => {
                 log::warn!(
-                    "Lighter account_all_positions returned malformed bo_positions; invalidating cached binary option position offsets",
+                    "Lighter account_all_positions returned malformed bo_positions; invalidating cached binary option position state",
                 );
-                Some(NautilusWsMessage::BinaryOptionPositions {
-                    positions: None,
-                    is_snapshot,
-                })
+                return Some(NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot });
             }
-            None => None,
+        };
+
+        if !is_snapshot && map.is_empty() {
+            return None;
         }
+
+        let mut reports = Vec::with_capacity(map.len());
+        let mut collateral_positions = Vec::with_capacity(map.len());
+        let mut skipped_market_ids = Vec::new();
+        let mut closed_market_ids = Vec::new();
+
+        for (key, position) in map {
+            if !self.process_bo_position_entry(
+                key,
+                position,
+                account_id,
+                ts_init,
+                &mut reports,
+                &mut collateral_positions,
+                &mut closed_market_ids,
+                &mut skipped_market_ids,
+            ) {
+                return Some(NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot });
+            }
+        }
+
+        if is_snapshot {
+            Some(NautilusWsMessage::BinaryOptionPositionSnapshot {
+                reports,
+                positions: collateral_positions,
+                closed_market_ids,
+                skipped_market_ids,
+            })
+        } else {
+            Some(NautilusWsMessage::BinaryOptionPositionUpdate {
+                reports,
+                positions: collateral_positions,
+                closed_market_ids,
+                skipped_market_ids,
+            })
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-entry BO position parsing appends directly into caller-owned output vectors"
+    )]
+    fn process_bo_position_entry(
+        &self,
+        key: &Ustr,
+        position: &LighterBinaryOptionPosition,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        reports: &mut Vec<PositionStatusReport>,
+        collateral_positions: &mut Vec<LighterBinaryOptionPosition>,
+        closed_market_ids: &mut Vec<i64>,
+        skipped_market_ids: &mut Vec<i64>,
+    ) -> bool {
+        let key_market_id = key.as_str().parse::<i64>().ok();
+        if position.market_id <= 0 || key_market_id != Some(position.market_id) {
+            log::warn!(
+                "Lighter account_all_positions returned mismatched binary option key `{key}` for market_id={}",
+                position.market_id,
+            );
+            return false;
+        }
+
+        if position.size < Decimal::ZERO || position.entry_quote < Decimal::ZERO {
+            log::error!(
+                "Invalid Lighter binary option position values for market_id={}: size={}, entry_quote={}",
+                position.market_id,
+                position.size,
+                position.entry_quote,
+            );
+            skipped_market_ids.push(position.market_id);
+            return true;
+        }
+
+        if position.size.is_zero() {
+            if let Some(instrument) = self.instruments.get(&position.market_id)
+                && !matches!(instrument.value(), InstrumentAny::BinaryOption(_))
+            {
+                log::error!(
+                    "Ignoring zero binary option position for non-binary-option instrument (market_id={})",
+                    position.market_id,
+                );
+                skipped_market_ids.push(position.market_id);
+                return true;
+            }
+
+            collateral_positions.push(position.clone());
+            closed_market_ids.push(position.market_id);
+            return true;
+        }
+
+        let Some(instrument) = self.instruments.get(&position.market_id) else {
+            log::debug!(
+                "No instrument cached for Lighter binary option position market_id={}",
+                position.market_id,
+            );
+            skipped_market_ids.push(position.market_id);
+            collateral_positions.push(position.clone());
+            return true;
+        };
+
+        match parse_ws_binary_option_position_status_report(
+            position,
+            instrument.value(),
+            account_id,
+            ts_init,
+            ts_init,
+        ) {
+            Ok(report) => {
+                reports.push(report);
+                collateral_positions.push(position.clone());
+            }
+            Err(e) => {
+                skipped_market_ids.push(position.market_id);
+                log::error!("Error parsing Lighter binary option position status report: {e}");
+            }
+        }
+
+        true
     }
 
     fn handle_account_assets(
@@ -6761,20 +6969,21 @@ mod tests {
         let snapshot_msgs = handler.handle_frame(snapshot_frame, UnixNanos::from(10));
 
         let bo_snapshot = snapshot_msgs.iter().find_map(|msg| match msg {
-            NautilusWsMessage::BinaryOptionPositions {
+            NautilusWsMessage::BinaryOptionPositionSnapshot {
                 positions,
-                is_snapshot,
-            } => Some((positions.clone(), is_snapshot)),
+                skipped_market_ids,
+                ..
+            } => Some((positions.clone(), skipped_market_ids.clone())),
             _ => None,
         });
 
-        let (positions, is_snapshot) = bo_snapshot.expect("expected BinaryOptionPositions");
-        let positions = positions.expect("expected valid snapshot positions");
-        assert!(is_snapshot);
+        let (positions, skipped_market_ids) =
+            bo_snapshot.expect("expected BinaryOptionPositionSnapshot");
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].market_id, 4206);
         assert_eq!(positions[0].sign, 1);
         assert_eq!(positions[0].size, Decimal::new(100, 0));
+        assert_eq!(skipped_market_ids, vec![4206]);
 
         // Incremental update clearing position (size = 0)
         let update_json = json!({
@@ -6795,21 +7004,21 @@ mod tests {
         let update_msgs = handler.handle_frame(update_frame, UnixNanos::from(11));
 
         let bo_update = update_msgs.iter().find_map(|msg| match msg {
-            NautilusWsMessage::BinaryOptionPositions {
+            NautilusWsMessage::BinaryOptionPositionUpdate {
                 positions,
-                is_snapshot,
-            } => Some((positions.clone(), is_snapshot)),
+                closed_market_ids,
+                ..
+            } => Some((positions.clone(), closed_market_ids.clone())),
             _ => None,
         });
 
-        let (positions, is_snapshot) =
-            bo_update.expect("expected incremental BinaryOptionPositions");
-        let positions = positions.expect("expected valid incremental positions");
-        assert!(!is_snapshot);
+        let (positions, closed_market_ids) =
+            bo_update.expect("expected incremental BinaryOptionPositionUpdate");
         assert_eq!(positions.len(), 1);
         assert!(positions[0].size.is_zero());
+        assert_eq!(closed_market_ids, vec![4206]);
 
-        // Malformed incremental bo_positions emits invalidation (`positions: None`)
+        // Malformed incremental bo_positions emits invalidation
         let malformed_json = json!({
             "type": "update/account_all_positions",
             "channel": "account_all_positions:7",
@@ -6820,10 +7029,7 @@ mod tests {
         let malformed_msgs = handler.handle_frame(malformed_frame, UnixNanos::from(12));
         assert!(malformed_msgs.iter().any(|msg| matches!(
             msg,
-            NautilusWsMessage::BinaryOptionPositions {
-                positions: None,
-                is_snapshot: false,
-            }
+            NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot: false }
         )));
 
         // Malformed snapshot bo_positions emits invalidation while preserving shared Positions stream sync
@@ -6839,15 +7045,161 @@ mod tests {
             handler.handle_frame(malformed_snapshot_frame, UnixNanos::from(13));
         assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
             msg,
-            NautilusWsMessage::BinaryOptionPositions {
-                positions: None,
-                is_snapshot: true,
-            }
+            NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot: true }
         )));
+
+        // Explicit zero BO row in a snapshot populates closed_market_ids, while a zero BO row
+        // naming a cached perpetual is skipped rather than emitted as a closure.
+        handler.instruments.insert(1, stub_eth_perp_instrument());
+        let zero_snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                },
+                "1": {
+                    "market_id": 1,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                }
+            }
+        });
+        let zero_snapshot_frame: LighterWsFrame =
+            serde_json::from_value(zero_snapshot_json).unwrap();
+        let zero_snapshot_msgs = handler.handle_frame(zero_snapshot_frame, UnixNanos::from(14));
+
+        let (closed_ids, skipped_ids, pos_ids) = zero_snapshot_msgs
+            .iter()
+            .find_map(|msg| match msg {
+                NautilusWsMessage::BinaryOptionPositionSnapshot {
+                    positions,
+                    closed_market_ids,
+                    skipped_market_ids,
+                    ..
+                } => Some((
+                    closed_market_ids.clone(),
+                    skipped_market_ids.clone(),
+                    positions.iter().map(|p| p.market_id).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            })
+            .expect("expected BinaryOptionPositionSnapshot with explicit zero");
+
+        assert_eq!(closed_ids, vec![4206]);
+        assert_eq!(skipped_ids, vec![1]);
+        assert_eq!(pos_ids, vec![4206]);
         assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
             msg,
             NautilusWsMessage::AccountStreamFirstFrame(AccountStream::Positions)
         )));
+    }
+
+    #[rstest]
+    fn handle_frame_splits_orders_snapshot_and_routes_bo_settlement_separately() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 10));
+
+        // Empty subscribed/account_all_orders emits AccountOrdersSnapshot(vec![]) + FirstFrame.
+        let snapshot_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "subscribed/account_all_orders",
+            "channel": "account_all_orders:10",
+            "orders": {},
+        }))
+        .unwrap();
+        let msgs = handler.handle_frame(snapshot_frame, UnixNanos::from(1));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            NautilusWsMessage::AccountOrdersSnapshot(orders) if orders.is_empty()
+        )));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            NautilusWsMessage::AccountStreamFirstFrame(AccountStream::Orders)
+        )));
+
+        // account_all_trades routes BO market-settlement to ExecutionReport::Settlement
+        // (even uncached) while keeping perpetual market-settlement on ExecutionReport::Fill.
+        handler.instruments.insert(0, stub_eth_perp_instrument());
+        let trades_fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_trades.json"
+        ))
+        .unwrap();
+        let bo_settlement = trades_fixture["trades"][1].clone();
+        let mut perp_settlement = bo_settlement.clone();
+        perp_settlement["trade_id"] = json!(555_001);
+        perp_settlement["trade_id_str"] = json!("555001");
+        perp_settlement["market_id"] = json!(0);
+        perp_settlement["market_symbol"] = json!("ETH");
+        perp_settlement["market_kind"] = json!("perp");
+        perp_settlement["bid_account_id"] = json!(10);
+        perp_settlement["ask_account_id"] = json!(999);
+
+        let trades_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "update/account_all_trades",
+            "channel": "account_all_trades:10",
+            "trades": {
+                "0": [perp_settlement],
+                "17840": [bo_settlement],
+            },
+        }))
+        .unwrap();
+        let trade_msgs = handler.handle_frame(trades_frame, UnixNanos::from(2));
+
+        let reports = trade_msgs.iter().find_map(|m| match m {
+            NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+            _ => None,
+        });
+
+        let reports = reports.expect("expected ExecutionReports containing Fill and Settlement");
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().any(|r| matches!(
+            r,
+            ExecutionReport::Settlement(trade) if trade.market_id == 17_840
+        )));
+        assert!(reports.iter().any(|r| matches!(
+            r,
+            ExecutionReport::Fill(trade) if trade.market_id == 0 && trade.trade_id == 555_001
+        )));
+
+        // subscribed/account_all_trades replays owned BO market-settlement receipts while skipping regular fills.
+        let regular_bo = trades_fixture["trades"][0].clone();
+        let trades_snapshot_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "subscribed/account_all_trades",
+            "channel": "account_all_trades:10",
+            "trades": [regular_bo, bo_settlement],
+            "total_volume": "0",
+            "monthly_volume": "0",
+            "weekly_volume": "0",
+            "daily_volume": "0",
+        }))
+        .unwrap();
+        let snap_msgs = handler.handle_frame(trades_snapshot_frame, UnixNanos::from(3));
+
+        let snap_reports = snap_msgs
+            .iter()
+            .find_map(|m| match m {
+                NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+                _ => None,
+            })
+            .expect("expected ExecutionReports containing BO Settlement from trades snapshot");
+
+        assert_eq!(snap_reports.len(), 1);
+        assert!(matches!(
+            &snap_reports[0],
+            ExecutionReport::Settlement(trade) if trade.market_id == 17_840
+        ));
     }
 
     #[rstest]

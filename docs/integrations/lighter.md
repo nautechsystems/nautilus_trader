@@ -175,14 +175,26 @@ live market data, full market lifecycle tracking, and limit/market order executi
   (the venue sequencer remains authoritative).
 - **Fill commissions**: Multiplies YES fill notional `P * Q` on both sides by Lighter's effective
   reported fee ticks plus applicable integrator fee ticks (without re-applying `(1 - P / F)`),
-  preserving maker rebates and taker discounts. Execution skips `market-settlement` rows, and
-  direct fill parsing assigns zero trading fee to settlement rows.
-- **Execution limits**: Venue binary option positions offset local collateral reserves, but
-  `PositionStatusReport` reporting, execution-side settlement, and close-barrier release are not
-  implemented. Startup mass-status reconciliation omits binary option orders and fills, and scoped
-  position reports reject binary option IDs. On reconnect, external reserves clear while local
-  resting reserves remain tracked until retired by venue updates or reconciliation, so a local order
-  that closed during a disconnect can hold its reserve until retired.
+  preserving maker rebates and taker discounts. Direct fill parsing assigns zero trading fee to
+  `market-settlement` rows.
+- **Positions**: When `binary_options` is configured, startup, live `account_all_positions`
+  (`bo_positions`), and mass status report binary option positions in YES terms: `sign = 1` maps to
+  `PositionSide::Long`, `sign = -1` maps to `PositionSide::Short` with non-negative `size` and
+  `avg_px_open = full_payout - avg_entry_price`, and the collateral ledger retains `entry_quote`.
+  See [Position snapshots and updates](#position-snapshots-and-updates) for per-product coverage rules.
+- **Reconciliation and settlement receipts**: Reconciliation recovers expired or previously traded
+  binary option instruments, orders, and fills. Execution records owned binary option
+  `market-settlement` rows as settlement receipts instead of regular fills and suppresses synthetic
+  flat position reports while a market is waiting for settlement, in settlement, settled, expired,
+  or has a recorded settlement receipt. Unbounded startup mass status withholds fills for
+  payout-stage markets without an open position so a fresh cache does not reopen paid-out exposure.
+- **Collateral reconciliation**: REST order queries (`query_order`, `generate_order_status_report`,
+  and `generate_order_status_reports`) apply recovered binary option order terms and closures to the
+  collateral ledger. Reconnect clears external reserves immediately, and the subsequent
+  `subscribed/account_all_orders` snapshot prunes confirmed local resting reserves omitted from the
+  snapshot while preserving in-flight delayed taker reservations and unconfirmed local creates.
+- **Execution limits**: Execution-side settlement payouts, cash payout reconciliation, and
+  `InstrumentClose` close-barrier release are not implemented.
 
 ## Limitations
 
@@ -1237,17 +1249,17 @@ before signing.
 
 ### Order querying and reconciliation
 
-| Feature              | Perpetuals | Spot | Notes                                                        |
-| -------------------- | ---------- | ---- | ------------------------------------------------------------ |
-| Query open orders    | ✓          | ✓    | REST `accountActiveOrders` scoped by market.                 |
-| Targeted lookup      | ✓          | ✓    | REST `accountOrders` with active/inactive fallback.          |
-| Query order history  | ✓          | ✓    | REST `accountInactiveOrders` with cursor pagination.         |
-| Order status updates | ✓          | ✓    | Private WebSocket order streams plus status reports.         |
-| Trade history        | ✓          | ✓    | REST `trades`; credentials are required for account history. |
-| Fill reports         | ✓          | ✓    | REST and private WebSocket trade payloads.                   |
-| Position reports     | ✓          | -    | Perp only; replays cached position stream.                   |
-| Account state        | ✓          | ✓    | Replays the cached merged account state snapshot.            |
-| Mass status          | ✓          | ✓    | Combines orders, fills, and cached positions.                |
+| Feature              | Perpetuals | Spot | Notes                                                                 |
+| -------------------- | ---------- | ---- | --------------------------------------------------------------------- |
+| Query open orders    | ✓          | ✓    | REST `accountActiveOrders` scoped by market.                          |
+| Targeted lookup      | ✓          | ✓    | REST `accountOrders` with active/inactive fallback.                   |
+| Query order history  | ✓          | ✓    | REST `accountInactiveOrders` with cursor pagination.                  |
+| Order status updates | ✓          | ✓    | Private WebSocket order streams plus status reports.                  |
+| Trade history        | ✓          | ✓    | REST `trades`; credentials are required for account history.          |
+| Fill reports         | ✓          | ✓    | REST and private WebSocket trade payloads.                            |
+| Position reports     | ✓          | -    | Perpetuals and opt-in binary options; replays cached position stream. |
+| Account state        | ✓          | ✓    | Replays the cached merged account state snapshot.                     |
+| Mass status          | ✓          | ✓    | Combines orders, fills, and cached positions.                         |
 
 - **Targeted lookup**: with a client order ID, the adapter queries `accountOrders` first. If the request
   fails or finds no match, it queries `accountActiveOrders`, then paginated `accountInactiveOrders` only
@@ -1332,8 +1344,9 @@ provide [all available account trade history](https://t.me/lighter_api_updates/1
 
 When `reconciliation_instrument_ids` names specific instruments, Lighter limits startup order
 queries to those instruments and filters account-wide trade history and position snapshots to
-match. An empty list includes all perpetual and spot instruments (startup mass status omits binary
-option orders and fills; see [Binary options](#binary-options)).
+match. An empty list removes the explicit instrument filter, keeping REST order sweeps bounded to
+account-active perpetual, spot, and opt-in binary option markets (see
+[Binary options](#binary-options)).
 
 When an external order's WebSocket status arrives before its trades, Lighter keeps the order details
 and applies the trades before the status. A status can advance the cumulative filled quantity once
@@ -1406,7 +1419,8 @@ balance, so a Classic spot order can be denied even when separate spot funds wou
 Perpetuals use one net position per market. Spot balances use account asset state. The authoritative
 `subscribed/account_all_positions` snapshot:
 
-- Flattens omitted markets and zero-`position` rows. An empty `positions` map flattens the entire cache.
+- Flattens omitted markets and zero-`position` rows. An empty `positions` map flattens the perpetual
+  cache without affecting cached binary option positions.
 - Retains cached positions for unmapped or unparsable rows to prevent false flat reports.
 
 Reconnect invalidates snapshot market coverage. Bounded reconciliation reports an absent touched market
@@ -1415,22 +1429,26 @@ as flat only with current coverage. Unmapped or malformed rows leave mass status
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
 
-Snapshots and updates decode `bo_positions` separately from the `positions` map used for perpetual
-position reports. An omitted field yields `None`, and a valid empty map yields `Positions` with
-no entries. If the collection is null or any entry fails to decode, `Malformed` retains the entire
-JSON field. In a single-market `account_market` frame, a null `bo_position` decodes as `Positions(None)`.
+Snapshots and updates decode `bo_positions` separately from `positions` and track snapshot coverage
+independently per product. In `subscribed/account_all_positions` snapshots, an omitted `bo_positions`
+field preserves prior binary option coverage (leaving it incomplete after connect or reconnect)
+without affecting perpetual coverage, and a valid empty map establishes flat binary option coverage.
+In incremental `update/account_all_positions` frames, an omitted `bo_positions` field or empty map
+leaves cached binary option positions and coverage unchanged. On either frame, a null or invalid
+collection decodes as `Malformed` and invalidates binary option coverage only. In a single-market
+`account_market` frame, a null `bo_position` decodes as `Positions(None)`.
 
-| Feature                 | Perpetuals | Spot | Notes                                                       |
-| ----------------------- | ---------- | ---- | ----------------------------------------------------------- |
-| Account balances        | ✓          | ✓    | Merged assets + `user_stats`, replayed from cache on query. |
-| Position state          | ✓          | -    | Perp only; initial snapshot plus live updates.              |
-| Netting positions       | ✓          | -    | One Nautilus position per perpetual market.                 |
-| Cross margin            | ✓          | -    | Passed through `LighterPositionMarginMode::Cross`.          |
-| Isolated margin         | ✓          | -    | Passed through `LighterPositionMarginMode::Isolated`.       |
-| Leverage updates        | ✓          | -    | Signed `UpdateLeverage` transaction.                        |
-| Spot margin / borrowing | -          | -    | *Not currently implemented*; no borrowing workflow.         |
-| Collateral-mode changes | -          | -    | *Not currently implemented*; configure with venue tools.    |
-| Deposits / withdrawals  | -          | -    | *Not currently implemented*; use venue tools or APIs.       |
+| Feature                 | Perpetuals | Spot | Notes                                                        |
+| ----------------------- | ---------- | ---- | ------------------------------------------------------------ |
+| Account balances        | ✓          | ✓    | Merged assets + `user_stats`, replayed from cache on query.  |
+| Position state          | ✓          | -    | Perpetuals and opt-in binary options; snapshot plus updates. |
+| Netting positions       | ✓          | -    | One Nautilus position per perpetual or binary option market. |
+| Cross margin            | ✓          | -    | Passed through `LighterPositionMarginMode::Cross`.           |
+| Isolated margin         | ✓          | -    | Passed through `LighterPositionMarginMode::Isolated`.        |
+| Leverage updates        | ✓          | -    | Signed `UpdateLeverage` transaction.                         |
+| Spot margin / borrowing | -          | -    | *Not currently implemented*; no borrowing workflow.          |
+| Collateral-mode changes | -          | -    | *Not currently implemented*; configure with venue tools.     |
+| Deposits / withdrawals  | -          | -    | *Not currently implemented*; use venue tools or APIs.        |
 
 Lighter's [multi-asset margin](https://docs.lighter.xyz/trading/multi-asset-margin) lets Unified Trading
 Accounts use supported collateral assets for perpetual and spot trading. The adapter exposes neither

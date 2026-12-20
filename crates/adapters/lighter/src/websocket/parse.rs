@@ -31,7 +31,7 @@ use nautilus_model::{
         OrderTriggered, OrderUpdated,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{LIMIT_ORDER_TYPES, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -52,11 +52,11 @@ use crate::{
         },
     },
     http::{
-        models::{LighterOrder, LighterPriceLevel, LighterTrade},
+        models::{LighterBinaryOptionPosition, LighterOrder, LighterPriceLevel, LighterTrade},
         parse::parse_trade_tick,
     },
     websocket::{
-        dispatch::{OrderIdentity, OrderShapeSnapshot},
+        dispatch::{OrderIdentity, OrderShapeSnapshot, price_to_ticks},
         messages::{
             LighterAsset, LighterMarketStats, LighterPosition, LighterSpotMarketStats,
             LighterTicker, LighterUserStats, LighterWsCandle, LighterWsOrderBook,
@@ -1147,6 +1147,110 @@ pub fn parse_ws_position_status_report(
     Ok(report)
 }
 
+pub(crate) fn binary_option_settlement_cap(bo: &BinaryOption) -> Option<i32> {
+    bo.info
+        .as_ref()
+        .and_then(|params| params.get_i64("settlement_cap"))
+        .and_then(|cap| i32::try_from(cap).ok())
+        .or_else(|| {
+            let max_price = bo.max_price?;
+            let max_ticks = price_to_ticks(&max_price, bo.price_precision).ok()?;
+            i32::try_from(max_ticks).ok()?.checked_add(1)
+        })
+}
+
+pub(crate) fn binary_option_full_payout(instrument: &InstrumentAny) -> Option<Decimal> {
+    let InstrumentAny::BinaryOption(bo) = instrument else {
+        return None;
+    };
+
+    let settlement_cap = binary_option_settlement_cap(bo)?;
+    (settlement_cap > 0)
+        .then(|| Decimal::new(i64::from(settlement_cap), u32::from(bo.price_precision)))
+}
+
+/// Parses a Lighter binary option position payload into a [`PositionStatusReport`].
+///
+/// Maps `sign = 1` to [`PositionSide::Long`] (long YES) and `sign = -1` to
+/// [`PositionSide::Short`] (short YES) with non-negative `size`. Converts a NO
+/// average entry price to `full_payout - avg_entry_price` in YES terms. Maps a
+/// zero `size` to [`PositionSide::Flat`] with `avg_px_open = None`.
+///
+/// # Errors
+///
+/// Returns an error if `instrument` is not a [`BinaryOption`] with a positive
+/// full payout, `sign` is not `-1` or `1`, `size` or `entry_quote` is negative,
+/// `size` loses precision or fails [`Quantity`] conversion at the instrument
+/// precision, or a nonzero position has `avg_entry_price` outside
+/// `[0, full_payout]`.
+pub fn parse_ws_binary_option_position_status_report(
+    position: &LighterBinaryOptionPosition,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) -> anyhow::Result<PositionStatusReport> {
+    let full_payout = binary_option_full_payout(instrument).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Lighter binary option full payout unavailable for {}",
+            instrument.id(),
+        )
+    })?;
+
+    anyhow::ensure!(
+        position.sign == 1 || position.sign == -1,
+        "invalid Lighter binary option position sign {}, expected -1 or 1",
+        position.sign,
+    );
+    anyhow::ensure!(
+        position.entry_quote >= Decimal::ZERO,
+        "negative Lighter binary option entry_quote `{}` for {}",
+        position.entry_quote,
+        instrument.id(),
+    );
+
+    let quantity = quantity_from_decimal(position.size, instrument.size_precision())?;
+    anyhow::ensure!(
+        quantity.as_decimal() == position.size,
+        "Lighter binary option position size `{}` loses precision at size_precision={} for {}",
+        position.size,
+        instrument.size_precision(),
+        instrument.id(),
+    );
+
+    let (position_side, avg_px_open) = if quantity.is_zero() {
+        (PositionSide::Flat, None)
+    } else {
+        anyhow::ensure!(
+            position.avg_entry_price >= Decimal::ZERO && position.avg_entry_price <= full_payout,
+            "Lighter binary option avg_entry_price `{}` outside [0, {full_payout}] for {}",
+            position.avg_entry_price,
+            instrument.id(),
+        );
+
+        if position.sign > 0 {
+            (PositionSide::Long, Some(position.avg_entry_price))
+        } else {
+            let yes_avg_entry_price = full_payout
+                .checked_sub(position.avg_entry_price)
+                .context("Lighter binary option NO average entry price underflow")?;
+            (PositionSide::Short, Some(yes_avg_entry_price))
+        }
+    };
+
+    Ok(PositionStatusReport::new(
+        account_id,
+        instrument.id(),
+        position_side,
+        quantity,
+        ts_event,
+        ts_init,
+        Some(UUID4::new()),
+        None,
+        avg_px_open,
+    ))
+}
+
 /// Builds the per-asset [`AccountBalance`] before applying `user_stats.available_balance`.
 ///
 /// The total is `balance + margin_balance`, and `locked_balance` reserves resting spot orders.
@@ -1419,8 +1523,9 @@ fn client_order_id_from(str_field: Option<&str>, numeric_fallback: i64) -> Optio
 mod tests {
     use std::str::FromStr;
 
+    use nautilus_core::Params;
     use nautilus_model::{
-        enums::{AvgPxReconciliation, BarAggregation, PriceType},
+        enums::{AssetClass, AvgPxReconciliation, BarAggregation, PriceType},
         identifiers::{InstrumentId, StrategyId, Symbol, Venue},
         instruments::CryptoPerpetual,
         types::{Price, Quantity, currency::Currency},
@@ -1430,7 +1535,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::enums::LighterTradeType,
+        common::{enums::LighterTradeType, parse::parse_price_from_ticks},
         http::models::LighterTrade,
         websocket::messages::{LighterMarketStats, LighterSpotMarketStats},
     };
@@ -3922,5 +4027,190 @@ mod tests {
         assert_eq!(report.liquidity_side, expected.liquidity_side);
         assert_eq!(report.client_order_id, expected.client_order_id);
         assert_eq!(report.ts_event, expected.ts_event);
+    }
+
+    fn create_test_binary_option(settlement_cap: i64, price_precision: u8) -> InstrumentAny {
+        let info = Params::new(
+            [(
+                "settlement_cap".to_string(),
+                serde_json::Value::from(settlement_cap),
+            )]
+            .into_iter()
+            .collect(),
+        );
+
+        let max_ticks = (settlement_cap - 1) as u32;
+        let max_price =
+            parse_price_from_ticks(max_ticks, price_precision).expect("valid max price");
+        let min_price = parse_price_from_ticks(1, price_precision).expect("min price");
+        let instrument_id = InstrumentId::from("BTC-UPDOWN-15M-4206-BO.LIGHTER");
+
+        InstrumentAny::BinaryOption(
+            BinaryOption::builder()
+                .instrument_id(instrument_id)
+                .raw_symbol(Symbol::new("BTC-UPDOWN-15M"))
+                .asset_class(AssetClass::Cryptocurrency)
+                .currency(Currency::USDC())
+                .activation_ns(UnixNanos::from(1_000))
+                .expiration_ns(UnixNanos::from(2_000))
+                .price_precision(price_precision)
+                .size_precision(4)
+                .price_increment(min_price)
+                .size_increment(Quantity::from("0.0001"))
+                .max_price(max_price)
+                .min_price(min_price)
+                .info(info)
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[rstest]
+    #[case::long_yes(
+        1,
+        "100.0000",
+        "65.000000",
+        "0.65",
+        (100, 2),
+        (PositionSide::Long, "100.0000", Some("0.65")),
+    )]
+    #[case::short_no_converts_to_yes_price(
+        -1,
+        "100.0000",
+        "35.000000",
+        "0.35",
+        (100, 2),
+        (PositionSide::Short, "-100.0000", Some("0.65")),
+    )]
+    #[case::short_no_custom_payout(
+        -1,
+        "25.5000",
+        "8.925000",
+        "0.35",
+        (1000, 2),
+        (PositionSide::Short, "-25.5000", Some("9.65")),
+    )]
+    #[case::explicit_zero_yes(
+        1,
+        "0.0000",
+        "0.000000",
+        "0.00",
+        (100, 2),
+        (PositionSide::Flat, "0", None),
+    )]
+    #[case::explicit_zero_no(
+        -1,
+        "0.0000",
+        "0.000000",
+        "0.00",
+        (100, 2),
+        (PositionSide::Flat, "0", None),
+    )]
+    fn test_parse_ws_binary_option_position_status_report(
+        #[case] sign: i8,
+        #[case] size: &str,
+        #[case] entry_quote: &str,
+        #[case] avg_entry_price: &str,
+        #[case] book_spec: (i64, u8),
+        #[case] expected: (PositionSide, &str, Option<&str>),
+    ) {
+        let (settlement_cap, price_precision) = book_spec;
+        let (expected_side, expected_signed_qty, expected_avg_px) = expected;
+        let instrument = create_test_binary_option(settlement_cap, price_precision);
+
+        let position = LighterBinaryOptionPosition {
+            market_id: 4206,
+            sign,
+            size: Decimal::from_str(size).unwrap(),
+            entry_quote: Decimal::from_str(entry_quote).unwrap(),
+            avg_entry_price: Decimal::from_str(avg_entry_price).unwrap(),
+        };
+
+        let report = parse_ws_binary_option_position_status_report(
+            &position,
+            &instrument,
+            account_id(),
+            UnixNanos::from(10),
+            UnixNanos::from(20),
+        )
+        .unwrap();
+
+        assert_eq!(report.account_id, account_id());
+        assert_eq!(report.instrument_id, instrument.id());
+        assert_eq!(report.position_side, expected_side);
+        assert_eq!(report.quantity, Quantity::from(size));
+        assert_eq!(
+            report.signed_decimal_qty,
+            Decimal::from_str(expected_signed_qty).unwrap()
+        );
+        assert_eq!(
+            report.avg_px_open,
+            expected_avg_px.map(|px| Decimal::from_str(px).unwrap())
+        );
+        assert_eq!(report.liquidation_price, None);
+        assert_eq!(report.ts_last, UnixNanos::from(10));
+        assert_eq!(report.ts_init, UnixNanos::from(20));
+    }
+
+    #[rstest]
+    #[case::invalid_sign_zero(0, "10.0000", "5.000000", "0.50")]
+    #[case::invalid_sign_two(2, "10.0000", "5.000000", "0.50")]
+    #[case::negative_size(1, "-10.0000", "5.000000", "0.50")]
+    #[case::negative_entry_quote(1, "10.0000", "-1.000000", "0.50")]
+    #[case::sub_precision_nonzero_size(1, "0.00001", "0.000005", "0.50")]
+    #[case::negative_avg_entry_price(1, "10.0000", "5.000000", "-0.01")]
+    #[case::avg_entry_price_above_payout(-1, "10.0000", "10.500000", "1.05")]
+    fn test_parse_ws_binary_option_position_status_report_rejects_malformed(
+        #[case] sign: i8,
+        #[case] size: &str,
+        #[case] entry_quote: &str,
+        #[case] avg_entry_price: &str,
+    ) {
+        let instrument = create_test_binary_option(100, 2);
+
+        let position = LighterBinaryOptionPosition {
+            market_id: 4206,
+            sign,
+            size: Decimal::from_str(size).unwrap(),
+            entry_quote: Decimal::from_str(entry_quote).unwrap(),
+            avg_entry_price: Decimal::from_str(avg_entry_price).unwrap(),
+        };
+
+        assert!(
+            parse_ws_binary_option_position_status_report(
+                &position,
+                &instrument,
+                account_id(),
+                UnixNanos::from(10),
+                UnixNanos::from(20),
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest]
+    fn test_parse_ws_binary_option_position_status_report_rejects_non_binary_option() {
+        let perp = create_test_instrument();
+
+        let position = LighterBinaryOptionPosition {
+            market_id: 0,
+            sign: 1,
+            size: Decimal::from_str("10.0000").unwrap(),
+            entry_quote: Decimal::from_str("5.000000").unwrap(),
+            avg_entry_price: Decimal::from_str("0.50").unwrap(),
+        };
+
+        assert!(
+            parse_ws_binary_option_position_status_report(
+                &position,
+                &perp,
+                account_id(),
+                UnixNanos::from(10),
+                UnixNanos::from(20),
+            )
+            .is_err()
+        );
     }
 }

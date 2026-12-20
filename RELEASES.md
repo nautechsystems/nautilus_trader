@@ -15,6 +15,7 @@ Released on TBD (UTC).
 - Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
 - Added Lighter Core binary options limit and market order execution and taker-delay handling
 - Added Lighter Core binary options collateral accounting and zero-fee settlement fill parsing
+- Added Lighter Core binary options position reporting, reconciliation, and collateral reserve sync
 - Added Lighter integrator fee ticks to reported fill commission calculations across markets
 - Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
@@ -44,7 +45,8 @@ Released on TBD (UTC).
 - Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
 - Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
 - Changed Lighter `NautilusWsMessage`, `LighterWsChannel`, and `LighterWsChannelKind`. Handle `BinaryOptionMarketStats`
-- Changed Lighter `NautilusWsMessage`. Handle the `BinaryOptionPositions` variant in exhaustive matches
+- Changed Lighter `ExecutionReport`. Handle the `Settlement` variant in exhaustive matches
+- Changed Lighter `NautilusWsMessage`. Update `BinaryOptionPosition*` and `AccountOrdersSnapshot` matches
 - Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
 - Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
 - Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
