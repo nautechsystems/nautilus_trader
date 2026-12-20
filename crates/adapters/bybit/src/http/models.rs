@@ -1345,6 +1345,8 @@ pub struct BybitPosition {
     pub updated_time: String,
     #[serde(default)]
     pub open_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_delta_ratio: Option<String>,
 }
 
 const fn default_position_seq() -> i64 {
@@ -2700,13 +2702,34 @@ mod tests {
 
         let response: BybitPositionListResponse = serde_json::from_str(json)
             .expect("Failed to parse position list with missing conditional fields");
-
         let position = &response.result.list[0];
+        let serialized = serde_json::to_value(position).unwrap();
+
         assert!(!position.is_reduce_only);
         assert_eq!(position.seq, -1);
         assert_eq!(position.mmr_sys_updated_time, "");
         assert_eq!(position.leverage_sys_updated_time, "");
         assert_eq!(position.open_time, 0);
+        assert_eq!(position.net_delta_ratio, None);
+        assert_eq!(serialized.get("netDeltaRatio"), None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::populated("0.01234567890123456789")]
+    fn deserialize_position_net_delta_ratio(#[case] expected: &str) {
+        let mut json: serde_json::Value = serde_json::from_str(&load_test_json(
+            "http_get_positions_portfolio_margin_linear.json",
+        ))
+        .unwrap();
+        json["result"]["list"][0]["netDeltaRatio"] = serde_json::json!(expected);
+
+        let response: BybitPositionListResponse = serde_json::from_value(json).unwrap();
+
+        assert_eq!(
+            response.result.list[0].net_delta_ratio.as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]
