@@ -49,7 +49,7 @@ use crate::common::{
     credential::SigningCredential,
     enums::{BinanceEnvironment, BinanceRateLimitInterval, BinanceRateLimitType},
     http::{BinanceHttpBackoff, BinanceHttpEndpointScope, sha256},
-    http_weights::{papi_route, request_weight_papi},
+    http_weights::{papi_creates_download, papi_route, request_weight_papi},
     models::BinanceErrorResponse,
     urls::get_papi_base_url,
 };
@@ -331,6 +331,12 @@ impl BinanceRawPapiHttpClient {
 
     /// Performs a GET request and deserializes the response body.
     ///
+    /// The PAPI client does not retry requests that create history download jobs. Download link
+    /// lookups can retry on transient failures.
+    ///
+    /// If creation has an unknown outcome, Binance may already have created the job and counted
+    /// it toward the monthly download limit.
+    ///
     /// # Errors
     ///
     /// Returns an error if the request fails or response deserialization fails.
@@ -436,11 +442,12 @@ impl BinanceRawPapiHttpClient {
             return operation().await;
         }
 
+        let retry_safe = !papi_creates_download(path);
         self.retry_manager
             .invocation(
                 path,
                 operation,
-                |e| e.is_retryable(),
+                |e| retry_safe && e.is_retryable(),
                 |e| match e {
                     RetryError::Canceled => {
                         BinancePapiHttpError::Canceled("HTTP requests canceled".to_string())
@@ -899,8 +906,15 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[rstest]
+    #[case("/papi/v1/balance", "asset=BTC")]
+    #[case(
+        "/papi/v1/cm/order/asyn",
+        "startTime=1623319461670&endTime=1641782889000"
+    )]
+    #[case("/papi/v1/cm/order/asyn/id", "downloadId=545923594199212032")]
     #[tokio::test]
-    async fn test_signed_get_captures_exact_request() {
+    async fn test_signed_get_captures_exact_request(#[case] path: &str, #[case] params: &str) {
         let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let app = Router::new().fallback(any(
@@ -935,10 +949,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = new_client(&url, Some(5_000)).await;
-        let params = json!({"asset": "BTC"});
-        let result: Result<serde_json::Value, _> = client
-            .get("/papi/v1/balance", Some(&params), true, false)
-            .await;
+        let pairs: Vec<(&str, &str)> = params
+            .split('&')
+            .map(|pair| pair.split_once('=').unwrap())
+            .collect();
+        let result: Result<serde_json::Value, _> =
+            client.get(path, Some(&pairs), true, false).await;
 
         server.abort();
 
@@ -948,28 +964,21 @@ mod tests {
         let request = &requests[0];
 
         assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/papi/v1/balance");
+        assert_eq!(request.path, path);
         assert_eq!(request.api_key_header.as_deref(), Some("papi-test-key"));
 
         // Signed query: params, timestamp, recvWindow, signature; the signature must sign
         // everything before it.
-        let parts: Vec<&str> = request.query.split('&').collect();
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "asset=BTC");
-        assert!(parts[1].starts_with("timestamp="));
-        assert_eq!(parts[2], "recvWindow=5000");
-        assert!(parts[3].starts_with("signature="));
-
-        let signed = request
-            .query
-            .split("&signature=")
-            .next()
+        let (signed, signature) = request.query.split_once("&signature=").unwrap();
+        let timestamp = signed
+            .strip_prefix(params)
             .unwrap()
-            .to_string();
-        assert_eq!(
-            parts[3].trim_start_matches("signature="),
-            hmac_signature(&signed)
-        );
+            .strip_prefix("&timestamp=")
+            .unwrap()
+            .strip_suffix("&recvWindow=5000")
+            .unwrap();
+        timestamp.parse::<u64>().unwrap();
+        assert_eq!(signature, hmac_signature(signed));
     }
 
     #[tokio::test]
@@ -1328,8 +1337,16 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case("/papi/v1/balance", None)]
+    #[case("/papi/v1/cm/order/asyn/id", Some("545923594199212032"))]
+    #[case("/cm/trade/asyn/id", Some("545923594199212032"))]
+    #[case("cm/income/asyn/id", Some("545923594199212032"))]
     #[tokio::test]
-    async fn test_get_retries_after_venue_throttle() {
+    async fn test_get_retries_after_venue_throttle(
+        #[case] path: &str,
+        #[case] download_id: Option<&str>,
+    ) {
         let requests = Arc::new(AtomicUsize::new(0));
         let captured = requests.clone();
         let app = Router::new().fallback(any(move || {
@@ -1357,19 +1374,112 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = new_client(&url, None).await;
-        let result: Result<serde_json::Value, _> = client
-            .get::<serde_json::Value, _>(
-                "/papi/v1/balance",
-                None::<&serde_json::Value>,
-                true,
-                false,
-            )
-            .await;
+        let params = download_id.map(|id| [("downloadId", id)]);
+        let result: Result<serde_json::Value, _> =
+            client.get(path, params.as_ref(), true, false).await;
 
         server.abort();
 
         result.unwrap();
         assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[rstest]
+    #[case("/papi/v1/cm/order/asyn", "/papi/v1/cm/order/asyn")]
+    #[case("/cm/trade/asyn", "/papi/v1/cm/trade/asyn")]
+    #[case("cm/income/asyn", "/papi/v1/cm/income/asyn")]
+    #[case("/papi/v1/um/order/asyn", "/papi/v1/um/order/asyn")]
+    #[case("/um/trade/asyn", "/papi/v1/um/trade/asyn")]
+    #[case("um/income/asyn", "/papi/v1/um/income/asyn")]
+    #[tokio::test]
+    async fn test_download_creation_is_sent_once_after_unknown_outcome(
+        #[case] path: &str,
+        #[case] expected_path: &str,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(any(move |uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                let mut captured = captured.lock().unwrap();
+                captured.push(uri.path().to_string());
+
+                if captured.len() == 1 {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"code": -1007, "msg": "Execution status unknown"})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"downloadId": "546975389218332672"})),
+                    )
+                        .into_response()
+                }
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = new_client(&url, None).await;
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let result: Result<serde_json::Value, _> =
+            client.get(path, Some(&params), true, false).await;
+
+        server.abort();
+
+        assert_eq!(requests.lock().unwrap().as_slice(), [expected_path]);
+
+        match result {
+            Err(BinancePapiHttpError::BinanceError {
+                code,
+                status,
+                message,
+                retry_after,
+            }) => {
+                assert_eq!(code, -1007);
+                assert_eq!(status, 503);
+                assert_eq!(message, "Execution status unknown");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected BinanceError, was {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_download_creation_deadline_includes_ip_backoff() {
+        let client = new_client("http://127.0.0.1:1", None).await;
+        client
+            .backoff
+            .observe(429, Some(-1003), Some(Duration::from_secs(60)));
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let result: Result<serde_json::Value, _> = tokio::time::timeout(
+            Duration::from_secs(31),
+            client.get("/cm/order/asyn", Some(&params), true, false),
+        )
+        .await
+        .expect("request deadline should expire before the IP backoff");
+
+        match result {
+            Err(BinancePapiHttpError::Timeout(message)) => {
+                assert_eq!(message, "Request exceeded 30000ms");
+            }
+            other => panic!("expected Timeout, was {other:?}"),
+        }
     }
 
     #[rstest]
@@ -1561,6 +1671,67 @@ mod tests {
         let order = client.rate_limit_keys(&Method::POST, "/papi/v1/um/order", "", true);
         assert_eq!(order.len(), 2);
         assert!(order[1].as_str().starts_with("binance:orders"));
+    }
+
+    #[tokio::test]
+    async fn test_download_creation_requires_full_ip_weight_before_dispatch() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(any(move |uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                captured.lock().unwrap().push(uri.path().to_string());
+                axum::Json(json!({"downloadId": "545923594199212032"}))
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let _limiter = BinanceRawPapiHttpClient::request_rate_limiter(
+            BinancePapiRequestScope {
+                endpoint: BinanceHttpEndpointScope::Custom {
+                    environment: BinanceEnvironment::Live,
+                    base_url: url.clone(),
+                },
+                proxy_url_digest: None,
+            },
+            Quota::per_minute(NonZeroU32::new(1_000).unwrap()),
+        );
+
+        let client = new_client(&url, None).await;
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let creation: Result<serde_json::Value, _> = client
+            .get("/cm/order/asyn", Some(&params), true, false)
+            .await;
+        let params = [("downloadId", "545923594199212032")];
+        let lookup: serde_json::Value = client
+            .get("cm/order/asyn/id", Some(&params), true, false)
+            .await
+            .unwrap();
+
+        server.abort();
+
+        match creation {
+            Err(BinancePapiHttpError::ValidationError(message)) => assert_eq!(
+                message,
+                "HTTP error occurred: Rate limit reservation weight 1500 exceeds burst capacity 1000"
+            ),
+            other => panic!("expected ValidationError, was {other:?}"),
+        }
+
+        assert_eq!(lookup, json!({"downloadId": "545923594199212032"}));
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            ["/papi/v1/cm/order/asyn/id"]
+        );
     }
 
     #[rstest]
