@@ -97,7 +97,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, VenueOrderId,
     },
-    instruments::{InstrumentAny, stubs::currency_pair_btcusdt},
+    instruments::{Instrument, InstrumentAny, stubs::currency_pair_btcusdt},
     orders::{
         LimitOrder, MarketIfTouchedOrder, Order, OrderAny, OrderList, OrderTestBuilder,
         StopLimitOrder, StopMarketOrder, TrailingStopMarketOrder, stubs::TestOrderEventStubs,
@@ -112,7 +112,7 @@ use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::json;
 
-use crate::run_report_task;
+use crate::{execution_reconciliation, run_report_task};
 
 const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
 
@@ -273,8 +273,14 @@ async fn handle_ws_trading(
 ) -> Response {
     let captured_ws_trading_messages = state.captured_ws_trading_messages;
     let cancel_response = state.responses.cancel;
+    let modify_response = state.responses.modify;
     ws.on_upgrade(move |socket| {
-        handle_ws_trading_connection(socket, captured_ws_trading_messages, cancel_response)
+        handle_ws_trading_connection(
+            socket,
+            captured_ws_trading_messages,
+            cancel_response,
+            modify_response,
+        )
     })
 }
 
@@ -282,6 +288,7 @@ async fn handle_ws_trading_connection(
     mut socket: WebSocket,
     captured_ws_trading_messages: Option<CapturedWsTradingMessages>,
     cancel_response: CommandResponse,
+    modify_response: CommandResponse,
 ) {
     while let Some(Ok(msg)) = socket.recv().await {
         let Message::Text(text) = msg else {
@@ -353,15 +360,21 @@ async fn handle_ws_trading_connection(
                 },
                 "rateLimits": []
             }),
-            (Some("order.modify"), _) => json!({
-                "id": request_id,
-                "status": 400,
-                "error": {
-                    "code": -4028,
-                    "msg": "Price or quantity not changed"
-                },
-                "rateLimits": []
-            }),
+            (Some("order.modify"), _) => match modify_response {
+                CommandResponse::Success => json!({
+                    "id": request_id,
+                    "status": 200,
+                    "result": amended_order_response(&parsed["params"]),
+                    "rateLimits": []
+                }),
+                CommandResponse::VenueReject { code, msg } => json!({
+                    "id": request_id,
+                    "status": 400,
+                    "error": { "code": code, "msg": msg },
+                    "rateLimits": []
+                }),
+                _ => continue,
+            },
             _ => continue,
         };
 
@@ -430,7 +443,9 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
         )
         .route(
             "/dapi/v1/order",
-            delete(handle_order_cancel).get(handle_order_query),
+            delete(handle_order_cancel)
+                .put(handle_order_modify)
+                .get(handle_order_query),
         )
         .route(
             "/fapi/v1/batchOrders",
@@ -1117,12 +1132,24 @@ async fn handle_order_cancel(
 async fn handle_order_modify(
     State(state): State<CommandResponseState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !has_auth_headers(&headers) {
         return unauthorized_response();
     }
+
+    let response = amended_order_response(&json!(&query));
+    record_query(&state, "orderModify", query);
     state.request_count.fetch_add(1, Ordering::Relaxed);
-    command_response(state.responses.modify, &load_fixture("order_response.json"))
+    command_response(state.responses.modify, &response)
+}
+
+fn amended_order_response(params: &serde_json::Value) -> serde_json::Value {
+    let mut response = load_fixture("order_response.json");
+    response["origQty"] = params["quantity"].clone();
+    response["price"] = params["price"].clone();
+    response["reduceOnly"] = json!(params["reduceOnly"] == "true");
+    response
 }
 
 async fn handle_order_query(
@@ -5455,6 +5482,414 @@ async fn test_explicit_venue_modify_rejection_emits_modify_rejected() {
         }
         other => panic!("Expected ModifyRejected event, was {other:?}"),
     }
+}
+
+#[rstest]
+#[case::usdm_reduce_only_rest(
+    BinanceProductType::UsdM,
+    OrderType::Limit,
+    false,
+    true,
+    false,
+    Some("true")
+)]
+#[case::usdm_reduce_only_ws(
+    BinanceProductType::UsdM,
+    OrderType::Limit,
+    true,
+    true,
+    false,
+    Some("true")
+)]
+#[case::usdm_regular_rest(BinanceProductType::UsdM, OrderType::Limit, false, false, false, None)]
+#[case::usdm_regular_ws(BinanceProductType::UsdM, OrderType::Limit, true, false, false, None)]
+#[case::usdm_hedge_rest(BinanceProductType::UsdM, OrderType::Limit, false, true, true, None)]
+#[case::usdm_hedge_ws(BinanceProductType::UsdM, OrderType::Limit, true, true, true, None)]
+#[case::coinm_reduce_only(BinanceProductType::CoinM, OrderType::Limit, false, true, false, None)]
+#[case::usdm_stop_limit(
+    BinanceProductType::UsdM,
+    OrderType::StopLimit,
+    false,
+    true,
+    false,
+    None
+)]
+#[tokio::test]
+async fn test_modify_order_reduce_only_wire_parameter(
+    #[case] product_type: BinanceProductType,
+    #[case] order_type: OrderType,
+    #[case] websocket: bool,
+    #[case] reduce_only: bool,
+    #[case] hedge_mode: bool,
+    #[case] expected: Option<&str>,
+) {
+    let captured_queries = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_ws_messages = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        captured_queries: Some(captured_queries.clone()),
+        captured_ws_trading_messages: Some(captured_ws_messages.clone()),
+        report_fixture_mode: ReportFixtureMode::Empty,
+        hedge_mode,
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (mut client, _rx, cache) = if websocket {
+        create_test_execution_client_with_ws_trading(
+            format!("http://{addr}"),
+            format!("ws://{addr}/ws"),
+            format!("ws://{addr}/ws-fapi/v1"),
+        )
+    } else {
+        create_test_execution_client_for_product(
+            format!("http://{addr}"),
+            format!("ws://{addr}/ws"),
+            product_type,
+        )
+    };
+
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let coinm = product_type == BinanceProductType::CoinM;
+    let instrument_id = if coinm {
+        InstrumentId::from("BTCUSD_260925.BINANCE")
+    } else {
+        test_instrument_id()
+    };
+
+    let client_order_id = ClientOrderId::new("modify-reduce-only");
+    let order = OrderTestBuilder::new(order_type)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(if coinm { "2" } else { "0.003" }))
+        .price(Price::from("50000.00"))
+        .trigger_price(Price::from("49000.00"))
+        .trigger_type(TriggerType::MarkPrice)
+        .reduce_only(reduce_only)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+    let mut command = modify_order_command(client_order_id);
+    command.instrument_id = instrument_id;
+    command.quantity = Some(Quantity::from(if coinm { "1" } else { "0.002" }));
+    client.modify_order(command).unwrap();
+
+    let expected_symbol = if coinm { "BTCUSD_260925" } else { "BTCUSDT" };
+    let expected_client_id = encode_broker_id(&client_order_id, BINANCE_NAUTILUS_FUTURES_BROKER_ID);
+
+    let params = captured_modify_params(websocket, &captured_queries, &captured_ws_messages).await;
+
+    let order_id = if websocket {
+        json!(12345)
+    } else {
+        json!("12345")
+    };
+
+    assert_eq!(
+        params.get("reduceOnly"),
+        expected.map(serde_json::Value::from).as_ref()
+    );
+    assert_eq!(params.get("positionSide"), None);
+    assert_eq!(params["symbol"], expected_symbol);
+    assert_eq!(params["side"], "SELL");
+    assert_eq!(params["orderId"], order_id);
+    assert_eq!(params["origClientOrderId"], expected_client_id);
+    assert_eq!(params["quantity"], if coinm { "1" } else { "0.002" });
+    assert_eq!(params["price"], "51000.00");
+
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[rstest]
+#[case::accepted(true)]
+#[case::rejected(false)]
+#[tokio::test]
+async fn test_claimed_reduce_only_modify(
+    #[case] accepted: bool,
+    #[values((false, json!("12345678")), (true, json!(12_345_678)))] transport: (
+        bool,
+        serde_json::Value,
+    ),
+) {
+    let (websocket, expected_order_id) = transport;
+    let captured_queries = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_ws_messages = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let modify = if accepted {
+        CommandResponse::Success
+    } else {
+        CommandResponse::VenueReject {
+            code: -5047,
+            msg: "The original order is not a reduce-only order",
+        }
+    };
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses {
+            modify,
+            ..Default::default()
+        },
+        request_count: Arc::new(AtomicUsize::new(0)),
+        captured_queries: Some(captured_queries.clone()),
+        captured_ws_trading_messages: Some(captured_ws_messages.clone()),
+        report_fixture_mode: ReportFixtureMode::Empty,
+        hedge_mode: false,
+    })
+    .layer(middleware::from_fn(
+        |request: Request, next: Next| async move {
+            if request.method() == Method::GET && request.uri().path() == "/fapi/v1/openOrders" {
+                let mut order = load_fixture("order_response.json");
+                order["side"] = json!("SELL");
+                order["reduceOnly"] = json!(true);
+                order["origQty"] = json!("0.002");
+                order["price"] = json!("5000.00");
+                return json_response(&json!([order]));
+            }
+
+            next.run(request).await
+        },
+    ));
+
+    let (router, injector) = with_ws_injector(router);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let http_url = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws-inject");
+
+    let (mut client, mut rx, cache) = if websocket {
+        create_test_execution_client_with_ws_trading(
+            http_url,
+            ws_url,
+            format!("ws://{addr}/ws-fapi/v1"),
+        )
+    } else {
+        create_test_execution_client(http_url, ws_url)
+    };
+
+    let account_id = AccountId::from("BINANCE-001");
+    let strategy_id = test_strategy_id();
+    let instrument_id = test_instrument_id();
+    let client_order_id = ClientOrderId::from("testOrder123");
+    let venue_order_id = VenueOrderId::from("12345678");
+    add_test_account_to_cache(&cache, account_id);
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(mass_status.order_reports()[&venue_order_id].reduce_only);
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_external_order_claims(strategy_id, &[instrument_id].into())
+        .unwrap();
+    manager.reconcile_execution_mass_status(&mass_status, &engine);
+    let original = cache.borrow().order_owned(&client_order_id).unwrap();
+    assert_eq!(original.strategy_id(), strategy_id);
+    assert_eq!(original.account_id(), Some(account_id));
+    assert!(original.init_event().reconciliation);
+    assert!(original.is_reduce_only());
+    assert_eq!(original.status(), OrderStatus::Accepted);
+
+    let quantity = Quantity::from("0.001");
+    let price = Price::from("4900.00");
+    let mut command = modify_order_command(client_order_id);
+    command.venue_order_id = Some(venue_order_id);
+    command.quantity = Some(quantity);
+    command.price = Some(price);
+    let command_id = command.command_id;
+    let mut pending = OrderPendingUpdateSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .account_id(account_id)
+        .venue_order_id(venue_order_id)
+        .build();
+    pending.causation_id = Some(command_id);
+    engine
+        .borrow_mut()
+        .process(&OrderEventAny::PendingUpdate(pending));
+    engine
+        .borrow_mut()
+        .execute(TradingCommand::ModifyOrder(command));
+
+    let params = captured_modify_params(websocket, &captured_queries, &captured_ws_messages).await;
+    assert_eq!(params["orderId"], expected_order_id);
+    assert_eq!(params["reduceOnly"], "true");
+    assert_eq!(params["quantity"], quantity.to_string());
+    assert_eq!(params["price"], price.to_string());
+    assert_eq!(quantity.as_decimal() * price.as_decimal(), dec!(4.90));
+    assert_eq!(
+        cache
+            .borrow()
+            .instrument(&instrument_id)
+            .unwrap()
+            .min_notional(),
+        Some(Money::from("5 USDT")),
+    );
+
+    if !accepted {
+        let event = recv_until(&mut rx, |event| {
+            matches!(
+                event,
+                ExecutionEvent::Order(order_event) if order_event.client_order_id() == client_order_id
+            )
+        })
+        .await;
+
+        let ExecutionEvent::Order(event) = event else {
+            unreachable!()
+        };
+
+        assert_claimed_modify_rejected(&event, &original, command_id, websocket);
+        engine.borrow_mut().process(&event);
+
+        let rejected_order = cache.borrow().order_owned(&client_order_id).unwrap();
+        assert_eq!(rejected_order.status(), original.status());
+        assert_eq!(rejected_order.quantity(), original.quantity());
+        assert_eq!(rejected_order.price(), original.price());
+        assert_eq!(rejected_order.is_reduce_only(), original.is_reduce_only());
+        assert_no_order_event_matching(&mut rx, |event| {
+            matches!(event, OrderEventAny::Updated(updated) if updated.client_order_id == client_order_id)
+        })
+        .await;
+    } else if !websocket {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Updated(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Order(event) = event else {
+            unreachable!()
+        };
+
+        engine.borrow_mut().process(&event);
+    }
+
+    let (expected_qty, expected_price) = if accepted {
+        (quantity, price)
+    } else {
+        (original.quantity(), original.price().unwrap())
+    };
+
+    let mut update: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    let update_time = original.ts_last().as_u64() / 1_000_000 + 1;
+    update["E"] = json!(update_time);
+    update["T"] = json!(update_time);
+    update["o"]["c"] = json!(client_order_id.to_string());
+    update["o"]["S"] = json!("SELL");
+    update["o"]["o"] = json!("LIMIT");
+    update["o"]["ot"] = json!("LIMIT");
+    update["o"]["sp"] = json!("0");
+    update["o"]["ps"] = json!("BOTH");
+    update["o"]["R"] = json!(true);
+    update["o"]["x"] = json!(if accepted { "AMENDMENT" } else { "NEW" });
+    update["o"]["i"] = json!(12_345_678);
+    update["o"]["q"] = json!(expected_qty.to_string());
+    update["o"]["p"] = json!(expected_price.to_string());
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    injector.send(update.to_string()).unwrap();
+
+    let observed = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Report(report) = observed else {
+        unreachable!()
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+
+    let final_order = cache.borrow().order_owned(&client_order_id).unwrap();
+    assert_eq!(final_order.status(), OrderStatus::Accepted);
+    assert_eq!(final_order.quantity(), expected_qty);
+    assert_eq!(final_order.price(), Some(expected_price));
+    assert!(final_order.is_reduce_only());
+
+    if accepted {
+        assert_claimed_modify_updated(
+            final_order.last_event(),
+            &original,
+            expected_qty,
+            expected_price,
+            websocket,
+        );
+    }
+
+    server.abort();
+}
+
+fn assert_claimed_modify_rejected(
+    event: &OrderEventAny,
+    original: &OrderAny,
+    command_id: nautilus_core::UUID4,
+    websocket: bool,
+) {
+    let OrderEventAny::ModifyRejected(rejected) = event else {
+        panic!("Expected claimed order rejection, was {event:?}");
+    };
+
+    let reason = if websocket {
+        "code=-5047: The original order is not a reduce-only order"
+    } else {
+        "modify-order-error: Binance error -5047 (HTTP 400): The original order is not a reduce-only order"
+    };
+
+    assert_claimed_order_identity(event, original);
+    assert_eq!(rejected.causation_id, Some(command_id));
+    assert!(!rejected.reconciliation);
+    assert_eq!(rejected.reason, reason);
+}
+
+fn assert_claimed_modify_updated(
+    event: &OrderEventAny,
+    original: &OrderAny,
+    quantity: Quantity,
+    price: Price,
+    reconciliation: bool,
+) {
+    let OrderEventAny::Updated(updated) = event else {
+        panic!("Expected claimed order update, was {event:?}");
+    };
+
+    assert_claimed_order_identity(event, original);
+    assert_eq!(updated.quantity, quantity);
+    assert_eq!(updated.price, Some(price));
+    assert_eq!(updated.reconciliation, reconciliation);
+}
+
+fn assert_claimed_order_identity(event: &OrderEventAny, order: &OrderAny) {
+    assert_eq!(event.trader_id(), order.trader_id());
+    assert_eq!(event.client_order_id(), order.client_order_id());
+    assert_eq!(event.strategy_id(), order.strategy_id());
+    assert_eq!(event.instrument_id(), order.instrument_id());
+    assert_eq!(event.account_id(), order.account_id());
+    assert_eq!(event.venue_order_id(), order.venue_order_id());
 }
 
 #[rstest]
@@ -9986,6 +10421,20 @@ async fn wait_for_ws_trading_method(
         .unwrap()
 }
 
+async fn captured_modify_params(
+    websocket: bool,
+    captured_queries: &CapturedQueries,
+    captured_ws_messages: &CapturedWsTradingMessages,
+) -> serde_json::Value {
+    if websocket {
+        let message = wait_for_ws_trading_method(captured_ws_messages, "order.modify").await;
+        message["params"].clone()
+    } else {
+        let request = wait_for_query(captured_queries, "orderModify").await;
+        json!(request.query)
+    }
+}
+
 fn assert_query_symbol(query: &HashMap<String, String>) {
     assert_query_symbol_eq(query, "BTCUSDT", "BTCUSDT-PERP");
 }
@@ -10398,7 +10847,18 @@ async fn test_cancel_order_ws_local_venue_order_id_parse_failure_does_not_emit_c
 #[rstest]
 #[tokio::test]
 async fn test_modify_order_ws_rejection_emits_modify_rejected() {
-    let addr = start_exec_test_server().await;
+    let (addr, _) = start_exec_test_server_with_ws_trading_capture_and_hedge_mode(
+        false,
+        CommandResponses {
+            modify: CommandResponse::VenueReject {
+                code: -4028,
+                msg: "Price or quantity not changed",
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
     let base_url_http = format!("http://{addr}");
     let base_url_ws = format!("ws://{addr}/ws");
     let base_url_ws_trading = format!("ws://{addr}/ws-fapi/v1");
@@ -11043,7 +11503,7 @@ async fn handle_ws_injectable_connection(mut socket: WebSocket, injector: WsInje
     }
 }
 
-async fn start_injectable_test_server() -> (SocketAddr, WsInjector) {
+fn with_ws_injector(router: Router) -> (Router, WsInjector) {
     let (tx, _) = tokio::sync::broadcast::channel::<String>(16);
     let ws_injector: WsInjector = Arc::new(tx);
 
@@ -11053,10 +11513,15 @@ async fn start_injectable_test_server() -> (SocketAddr, WsInjector) {
         async move { ws.on_upgrade(move |socket| handle_ws_injectable_connection(socket, inj)) }
     });
 
-    let router = create_exec_test_router()
+    let router = router
         .route("/ws-inject", injectable_ws.clone())
         .route("/ws-inject/{listen_key}", injectable_ws);
 
+    (router, ws_injector)
+}
+
+async fn start_injectable_test_server() -> (SocketAddr, WsInjector) {
+    let (router, ws_injector) = with_ws_injector(create_exec_test_router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 

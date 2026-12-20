@@ -3103,6 +3103,31 @@ impl BinanceFuturesHttpClient {
         quantity: Quantity,
         price: Price,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.modify_order_with_reduce_only(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            client_order_id,
+            order_side,
+            quantity,
+            price,
+            false,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn modify_order_with_reduce_only(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        order_side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        reduce_only: bool,
+    ) -> anyhow::Result<OrderStatusReport> {
         anyhow::ensure!(
             venue_order_id.is_some() || client_order_id.is_some(),
             "Either venue_order_id or client_order_id must be provided"
@@ -3126,6 +3151,8 @@ impl BinanceFuturesHttpClient {
             side: binance_side,
             quantity: quantity.to_string(),
             price: price.to_string(),
+            reduce_only: (reduce_only && self.product_type == BinanceProductType::UsdM)
+                .then(|| "true".to_string()),
             recv_window: None,
         };
 

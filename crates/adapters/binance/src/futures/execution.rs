@@ -101,7 +101,10 @@ use super::{
                 RecoveryCtx, WsBuildParams, build_and_connect_user_stream, run_recovery_driver,
             },
         },
-        trading::{client::BinanceFuturesWsTradingClient, dispatch::dispatch_ws_trading_message},
+        trading::{
+            client::BinanceFuturesWsTradingClient,
+            dispatch::{PendingModify, dispatch_ws_trading_message},
+        },
     },
 };
 use crate::{
@@ -131,12 +134,13 @@ use crate::{
         conversions::{
             determine_position_side, normalize_futures_asset, reduce_only_param,
             trailing_offset_to_callback_rate, trailing_offset_to_callback_rate_string,
+            with_reduce_only_limit,
         },
         http::{
             client::order_type_to_binance_futures,
             models::BinanceFuturesAccountInfo,
             query::{
-                BatchOrderItem, BinanceCancelOrderParamsBuilder, BinanceModifyOrderParamsBuilder,
+                BatchOrderItem, BinanceCancelOrderParamsBuilder, BinanceModifyOrderParams,
                 BinanceNewOrderParams,
             },
         },
@@ -184,6 +188,7 @@ pub struct BinanceFuturesExecutionClient {
     config: Arc<BinanceExecutionClientConfig>,
     emitter: ExecutionEventEmitter,
     dispatch_state: Arc<WsDispatchState>,
+    pending_modifies: Arc<DashMap<String, PendingModify>>,
     product_type: BinanceProductType,
     http_client: BinanceFuturesHttpClient,
     ws_client: Arc<Mutex<Option<BinanceFuturesWebSocketClient>>>,
@@ -306,6 +311,7 @@ impl BinanceFuturesExecutionClient {
             config: Arc::new(config),
             emitter,
             dispatch_state: Arc::new(WsDispatchState::default()),
+            pending_modifies: Arc::new(DashMap::new()),
             product_type,
             http_client,
             ws_client: Arc::new(Mutex::new(None)),
@@ -2108,6 +2114,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     let account_id = self.core.account_id;
                     let clock = self.clock;
                     let dispatch_state = self.dispatch_state.clone();
+                    let pending_modifies = self.pending_modifies.clone();
 
                     self.session_tasks.spawn(async move {
                         while let Some(msg) = ws_trading_clone.recv().await {
@@ -2117,6 +2124,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                 account_id,
                                 clock,
                                 &dispatch_state,
+                                &pending_modifies,
                             );
                         }
                     })?;
@@ -2320,6 +2328,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             self.shutdown_errors.push(e.to_string());
         }
 
+        self.pending_modifies.clear();
         let unresolved = self.unresolved_cancellations().await;
         self.dispatch_state
             .cancels_unresolved
@@ -2733,7 +2742,12 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                         command.instrument_id,
                         order.position_side,
                     )?;
-
+                    let report = with_reduce_only_limit(
+                        report,
+                        http_client.product_type(),
+                        order.reduce_only == Some(true),
+                        order.position_side,
+                    );
                     emitter.send_order_status_report(with_venue_position_id(
                         report,
                         venue_position_id,
@@ -3050,51 +3064,46 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
 
         let command = cmd;
         let clock = self.clock;
+        let reduce_only = self.product_type == BinanceProductType::UsdM
+            && !self.is_hedge_mode()
+            && order.order_type() == OrderType::Limit
+            && order.is_reduce_only();
 
         if self.ws_trading_active() {
             let ws_client = self.ws_trading_client.as_ref().unwrap().clone();
-            let dispatch_state = self.dispatch_state.clone();
+            let pending_modifies = self.pending_modifies.clone();
 
-            let binance_side = BinanceSide::try_from(order_side)?;
-            let orig_client_order_id =
-                client_order_id.map(|id| encode_broker_id(&id, BINANCE_NAUTILUS_FUTURES_BROKER_ID));
+            let side = BinanceSide::try_from(order_side)?;
+            let orig_client_order_id = Some(encode_broker_id(
+                &command.client_order_id,
+                BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+            ));
+            let order_id = venue_order_id
+                .map(|id| id.inner().parse())
+                .transpose()
+                .context("failed to parse venue_order_id as numeric")?;
 
-            let mut modify_builder = BinanceModifyOrderParamsBuilder::default();
-            modify_builder
-                .symbol(format_binance_symbol(&instrument_id))
-                .side(binance_side)
-                .quantity(quantity.to_string())
-                .price(price.to_string());
+            let params = BinanceModifyOrderParams {
+                symbol: format_binance_symbol(&instrument_id),
+                order_id,
+                orig_client_order_id,
+                side,
+                quantity: quantity.to_string(),
+                price: price.to_string(),
+                reduce_only: reduce_only.then(|| "true".to_string()),
+                recv_window: None,
+            };
 
-            if let Some(venue_id) = venue_order_id {
-                let order_id: i64 = venue_id
-                    .inner()
-                    .parse()
-                    .context("failed to parse venue_order_id as numeric")?;
-                modify_builder.order_id(order_id);
-            }
-
-            if let Some(client_id) = orig_client_order_id {
-                modify_builder.orig_client_order_id(client_id);
-            }
-
-            let params = modify_builder
-                .build()
-                .context("failed to build modify params")?;
-
-            // Pre-register before sending to avoid response racing the insert
             let request_id = ws_client.next_request_id();
-            dispatch_state.pending_requests.insert(
-                request_id.clone(),
-                PendingRequest {
-                    command_id: Some(command.command_id),
-                    client_order_id: command.client_order_id,
-                    venue_order_id,
-                    operation: PendingOperation::Modify,
-                },
-            );
 
-            let http_client = self.http_client.clone();
+            let pending = PendingModify {
+                command_id: command.command_id,
+                client_order_id: command.client_order_id,
+                venue_order_id,
+                strategy_id: order.strategy_id(),
+                instrument_id: order.instrument_id(),
+            };
+
             self.spawn_task("modify_order_ws", async move {
                 let mut params = params;
                 http_client
@@ -3107,7 +3116,6 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     )
                     .await
                     .inspect_err(|e| {
-                        dispatch_state.pending_requests.remove(&request_id);
                         let ts_now = clock.get_time_ns();
 
                         let mut rejected = OrderModifyDenied::new(
@@ -3131,12 +3139,14 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                         emitter.send_order_event(OrderEventAny::ModifyDenied(rejected));
                     })?;
 
+                pending_modifies.insert(request_id.clone(), pending);
+
                 let result = ws_client
                     .modify_order_with_id(request_id.clone(), params)
                     .await;
 
                 if let Err(e) = result {
-                    dispatch_state.pending_requests.remove(&request_id);
+                    pending_modifies.remove(&request_id);
                     log::warn!(
                         "WS modify request failed for {}: {e}",
                         command.client_order_id
@@ -3153,7 +3163,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let dispatch_state = self.dispatch_state.clone();
         self.spawn_task("modify_order", async move {
             let result = http_client
-                .modify_order(
+                .modify_order_with_reduce_only(
                     account_id,
                     instrument_id,
                     venue_order_id,
@@ -3161,6 +3171,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     order_side,
                     quantity,
                     price,
+                    reduce_only,
                 )
                 .await;
 
@@ -3775,6 +3786,12 @@ impl FuturesReportClient {
                     instrument_id,
                     order.position_side,
                 )?;
+                let report = with_reduce_only_limit(
+                    report,
+                    self.product_type,
+                    order.reduce_only == Some(true),
+                    order.position_side,
+                );
                 Ok(Some(with_venue_position_id(report, venue_position_id)))
             }
             Err(BinanceFuturesHttpError::BinanceError { code: -2013, .. }) => {
@@ -3891,6 +3908,12 @@ impl FuturesReportClient {
                     instrument.id(),
                     order.position_side,
                 )?;
+                let report = with_reduce_only_limit(
+                    report,
+                    self.product_type,
+                    order.reduce_only == Some(true),
+                    order.position_side,
+                );
                 reports.push(with_venue_position_id(report, venue_position_id));
             }
         }
@@ -3994,6 +4017,12 @@ impl FuturesReportClient {
                 instrument.id(),
                 order.position_side,
             )?;
+            let report = with_reduce_only_limit(
+                report,
+                self.product_type,
+                order.reduce_only == Some(true),
+                order.position_side,
+            );
             reports.push(OpenOrderStatusReport {
                 report: with_venue_position_id(report, venue_position_id),
                 quantity_free_close_position_side: None,
@@ -5561,6 +5590,26 @@ mod tests {
             BinanceFuturesExecutionClient::new(core, config).unwrap(),
             cache,
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_disconnect_clears_pending_modifies() {
+        let (mut client, _) = test_execution_client("http://127.0.0.1:9".to_string());
+        client.pending_modifies.insert(
+            "pending-modify".to_string(),
+            PendingModify {
+                command_id: UUID4::new(),
+                client_order_id: ClientOrderId::from("TEST"),
+                venue_order_id: Some(VenueOrderId::from("12345")),
+                strategy_id: StrategyId::from("TESTER-001"),
+                instrument_id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            },
+        );
+
+        client.disconnect().await.unwrap();
+
+        assert!(client.pending_modifies.is_empty());
     }
 
     async fn wait_for_spawned_tasks(client: &BinanceFuturesExecutionClient) {

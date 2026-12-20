@@ -16,10 +16,17 @@
 //! Value conversions between Nautilus domain types and Binance Futures venue types.
 
 use nautilus_core::UnixNanos;
-use nautilus_model::{enums::OrderSide, types::Currency};
+use nautilus_model::{
+    enums::{OrderSide, OrderType},
+    reports::OrderStatusReport,
+    types::Currency,
+};
 use rust_decimal::Decimal;
 
-use crate::common::{enums::BinancePositionSide, parse::parse_millis};
+use crate::common::{
+    enums::{BinancePositionSide, BinanceProductType},
+    parse::parse_millis,
+};
 
 const BNFCR_ASSET: &str = "BNFCR";
 
@@ -83,6 +90,23 @@ pub(crate) const fn reduce_only_param(
     } else {
         None
     }
+}
+
+pub(crate) fn with_reduce_only_limit(
+    mut report: OrderStatusReport,
+    product_type: BinanceProductType,
+    reduce_only: bool,
+    position_side: Option<BinancePositionSide>,
+) -> OrderStatusReport {
+    if product_type == BinanceProductType::UsdM
+        && report.order_type == OrderType::Limit
+        && reduce_only
+        && matches!(position_side, None | Some(BinancePositionSide::Both))
+    {
+        report.reduce_only = true;
+    }
+
+    report
 }
 
 /// Converts a Nautilus trailing offset (percent) into a Binance `callbackRate` decimal.

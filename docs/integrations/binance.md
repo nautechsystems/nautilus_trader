@@ -219,6 +219,12 @@ order on the identified leg and prevents it from opening the opposite leg. See B
 [New Order API](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
 for the wire restrictions.
 
+On USD-M Futures in One-way Mode, the adapter sends `reduceOnly=true` when amending a reduce-only
+`LIMIT` order over REST or WebSocket. The flag leaves the order's reduce-only setting intact and
+skips the minimum-notional check when the original order is reduce-only. If the amendment sends
+`reduceOnly=true` for an original order with `reduceOnly=false`, Binance returns `-5047` and the adapter emits
+`OrderModifyRejected`. See the [USD-M Futures changelog](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/change-log#2026-09-15).
+
 #### Post-only restrictions
 
 Only *limit* order types support `post_only`.
