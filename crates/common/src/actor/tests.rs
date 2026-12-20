@@ -8093,6 +8093,7 @@ struct SharedPayloadTestActor {
     core: DataActorCore,
     deltas_ptrs: Vec<*const OrderBookDelta>,
     signal_ptrs: Vec<*const u8>,
+    custom_data_ptrs: Vec<*const CustomData>,
 }
 
 crate::nautilus_actor!(SharedPayloadTestActor);
@@ -8105,6 +8106,11 @@ impl DataActor for SharedPayloadTestActor {
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
         self.signal_ptrs.push(signal.value.as_ptr());
+        Ok(())
+    }
+
+    fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+        self.custom_data_ptrs.push(std::ptr::from_ref(data));
         Ok(())
     }
 }
@@ -8127,6 +8133,7 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
             }),
             deltas_ptrs: Vec::new(),
             signal_ptrs: Vec::new(),
+            custom_data_ptrs: Vec::new(),
         };
         actor
             .register(trader_id, clock.clone(), cache.clone())
@@ -8146,20 +8153,38 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
     let a3 = a3_actor.actor_id().inner();
     register_actor(a3_actor);
 
-    for id in [a1, a2] {
+    let custom =
+        nautilus_model::data::stubs::stub_custom_data(1, 2, None, Some("identifier".to_owned()));
+    let custom_topic = crate::msgbus::switchboard::get_custom_topic(&custom.data_type);
+
+    let topic = get_book_deltas_topic(audusd_sim.id);
+
+    // Explicit priorities force the sync re-entrant handler to run between a1 and a2/a3
+    for (id, priority) in [(a1, Some(2)), (a2, Some(0))] {
         let mut actor = get_actor_unchecked::<SharedPayloadTestActor>(&id);
         actor.start().unwrap();
-        actor.subscribe_book_deltas(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
         actor.subscribe_signal("bulk", None);
+        actor.subscribe_data(custom.data_type.clone(), None, None);
+        msgbus::subscribe_book_deltas(
+            topic.into(),
+            TypedHandler::from(move |deltas: &OrderBookDeltas| {
+                assert!(super::data_actor::deliver(
+                    id,
+                    deltas,
+                    SharedPayloadTestActor::handle_book_deltas,
+                ));
+            }),
+            priority,
+        );
     }
     {
         let mut actor = get_actor_unchecked::<TestDataActor>(&a3);
         actor.start().unwrap();
         actor.subscribe_book_deltas(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
         actor.subscribe_signal("bulk", None);
+        actor.subscribe_data(custom.data_type.clone(), None, None);
     }
 
-    let topic = get_book_deltas_topic(audusd_sim.id);
     let inner_deltas = OrderBookDeltas::new(
         audusd_sim.id,
         vec![OrderBookDelta::clear(
@@ -8176,7 +8201,7 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
                 msgbus::publish_deltas(topic, &inner_deltas);
             }
         }),
-        None,
+        Some(1),
     );
 
     let _queued_delivery = super::QueuedCallbackScope::enter();
@@ -8212,7 +8237,12 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
     msgbus::publish_any(signal_topic, &big_signal_data);
     assert!(msgbus::try_publish_any(signal_topic, &big_signal_data));
 
-    assert_eq!(super::drain_callbacks(16), Ok(false));
+    // Non-Signal CustomData hits the direct share_any path
+    let custom_src_ptr = std::ptr::from_ref(&custom);
+    msgbus::publish_any(custom_topic, &custom);
+    assert!(msgbus::try_publish_any(custom_topic, &custom));
+
+    assert_eq!(super::drain_callbacks(32), Ok(false));
     assert_eq!(super::callback_failure(), None);
 
     let actor1 = get_actor_unchecked::<SharedPayloadTestActor>(&a1);
@@ -8241,6 +8271,13 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
     assert_eq!(actor3.received_signals.len(), 2);
     assert_eq!(actor3.received_signals[0].value, "bulk");
     assert_eq!(actor3.received_signals[1].value, "bulk");
+
+    // Non-Signal CustomData shares one Rc allocation per publish_any / try_publish_any
+    assert_eq!(actor1.custom_data_ptrs.len(), 2);
+    assert_eq!(actor1.custom_data_ptrs, actor2.custom_data_ptrs);
+    assert_ne!(actor1.custom_data_ptrs[0], custom_src_ptr);
+    assert_ne!(actor1.custom_data_ptrs[0], actor1.custom_data_ptrs[1]);
+    assert_eq!(actor3.received_custom_data.len(), 2);
 }
 
 #[rstest]

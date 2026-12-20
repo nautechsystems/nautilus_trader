@@ -42,7 +42,7 @@ use nautilus_model::{
         option_chain::{OptionChainSlice, OptionGreeks},
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, PositionEvent},
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::OrderAny,
     position::Position,
@@ -72,7 +72,7 @@ use super::{
     DEFI_POOL_HANDLERS, DEFI_SWAP_HANDLERS,
 };
 use crate::{
-    actor::PublicationScope,
+    actor::{CallbackPayload, PublicationScope},
     messages::{
         data::{DataCommand, DataResponse, DataResponseEnvelope},
         execution::{ExecutionReport, TradingCommand},
@@ -1033,12 +1033,12 @@ pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
         bus.increment_pub_count();
     }
 
-    if handlers.len() > 1 {
-        publication.share_any(message);
-    }
+    {
+        let _shared = (handlers.len() > 1).then(|| publication.share_any(message));
 
-    for handler in &handlers {
-        handler.0.handle(message);
+        for handler in &handlers {
+            handler.0.handle(message);
+        }
     }
 
     handlers.clear(); // Release refs before restore
@@ -1073,12 +1073,12 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
     bus.increment_pub_count();
     drop(bus);
 
-    if handlers.len() > 1 {
-        publication.share_any(message);
-    }
+    {
+        let _shared = (handlers.len() > 1).then(|| publication.share_any(message));
 
-    for handler in &handlers {
-        handler.0.handle(message);
+        for handler in &handlers {
+            handler.0.handle(message);
+        }
     }
 
     handlers.clear(); // Release refs before restore
@@ -1088,11 +1088,12 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
 
 /// Publishes an instrument to subscribers on a topic.
 pub fn publish_instrument(topic: MStr<Topic>, instrument: &InstrumentAny) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &INSTRUMENT_HANDLERS,
         |bus, h| bus.router_instruments.fill_matching_handlers(topic, h),
         instrument,
+        instrument.info().is_some(),
     );
 
     forward_to_external_egress(topic, BusPayloadType::Instrument, instrument);
@@ -1100,11 +1101,12 @@ pub fn publish_instrument(topic: MStr<Topic>, instrument: &InstrumentAny) {
 
 /// Publishes order book deltas to subscribers on a topic.
 pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DELTAS_HANDLERS,
         |bus, h| bus.router_deltas.fill_matching_handlers(topic, h),
         deltas,
+        true,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
@@ -1112,11 +1114,12 @@ pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
 
 /// Publishes order book depth to subscribers on a topic.
 pub fn publish_depth(topic: MStr<Topic>, depth: &OrderBookDepth) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEPTH_HANDLERS,
         |bus, h| bus.router_depth.fill_matching_handlers(topic, h),
         depth,
+        CallbackPayload::heap_bytes(depth) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderBookDepth, depth);
@@ -1124,11 +1127,12 @@ pub fn publish_depth(topic: MStr<Topic>, depth: &OrderBookDepth) {
 
 /// Publishes an order book snapshot to subscribers on a topic.
 pub fn publish_book(topic: MStr<Topic>, book: &OrderBook) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &BOOK_HANDLERS,
         |bus, h| bus.router_book_snapshots.fill_matching_handlers(topic, h),
         book,
+        book.has_bid() || book.has_ask(),
     );
 }
 
@@ -1228,11 +1232,12 @@ pub fn publish_option_greeks(topic: MStr<Topic>, option_greeks: &OptionGreeks) {
 
 /// Publishes an option chain slice to subscribers on a topic.
 pub fn publish_option_chain(topic: MStr<Topic>, slice: &OptionChainSlice) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &OPTION_CHAIN_HANDLERS,
         |bus, h| bus.router_option_chain.fill_matching_handlers(topic, h),
         slice,
+        !slice.calls.is_empty() || !slice.puts.is_empty(),
     );
 }
 
@@ -1264,11 +1269,12 @@ pub fn publish_portfolio_snapshot(topic: MStr<Topic>, snapshot: &PortfolioSnapsh
 
 /// Publishes an order event to subscribers on a topic.
 pub fn publish_order_event(topic: MStr<Topic>, event: &OrderEventAny) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &ORDER_EVENT_HANDLERS,
         |bus, h| bus.router_order_events.fill_matching_handlers(topic, h),
         event,
+        CallbackPayload::heap_bytes(event) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderEvent, event);
@@ -1289,11 +1295,12 @@ pub fn publish_position_event(topic: MStr<Topic>, event: &PositionEvent) {
 /// Publishes a DeFi block to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_block(topic: MStr<Topic>, block: &Block) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_BLOCK_HANDLERS,
         |bus, h| bus.router_defi_blocks.fill_matching_handlers(topic, h),
         block,
+        CallbackPayload::heap_bytes(block) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::Block, block);
@@ -1302,11 +1309,12 @@ pub fn publish_defi_block(topic: MStr<Topic>, block: &Block) {
 /// Publishes a DeFi pool to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_pool(topic: MStr<Topic>, pool: &Pool) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_POOL_HANDLERS,
         |bus, h| bus.router_defi_pools.fill_matching_handlers(topic, h),
         pool,
+        CallbackPayload::heap_bytes(pool) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::Pool, pool);
@@ -1315,22 +1323,24 @@ pub fn publish_defi_pool(topic: MStr<Topic>, pool: &Pool) {
 /// Publishes a DeFi pool swap to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_swap(topic: MStr<Topic>, swap: &PoolSwap) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_SWAP_HANDLERS,
         |bus, h| bus.router_defi_swaps.fill_matching_handlers(topic, h),
         swap,
+        CallbackPayload::heap_bytes(swap) > 0,
     );
 }
 
 /// Publishes a DeFi liquidity update to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_liquidity(topic: MStr<Topic>, update: &PoolLiquidityUpdate) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_LIQUIDITY_HANDLERS,
         |bus, h| bus.router_defi_liquidity.fill_matching_handlers(topic, h),
         update,
+        CallbackPayload::heap_bytes(update) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolLiquidityUpdate, update);
@@ -1339,11 +1349,12 @@ pub fn publish_defi_liquidity(topic: MStr<Topic>, update: &PoolLiquidityUpdate) 
 /// Publishes a DeFi fee collect to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_collect(topic: MStr<Topic>, collect: &PoolFeeCollect) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_COLLECT_HANDLERS,
         |bus, h| bus.router_defi_collects.fill_matching_handlers(topic, h),
         collect,
+        CallbackPayload::heap_bytes(collect) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolFeeCollect, collect);
@@ -1352,11 +1363,12 @@ pub fn publish_defi_collect(topic: MStr<Topic>, collect: &PoolFeeCollect) {
 /// Publishes a DeFi flash loan to subscribers on a topic.
 #[cfg(feature = "defi")]
 pub fn publish_defi_flash(topic: MStr<Topic>, flash: &PoolFlash) {
-    publish_typed(
+    publish_typed_shared(
         topic,
         &DEFI_FLASH_HANDLERS,
         |bus, h| bus.router_defi_flash.fill_matching_handlers(topic, h),
         flash,
+        CallbackPayload::heap_bytes(flash) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolFlash, flash);
@@ -1382,6 +1394,17 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
+    publish_typed_shared(topic, tls, fill_fn, message, false);
+}
+
+#[inline]
+fn publish_typed_shared<T: 'static>(
+    topic: MStr<Topic>,
+    tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
+    fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
+    message: &T,
+    share: bool,
+) {
     let publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
@@ -1405,12 +1428,12 @@ fn publish_typed<T: 'static>(
         bus.increment_pub_count();
     }
 
-    if std::mem::needs_drop::<T>() && handlers.len() > 1 {
-        publication.share(message);
-    }
+    {
+        let _shared = (share && handlers.len() > 1).then(|| publication.share(message));
 
-    for handler in &handlers {
-        handler.handle(message);
+        for handler in &handlers {
+            handler.handle(message);
+        }
     }
 
     handlers.clear(); // Release refs before restore
