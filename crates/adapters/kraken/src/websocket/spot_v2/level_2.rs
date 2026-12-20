@@ -327,6 +327,7 @@ pub(crate) struct L2BookState {
     pub(crate) sync: BookSyncTracker,
     validate_checksum: bool,
     live_request: AHashMap<InstrumentId, u64>,
+    wire_scales: AHashMap<InstrumentId, (u8, u8)>,
     checksum_buffer: String,
     checksum_scratch: String,
 }
@@ -338,6 +339,7 @@ impl L2BookState {
             sync: BookSyncTracker::new(Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)),
             validate_checksum,
             live_request: AHashMap::new(),
+            wire_scales: AHashMap::new(),
             checksum_buffer: String::with_capacity(512),
             checksum_scratch: String::with_capacity(32),
         }
@@ -351,6 +353,7 @@ impl L2BookState {
     pub(crate) fn reset_after_reconnect(&mut self, now: Instant) {
         self.books.clear();
         self.live_request.clear();
+        self.wire_scales.clear();
         self.sync.reset_on_reconnect(now);
     }
 
@@ -367,6 +370,7 @@ impl L2BookState {
             != Some(subscription.latest_request)
         {
             self.books.remove(&instrument_id);
+            self.wire_scales.remove(&instrument_id);
         }
     }
 
@@ -391,6 +395,7 @@ impl L2BookState {
             held.get(id)
                 .is_some_and(|sub| self.live_request.get(id) == Some(&sub.latest_request))
         });
+        self.wire_scales.retain(|id, _| self.books.contains_key(id));
 
         self.live_request.retain(|id, _| held.contains_key(id));
         for (&id, subscription) in held {
@@ -419,6 +424,7 @@ impl L2BookState {
             self.sync.remove(instrument_id);
             self.books.remove(&instrument_id);
             self.live_request.remove(&instrument_id);
+            self.wire_scales.remove(&instrument_id);
             return Ok(L2BookOutcome::default());
         };
 
@@ -495,7 +501,10 @@ impl L2BookState {
         let instrument_id = instrument.id();
         let (shadow, mut deltas, next_sequence) =
             build_snapshot_book(book, instrument, sequence, subscription.depth, ts_init)?;
-        self.validate(&shadow, instrument, book.checksum)?;
+        let (obs_price, obs_qty) = observed_wire_scales(book);
+        let price_scale = price_wire_scale(instrument).max(obs_price);
+        let qty_scale = instrument.size_precision().max(obs_qty);
+        self.validate(&shadow, price_scale, qty_scale, book.checksum)?;
         let sync = self
             .sync
             .track(instrument_id, subscription.generation, Instant::now());
@@ -512,6 +521,8 @@ impl L2BookState {
         }
 
         self.books.insert(instrument_id, shadow);
+        self.wire_scales
+            .insert(instrument_id, (price_scale, qty_scale));
         set_last_delta_flag(&mut deltas);
         Ok(Some((
             OrderBookDeltas::new(instrument_id, deltas),
@@ -538,6 +549,15 @@ impl L2BookState {
             return Ok(None);
         }
 
+        let (prev_price, prev_qty) = self
+            .wire_scales
+            .get(&instrument_id)
+            .copied()
+            .unwrap_or((0, 0));
+        let (obs_price, obs_qty) = observed_wire_scales(book);
+        let price_scale = prev_price.max(price_wire_scale(instrument)).max(obs_price);
+        let qty_scale = prev_qty.max(instrument.size_precision()).max(obs_qty);
+
         let mut next_sequence = sequence + deltas.len() as u64;
         shadow.apply_deltas(&OrderBookDeltas::new(instrument_id, deltas.clone()))?;
         prune_deltas_to_depth(
@@ -552,11 +572,14 @@ impl L2BookState {
         validate_checksum(
             self.validate_checksum,
             shadow,
-            instrument,
+            price_scale,
+            qty_scale,
             book.checksum,
             &mut self.checksum_buffer,
             &mut self.checksum_scratch,
         )?;
+        self.wire_scales
+            .insert(instrument_id, (price_scale, qty_scale));
         set_last_delta_flag(&mut deltas);
         Ok(Some((
             OrderBookDeltas::new(instrument_id, deltas),
@@ -567,14 +590,16 @@ impl L2BookState {
     fn validate(
         &mut self,
         shadow: &OrderBook,
-        instrument: &InstrumentAny,
+        price_scale: u8,
+        qty_scale: u8,
         checksum: Option<u32>,
     ) -> anyhow::Result<()> {
         book_check_integrity(shadow)?;
         validate_checksum(
             self.validate_checksum,
             shadow,
-            instrument,
+            price_scale,
+            qty_scale,
             checksum,
             &mut self.checksum_buffer,
             &mut self.checksum_scratch,
@@ -589,6 +614,7 @@ impl L2BookState {
         reason: &str,
     ) -> Option<L2ResyncRequest> {
         self.books.remove(&instrument_id);
+        self.wire_scales.remove(&instrument_id);
         let sync = self.sync.track(instrument_id, subscription.generation, now);
         sync.reject(KrakenWsError::SubscriptionError(reason.to_owned()));
         self.request_recovery(instrument_id, subscription, now)
@@ -611,14 +637,21 @@ impl L2BookState {
 fn validate_checksum(
     enabled: bool,
     shadow: &OrderBook,
-    instrument: &InstrumentAny,
+    price_scale: u8,
+    qty_scale: u8,
     checksum: Option<u32>,
     buffer: &mut String,
     scratch: &mut String,
 ) -> anyhow::Result<()> {
-    if let Some(mismatch) =
-        checksum_mismatch(enabled, shadow, instrument, checksum, buffer, scratch)
-    {
+    if let Some(mismatch) = checksum_mismatch(
+        enabled,
+        shadow,
+        price_scale,
+        qty_scale,
+        checksum,
+        buffer,
+        scratch,
+    ) {
         anyhow::bail!(
             "Checksum mismatch: local={}, remote={}, bids={}, asks={}",
             mismatch.local,
@@ -663,21 +696,14 @@ fn build_snapshot_book(
 fn checksum_mismatch(
     validate: bool,
     shadow: &OrderBook,
-    instrument: &InstrumentAny,
+    price_scale: u8,
+    qty_scale: u8,
     remote: Option<u32>,
     buffer: &mut String,
     scratch: &mut String,
 ) -> Option<ChecksumMismatch> {
     let remote = remote.filter(|_| validate)?;
-    // Scales come from the instrument on every message, so a refreshed definition takes effect at
-    // once.
-    let local = compute_checksum(
-        shadow,
-        price_wire_scale(instrument),
-        instrument.size_precision(),
-        buffer,
-        scratch,
-    );
+    let local = compute_checksum(shadow, price_scale, qty_scale, buffer, scratch);
 
     (local != remote).then(|| ChecksumMismatch {
         local,
@@ -685,6 +711,21 @@ fn checksum_mismatch(
         bids: shadow.bids(None).count(),
         asks: shadow.asks(None).count(),
     })
+}
+
+/// Returns the finest decimal scale observed across `book`'s incoming bid/ask wire levels.
+fn observed_wire_scales(book: &KrakenWsBookData) -> (u8, u8) {
+    let mut price_scale = 0_u8;
+    let mut qty_scale = 0_u8;
+    for level in book.bids.iter().flatten().chain(book.asks.iter().flatten()) {
+        if let Ok(scale) = u8::try_from(level.price.scale()) {
+            price_scale = price_scale.max(scale);
+        }
+        if let Ok(scale) = u8::try_from(level.qty.scale()) {
+            qty_scale = qty_scale.max(scale);
+        }
+    }
+    (price_scale, qty_scale)
 }
 
 /// The scale the venue sends prices at.
@@ -1151,5 +1192,142 @@ mod tests {
             .process_book(&message, &unscaled, 0, true, &depths, TS)
             .unwrap();
         assert!(outcome.deltas.is_none());
+    }
+
+    #[rstest]
+    fn test_tokenized_asset_snapshot_and_update_use_wire_price_scale() {
+        // Instrument has tick_size precision = 2 (no KRAKEN_PAIR_DECIMALS_KEY), while WS v2
+        // sends 5-decimal prices ("411.64000", "398.70000") and 8-decimal quantities.
+        let sym = "AAPLx/USD";
+        let tokenized = instrument(2, None);
+        let mut state = L2BookState::new(true);
+        let depths = L2Depths::default();
+        depths.insert(sym, 10, 1);
+        let sub = depths.subscription(sym).unwrap();
+        state.start_stream(tokenized.id(), sub, Instant::now());
+
+        let snapshot: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{sym}",
+                "bids": [{{"price": 398.70000, "qty": 0.10000000}}],
+                "asks": [{{"price": 411.64000, "qty": 0.25000000}}],
+                "checksum": 3949435883,
+                "timestamp": "2026-01-01T00:00:00Z"
+            }}"#,
+        ))
+        .unwrap();
+
+        let snap_outcome = state
+            .process_book(&snapshot, &tokenized, 0, true, &depths, TS)
+            .unwrap();
+        assert!(snap_outcome.resync.is_none());
+        assert!(snap_outcome.deltas.is_some());
+        assert_eq!(state.wire_scales.get(&tokenized.id()), Some(&(5, 8)));
+
+        // Subsequent update with a 2-decimal level (no trailing zeros on wire) still hashes at
+        // the cached 5-decimal wire scale.
+        let update: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{sym}",
+                "bids": [{{"price": 399.00, "qty": 0.50000000}}],
+                "asks": [],
+                "checksum": 2467054372,
+                "timestamp": "2026-01-01T00:00:01Z"
+            }}"#,
+        ))
+        .unwrap();
+
+        let upd_outcome = state
+            .process_book(&update, &tokenized, 10, false, &depths, TS)
+            .unwrap();
+        assert!(upd_outcome.resync.is_none());
+        assert!(upd_outcome.deltas.is_some());
+    }
+
+    #[rstest]
+    fn test_empty_snapshot_followed_by_finer_wire_scale_update() {
+        let sym = "TSLAx/USD";
+        let tokenized = instrument(2, None);
+        let mut state = L2BookState::new(true);
+        let depths = L2Depths::default();
+        depths.insert(sym, 10, 1);
+        let sub = depths.subscription(sym).unwrap();
+        state.start_stream(tokenized.id(), sub, Instant::now());
+
+        let empty_snap: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{sym}",
+                "bids": [],
+                "asks": [],
+                "checksum": 0,
+                "timestamp": "2026-01-01T00:00:00Z"
+            }}"#
+        ))
+        .unwrap();
+        let snap_outcome = state
+            .process_book(&empty_snap, &tokenized, 0, true, &depths, TS)
+            .unwrap();
+        assert!(snap_outcome.resync.is_none());
+        assert_eq!(state.wire_scales.get(&tokenized.id()), Some(&(2, 8)));
+
+        let update: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{sym}",
+                "bids": [{{"price": 398.70000, "qty": 0.10000000}}],
+                "asks": [{{"price": 411.64000, "qty": 0.25000000}}],
+                "checksum": 3949435883,
+                "timestamp": "2026-01-01T00:00:01Z"
+            }}"#,
+        ))
+        .unwrap();
+        let upd_outcome = state
+            .process_book(&update, &tokenized, 1, false, &depths, TS)
+            .unwrap();
+        assert!(upd_outcome.resync.is_none());
+        assert!(upd_outcome.deltas.is_some());
+        assert_eq!(state.wire_scales.get(&tokenized.id()), Some(&(5, 8)));
+    }
+
+    #[rstest]
+    fn test_rejected_snapshot_does_not_overwrite_wire_scale() {
+        let mut state = L2BookState::new(true);
+        let inst = instrument(2, None);
+        let depths = confirmed(&mut state, &inst, 10);
+
+        let valid_snap: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{SYMBOL}",
+                "bids": [{{"price": 100.10, "qty": 1.00000000}}],
+                "asks": [{{"price": 100.20, "qty": 1.00000000}}],
+                "checksum": 2010602743,
+                "timestamp": "2026-01-01T00:00:00Z"
+            }}"#,
+        ))
+        .unwrap();
+        assert!(
+            state
+                .process_book(&valid_snap, &inst, 0, true, &depths, TS)
+                .unwrap()
+                .deltas
+                .is_some()
+        );
+        assert_eq!(state.wire_scales.get(&inst.id()), Some(&(2, 8)));
+
+        let bad_snap: KrakenWsBookData = serde_json::from_str(&format!(
+            r#"{{
+                "symbol": "{SYMBOL}",
+                "bids": [{{"price": 100.10000, "qty": 1.00000000}}],
+                "asks": [{{"price": 100.20000, "qty": 1.00000000}}],
+                "checksum": 12345,
+                "timestamp": "2026-01-01T00:00:01Z"
+            }}"#
+        ))
+        .unwrap();
+        let bad_outcome = state
+            .process_book(&bad_snap, &inst, 5, true, &depths, TS)
+            .unwrap();
+        assert!(bad_outcome.deltas.is_none());
+        assert!(state.books.get(&inst.id()).is_none());
+        assert_eq!(state.wire_scales.get(&inst.id()), None);
     }
 }
