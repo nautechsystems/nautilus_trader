@@ -77,8 +77,8 @@ use crate::{
         credential::{Secrets, VaultAddress, credential_env_vars},
         enums::{
             HyperliquidAccountAbstraction, HyperliquidBarInterval, HyperliquidEnvironment,
-            HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
-            HyperliquidSide,
+            HyperliquidFillDirection, HyperliquidOrderStatus as HyperliquidOrderStatusEnum,
+            HyperliquidProductType, HyperliquidSide,
         },
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
@@ -247,6 +247,12 @@ const SPOT_PAIR_INDEX_KEY: &str = "index";
 pub const HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT: usize = 500;
 /// Seven days of hourly funding, used when a request gives no start or limit.
 const DEFAULT_FUNDING_RATES_LIMIT: usize = 7 * 24;
+
+pub(crate) struct OrderStatusLookup {
+    pub(crate) report: OrderStatusReport,
+    pub(crate) cloid: Option<Cloid>,
+    pub(crate) needs_cancel_fills: bool,
+}
 
 /// Provides a raw HTTP client for low-level Hyperliquid REST API operations.
 ///
@@ -2365,6 +2371,83 @@ impl HyperliquidHttpClient {
         })
     }
 
+    pub(crate) async fn request_cancel_fill_reports(
+        &self,
+        user: &str,
+        report: &OrderStatusReport,
+        cloid: Option<Cloid>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let oid = report.venue_order_id.as_str().parse::<u64>()?;
+        let response = self.inner.info_user_fills_response(user).await?;
+        let rows = response
+            .as_array()
+            .context("expected a fill history array")?;
+        let ts_init = self.clock.get_time_ns();
+        let mut reports = Vec::new();
+        let mut commissions = AHashMap::new();
+
+        for row in rows.iter().filter(|row| row["oid"].as_u64() == Some(oid)) {
+            let Some(instrument) = self.cancel_fill_instrument(row, report, cloid) else {
+                continue;
+            };
+
+            let fill = match parse_cancel_fill_report(row, &instrument, report.account_id, ts_init)
+            {
+                Ok(fill) => fill,
+                Err(e) if e.is::<FillCommissionError>() => {
+                    return Err(e.context(format!("venue order {oid}")));
+                }
+                Err(e) => {
+                    log::warn!("Skipping unusable fill for canceled venue order {oid}: {e}");
+                    continue;
+                }
+            };
+
+            if let Some(previous) = commissions.insert(fill.trade_id, fill.commission) {
+                if previous != fill.commission {
+                    return Err(FillCommissionError::invalid(format!(
+                        "conflicting commissions for trade {} on venue order {oid}",
+                        fill.trade_id,
+                    ))
+                    .into());
+                }
+            } else {
+                reports.push(fill);
+            }
+        }
+
+        reports.sort_by_key(|fill| fill.ts_event);
+        Ok(reports)
+    }
+
+    fn cancel_fill_instrument(
+        &self,
+        row: &Value,
+        report: &OrderStatusReport,
+        cloid: Option<Cloid>,
+    ) -> Option<InstrumentAny> {
+        let side = HyperliquidSide::deserialize(row.get("side")?).ok()?;
+
+        let wire_cloid = match row.get("cloid") {
+            Some(value) if !value.is_null() => Some(Cloid::from_hex(value.as_str()?).ok()?),
+            _ => None,
+        };
+
+        if Some(side.into()) != report.order_side
+            || row["dir"] == HyperliquidFillDirection::Settlement.as_ref()
+            || cloid
+                .zip(wire_cloid)
+                .is_some_and(|(expected, actual)| expected != actual)
+        {
+            return None;
+        }
+
+        let coin = Ustr::from(row["coin"].as_str()?);
+        let product_type = self.product_type_for_venue_coin(&coin);
+        self.get_or_create_instrument(&coin, Some(product_type))
+            .filter(|instrument| instrument.id() == report.instrument_id)
+    }
+
     /// Get order status for a user.
     pub async fn info_order_status(&self, user: &str, oid: u64) -> Result<HyperliquidOrderStatus> {
         self.inner.info_order_status(user, oid).await
@@ -3159,6 +3242,17 @@ impl HyperliquidHttpClient {
         user: &str,
         oid: u64,
     ) -> Result<Option<OrderStatusReport>> {
+        Ok(self
+            .request_order_status_lookup(user, oid)
+            .await?
+            .map(|lookup| lookup.report))
+    }
+
+    pub(crate) async fn request_order_status_lookup(
+        &self,
+        user: &str,
+        oid: u64,
+    ) -> Result<Option<OrderStatusLookup>> {
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -3214,7 +3308,13 @@ impl HyperliquidHttpClient {
                 account_id,
                 ts_init,
             )
-            .map(Some)
+            .map(|report| {
+                Some(OrderStatusLookup {
+                    report,
+                    cloid: None,
+                    needs_cancel_fills: false,
+                })
+            })
             .map_err(|e| {
                 Error::bad_request(format!(
                     "Failed to parse order status report for oid {oid}: {e}"
@@ -3238,7 +3338,7 @@ impl HyperliquidHttpClient {
         &self,
         user: &str,
         client_order_id: &ClientOrderId,
-    ) -> Result<Option<OrderStatusReport>> {
+    ) -> Result<Option<OrderStatusLookup>> {
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -3255,9 +3355,10 @@ impl HyperliquidHttpClient {
             None => return Ok(None),
         };
 
-        let mut report = self.order_status_report_from_entry(entry, account_id, ts_init)?;
-        report.client_order_id = Some(*client_order_id);
-        Ok(Some(report))
+        let mut lookup = self.order_status_report_from_entry(entry, account_id, ts_init)?;
+        lookup.cloid = Some(cloid);
+        lookup.report.client_order_id = Some(*client_order_id);
+        Ok(Some(lookup))
     }
 
     fn order_status_report_from_entry(
@@ -3265,7 +3366,7 @@ impl HyperliquidHttpClient {
         entry: HyperliquidOrderStatusEntry,
         account_id: AccountId,
         ts_init: UnixNanos,
-    ) -> Result<OrderStatusReport> {
+    ) -> Result<OrderStatusLookup> {
         let oid = entry.order.oid;
         let product_type = self.product_type_for_venue_coin(&entry.order.coin);
         if !self.allows_product_coin(product_type, &entry.order.coin) {
@@ -3327,7 +3428,18 @@ impl HyperliquidHttpClient {
             report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
         }
 
-        Ok(report)
+        let needs_cancel_fills = report.reduce_only
+            && report.order_status == OrderStatus::Canceled
+            && (basic.orig_sz.is_zero() || basic.orig_sz.abs() != basic.sz.abs());
+
+        Ok(OrderStatusLookup {
+            report,
+            cloid: basic
+                .cloid
+                .as_deref()
+                .and_then(|value| Cloid::from_hex(value).ok()),
+            needs_cancel_fills,
+        })
     }
 
     /// Request a single order status report by client order ID.
@@ -3442,6 +3554,32 @@ impl HyperliquidHttpClient {
         fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
+        self.parse_fill_history(fills, instrument_id, |_| false)
+    }
+
+    pub(crate) fn mass_status_fill_reports_from_response(
+        &self,
+        fills: HyperliquidFills,
+        orders: &[HyperliquidOrderStatusEntry],
+        lookback_start: Option<UnixNanos>,
+    ) -> Result<ReportSweep<FillReport>> {
+        self.parse_fill_history(fills, None, |fill| {
+            fill.dir != HyperliquidFillDirection::Settlement
+                && lookback_start.is_none_or(|start| {
+                    crate::common::parse::millis_to_nanos(fill.time).is_ok_and(|ts| ts >= start)
+                })
+                && orders
+                    .iter()
+                    .any(|entry| is_reduce_only_cancel_fill(entry, fill))
+        })
+    }
+
+    fn parse_fill_history(
+        &self,
+        fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
+        instrument_id: Option<InstrumentId>,
+        requires_commission: impl Fn(&HyperliquidFill) -> bool,
+    ) -> Result<ReportSweep<FillReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -3484,6 +3622,16 @@ impl HyperliquidHttpClient {
             match parse_fill_report(fill, &instrument, account_id, ts_init) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
+                    if requires_commission(fill)
+                        && let Err(fee_error) =
+                            parse_fill_commission(fill.fee, fill.fee_token.as_str(), &instrument)
+                    {
+                        return Err(Error::bad_request(format!(
+                            "venue order {}: {fee_error}",
+                            fill.oid
+                        )));
+                    }
+
                     log::error!("Failed to parse fill report: {e}");
                     complete = false;
                 }
@@ -4773,6 +4921,51 @@ struct QueryOrderFillFee {
     fee: Decimal,
     #[serde(rename = "feeToken")]
     fee_token: Ustr,
+}
+
+fn is_reduce_only_cancel_fill(entry: &HyperliquidOrderStatusEntry, fill: &HyperliquidFill) -> bool {
+    let order = &entry.order;
+    let status = OrderStatus::from(entry.status);
+    order.oid == fill.oid
+        && order.coin == fill.coin
+        && order.side == fill.side
+        && (order.reduce_only == Some(true)
+            || entry.status == HyperliquidOrderStatusEnum::ReduceOnlyCanceled)
+        && (status == OrderStatus::Canceled || status == OrderStatus::Filled && !order.sz.is_zero())
+        && order
+            .cloid
+            .as_deref()
+            .zip(fill.cloid.as_deref())
+            .is_none_or(|(a, b)| {
+                Cloid::from_hex(a).is_ok_and(|cloid| Cloid::from_hex(b).ok() == Some(cloid))
+            })
+}
+
+fn parse_cancel_fill_report(
+    row: &Value,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    let fee = QueryOrderFillFee::deserialize(row)
+        .map_err(|e| FillCommissionError::invalid(format!("invalid fill fee: {e}")))?;
+    let commission = parse_fill_commission(fee.fee, fee.fee_token.as_str(), instrument)
+        .map_err(|e| FillCommissionError::invalid(e.to_string()))?;
+
+    if commission.as_decimal() != fee.fee {
+        return Err(FillCommissionError::invalid("fill commission loses precision").into());
+    }
+
+    let fill = HyperliquidFill::deserialize(row)?;
+    crate::common::parse::millis_to_nanos(fill.time)?;
+    let parsed = parse_fill_report(&fill, instrument, account_id, ts_init)?;
+    anyhow::ensure!(
+        parsed.last_qty.as_decimal() == fill.sz
+            && parsed.last_px.as_decimal() == fill.px
+            && !parsed.last_qty.is_zero(),
+        "invalid fill quantity or price",
+    );
+    Ok(parsed)
 }
 
 // A reconciliation snapshot with its completeness flag: `complete` is false when
@@ -7071,8 +7264,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_historical_reports_triggered_stop_filled_with_remainder() {
-        // Both fixes on one row: a triggered stop's zeroed final row that also left a remainder
+    fn test_historical_reports_reduce_only_stop_filled_with_remainder() {
         let client = btc_history_client();
         let mut row = filled_stop_row();
         row["order"]["sz"] = json!("0.0008");
@@ -7085,7 +7277,7 @@ mod tests {
         let report = &sweep.reports[0];
         assert_eq!(report.order_status, OrderStatus::Canceled);
         assert_eq!(report.order_type, OrderType::Market);
-        assert_eq!(report.filled_qty, Quantity::from("0.0192"));
+        assert_eq!(report.filled_qty, Quantity::from("0.00000"));
         assert!(report.price.is_none());
         assert_initializes_order(report);
     }

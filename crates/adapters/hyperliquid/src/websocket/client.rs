@@ -116,8 +116,14 @@ static NEXT_WEBSOCKET_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// evictions self-recover (see GH-3972 cancel-replace drain path).
 pub(super) const CLOID_CACHE_CAPACITY: usize = 10_000;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CloidMapping {
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) reduce_only: Option<bool>,
+}
+
 /// Shared cloid -> `ClientOrderId` cache used by the WS handler.
-pub(super) type CloidCache = Arc<Mutex<FifoCacheMap<Ustr, ClientOrderId, CLOID_CACHE_CAPACITY>>>;
+pub(super) type CloidCache = Arc<Mutex<FifoCacheMap<Ustr, CloidMapping, CLOID_CACHE_CAPACITY>>>;
 
 /// Represents the different data types available from asset context subscriptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -858,7 +864,11 @@ impl HyperliquidWebSocketClient {
         };
 
         if let Some(cloid) = order.cloid {
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(reduce_only),
+            );
         }
         let action = HyperliquidExchangeAction::Order {
             orders: vec![order],
@@ -943,7 +953,11 @@ impl HyperliquidWebSocketClient {
         for (request, client_order_id) in hyperliquid_orders.iter_mut().zip(client_order_ids) {
             let cloid = signer.get_or_generate_client_order_id_cloid(client_order_id);
             request.cloid = Some(cloid);
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(request.reduce_only),
+            );
         }
 
         let grouping =
@@ -1306,7 +1320,11 @@ impl HyperliquidWebSocketClient {
         };
 
         if let Some((client_order_id, cloid)) = cloid {
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(reduce_only),
+            );
         }
         let action = HyperliquidExchangeAction::Modify {
             modify: HyperliquidExchangeModifyOrderRequest { oid, order },
@@ -1497,8 +1515,31 @@ impl HyperliquidWebSocketClient {
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
     pub fn cache_cloid_mapping(&self, cloid: Ustr, client_order_id: ClientOrderId) {
+        self.cache_order_cloid_mapping(cloid, client_order_id, None);
+    }
+
+    pub(crate) fn cache_order_cloid_mapping(
+        &self,
+        cloid: Ustr,
+        client_order_id: ClientOrderId,
+        reduce_only: Option<bool>,
+    ) {
         log::debug!("Caching cloid mapping: {cloid} -> {client_order_id}");
-        self.cloid_cache.lock().insert(cloid, client_order_id);
+        let mut cache = self.cloid_cache.lock();
+        let reduce_only = reduce_only.or_else(|| {
+            cache
+                .get(&cloid)
+                .filter(|entry| entry.client_order_id == client_order_id)
+                .and_then(|entry| entry.reduce_only)
+        });
+
+        cache.insert(
+            cloid,
+            CloidMapping {
+                client_order_id,
+                reduce_only,
+            },
+        );
     }
 
     /// Removes a cloid mapping from the cache.
@@ -1535,7 +1576,10 @@ impl HyperliquidWebSocketClient {
     /// Returns `Some(ClientOrderId)` if the mapping exists, `None` otherwise.
     #[must_use]
     pub fn get_cloid_mapping(&self, cloid: &Ustr) -> Option<ClientOrderId> {
-        self.cloid_cache.lock().get(cloid).copied()
+        self.cloid_cache
+            .lock()
+            .get(cloid)
+            .map(|entry| entry.client_order_id)
     }
 
     /// Gets an instrument from the cache by ID.

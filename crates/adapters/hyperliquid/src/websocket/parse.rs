@@ -40,10 +40,10 @@ use super::messages::{
 use crate::{
     common::{
         converters::hyperliquid_time_in_force_to_nautilus,
-        enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
+        enums::{HyperliquidFillDirection, HyperliquidOrderStatus, HyperliquidTimeInForce},
         parse::{
             is_conditional_order_data, make_fill_report_trade_id, millis_to_nanos,
-            parse_trigger_order_type, validate_settlement_terms,
+            order_status_from_size, parse_trigger_order_type, validate_settlement_terms,
         },
     },
     data_types::{
@@ -341,16 +341,19 @@ pub fn parse_ws_order_status_report(
     // orig_sz is the original order quantity, sz is the remaining quantity
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
-    let filled_qty = orig_qty - orig_qty.min(remaining_qty);
-
-    // The venue marks an order `filled` once it stops executing, with `sz` holding any remainder
-    // it canceled (seen on IOC orders). A filled report would leave that remainder open.
-    let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < orig_qty;
-    let order_status = if remainder_canceled {
-        OrderStatus::Canceled
-    } else {
-        venue_status
-    };
+    let reduce_only = order.status == HyperliquidOrderStatus::ReduceOnlyCanceled
+        || order.order.reduce_only == Some(true);
+    // The basic stream row omits reduceOnly. A venue Filled marker already signals execution.
+    let may_resize = reduce_only
+        || order.order.reduce_only.is_none()
+            && venue_status != OrderStatus::Filled
+            && matches!(instrument, InstrumentAny::CryptoPerpetual(_));
+    let (order_status, filled_qty) = order_status_from_size(
+        venue_status,
+        orig_qty,
+        orig_qty - orig_qty.min(remaining_qty),
+        may_resize,
+    );
 
     let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
 
@@ -382,13 +385,10 @@ pub fn parse_ws_order_status_report(
         report = report.with_post_only(true);
     }
 
-    if let Some(reduce_only) = order.order.reduce_only {
-        report = report.with_reduce_only(reduce_only);
-    }
-
+    report = report.with_reduce_only(reduce_only);
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
-    } else if remainder_canceled {
+    } else if venue_status == OrderStatus::Filled && order_status == OrderStatus::Canceled {
         report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
@@ -833,7 +833,7 @@ mod tests {
             "order": {
                 "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": sz,
                 "oid": 12345, "timestamp": 1_704_470_400_000_u64, "origSz": "0.015",
-                "cloid": "test-ioc-partial", "tif": tif,
+                "cloid": "test-ioc-partial", "tif": tif, "reduceOnly": false,
             },
             "status": "filled",
             "statusTimestamp": 1_704_470_400_000_u64,

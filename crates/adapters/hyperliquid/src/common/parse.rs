@@ -975,6 +975,29 @@ pub fn parse_trigger_order_type(is_market: bool, tpsl: &HyperliquidTpSl) -> Orde
     }
 }
 
+pub(crate) fn order_status_from_size(
+    venue_status: OrderStatus,
+    quantity: Quantity,
+    size_delta: Quantity,
+    may_resize: bool,
+) -> (OrderStatus, Quantity) {
+    // A venue `filled` row can carry a canceled remainder, as with IOC orders
+    let status = if venue_status == OrderStatus::Filled && size_delta < quantity {
+        OrderStatus::Canceled
+    } else {
+        venue_status
+    };
+
+    // The remaining size of a reduce-only order can shrink without an execution
+    let filled_qty = if may_resize && status != OrderStatus::Filled {
+        Quantity::zero(quantity.precision)
+    } else {
+        size_delta
+    };
+
+    (status, filled_qty)
+}
+
 /// Parses trigger semantics from a REST `orderType` label.
 ///
 /// REST order rows (`frontendOpenOrders`, `historicalOrders`) describe conditional orders with

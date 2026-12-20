@@ -104,7 +104,7 @@ use nautilus_model::{
         LimitOrder, MarketOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopMarketOrder,
     },
     position::{Position, PositionReplayEvent},
-    reports::{FillReport, OrderStatusReport},
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_network::{
@@ -14392,6 +14392,20 @@ async fn capped_stop_report(
     fills: Value,
     lookback_mins: Option<u64>,
 ) -> OrderStatusReport {
+    capped_stop_mass_status(history, fills, lookback_mins)
+        .await
+        .unwrap()
+        .order_reports()
+        .get(&VenueOrderId::from("200004"))
+        .cloned()
+        .expect("historical stop report")
+}
+
+async fn capped_stop_mass_status(
+    history: Value,
+    fills: Value,
+    lookback_mins: Option<u64>,
+) -> anyhow::Result<ExecutionMassStatus> {
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.user_fills_response.lock().await = Some(fills);
@@ -14401,19 +14415,9 @@ async fn capped_stop_report(
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
 
-    let mass = client
-        .generate_mass_status(lookback_mins)
-        .await
-        .unwrap()
-        .expect("mass status payload");
-    let report = mass
-        .order_reports()
-        .get(&VenueOrderId::from("200004"))
-        .cloned()
-        .expect("historical stop report");
-
+    let mass = client.generate_mass_status(lookback_mins).await;
     client.disconnect().await.unwrap();
-    report
+    Ok(mass?.expect("mass status payload"))
 }
 
 #[rstest]
@@ -14469,24 +14473,73 @@ async fn test_generate_mass_status_clamps_reduce_only_filled_report_to_fills(
 }
 
 #[rstest]
-#[case::canceled_order("canceled", "0.0005", true, "0.001", "0.0015")]
-#[case::fills_cover_filled_qty("filled", "0.0", true, "0.0025", "0.002")]
-#[case::not_reduce_only("filled", "0.0", false, "0.0015", "0.002")]
+#[case::canceled_order("canceled", "0.0005", true, false, "0.001", "0.001")]
+#[case::canceled_with_incomplete_fills("canceled", "0.0005", true, true, "0.001", "0.001")]
+#[case::fills_cover_filled_qty("filled", "0.0", true, false, "0.0025", "0.002")]
+#[case::not_reduce_only("filled", "0.0", false, false, "0.0015", "0.002")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_leaves_other_filled_shortfalls_unclamped(
+async fn test_generate_mass_status_filled_qty_by_status(
     #[case] status: &str,
     #[case] sz: &str,
     #[case] reduce_only: bool,
+    #[case] fills_incomplete: bool,
     #[case] fill_total: &str,
     #[case] expected_filled: &str,
 ) {
     let history = capped_stop_history(status, sz, reduce_only);
-    let fills = json!([capped_stop_fill(fill_total, 1_754_000_001_000, 4)]);
+    let mut fills = vec![capped_stop_fill(fill_total, 1_754_000_001_000, 4)];
 
-    let report = capped_stop_report(history, fills, None).await;
+    if fills_incomplete {
+        let mut unusable = capped_stop_fill("0.0005", 1_754_000_001_100, 5);
+        unusable["coin"] = json!("NOCOIN");
+        fills.push(unusable);
+    }
+
+    let report = capped_stop_report(history, json!(fills), None).await;
 
     assert_eq!(report.quantity, Quantity::from("0.002"));
     assert_eq!(report.filled_qty, Quantity::from(expected_filled));
+}
+
+#[rstest]
+#[case::required(
+    200_004,
+    "100000000000000",
+    "USDC",
+    Some("Failed to create commission from fee")
+)]
+#[case::required_unknown_currency(200_004, "0.01", "UNKNOWN_FEE_TOKEN", Some("Unknown fee token"))]
+#[case::unrelated(200_005, "100000000000000", "USDC", None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_rejects_bad_commission_for_canceled_reduce_only_order(
+    #[case] bad_fill_oid: u64,
+    #[case] fee: &str,
+    #[case] fee_token: &str,
+    #[case] expected_error: Option<&str>,
+) {
+    let history = capped_stop_history("canceled", "0.0005", true);
+    let mut invalid = capped_stop_fill("0.0005", 1_754_000_001_100, 5);
+    invalid["oid"] = json!(bad_fill_oid);
+    invalid["fee"] = json!(fee);
+    invalid["feeToken"] = json!(fee_token);
+    let result = capped_stop_mass_status(
+        history,
+        json!([capped_stop_fill("0.001", 1_754_000_001_000, 4), invalid]),
+        None,
+    )
+    .await;
+
+    if let Some(expected_error) = expected_error {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("venue order 200004"));
+        assert!(error.contains(expected_error));
+    } else {
+        let mass = result.unwrap();
+        let report = &mass.order_reports()[&VenueOrderId::from("200004")];
+        assert!(!mass.reports_complete());
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, Quantity::from("0.001"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15675,6 +15728,7 @@ enum SingleOrderFills {
     Complete,
     AtVenueCap,
     Incomplete,
+    InvalidCommission,
     RequestFails,
     Empty,
 }
@@ -15694,7 +15748,15 @@ fn single_order_fills(kind: SingleOrderFills) -> Value {
             let mut unusable_fill = capped_stop_fill("0.0005", 1_754_000_001_000, 6);
             unusable_fill["coin"] = json!("NOCOIN");
             fills.as_array_mut().unwrap().push(unusable_fill);
+            let mut foreign_fill = capped_stop_fill("0.0005", 1_754_000_001_000, 7);
+            foreign_fill["cloid"] = json!("0x00000000000000000000000000000005");
+            foreign_fill["fee"] = json!("invalid fee");
+            fills.as_array_mut().unwrap().push(foreign_fill);
+            let mut malformed_identity = capped_stop_fill("0.0005", 1_754_000_001_000, 8);
+            malformed_identity["cloid"] = json!(7);
+            fills.as_array_mut().unwrap().push(malformed_identity);
         }
+        SingleOrderFills::InvalidCommission => fills[1]["fee"] = json!("100000000000000"),
         SingleOrderFills::Empty => fills = json!([]),
         SingleOrderFills::Complete | SingleOrderFills::RequestFails => {}
     }
@@ -15714,7 +15776,7 @@ async fn capped_stop_single_report(
     status_row: Value,
     fills: SingleOrderFills,
     worker: bool,
-) -> (OrderStatusReport, usize) {
+) -> (anyhow::Result<Option<OrderStatusReport>>, usize) {
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await =
@@ -15731,19 +15793,13 @@ async fn capped_stop_single_report(
     }
 
     let cmd = make_status_report_cmd(None, Some(VenueOrderId::from("200004")));
-    let report = generate_order_report(&client, &cmd, worker)
-        .await
-        .unwrap()
-        .expect("terminal stop report");
+    let report = generate_order_report(&client, &cmd, worker).await;
     let reads = user_fills_reads(&state).await;
 
     client.disconnect().await.unwrap();
     (report, reads)
 }
 
-// The single-order lookup must agree with mass status: a reduce-only stop the venue reports
-// `filled` past its fills is clamped to them when the fill history is complete, and every other
-// outcome keeps the venue quantity. Only a reduce-only `Filled` report requests fills
 #[rstest]
 #[case::complete_fills(true, "filled", "0.0", SingleOrderFills::Complete, ("0.0015", "0.0015"), 1)]
 #[case::fills_at_venue_cap(true, "filled", "0.0", SingleOrderFills::AtVenueCap, ("0.002", "0.002"), 1)]
@@ -15751,7 +15807,13 @@ async fn capped_stop_single_report(
 #[case::fills_request_fails(true, "filled", "0.0", SingleOrderFills::RequestFails, ("0.002", "0.002"), 1)]
 #[case::no_fills(true, "filled", "0.0", SingleOrderFills::Empty, ("0.002", "0.002"), 1)]
 #[case::not_reduce_only(false, "filled", "0.0", SingleOrderFills::Complete, ("0.002", "0.002"), 0)]
-#[case::canceled(true, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 0)]
+#[case::untouched_canceled(true, "canceled", "0.002", SingleOrderFills::Complete, ("0.002", "0"), 0)]
+#[case::ordinary_partial_cancel(false, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 0)]
+#[case::canceled_with_fills(true, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
+#[case::canceled_at_venue_cap(true, "canceled", "0.0005", SingleOrderFills::AtVenueCap, ("0.002", "0.0015"), 1)]
+#[case::canceled_incomplete_history(true, "canceled", "0.0005", SingleOrderFills::Incomplete, ("0.002", "0.0015"), 1)]
+#[case::canceled_without_fills(true, "canceled", "0.0005", SingleOrderFills::Empty, ("0.002", "0"), 1)]
+#[case::canceled_fills_request_fails(true, "canceled", "0.0005", SingleOrderFills::RequestFails, ("0.002", "0"), 1)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_order_status_report_clamps_reduce_only_fill_to_fills(
     #[case] reduce_only: bool,
@@ -15766,6 +15828,7 @@ async fn test_generate_order_status_report_clamps_reduce_only_fill_to_fills(
     let status_row = capped_stop_history(status, remaining, reduce_only)[0].clone();
 
     let (report, fills_reads) = capped_stop_single_report(status_row, fills, worker).await;
+    let report = report.unwrap().expect("terminal stop report");
 
     assert_eq!(report.reduce_only, reduce_only);
     assert_eq!(report.quantity, Quantity::from(expected_qty));
@@ -15775,14 +15838,224 @@ async fn test_generate_order_status_report_clamps_reduce_only_fill_to_fills(
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_query_order_clamps_reduce_only_fill_to_fills() {
+async fn test_generate_canceled_order_report_defers_invalid_commission(
+    #[values(false, true)] worker: bool,
+) {
+    let status = capped_stop_history("canceled", "0.0005", true)[0].clone();
+
+    let (report, reads) =
+        capped_stop_single_report(status, SingleOrderFills::InvalidCommission, worker).await;
+
+    let error = report.unwrap_err();
+    assert!(format!("{error:#}").contains("Failed to create commission from fee"));
+    assert_eq!(reads, 1);
+}
+
+#[rstest]
+#[case::normal_client_id("O-TARGETED-REDUCE", true)]
+#[case::hex_client_id("0x10000000000000000000000000000001", true)]
+#[case::missed_acceptance("0x10000000000000000000000000000001", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_companion_fills_keep_known_reduce_only_cloid(
+    #[case] client_id: &str,
+    #[case] accepted: bool,
+    #[values(false, true)] worker: bool,
+) {
+    let client_order_id = ClientOrderId::new(client_id);
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let venue_order_id = VenueOrderId::from("200004");
+    let cloid = Cloid::from_client_order_id(client_order_id).to_hex();
+    let ts_init = UnixNanos::default();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .strategy_id(StrategyId::from("S-001"))
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.002"))
+        .price(Price::from("49400.0"))
+        .reduce_only(true)
+        .build();
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument_id,
+            client_order_id,
+            account_id,
+            UUID4::new(),
+            ts_init,
+            ts_init,
+        )))
+        .unwrap();
+
+    if accepted {
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+                account_id,
+                UUID4::new(),
+                ts_init,
+                ts_init,
+                false,
+            )))
+            .unwrap();
+    }
+
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    let mut cancellation = capped_stop_history("canceled", "0.0", true)[0].clone();
+    cancellation["order"]["origSz"] = json!("0.0");
+    cancellation["order"]["cloid"] = json!(cloid);
+    *state.order_status_response.lock().await =
+        Some(json!({"status": "order", "order": cancellation}));
+    let mut actual = capped_stop_fill("0.001", 1_754_000_001_000, 4);
+    actual["cloid"] = json!(cloid);
+    let mut wrong_cloid = capped_stop_fill("0.0005", 1_754_000_001_100, 5);
+    wrong_cloid["cloid"] = json!("0x00000000000000000000000000000005");
+    *state.user_fills_response.lock().await = Some(if accepted {
+        json!([actual.clone(), wrong_cloid])
+    } else {
+        json!([actual.clone()])
+    });
+
+    let (mut client, mut events, cache, mut engine) =
+        query_recovery_client(state.clone(), order).await;
+    state.info_requests.lock().await.clear();
+
+    let known_oid = accepted.then_some(venue_order_id);
+    let probe = make_status_report_cmd(Some(client_order_id), known_oid);
+    let status = generate_order_report(&client, &probe, worker)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let companion = GenerateFillReports::new(
+        UUID4::new(),
+        ts_init,
+        Some(instrument_id),
+        Some(venue_order_id),
+        None,
+        None,
+        None,
+        Some(probe.command_id),
+    );
+
+    let fills = if worker {
+        run_report_task(client.generate_fill_reports_task(&companion).unwrap())
+            .await
+            .unwrap()
+    } else {
+        client.generate_fill_reports(companion).await.unwrap()
+    };
+
+    assert_eq!(status.order_status, OrderStatus::Canceled);
+    assert_eq!(status.client_order_id, Some(client_order_id));
+    assert_eq!(status.quantity, Quantity::from("0.002"));
+    assert_eq!(status.filled_qty, Quantity::from("0.001"));
+
+    let [fill] = fills.as_slice() else {
+        panic!("expected one owned trade, received {fills:?}")
+    };
+
+    let actual: HyperliquidFill = serde_json::from_value(actual).unwrap();
+    assert_eq!(
+        fill.trade_id,
+        make_fill_trade_id(
+            &actual.hash,
+            actual.oid,
+            actual.px,
+            actual.sz,
+            actual.time,
+            actual.start_position
+        )
+    );
+    assert_eq!(fill.account_id, account_id);
+    assert_eq!(fill.instrument_id, instrument_id);
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(fill.client_order_id, accepted.then_some(client_order_id));
+    assert_eq!(fill.last_qty, Quantity::from("0.001"));
+    assert_eq!(fill.last_px, Price::from("49900.0"));
+    assert_eq!(fill.commission, Money::from("0.01 USDC"));
+    assert!(events.try_recv().is_err());
+    assert_eq!(user_fills_reads(&state).await, 2);
+
+    client
+        .query_order(make_query_order_cmd(client_order_id, known_oid))
+        .unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(apply_query_events(&mut engine, &mut events).is_empty());
+
+    let order = cache.borrow().order_owned(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.quantity(), Quantity::from("0.002"));
+    assert_eq!(order.filled_qty(), Quantity::from("0.001"));
+    assert_eq!(order.trade_ids(), vec![&fill.trade_id]);
+    assert_eq!(
+        order.commissions().get(&Currency::USDC()),
+        Some(&fill.commission)
+    );
+    assert_eq!(user_fills_reads(&state).await, 3);
+    let queries: Vec<_> = state
+        .info_requests
+        .lock()
+        .await
+        .iter()
+        .filter(|row| row["type"] == "orderStatus")
+        .map(|row| row["oid"].clone())
+        .collect();
+
+    let query_id = if accepted {
+        json!(200_004)
+    } else {
+        json!(cloid)
+    };
+
+    assert_eq!(queries, vec![query_id; 2]);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::filled("filled", ("0.002", "0.0"), SingleOrderFills::Complete, "0.0015", "0.0015", 0)]
+#[case::canceled_with_fills("canceled", ("0.002", "0.0005"), SingleOrderFills::Complete, "0.002", "0.0015", 2)]
+#[case::canceled_without_fills("canceled", ("0.002", "0.0005"), SingleOrderFills::Empty, "0.002", "0", 0)]
+#[case::unpriced_canceled_with_fills(
+    "filled",
+    ("0.002", "0.0005"),
+    SingleOrderFills::Complete,
+    "0.002",
+    "0",
+    2
+)]
+#[case::unknown_original_size("canceled", ("0.0", "0.0"), SingleOrderFills::Complete, "0", "0", 2)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_query_order_uses_reduce_only_fill_evidence(
+    #[case] status: &str,
+    #[case] sizes: (&str, &str),
+    #[case] fills: SingleOrderFills,
+    #[case] quantity: &str,
+    #[case] filled_qty: &str,
+    #[case] fill_count: usize,
+) {
+    let (original, remaining) = sizes;
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    let mut row = capped_stop_history(status, remaining, true)[0].clone();
+    row["order"]["origSz"] = json!(original);
     *state.order_status_response.lock().await = Some(json!({
         "status": "order",
-        "order": capped_stop_history("filled", "0.0", true)[0].clone(),
+        "order": row,
     }));
-    *state.user_fills_response.lock().await = Some(single_order_fills(SingleOrderFills::Complete));
+    let raw_fills = single_order_fills(fills);
+    *state.user_fills_response.lock().await = Some(raw_fills.clone());
     let addr = start_mock_server(state).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
@@ -15802,13 +16075,110 @@ async fn test_query_order_clamps_reduce_only_fill_to_fills() {
     )
     .await;
 
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].order_status, OrderStatus::Filled);
-    assert_eq!(reports[0].quantity, Quantity::from("0.0015"));
-    assert_eq!(reports[0].filled_qty, Quantity::from("0.0015"));
+    let mut orders = Vec::new();
+    let mut standalone_fills = Vec::new();
+
+    for event in std::iter::from_fn(|| rx.try_recv().ok()) {
+        match event {
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => orders.push((report, vec![])),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) => {
+                orders.push((report, fills));
+            }
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => standalone_fills.push(*fill),
+            _ => {}
+        }
+    }
+
+    let [(report, bundled_fills)] = orders.as_slice() else {
+        panic!("expected one order report, received {orders:?}");
+    };
+
+    let expected_status = if status == "filled" && remaining == "0.0" {
+        OrderStatus::Filled
+    } else {
+        OrderStatus::Canceled
+    };
+
+    assert_eq!(report.venue_order_id, VenueOrderId::from("200004"));
+    assert_eq!(report.order_status, expected_status);
+    assert_eq!(report.quantity, Quantity::from(quantity));
+    assert_eq!(report.filled_qty, Quantity::from(filled_qty));
+
+    let fills = if expected_status == OrderStatus::Canceled
+        && (report.quantity.is_zero() || report.price.is_none())
+    {
+        assert!(bundled_fills.is_empty());
+        assert!(
+            standalone_fills
+                .iter()
+                .all(|fill| fill.client_order_id.is_none())
+        );
+        assert_external_cancel_with_fills(&cache, report, &standalone_fills);
+        &standalone_fills
+    } else {
+        assert!(standalone_fills.is_empty());
+        bundled_fills
+    };
+
+    assert_eq!(fills.len(), fill_count);
+
+    for (fill, raw) in fills.iter().zip(raw_fills.as_array().unwrap()) {
+        let raw: HyperliquidFill = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(fill.venue_order_id, report.venue_order_id);
+        assert_eq!(fill.instrument_id, report.instrument_id);
+        assert_eq!(fill.account_id, report.account_id);
+        assert_eq!(fill.order_side, OrderSide::Sell);
+        assert_eq!(
+            fill.trade_id,
+            make_fill_trade_id(
+                &raw.hash,
+                raw.oid,
+                raw.px,
+                raw.sz,
+                raw.time,
+                raw.start_position
+            )
+        );
+        assert_eq!(fill.last_qty.as_decimal(), raw.sz);
+        assert_eq!(fill.last_px, Price::from("49900.0"));
+        assert_eq!(fill.commission, Money::from("0.01 USDC"));
+    }
 
     client.disconnect().await.unwrap();
+}
+
+fn assert_external_cancel_with_fills(
+    cache: &Rc<RefCell<Cache>>,
+    report: &OrderStatusReport,
+    fills: &[FillReport],
+) {
+    add_test_perp_instrument_to_cache(cache);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine.reconcile_order_status_report(report);
+    for fill in fills {
+        engine.reconcile_fill_report(fill);
+    }
+
+    let cache = cache.borrow();
+    let order = cache
+        .client_order_id(&report.venue_order_id)
+        .and_then(|id| cache.order(id))
+        .unwrap();
+
+    if report.quantity.is_zero() {
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from("0.0015"));
+    } else {
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from("0.002"));
+    }
+
+    assert_eq!(order.filled_qty(), Quantity::from("0.0015"));
+    assert_eq!(
+        order.commissions().get(&Currency::USDC()),
+        Some(&Money::from("0.02 USDC"))
+    );
 }
 
 #[rstest]

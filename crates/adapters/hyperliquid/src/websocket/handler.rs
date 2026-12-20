@@ -1172,7 +1172,7 @@ impl FeedHandler {
             HyperliquidWsMessage::OrderUpdates { data } => {
                 if let Some(account_id) = account_id
                     && let Some(msg) = Self::handle_order_updates(
-                        &data,
+                        data,
                         context,
                         instruments,
                         cloid_cache,
@@ -1344,7 +1344,7 @@ impl FeedHandler {
     }
 
     fn handle_order_updates(
-        data: &[super::messages::WsOrderData],
+        data: Vec<super::messages::WsOrderData>,
         context: FrameContext,
         instruments: &AHashMap<Ustr, InstrumentAny>,
         cloid_cache: &CloidCache,
@@ -1353,31 +1353,35 @@ impl FeedHandler {
     ) -> Option<NautilusWsMessage> {
         let mut exec_reports = Vec::new();
 
-        for order_update in data {
-            let instrument = instruments.get(&order_update.order.coin);
-
-            if let Some(instrument) = instrument {
-                match parse_ws_order_status_report(order_update, instrument, account_id, ts_init) {
-                    Ok(mut report) => {
-                        // Resolve cloid to real client_order_id if cached
-                        if let Some(cloid) = &order_update.order.cloid {
-                            let cloid_ustr = Ustr::from(cloid.as_str());
-                            let resolved = cloid_cache.lock().get(&cloid_ustr).copied();
-
-                            if let Some(real_client_order_id) = resolved {
-                                log::debug!("Resolved cloid {cloid} -> {real_client_order_id}");
-                                report.client_order_id = Some(real_client_order_id);
-                            }
-                        }
-                        exec_reports.push(ExecutionReport::Order(report));
-                    }
-                    Err(_) => {
-                        context.log_conversion_error("order_update", log::Level::Error);
-                    }
-                }
-            } else {
+        for mut order_update in data {
+            let Some(instrument) = instruments.get(&order_update.order.coin) else {
                 context.log_conversion_error("order_instrument", log::Level::Debug);
+                continue;
+            };
+
+            let mapping = order_update
+                .order
+                .cloid
+                .as_deref()
+                .and_then(|cloid| cloid_cache.lock().get(&Ustr::from(cloid)).copied());
+
+            if let Some(mapping) = mapping {
+                order_update.order.reduce_only =
+                    order_update.order.reduce_only.or(mapping.reduce_only);
             }
+
+            let Ok(mut report) =
+                parse_ws_order_status_report(&order_update, instrument, account_id, ts_init)
+            else {
+                context.log_conversion_error("order_update", log::Level::Error);
+                continue;
+            };
+
+            if let Some(mapping) = mapping {
+                report.client_order_id = Some(mapping.client_order_id);
+            }
+
+            exec_reports.push(ExecutionReport::Order(report));
         }
 
         if exec_reports.is_empty() {
@@ -1422,7 +1426,10 @@ impl FeedHandler {
                 if let Some(cloid) = &fill.cloid
                     && let Some(client_order_id) = {
                         let cloid_ustr = Ustr::from(cloid.as_str());
-                        cloid_cache.lock().get(&cloid_ustr).copied()
+                        cloid_cache
+                            .lock()
+                            .get(&cloid_ustr)
+                            .map(|entry| entry.client_order_id)
                     }
                 {
                     log::debug!("Resolved fill cloid {cloid} -> {client_order_id}");
@@ -2340,6 +2347,7 @@ pub(super) mod tests {
     use nautilus_live::book::snapshot::SnapshotGate;
     use nautilus_model::{
         data::{Bar, BarType, Data},
+        enums::OrderStatus,
         identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
@@ -2363,7 +2371,7 @@ pub(super) mod tests {
 
     use super::{
         super::{
-            client::{AssetContextDataType, CLOID_CACHE_CAPACITY, CloidCache},
+            client::{AssetContextDataType, CloidCache, CloidMapping},
             error::HyperliquidWsError,
             messages::{
                 CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest,
@@ -2441,6 +2449,71 @@ pub(super) mod tests {
         }
 
         fn flush(&self) {}
+    }
+
+    #[rstest]
+    #[case::reduce_only(Some(true), "0.000")]
+    #[case::ordinary(Some(false), "0.008")]
+    #[case::external(None, "0.000")]
+    fn test_order_update_without_reduce_only_flag(
+        #[case] reduce_only: Option<bool>,
+        #[case] expected_filled: &str,
+    ) {
+        let cloid = Ustr::from("0x00000000000000000000000000000001");
+        let client_order_id = ClientOrderId::new("O-TRACKED");
+        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::new()));
+        if reduce_only.is_some() {
+            cloid_cache.lock().insert(
+                cloid,
+                CloidMapping {
+                    client_order_id,
+                    reduce_only,
+                },
+            );
+        }
+
+        let updates = serde_json::from_value(json!([{
+            "order": {
+                "coin": "BTC", "side": "A", "limitPx": "60000", "sz": "0.002",
+                "oid": 123, "timestamp": 1_700_000_000_000_u64,
+                "origSz": "0.01", "cloid": cloid.as_str(),
+            },
+            "status": "canceled", "statusTimestamp": 1_700_000_001_000_u64,
+        }]))
+        .unwrap();
+        let instrument = btc_perp();
+
+        let message = FeedHandler::handle_order_updates(
+            updates,
+            FrameContext {
+                client_id: 0,
+                payload_bytes: 0,
+            },
+            &AHashMap::from([(Ustr::from("BTC"), instrument)]),
+            &cloid_cache,
+            AccountId::new("HYPERLIQUID-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let NautilusWsMessage::ExecutionReports(reports) = message else {
+            panic!("expected execution reports");
+        };
+
+        let [ExecutionReport::Order(report)] = reports.as_slice() else {
+            panic!("expected one order status report");
+        };
+
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.quantity, Quantity::from("0.01000"));
+        assert_eq!(report.filled_qty, Quantity::from(expected_filled));
+        assert_eq!(report.reduce_only, reduce_only == Some(true));
+        assert_eq!(
+            report.client_order_id,
+            Some(
+                reduce_only.map_or_else(|| ClientOrderId::new(cloid.as_str()), |_| client_order_id)
+            ),
+        );
     }
 
     #[rstest]
@@ -3635,11 +3708,8 @@ pub(super) mod tests {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
         let post_router = PostRouter::new();
-        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::<
-            Ustr,
-            ClientOrderId,
-            CLOID_CACHE_CAPACITY,
-        >::new()));
+        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::new()));
+
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
@@ -3693,11 +3763,7 @@ pub(super) mod tests {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::<
-            Ustr,
-            ClientOrderId,
-            CLOID_CACHE_CAPACITY,
-        >::new()));
+        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::new()));
 
         let mut handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
@@ -4410,11 +4476,8 @@ pub(super) mod tests {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
         let post_router = PostRouter::new();
-        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::<
-            Ustr,
-            ClientOrderId,
-            CLOID_CACHE_CAPACITY,
-        >::new()));
+        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::new()));
+
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
@@ -4540,11 +4603,8 @@ pub(super) mod tests {
                 .is_err()
         );
 
-        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::<
-            Ustr,
-            ClientOrderId,
-            CLOID_CACHE_CAPACITY,
-        >::new()));
+        let cloid_cache: CloidCache = Arc::new(Mutex::new(FifoCacheMap::new()));
+
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,

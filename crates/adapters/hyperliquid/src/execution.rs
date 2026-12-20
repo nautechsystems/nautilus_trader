@@ -23,11 +23,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::fifo::FifoCache,
+    cache::{Cache, fifo::FifoCache},
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::get_exec_event_sender,
     messages::{
@@ -87,7 +87,7 @@ use crate::{
     },
     config::HyperliquidExecutionClientConfig,
     http::{
-        client::{HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient},
+        client::{HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, OrderStatusLookup},
         models::{
             ClearinghouseState, Cloid, HyperliquidExchangeAction,
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
@@ -118,6 +118,7 @@ const RECONNECT_RECOVERY_MARGIN: DurationNanos = DurationNanos::from_secs(30);
 
 // The history endpoints can lag the live state by seconds, so recovery reads them again after this
 const RECONNECT_FOLLOW_UP_DELAY: Duration = Duration::from_secs(5);
+const CANCEL_FILL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const INSTRUMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
@@ -444,8 +445,11 @@ impl HyperliquidExecutionClient {
         let cloid = request.cloid.expect("order conversion must set a CLOID");
         self.http_client
             .cache_client_order_id_cloid(client_order_id, cloid);
-        self.ws_client
-            .cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+        self.ws_client.cache_order_cloid_mapping(
+            Ustr::from(&cloid.to_hex()),
+            client_order_id,
+            Some(request.reduce_only),
+        );
         self.ws_dispatch_state.restore_order(order);
     }
 
@@ -749,6 +753,31 @@ impl HyperliquidExecutionClient {
                 .venue_order_id(&client_order_id)
                 .and_then(|value| value.as_str().parse().ok())
         })
+    }
+
+    fn cached_reduce_only_fill_cloid(&self, cmd: &GenerateFillReports) -> Option<Cloid> {
+        cmd.correlation_id?;
+        let venue_order_id = cmd.venue_order_id?;
+        let cache = self.core.cache();
+        let client_order_id = cache.client_order_id(&venue_order_id)?;
+        let order = cache.order(client_order_id)?;
+        if order.is_reduce_only()
+            && order.account_id() == Some(self.core.account_id)
+            && order.venue_order_id() == Some(venue_order_id)
+            && cmd
+                .instrument_id
+                .is_none_or(|id| id == order.instrument_id())
+        {
+            self.http_client
+                .cached_client_order_id_cloid(client_order_id)
+                .or_else(|| {
+                    (!order.init_event().reconciliation)
+                        .then(|| Cloid::from_client_order_id(*client_order_id))
+                })
+                .or_else(|| Cloid::from_hex(client_order_id.as_str()).ok())
+        } else {
+            None
+        }
     }
 
     fn get_account_address(&self) -> anyhow::Result<String> {
@@ -1249,7 +1278,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         if let Err(e) = task_spawner.spawn(async move {
             http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
-            ws_client.cache_cloid_mapping(cloid_hex, order.client_order_id());
+            ws_client.cache_order_cloid_mapping(
+                cloid_hex,
+                order.client_order_id(),
+                Some(hyperliquid_order.reduce_only),
+            );
             register_order_context_into(&dispatch_state, &order);
             emitter.emit_order_submitted(&order);
 
@@ -1432,7 +1465,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
             for (order, request) in valid_orders.iter().zip(hyperliquid_orders.iter()) {
                 let cloid = request.cloid.expect("order conversion must set a CLOID");
                 http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
-                ws_client.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), order.client_order_id());
+                ws_client.cache_order_cloid_mapping(
+                    Ustr::from(&cloid.to_hex()),
+                    order.client_order_id(),
+                    Some(request.reduce_only),
+                );
                 register_order_context_into(&dispatch_state, order);
                 emitter.emit_order_submitted(order);
             }
@@ -1709,7 +1746,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         if let Some(cloid) = hyperliquid_order.cloid {
             http_client.cache_client_order_id_cloid(client_order_id, cloid);
-            ws_client.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            ws_client.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(hyperliquid_order.reduce_only),
+            );
         }
 
         // Register on the command thread so concurrent tasks cannot stash a request
@@ -2168,19 +2209,24 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let clock = self.clock;
 
-        let recovery_context = self
-            .core
-            .cache()
-            .order(&client_order_id)
-            .filter(|order| {
+        let (cached_order_quantity, recovery_context) = {
+            let cache = self.core.cache();
+
+            let order = cache.order(&client_order_id).filter(|order| {
                 order.account_id() == Some(self.core.account_id)
                     && order.instrument_id() == cmd.instrument_id
                     && order.strategy_id() == cmd.strategy_id
-                    && order.filled_qty().is_zero()
-                    && order.trade_ids().is_empty()
-            })
-            .and_then(|order| order_fill_recovery(&order, venue_order_id, &dispatch_state))
-            .filter(|recovery| recovery.dispatch_venue_order_id == venue_order_id);
+            });
+
+            let quantity = order
+                .as_ref()
+                .map(|order| (order.venue_order_id(), order.quantity()));
+            let recovery = order
+                .filter(|order| order.filled_qty().is_zero() && order.trade_ids().is_empty())
+                .and_then(|order| order_fill_recovery(&order, venue_order_id, &dispatch_state))
+                .filter(|recovery| recovery.dispatch_venue_order_id == venue_order_id);
+            (quantity, recovery)
+        };
 
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
@@ -2220,7 +2266,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 };
 
                 http_client
-                    .request_order_status_report(&account_address, oid)
+                    .request_order_status_lookup(&account_address, oid)
                     .await
             } else {
                 // An order closed before its acceptance arrived is only found by cloid
@@ -2229,47 +2275,62 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     .await
             };
 
-            match result {
-                Ok(Some(mut report)) => {
-                    if is_inflight_modify_old_leg_cancel(
-                        &dispatch_state,
-                        &client_order_id,
-                        &report,
-                    ) {
-                        log::debug!(
-                            "Suppressing stale old-leg Canceled for {client_order_id}: modify in flight"
-                        );
-                    } else {
-                        clamp_reduce_only_report_to_fills(&http_client, &account_address, &mut report)
-                            .await;
-
-                        if let Some(recovery) = recovery_context {
-                            recover_query_order_fills(
-                                &http_client,
-                                &account_address,
-                                &report,
-                                &recovery,
-                                &dispatch_state,
-                                &emitter,
-                            )
-                            .await?;
-                        }
-
-                        attach_known_client_order_id(&mut report, client_order_id);
-                        log::debug!(
-                            "Queried order status for {client_order_id} with oid {}",
-                            report.venue_order_id
-                        );
-                        emitter.send_order_status_report(report);
-                    }
-                }
+            let mut lookup = match result {
+                Ok(Some(lookup)) => lookup,
                 Ok(None) => {
                     log::debug!("No order status report found for {client_order_id}");
+                    return Ok(());
                 }
                 Err(e) => {
                     log::warn!("Failed to query order status for {client_order_id}: {e}");
+                    return Ok(());
                 }
+            };
+
+            if is_inflight_modify_old_leg_cancel(&dispatch_state, &client_order_id, &lookup.report) {
+                log::debug!(
+                    "Suppressing stale old-leg Canceled for {client_order_id}: modify in flight"
+                );
+                return Ok(());
             }
+
+            clamp_reduce_only_report_to_fills(&http_client, &account_address, &mut lookup.report).await;
+            let cancel_fills = collect_reduce_only_cancel_fills(
+                &http_client,
+                &account_address,
+                &lookup,
+                Some(client_order_id),
+            ).await?;
+            let mut report = lookup.report;
+            link_queried_report(&http_client, &mut report, client_order_id);
+
+            let known_quantity = cached_order_quantity
+                .filter(|(oid, _)| {
+                    report.client_order_id == Some(client_order_id)
+                        && oid.map_or_else(|| venue_order_id.is_none(), |id| id == report.venue_order_id)
+                })
+                .map(|(_, quantity)| quantity);
+
+            restore_reduce_only_cancel_qty(&mut report, known_quantity);
+
+            if let Some(recovery) = recovery_context {
+                recover_query_order_fills(
+                    &http_client,
+                    &account_address,
+                    &report,
+                    &recovery,
+                    &dispatch_state,
+                    &emitter,
+                )
+                .await?;
+            }
+
+            log::debug!(
+                "Queried order status for {client_order_id} with oid {}",
+                report.venue_order_id
+            );
+
+            publish_queried_order_report(&emitter, report, cancel_fills);
 
             Ok(())
         });
@@ -2390,6 +2451,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let clock = self.clock;
         let core = self.core.clone();
         let client_order_id = cmd.client_order_id;
+        let queried_by_cloid = cmd.venue_order_id.is_none() && cached_oid.is_none();
 
         let recovery = client_order_id.and_then(|id| {
             let cache = core.cache();
@@ -2412,7 +2474,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         Some(ExecutionReportTask::new(
             async move {
                 let client = client?;
-                let report = client
+                let (report, cancel_fills) = client
                     .collect_order_status_report(&command, cached_oid)
                     .await?;
 
@@ -2441,10 +2503,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     _ => None,
                 };
 
-                Ok((report, fills))
+                Ok((report, fills, cancel_fills))
             },
-            move |(report, fills)| {
-                let report = finish_order_status_report(
+            move |(report, fills, cancel_fills)| {
+                let mut report = finish_order_status_report(
                     report,
                     client_order_id,
                     &dispatch_state,
@@ -2461,6 +2523,27 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         &recovery,
                         fills,
                     )?;
+                }
+
+                if let Some(report) = &mut report {
+                    let cache = core.cache();
+
+                    if queried_by_cloid
+                        && let Some(id) = client_order_id
+                        && report.client_order_id == Some(id)
+                        && let Some(order) = cache.order(&id)
+                        && order.venue_order_id().is_none()
+                        && order.account_id() == Some(report.account_id)
+                        && order.instrument_id() == report.instrument_id
+                    {
+                        restore_reduce_only_cancel_qty(report, Some(order.quantity()));
+                    }
+
+                    set_reduce_only_snapshot_filled_qty(
+                        &cache,
+                        std::slice::from_mut(report),
+                        &cancel_fills,
+                    );
                 }
 
                 Ok(report)
@@ -2486,10 +2569,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let client = self.report_client();
         let core = self.core.clone();
+        let cloid = self.cached_reduce_only_fill_cloid(cmd);
         let command = cmd.clone();
         Some(ExecutionReportTask::new(
             async move { client?.collect_fill_reports(command).await },
-            move |reports| Ok(finish_fill_reports(&core, reports)),
+            move |reports| Ok(finish_fill_reports(&core, reports, cloid)),
         ))
     }
 
@@ -2529,8 +2613,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        let cloid = self.cached_reduce_only_fill_cloid(&cmd);
         let reports = self.report_client()?.collect_fill_reports(cmd).await?;
-        Ok(finish_fill_reports(&self.core, reports))
+        Ok(finish_fill_reports(&self.core, reports, cloid))
     }
 
     async fn generate_position_status_reports(
@@ -2601,7 +2686,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .context("failed to generate order status reports")?;
         let fill_sweep = self
             .http_client
-            .fill_reports_from_response(fills_response.rows, None)
+            .mass_status_fill_reports_from_response(
+                fills_response.rows,
+                &historical_orders.rows,
+                lookback_start,
+            )
             .context("failed to generate fill reports")?;
         let position_sweep = self
             .http_client
@@ -2655,6 +2744,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
             order_reports.extend(historical_reports);
         }
 
+        set_reduce_only_snapshot_filled_qty(&self.core.cache(), &mut order_reports, &fill_reports);
+
         let mut mass_status = ExecutionMassStatus::new(
             self.core.client_id,
             self.core.account_id,
@@ -2688,7 +2779,7 @@ impl HyperliquidReportClient {
         &self,
         cmd: &GenerateOrderStatusReport,
         cached_oid: Option<u64>,
-    ) -> anyhow::Result<CollectedOrderReport> {
+    ) -> anyhow::Result<(CollectedOrderReport, Vec<FillReport>)> {
         anyhow::ensure!(
             cmd.instrument_id
                 .is_none_or(|id| self.http_client.allows_instrument(id)),
@@ -2701,7 +2792,7 @@ impl HyperliquidReportClient {
             log::warn!(
                 "Cannot generate order status report without venue_order_id or client_order_id"
             );
-            return Ok(CollectedOrderReport::NotFound);
+            return Ok((CollectedOrderReport::NotFound, Vec::new()));
         }
 
         // Search open orders by cloid first when supplied. Hyperliquid modify
@@ -2717,7 +2808,7 @@ impl HyperliquidReportClient {
             {
                 Ok(Some(report)) => {
                     log::debug!("Generated order status report for {client_order_id}");
-                    return Ok(CollectedOrderReport::Cloid(report));
+                    return Ok((CollectedOrderReport::Cloid(report), Vec::new()));
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -2743,7 +2834,7 @@ impl HyperliquidReportClient {
         let result = match (oid, &cmd.client_order_id) {
             (Some(oid), _) => {
                 self.http_client
-                    .request_order_status_report(account_address, oid)
+                    .request_order_status_lookup(account_address, oid)
                     .await
             }
             // An order closed before its acceptance arrived is only found by cloid
@@ -2755,35 +2846,44 @@ impl HyperliquidReportClient {
             (None, None) => Ok(None),
         };
 
-        let mut report = result.context("failed to generate order status report")?;
-        if report.is_none()
+        let lookup = result.context("failed to generate order status report")?;
+        if lookup.is_none()
             && let Some(e) = cloid_lookup_error
         {
             return Err(e.context("cloid lookup failed and status lookup found no order"));
         }
 
-        if let Some(report) = &mut report
-            && let Some(client_order_id) = cmd.client_order_id
-        {
-            attach_known_client_order_id(report, client_order_id);
-        }
+        if let Some(mut lookup) = lookup {
+            clamp_reduce_only_report_to_fills(
+                &self.http_client,
+                account_address,
+                &mut lookup.report,
+            )
+            .await;
+            let cancel_fills = collect_reduce_only_cancel_fills(
+                &self.http_client,
+                account_address,
+                &lookup,
+                cmd.client_order_id,
+            )
+            .await?;
 
-        if let Some(report) = &mut report {
-            clamp_reduce_only_report_to_fills(&self.http_client, account_address, report).await;
-        }
+            if let Some(client_order_id) = cmd.client_order_id {
+                link_queried_report(&self.http_client, &mut lookup.report, client_order_id);
+            }
 
-        if let Some(report) = &report {
             log::debug!(
                 "Generated order status report for oid {}",
-                report.venue_order_id
+                lookup.report.venue_order_id
             );
+            return Ok((CollectedOrderReport::Oid(lookup.report), cancel_fills));
         } else if let Some(oid) = oid {
             log::debug!("No order status report found for oid {oid}");
         } else {
             log::debug!("No order status report found for {:?}", cmd.client_order_id);
         }
 
-        Ok(report.map_or(CollectedOrderReport::NotFound, CollectedOrderReport::Oid))
+        Ok((CollectedOrderReport::NotFound, Vec::new()))
     }
 
     async fn collect_order_status_reports(
@@ -2847,17 +2947,27 @@ impl HyperliquidReportClient {
 fn finish_fill_reports(
     core: &ExecutionClientCore,
     mut reports: Vec<FillReport>,
+    cloid: Option<Cloid>,
 ) -> Vec<FillReport> {
     let cache = core.cache();
 
     // Unmapped fills must still match retained position fills after their order is purged
-    for report in &mut reports {
+    reports.retain_mut(|report| {
         if report.is_settlement {
-            continue;
+            return true;
+        }
+
+        if cloid.is_some_and(|cloid| {
+            report
+                .client_order_id
+                .is_some_and(|id| Cloid::from_hex(id.as_str()).ok() != Some(cloid))
+        }) {
+            return false;
         }
 
         report.client_order_id = cache.client_order_id(&report.venue_order_id).copied();
-    }
+        true
+    });
 
     reports
 }
@@ -3031,6 +3141,117 @@ fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOr
             .or_default() += fill.last_qty.as_decimal();
     }
     totals
+}
+
+async fn collect_reduce_only_cancel_fills(
+    http_client: &HyperliquidHttpClient,
+    account_address: &str,
+    lookup: &OrderStatusLookup,
+    client_order_id: Option<ClientOrderId>,
+) -> anyhow::Result<Vec<FillReport>> {
+    if !lookup.needs_cancel_fills {
+        return Ok(Vec::new());
+    }
+
+    let report = &lookup.report;
+    let cloid = lookup
+        .cloid
+        .or_else(|| client_order_id.and_then(|id| http_client.cached_client_order_id_cloid(&id)));
+    let result = tokio::time::timeout(
+        CANCEL_FILL_LOOKUP_TIMEOUT,
+        http_client.request_cancel_fill_reports(account_address, report, cloid),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(fills)) => Ok(fills),
+        Ok(Err(e)) if e.is::<FillCommissionError>() => Err(e),
+        Ok(Err(e)) => {
+            log::warn!(
+                "Failed to recover fills for canceled reduce-only order {}: {e}",
+                report.venue_order_id
+            );
+            Ok(Vec::new())
+        }
+        Err(_) => {
+            log::warn!(
+                "Timed out reading fills for canceled reduce-only order {}",
+                report.venue_order_id
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn set_reduce_only_snapshot_filled_qty(
+    cache: &Cache,
+    reports: &mut [OrderStatusReport],
+    fills: &[FillReport],
+) {
+    let mut reports = reports
+        .iter_mut()
+        .filter(|r| r.reduce_only && r.order_status != OrderStatus::Filled)
+        .peekable();
+
+    if reports.peek().is_none() {
+        return;
+    }
+
+    let mut fills_by_order: AHashMap<_, Vec<_>> = AHashMap::new();
+    for fill in fills.iter().filter(|fill| !fill.is_settlement) {
+        fills_by_order
+            .entry((fill.account_id, fill.instrument_id, fill.venue_order_id))
+            .or_default()
+            .push(fill);
+    }
+
+    for report in reports {
+        let order = cache
+            .client_order_id(&report.venue_order_id)
+            .and_then(|id| cache.order(id))
+            .filter(|order| {
+                order.venue_order_id() == Some(report.venue_order_id)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+            });
+
+        restore_reduce_only_cancel_qty(report, order.as_ref().map(|order| order.quantity()));
+
+        // The history window can omit already applied trades. A snapshot below the
+        // projected total would tell reconciliation to void them.
+        let mut seen: AHashSet<_> = order
+            .iter()
+            .flat_map(|order| order.trade_ids())
+            .copied()
+            .collect();
+        let additional: Decimal = fills_by_order
+            .get(&(
+                report.account_id,
+                report.instrument_id,
+                report.venue_order_id,
+            ))
+            .into_iter()
+            .flatten()
+            .filter(|fill| Some(fill.order_side) == report.order_side && seen.insert(fill.trade_id))
+            .map(|fill| fill.last_qty.as_decimal())
+            .sum();
+        let total =
+            order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal()) + additional;
+
+        if let Ok(quantity) = Quantity::from_decimal_dp(total, report.filled_qty.precision) {
+            report.filled_qty = quantity;
+        }
+    }
+}
+
+fn restore_reduce_only_cancel_qty(report: &mut OrderStatusReport, quantity: Option<Quantity>) {
+    if report.reduce_only
+        && report.order_status == OrderStatus::Canceled
+        && report.quantity.is_zero()
+        && let Some(quantity) = quantity
+    {
+        report.quantity = quantity;
+    }
 }
 
 // The venue reports a reduce-only order `filled` with nothing remaining once it closes the
@@ -4339,6 +4560,58 @@ fn attach_known_client_order_id(report: &mut OrderStatusReport, client_order_id:
     }
 }
 
+fn link_queried_report(
+    http_client: &HyperliquidHttpClient,
+    report: &mut OrderStatusReport,
+    client_order_id: ClientOrderId,
+) {
+    if report.reduce_only && report.order_status == OrderStatus::Canceled {
+        let cloid = http_client
+            .cached_client_order_id_cloid(&client_order_id)
+            .unwrap_or_else(|| Cloid::from_client_order_id(client_order_id));
+        if report
+            .client_order_id
+            .is_some_and(|id| Cloid::from_hex(id.as_str()).ok() == Some(cloid))
+        {
+            report.client_order_id = Some(client_order_id);
+        }
+    }
+
+    attach_known_client_order_id(report, client_order_id);
+}
+
+fn publish_queried_order_report(
+    emitter: &ExecutionEventEmitter,
+    mut report: OrderStatusReport,
+    mut fills: Vec<FillReport>,
+) {
+    if fills.is_empty() {
+        emitter.send_order_status_report(report);
+        return;
+    }
+
+    if report.quantity.is_zero() || report.order_type == OrderType::Limit && report.price.is_none()
+    {
+        emitter.send_order_status_report(report);
+
+        for mut fill in fills {
+            fill.client_order_id = None;
+            emitter.send_fill_report(fill);
+        }
+    } else {
+        let total = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
+        if let Ok(filled_qty) = Quantity::from_decimal_dp(total, report.filled_qty.precision) {
+            report.filled_qty = filled_qty;
+        }
+
+        for fill in &mut fills {
+            fill.client_order_id = report.client_order_id;
+        }
+
+        emitter.send_order_with_fills(report, fills);
+    }
+}
+
 // During a tracked cancel-replace the cached venue_order_id is still the old
 // leg, so only its `Canceled` must be dropped (it would wrongly terminate the
 // live order); a late `Filled` or any other status is forwarded for recovery.
@@ -4957,7 +5230,11 @@ fn spawn_staged_children(
         for (order, request) in orders.iter().zip(requests.iter()) {
             let cloid = request.cloid.expect("order conversion must set a CLOID");
             http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
-            ws_client.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), order.client_order_id());
+            ws_client.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                order.client_order_id(),
+                Some(request.reduce_only),
+            );
             register_order_context_into(&dispatch_state, order);
             task_emitter.emit_order_submitted(order);
         }
@@ -5548,7 +5825,13 @@ mod tests {
     use nautilus_common::{
         cache::Cache,
         clock::VirtualClock,
-        messages::{ExecutionEvent, ExecutionReport as EngineExecutionReport},
+        live::runner::replace_exec_event_sender,
+        messages::{
+            ExecutionEvent, ExecutionReport as EngineExecutionReport,
+            execution::{
+                GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            },
+        },
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
     };
@@ -7250,6 +7533,382 @@ mod tests {
         assert_eq!(order.filled_qty(), Quantity::from("0.00006"));
         assert_eq!(order.leaves_qty(), Quantity::from("0.00014"));
         assert_eq!(state.pending_modify(&cid), None);
+    }
+
+    #[rstest]
+    #[case::unfilled(None, false)]
+    #[case::partially_filled(Some("0.0021"), false)]
+    #[case::late_partial_fill(Some("0.0021"), true)]
+    fn test_reduce_only_resize_then_cancel(#[case] traded: Option<&str>, #[case] late: bool) {
+        let ws_client = make_ws_client();
+        let http_client = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+        let cid = ClientOrderId::new("O-RESIZED");
+        let mut order = limit_order(cid.as_str(), true, None, None, None);
+        let quantity = Quantity::from("0.0100");
+        let oid = "301";
+        order.set_quantity(quantity);
+        order.set_leaves_qty(quantity);
+        state.register_context(OrderContext::from(&order));
+
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let defs = parse_perp_instruments(&meta, 0).unwrap();
+        let instrument = create_instrument_from_def(&defs[1], UnixNanos::default()).unwrap();
+        let account = AccountId::from("HYPERLIQUID-001");
+        let ts_init = UnixNanos::default();
+
+        let mut reports: Vec<_> = [("open", "0.01"), ("open", "0.0015"), ("canceled", "0.0015")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (status, size))| {
+                let update = serde_json::from_value(json!({
+                    "order": {
+                        "coin": "ETH", "side": "B", "limitPx": "3000", "sz": size,
+                    "oid": 301_u64, "timestamp": 1_700_000_000_000_u64,
+                        "origSz": "0.01", "reduceOnly": true, "cloid": cid.as_str(),
+                    },
+                    "status": status, "statusTimestamp": 1_700_000_000_000_u64 + index as u64,
+                }))
+                .unwrap();
+                ExecutionReport::Order(
+                    crate::websocket::parse::parse_ws_order_status_report(
+                        &update,
+                        &instrument,
+                        account,
+                        ts_init,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+
+        if let Some(traded) = traded {
+            let mut fill = make_fill_report_with_qty(
+                (!late).then_some(cid.as_str()),
+                oid,
+                "TRADE-RESIZED",
+                Quantity::from(traded),
+            );
+            fill.instrument_id = instrument.id();
+            if late {
+                reports.push(ExecutionReport::Fill(fill));
+            } else {
+                reports.insert(1, ExecutionReport::Fill(fill));
+            }
+        }
+
+        for report in reports {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws_client,
+                &http_client,
+                &mut pending_cloids,
+                ts_init,
+            );
+        }
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2 + usize::from(traded.is_some()));
+
+        for event in events {
+            let event = match event {
+                ExecutionEvent::Order(event) => event,
+                ExecutionEvent::Report(EngineExecutionReport::Fill(fill)) if late => {
+                    assert_eq!(order.status(), OrderStatus::Canceled);
+                    assert_eq!(fill.venue_order_id, VenueOrderId::new(oid));
+                    assert_eq!(fill.trade_id, TradeId::new("TRADE-RESIZED"));
+                    nautilus_execution::reconciliation::reconcile_fill_report(
+                        &order,
+                        &fill,
+                        &instrument,
+                        ts_init,
+                        false,
+                    )
+                    .unwrap()
+                }
+                _ => panic!("unexpected report {event:?}"),
+            };
+
+            order.apply(event).unwrap();
+        }
+
+        let filled = Quantity::from(traded.unwrap_or("0.0000"));
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.venue_order_id(), Some(VenueOrderId::new(oid)));
+        assert_eq!(order.quantity(), quantity);
+        assert_eq!(order.filled_qty(), filled);
+        assert_eq!(order.leaves_qty(), quantity - filled);
+        assert!(!state.has_pending_cancels());
+    }
+
+    #[rstest]
+    #[case::empty_history(true, false, "0.0021")]
+    #[case::overlapping_history(true, true, "0.0036")]
+    #[case::external_history(false, true, "0.0036")]
+    fn test_reduce_only_snapshot_uses_distinct_trade_evidence(
+        #[case] cached: bool,
+        #[case] has_history: bool,
+        #[case] expected: &str,
+    ) {
+        let cid = ClientOrderId::new("O-REDUCE-SNAPSHOT");
+        let oid = "301";
+        let mut order = limit_order(cid.as_str(), true, None, None, None);
+        let mut report = make_status_report(Some(cid.as_str()), oid, OrderStatus::Accepted);
+        report.instrument_id = order.instrument_id();
+        report.price = order.price();
+        report.quantity = order.quantity();
+        report.reduce_only = true;
+        report.filled_qty = Quantity::zero(4);
+
+        let mut old = make_fill_report_with_qty(
+            Some(cid.as_str()),
+            oid,
+            "TRADE-REDUCE-CACHED",
+            Quantity::from("0.0021"),
+        );
+        old.instrument_id = order.instrument_id();
+        let mut new = old.clone();
+        new.trade_id = TradeId::new("TRADE-REDUCE-NEW");
+        new.last_qty = Quantity::from("0.0015");
+
+        let mut cache = Cache::default();
+
+        if cached {
+            let state = WsDispatchState::new();
+            state.register_context(OrderContext::from(&order));
+            let (emitter, mut rx) = test_emitter();
+            super::dispatch_order_event(&report, &state, &emitter, UnixNanos::default());
+            super::dispatch_order_fill(&old, &state, &emitter, UnixNanos::default());
+
+            for event in drain_events(&mut rx) {
+                let ExecutionEvent::Order(event) = event else {
+                    panic!("expected tracked order event, received {event:?}");
+                };
+
+                order.apply(event).unwrap();
+            }
+
+            cache.add_order(order, None, None, false).unwrap();
+        }
+
+        let fills = if has_history {
+            let mut unrelated = new.clone();
+            unrelated.account_id = AccountId::new("HYPERLIQUID-002");
+            vec![old, new.clone(), new, unrelated]
+        } else {
+            Vec::new()
+        };
+
+        let mut canceled = report.clone();
+        canceled.order_status = OrderStatus::Canceled;
+        let mut reports = [report, canceled];
+        super::set_reduce_only_snapshot_filled_qty(&cache, &mut reports, &fills);
+
+        assert_eq!(reports[0].order_status, OrderStatus::Accepted);
+        assert_eq!(reports[1].order_status, OrderStatus::Canceled);
+        assert_eq!(reports[0].filled_qty, Quantity::from(expected));
+        assert_eq!(reports[1].filled_qty, Quantity::from(expected));
+    }
+
+    #[rstest]
+    #[case::no_trades(false, false, true, false)]
+    #[case::missed_stream_fill(true, false, true, false)]
+    #[case::receiver_closed(true, true, true, false)]
+    #[case::unstarted(true, false, false, false)]
+    #[case::fill_history_timeout(false, false, true, true)]
+    #[tokio::test]
+    async fn test_reduce_only_resize_periodic_and_single_order_reports(
+        #[case] traded: bool,
+        #[case] receiver_closed: bool,
+        #[case] started: bool,
+        #[case] stall_fills: bool,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut client = make_execution_client();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(tx);
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let defs = parse_perp_instruments(&meta, 0).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap();
+        client.http_client.cache_instrument(&instrument);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        client
+            .http_client
+            .set_base_info_url(format!("http://{addr}/info"));
+
+        if started {
+            client.start().unwrap();
+        }
+
+        let canceled = Arc::new(AtomicBool::new(false));
+        let fill_reads = Arc::new(AtomicUsize::new(0));
+        let fill_requested = Arc::new(tokio::sync::Notify::new());
+        let order = json!({
+            "coin": "BTC", "side": "B", "limitPx": "60000", "sz": "0.0015",
+            "oid": 301, "timestamp": 1_700_000_000_000_u64, "origSz": "0.01", "reduceOnly": true,
+        });
+        let cloid = "0x00000000000000000000000000000001";
+        let trade_time = 1_700_000_000_100_u64;
+
+        let router = Router::new().route(
+            "/info",
+            post({
+                let canceled = Arc::clone(&canceled);
+                let fill_reads = Arc::clone(&fill_reads);
+                let fill_requested = Arc::clone(&fill_requested);
+                move |Json(request): Json<Value>| {
+                    let order = order.clone();
+                    let canceled = Arc::clone(&canceled);
+                    let fill_reads = Arc::clone(&fill_reads);
+                    let fill_requested = Arc::clone(&fill_requested);
+
+                    async move {
+                        Json(match request["type"].as_str().unwrap() {
+                            "frontendOpenOrders" if canceled.load(Ordering::Acquire) => json!([]),
+                            "frontendOpenOrders" => json!([order]),
+                            "orderStatus" => {
+                                assert_eq!(request["oid"], 301);
+                                json!({"status": "order", "order": {
+                                    "order": order, "status": "canceled", "statusTimestamp": 1_700_000_000_200_u64,
+                                }})
+                            }
+                            "userFills" if stall_fills => {
+                                fill_reads.fetch_add(1, Ordering::Relaxed);
+                                fill_requested.notify_one();
+                                std::future::pending().await
+                            }
+                            "userFills" => {
+                                fill_reads.fetch_add(1, Ordering::Relaxed);
+                                let mut fills = vec![btc_user_fill(302, "0xa2", trade_time, cloid)];
+                                if traded {
+                                    fills.push(btc_user_fill(301, "0xa1", trade_time, cloid));
+                                }
+
+                                json!(fills)
+                            }
+                            other => panic!("unexpected Info request {other}"),
+                        })
+                    }
+                }
+            }),
+        );
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let ts_init = UnixNanos::default();
+
+        let periodic = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            true,
+            Some(instrument.id()),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let open = client
+            .generate_order_status_reports(&periodic)
+            .await
+            .unwrap();
+
+        canceled.store(true, Ordering::Release);
+
+        let probe = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            ts_init,
+            Some(instrument.id()),
+            None,
+            Some(VenueOrderId::new("301")),
+            None,
+            None,
+        );
+
+        if receiver_closed {
+            events.close();
+        }
+
+        let status = client.generate_order_status_report(&probe);
+
+        let closed = if stall_fills {
+            let advance = async {
+                fill_requested.notified().await;
+                tokio::time::pause();
+                tokio::time::advance(super::CANCEL_FILL_LOOKUP_TIMEOUT).await;
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(status, advance).0
+            })
+            .await
+            .unwrap()
+        } else {
+            status.await
+        }
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(fill_reads.load(Ordering::Relaxed), 1);
+        assert!(drain_events(&mut events).is_empty());
+
+        if traded {
+            let fills = client
+                .generate_fill_reports(GenerateFillReports::new(
+                    UUID4::new(),
+                    ts_init,
+                    Some(instrument.id()),
+                    Some(VenueOrderId::new("301")),
+                    None,
+                    None,
+                    None,
+                    Some(probe.command_id),
+                ))
+                .await
+                .unwrap();
+
+            let [fill] = fills.as_slice() else {
+                panic!("expected the original recovery fill, received {fills:?}");
+            };
+
+            assert_eq!(fill.venue_order_id, VenueOrderId::new("301"));
+            assert_eq!(fill.instrument_id, instrument.id());
+            assert_eq!(fill.trade_id, btc_fill_trade_id(301, "0xa1", trade_time));
+            assert_eq!(fill.last_qty, Quantity::from("0.00100"));
+            assert_eq!(fill.last_px, Price::from("100000.0"));
+            assert_eq!(fill.commission, Money::from("0.04 USDC"));
+            assert_eq!(fill_reads.load(Ordering::Relaxed), 2);
+        }
+
+        server.abort();
+
+        let [open] = open.as_slice() else {
+            panic!("expected one periodic order report, received {open:?}");
+        };
+
+        assert_eq!(open.order_status, OrderStatus::Accepted);
+        assert_eq!(closed.order_status, OrderStatus::Canceled);
+
+        for report in [open, &closed] {
+            assert_eq!(report.venue_order_id, VenueOrderId::new("301"));
+            assert_eq!(report.quantity, Quantity::from("0.01000"));
+            assert!(report.reduce_only);
+        }
+
+        assert_eq!(open.filled_qty, Quantity::from("0.00000"));
+
+        assert_eq!(
+            closed.filled_qty,
+            Quantity::from(if traded { "0.00100" } else { "0.00000" })
+        );
+        assert!(drain_events(&mut events).is_empty());
     }
 
     #[rstest]

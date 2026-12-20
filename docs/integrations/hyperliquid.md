@@ -473,8 +473,24 @@ clamps such an order to its total fills. Thus, it closes `Filled` at a quantity 
 size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
 Otherwise the adapter keeps the venue's quantity, and the order remains unresolved.
 
-For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
-`QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
+- **Streamed cancellations.** Hyperliquid can shrink a resting reduce-only order without a trade.
+  The adapter applies the cancellation without treating the reduction as a pending fill. It also
+  treats the size change as ambiguous when a perpetual order update omits the reduce-only flag and
+  the adapter has no record of it, unless the venue reports `filled`. A trade received after
+  cancellation can still update the order.
+- **Single-order lookups.** `QueryOrder` and `GenerateOrderStatusReport` read `userFills` when a
+  canceled reduce-only order reports a changed size or an original size of zero. An unchanged
+  positive size needs no fill lookup. `QueryOrder` reports the cancellation and any matching trades.
+  `GenerateOrderStatusReport` returns the status and the total of distinct matching trades, including
+  cached trades. `LiveNode` requests the fill reports separately if that total exceeds the cached
+  filled quantity. Each read costs 20 REST weight plus one per 20 returned fills. Capped or incomplete
+  history can omit trades. If the initial fill request fails or takes more than two seconds, the
+  adapter returns the cancellation with no recovered fills. An invalid required commission defers recovery.
+  The commands also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
+- **Startup reconciliation.** Historical cancellations appear in mass status only when the retained
+  window contains a trade for that order. For reported working and canceled reduce-only orders,
+  reconciliation preserves cached fills when the history omits them. A trade in the retained window
+  with an invalid commission blocks startup reconciliation for its matching reduce-only cancellation.
 
 #### Command and direct requests
 
@@ -502,11 +518,11 @@ transitions wait for venue fills. If fill history is unavailable or incomplete, 
 locally after the venue closes it.
 
 For orders the adapter does not track (external orders, quote-denominated orders, and most orders
-reloaded after a restart), a cancellation reported before its fills is discarded, not held. A partially
-filled IOC order can therefore stay `PartiallyFilled` after all its fills arrive, until reconciliation
-processes another report of the cancellation. Open-order checks, `QueryOrder`, and startup reconciliation
-request that report. Open-order checks are off by default; set
-`LiveExecutionEngineConfig.open_check_interval_secs` to enable them.
+reloaded after a restart), reconciliation discards a cancellation report that shows fills that have
+yet to arrive. A partially filled IOC order can therefore stay `PartiallyFilled` until another
+cancellation report arrives. Open-order checks, `QueryOrder`, and startup reconciliation can supply
+that report. Open-order checks are off by default. To enable them, set
+`LiveExecutionEngineConfig.open_check_interval_secs`.
 
 ### Differences from standard perpetuals
 
@@ -1377,7 +1393,7 @@ Unique fills received after closure still reconcile with their venue quantities 
 | Instruction      | Perpetuals | Spot | Notes                                                        |
 | ---------------- | ---------- | ---- | ------------------------------------------------------------ |
 | `post_only`      | ✓          | ✓    | Equivalent to ALO time in force.                             |
-| `reduce_only`    | ✓          | ✓    | Close-only orders.                                           |
+| `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
 | `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
 
 :::info
