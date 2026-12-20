@@ -6313,6 +6313,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-gridnews"
+version = "0.71.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "futures-util",
+ "jiff 0.2.46",
+ "log",
+ "madsim",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "nautilus-system",
+ "parking_lot 0.13.0",
+ "pyo3",
+ "pyo3-stub-gen",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
+]
+
+[[package]]
 name = "nautilus-hyperliquid"
 version = "0.71.0"
 dependencies = [
@@ -6969,6 +6998,7 @@ dependencies = [
  "nautilus-dydx",
  "nautilus-execution",
  "nautilus-finfeed",
+ "nautilus-gridnews",
  "nautilus-hyperliquid",
  "nautilus-indicators",
  "nautilus-infrastructure",

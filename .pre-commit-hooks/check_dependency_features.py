@@ -74,6 +74,7 @@ NETWORK_PACKAGE_FEATURES = {
     "nautilus-derive": frozenset({"transport-sockudo"}),
     "nautilus-dydx": frozenset({"transport-sockudo"}),
     "nautilus-finfeed": frozenset(),
+    "nautilus-gridnews": frozenset({"transport-sockudo"}),
     "nautilus-hyperliquid": frozenset({"transport-sockudo"}),
     "nautilus-interactive-brokers": frozenset(),
     "nautilus-kalshi": frozenset({"transport-sockudo"}),

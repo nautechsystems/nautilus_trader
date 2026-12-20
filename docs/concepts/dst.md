@@ -760,16 +760,16 @@ The nightly workflow and local pre-flight use the same DST targets:
 
 `check-code-sim` runs pinned stable Clippy with `--features simulation` and `cfg(madsim)` across
 `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`,
-`nautilus-execution`, `nautilus-live`, and `nautilus-aperiodic`. A separate `--no-default-features`
-invocation compiles and lints the OKX, CoinAPI, Derive, FinFeed, and Kalshi adapters.
+`nautilus-execution`, `nautilus-live`, `nautilus-aperiodic`, and `nautilus-gridnews`. A separate
+`--no-default-features` invocation compiles and lints the OKX, CoinAPI, Derive, FinFeed, and Kalshi adapters.
 
 `cargo-test-sim` runs nextest three times. The two standard-precision runs use the same package groups as Clippy.
 
-| Precision | Packages                                                                                                                                    | Features                    | Selection                                                                                                        |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Standard  | `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`, `nautilus-execution`, `nautilus-live`, `nautilus-aperiodic` | `simulation`                | All compatible tests for common, event store, network, execution, and Aperiodic. Selected live and core tests.   |
-| Standard  | OKX, CoinAPI, Derive, FinFeed, and Kalshi                                                                                                   | `simulation`                | Library and integration tests matching `dst::`, plus all compatible FinFeed and Kalshi tests, with defaults off. |
-| High      | `nautilus-common`, `nautilus-execution`                                                                                                     | `simulation,high-precision` | All tests in both packages.                                                                                      |
+| Precision | Packages                                                                                                                                                         | Features                    | Selection                                                                                                                |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Standard  | `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`, `nautilus-execution`, `nautilus-live`, `nautilus-aperiodic`, `nautilus-gridnews` | `simulation`                | All compatible tests for common, event store, network, execution, Aperiodic, and GridNews. Selected live and core tests. |
+| Standard  | OKX, CoinAPI, Derive, FinFeed, and Kalshi                                                                                                                        | `simulation`                | Library and integration tests matching `dst::`, plus all compatible FinFeed and Kalshi tests, with defaults off.         |
+| High      | `nautilus-common`, `nautilus-execution`                                                                                                                          | `simulation,high-precision` | All tests in both packages.                                                                                              |
 
 Nextest compiles the selected library and test targets, so the gate does not run a separate Cargo
 build. The invocations resolve each feature set once across their package sets. Together they
@@ -836,7 +836,7 @@ The focused `nautilus-core` selection pins `wall_clock_now` against virtual time
 
 #### Adapter tests
 
-Aperiodic runs its simulation-compatible tests alongside the core packages. The separate adapter run
+Aperiodic and GridNews run their simulation-compatible tests alongside the core packages. The separate adapter run
 selects tests matching `dst::` in the library and `integration` targets for OKX, CoinAPI, and Derive
 with default features disabled. This includes Derive's WebSocket handler test for progress when both
 the command and frame queues are ready.

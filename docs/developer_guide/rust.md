@@ -812,7 +812,7 @@ Every Python-exposed type and function needs the matching `pyo3-stub-gen` annota
 
 - Put class and enum stub annotations in `#[cfg_attr(feature = "python", ...)]` directly below the
   runtime `pyo3::pyclass` attribute.
-- Put `gen_stub_pymethods` directly below `#[pymethods]`.
+- Put `gen_stub_pymethods` directly above `#[pymethods]`.
 - Put `gen_stub_pyfunction` after doc comments and directly above `#[pyfunction]`.
 - Set the stub `module` to the package from which Python imports the object.
 - Add `pyo3-stub-gen` as an optional dependency and include it in the `python` feature.

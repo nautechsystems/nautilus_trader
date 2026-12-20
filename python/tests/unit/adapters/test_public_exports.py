@@ -241,6 +241,7 @@ def test_known_adapter_set_is_complete() -> None:
         "derive",
         "dydx",
         "finfeed",
+        "gridnews",
         "hyperliquid",
         "interactive_brokers",
         "kalshi",

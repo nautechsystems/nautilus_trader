@@ -33,6 +33,7 @@ create_case() {
     "$case_dir/crates/adapters/coinapi/src/websocket" \
     "$case_dir/crates/adapters/finfeed/src/data" \
     "$case_dir/crates/adapters/finfeed/src/http" \
+    "$case_dir/crates/adapters/gridnews/src" \
     "$case_dir/crates/adapters/okx/src/book" \
     "$case_dir/crates/adapters/okx/src/common" \
     "$case_dir/crates/adapters/okx/src/http" \
@@ -54,6 +55,9 @@ create_case() {
     config.rs data.rs history.rs parse.rs data/poll.rs loaders.rs \
     http/client.rs http/models.rs http/query.rs instruments.rs; do
     : > "$case_dir/crates/adapters/finfeed/src/$adapter_path"
+  done
+  for adapter_path in config.rs data.rs http.rs stream.rs; do
+    : > "$case_dir/crates/adapters/gridnews/src/$adapter_path"
   done
   for adapter_path in \
     book/sync.rs config.rs data.rs execution.rs \

@@ -8,6 +8,7 @@ Released on TBD (UTC).
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
 - Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
 - Added Lighter Core binary options limit and market order execution and taker-delay handling

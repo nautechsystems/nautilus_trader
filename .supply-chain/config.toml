@@ -88,6 +88,9 @@ audit-as-crates-io = false
 [policy.nautilus-finfeed]
 audit-as-crates-io = false
 
+[policy.nautilus-gridnews]
+audit-as-crates-io = false
+
 [policy.nautilus-hyperliquid]
 audit-as-crates-io = false
 

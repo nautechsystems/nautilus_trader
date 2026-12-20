@@ -354,6 +354,7 @@ derive nautilus_derive::python::derive
 dydx nautilus_dydx::python::dydx
 execution nautilus_execution::python::execution
 finfeed nautilus_finfeed::python::finfeed
+gridnews nautilus_gridnews::python::gridnews
 hyperliquid nautilus_hyperliquid::python::hyperliquid
 indicators nautilus_indicators::python::indicators
 infrastructure nautilus_infrastructure::python::infrastructure

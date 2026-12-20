@@ -15,6 +15,7 @@ members = [
   "crates/adapters/derive",
   "crates/adapters/dydx",
   "crates/adapters/finfeed",
+  "crates/adapters/gridnews",
   "crates/adapters/hyperliquid",
   "crates/adapters/interactive_brokers",
   "crates/adapters/kalshi",
@@ -113,6 +114,7 @@ nautilus-deribit = { path = "crates/adapters/deribit", version = "0.71.0", defau
 nautilus-derive = { path = "crates/adapters/derive", version = "0.71.0", default-features = false }
 nautilus-dydx = { path = "crates/adapters/dydx", version = "0.71.0", default-features = false }
 nautilus-finfeed = { path = "crates/adapters/finfeed", version = "0.71.0", default-features = false }
+nautilus-gridnews = { path = "crates/adapters/gridnews", version = "0.71.0", default-features = false }
 nautilus-hyperliquid = { path = "crates/adapters/hyperliquid", version = "0.71.0", default-features = false }
 nautilus-interactive-brokers = { path = "crates/adapters/interactive_brokers", version = "0.71.0" }
 nautilus-kalshi = { path = "crates/adapters/kalshi", version = "0.71.0", default-features = false }
