@@ -8242,7 +8242,7 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
     msgbus::publish_any(signal_topic, &big_signal_data);
     assert!(msgbus::try_publish_any(signal_topic, &big_signal_data));
 
-    // Single-subscriber heap publication skips shared-slot setup and delivers owned copy
+    // Single-subscriber heap publication delivers normally via the owned path
     let solo_id = InstrumentId::from("GBP/USD.SIM");
     let solo_topic = get_book_deltas_topic(solo_id);
     {

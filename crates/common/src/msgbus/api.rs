@@ -1093,7 +1093,7 @@ pub fn publish_instrument(topic: MStr<Topic>, instrument: &InstrumentAny) {
         &INSTRUMENT_HANDLERS,
         |bus, h| bus.router_instruments.fill_matching_handlers(topic, h),
         instrument,
-        |inst| inst.info().is_some(),
+        |inst| inst.info().is_some_and(|params| params.capacity() > 0),
     );
 
     forward_to_external_egress(topic, BusPayloadType::Instrument, instrument);
@@ -1106,7 +1106,7 @@ pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
         &DELTAS_HANDLERS,
         |bus, h| bus.router_deltas.fill_matching_handlers(topic, h),
         deltas,
-        |_| true,
+        |d| CallbackPayload::heap_bytes(d) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
@@ -1394,11 +1394,22 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    publish_typed_shared(topic, tls, fill_fn, message, |_| false);
+    publish_typed_inner::<T, false>(topic, tls, fill_fn, message, |_| false);
 }
 
 #[inline]
 fn publish_typed_shared<T: 'static>(
+    topic: MStr<Topic>,
+    tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
+    fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
+    message: &T,
+    should_share: impl FnOnce(&T) -> bool,
+) {
+    publish_typed_inner::<T, true>(topic, tls, fill_fn, message, should_share);
+}
+
+#[inline]
+fn publish_typed_inner<T: 'static, const SHARE: bool>(
     topic: MStr<Topic>,
     tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
@@ -1428,9 +1439,13 @@ fn publish_typed_shared<T: 'static>(
         bus.increment_pub_count();
     }
 
-    {
-        let _shared = (handlers.len() > 1).then(|| publication.share_if(message, should_share));
+    if SHARE && handlers.len() > 1 {
+        let _shared = publication.share_if(message, should_share);
 
+        for handler in &handlers {
+            handler.handle(message);
+        }
+    } else {
         for handler in &handlers {
             handler.handle(message);
         }

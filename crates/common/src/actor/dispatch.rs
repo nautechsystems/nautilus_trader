@@ -112,21 +112,26 @@ impl SharedGuard<'_> {
 }
 
 impl Drop for SharedGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
         if self.scope.is_some() {
-            let dropped = DISPATCH
-                .try_with(|state| {
-                    state
-                        .borrow_mut()
-                        .shared
-                        .take()
-                        .and_then(|shared| shared.payload)
-                })
-                .ok()
-                .flatten();
-            drop(dropped);
+            clear_shared_slot();
         }
     }
+}
+
+fn clear_shared_slot() {
+    let dropped = DISPATCH
+        .try_with(|state| {
+            state
+                .borrow_mut()
+                .shared
+                .take()
+                .and_then(|shared| shared.payload)
+        })
+        .ok()
+        .flatten();
+    drop(dropped);
 }
 
 impl PublicationScope {
@@ -163,10 +168,11 @@ impl PublicationScope {
     }
 
     #[cfg(test)]
-    pub(crate) fn share<'a, T: 'static>(&'a mut self, payload: &'a T) -> SharedGuard<'a> {
+    fn share<'a, T: 'static>(&'a mut self, payload: &'a T) -> SharedGuard<'a> {
         self.set_shared(NonNull::from(payload).cast::<()>(), TypeId::of::<T>())
     }
 
+    #[inline]
     pub(crate) fn share_if<'a, T: 'static>(
         &'a mut self,
         payload: &'a T,
@@ -179,6 +185,7 @@ impl PublicationScope {
         self.set_shared(NonNull::from(payload).cast::<()>(), TypeId::of::<T>())
     }
 
+    #[inline]
     pub(crate) fn share_any<'a>(&'a mut self, payload: &'a dyn Any) -> SharedGuard<'a> {
         if !self.active || !queued() {
             return SharedGuard::inactive();
@@ -416,6 +423,9 @@ pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
     DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
+            if state.error.is_some() || state.clearing {
+                return None;
+            }
 
             if let Some(active) = state.shared.as_ref()
                 && active.ptr == ptr
@@ -439,6 +449,7 @@ pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
 
                 let heap_bytes = heap_bytes();
                 if heap_bytes == 0 {
+                    state.shared = None;
                     return admit_slot::<OwnedT>(&mut state, 0, Some(0))
                         .map(PayloadAdmission::Owned);
                 }
@@ -5230,6 +5241,161 @@ bus.subscribe('dispatch.*', raw, priority=100)
             clear().unwrap();
             assert_eq!(accounting.bytes.get(), 0);
         }
+    }
+
+    #[rstest]
+    fn shared_publication_skips_non_shareable_and_zero_heap_payloads() {
+        use nautilus_model::data::{
+            DataType, OrderBookDelta, OrderBookDeltas, stubs::stub_custom_data,
+        };
+
+        use crate::signal::Signal;
+
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+
+        // Single-subscriber heap publication skips shared-slot setup; two subscribers arm it
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let topic = msgbus::switchboard::get_book_deltas_topic(instrument_id);
+        let deltas = OrderBookDeltas::new(
+            instrument_id,
+            vec![OrderBookDelta::clear(
+                instrument_id,
+                1,
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            )],
+        );
+        let seen_shared = Rc::new(RefCell::new(Vec::new()));
+        let seen_first = Rc::clone(&seen_shared);
+        msgbus::subscribe_book_deltas(
+            topic.into(),
+            TypedHandler::from(move |_: &OrderBookDeltas| {
+                seen_first
+                    .borrow_mut()
+                    .push(DISPATCH.with_borrow(|state| state.shared.is_some()));
+            }),
+            None,
+        );
+        {
+            let _queued = QueuedCallbackScope::enter();
+            msgbus::publish_deltas(topic, &deltas);
+            assert_eq!(*seen_shared.borrow(), vec![false]);
+
+            let seen_second = Rc::clone(&seen_shared);
+            msgbus::subscribe_book_deltas(
+                topic.into(),
+                TypedHandler::from(move |_: &OrderBookDeltas| {
+                    seen_second
+                        .borrow_mut()
+                        .push(DISPATCH.with_borrow(|state| state.shared.is_some()));
+                }),
+                None,
+            );
+            seen_shared.borrow_mut().clear();
+            msgbus::publish_deltas(topic, &deltas);
+            assert_eq!(*seen_shared.borrow(), vec![true, true]);
+        }
+
+        // share_if skips when synchronous or predicate is false
+        let payload = vec![1_u8; 16];
+        {
+            let mut scope = PublicationScope::enter();
+            let _g = scope.share_if(&payload, |_| true);
+            assert!(DISPATCH.with_borrow(|state| state.shared.is_none()));
+        }
+        {
+            let _queued = QueuedCallbackScope::enter();
+            let mut scope = PublicationScope::enter();
+            let _g = scope.share_if(&payload, |_| false);
+            assert!(DISPATCH.with_borrow(|state| state.shared.is_none()));
+        }
+
+        // share_any handles bare Signal, empty Signal (bare/wrapped), CustomData, and other types
+        {
+            let _queued = QueuedCallbackScope::enter();
+            let non_empty_signal = Signal::new(
+                ustr::Ustr::from("s"),
+                "val".to_owned(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            );
+            let empty_signal = Signal::new(
+                ustr::Ustr::from("s"),
+                String::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            );
+            let wrapped_empty = CustomData::new(
+                std::sync::Arc::new(empty_signal.clone()),
+                DataType::new("Signal", None, Some("s".to_owned())),
+            );
+            let custom = stub_custom_data(1, 2, None, Some("id".to_owned()));
+            let non_payload = 42_u32;
+
+            let mut scope = PublicationScope::enter();
+            {
+                let _g = scope.share_any(&non_empty_signal);
+                assert!(DISPATCH.with_borrow(|state| {
+                    state
+                        .shared
+                        .as_ref()
+                        .is_some_and(|s| s.type_id == TypeId::of::<Signal>())
+                }));
+            }
+            {
+                let _g = scope.share_any(&empty_signal);
+                assert!(DISPATCH.with_borrow(|state| state.shared.is_none()));
+            }
+            {
+                let _g = scope.share_any(&wrapped_empty);
+                assert!(DISPATCH.with_borrow(|state| {
+                    state
+                        .shared
+                        .as_ref()
+                        .is_some_and(|s| s.type_id == TypeId::of::<CustomData>())
+                }));
+            }
+            {
+                let _g = scope.share_any(&custom);
+                assert!(DISPATCH.with_borrow(|state| {
+                    state
+                        .shared
+                        .as_ref()
+                        .is_some_and(|s| s.type_id == TypeId::of::<CustomData>())
+                }));
+            }
+            {
+                let _g = scope.share_any(&non_payload);
+                assert!(DISPATCH.with_borrow(|state| state.shared.is_none()));
+            }
+        }
+
+        // Zero heap_bytes inside an active matching shared slot falls back to Owned and clears slot
+        {
+            let _queued = QueuedCallbackScope::enter();
+            let mut scope = PublicationScope::enter();
+            let _g = scope.share(&payload);
+            assert!(matches!(
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&payload, || 0),
+                Some(PayloadAdmission::Owned(_))
+            ));
+            assert!(DISPATCH.with_borrow(|state| state.shared.is_none()));
+        }
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+
+        // Latched failure rejects reserve_payload without invoking heap_bytes
+        {
+            let _queued = QueuedCallbackScope::enter();
+            record_failure(DispatchError::Overflow);
+            assert!(
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&payload, || {
+                    panic!("latched failure must not invoke heap_bytes")
+                })
+                .is_none()
+            );
+        }
+        clear().unwrap();
     }
 
     #[cfg(feature = "live")]

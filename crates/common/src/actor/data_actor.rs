@@ -1433,7 +1433,8 @@ pub trait DataActor {
                 || event.heap_bytes(),
             )
         } else {
-            reserve_actor::<Self, Queued<Self, E>>(actor_id, 0).map(ActorPayloadAdmission::Owned)
+            reserve_actor::<Self, Queued<Self, E>>(actor_id, event.heap_bytes())
+                .map(ActorPayloadAdmission::Owned)
         };
 
         // A rejected admission is not a missing destination
