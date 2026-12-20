@@ -5642,6 +5642,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_instrument_request_rejects_definition_and_metadata() {
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(test_payload(
+                "http_get_instruments_spot_usdc.json",
+            ))),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let requested = InstrumentId::from("ETH-USDC.OKX");
+        let unrelated = InstrumentId::from("BTC-USDC.OKX");
+        let request_id = UUID4::new();
+
+        client
+            .request_instrument(RequestInstrument::new(
+                requested,
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("instrument request timed out");
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected instrument request failure, was {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert!(failure.response.is_none());
+        assert!(
+            failure.reason.contains(&format!(
+                "expected instrument {requested}, received {unrelated}"
+            )),
+            "{}",
+            failure.reason
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        for symbol in [requested.symbol.inner(), unrelated.symbol.inner()] {
+            assert!(client.instruments_by_symbol.get_cloned(&symbol).is_none());
+            assert!(client.http_client.get_instrument(&symbol).is_none());
+            assert_eq!(client.http_client.inst_id_code(&symbol), None);
+            assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        }
+
+        let error = client
+            .http_client
+            .request_instrument(requested)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<OKXInstrumentDefinitionError>()
+                .is_some()
+        );
+        assert!(
+            client
+                .http_client
+                .get_instrument(&unrelated.symbol.inner())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn late_http_lookup_returns_the_newer_definition() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
 

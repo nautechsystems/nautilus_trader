@@ -112,6 +112,7 @@ struct TestServerState {
     option_summary_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     price_limit_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     instrument_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
+    ignore_instrument_id_filters: bool,
     spread_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     spread_order_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     spread_orders_pending_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
@@ -314,7 +315,7 @@ fn event_instrument_payload(series_id: &str, inst_id: &str, inst_id_code: u64) -
     })
 }
 
-fn event_instruments_response(params: &HashMap<String, String>) -> Value {
+fn event_instruments_response(params: &HashMap<String, String>, ignore_inst_id: bool) -> Value {
     let Some(series_id) = params.get("seriesId").map(String::as_str) else {
         return json!({"code": "0", "msg": "", "data": []});
     };
@@ -325,9 +326,10 @@ fn event_instruments_response(params: &HashMap<String, String>) -> Value {
         _ => return json!({"code": "0", "msg": "", "data": []}),
     };
 
-    if params
-        .get("instId")
-        .is_some_and(|requested| requested != inst_id)
+    if !ignore_inst_id
+        && params
+            .get("instId")
+            .is_some_and(|requested| requested != inst_id)
     {
         return json!({"code": "0", "msg": "", "data": []});
     }
@@ -339,10 +341,11 @@ fn event_instruments_response(params: &HashMap<String, String>) -> Value {
     })
 }
 
-fn spread_response(params: &HashMap<String, String>) -> Value {
+fn spread_response(params: &HashMap<String, String>, ignore_sprd_id: bool) -> Value {
     let mut payload = load_test_data("http_get_spreads.json");
 
-    if let Some(sprd_id) = params.get("sprdId")
+    if !ignore_sprd_id
+        && let Some(sprd_id) = params.get("sprdId")
         && let Some(data) = payload.get_mut("data").and_then(Value::as_array_mut)
     {
         data.retain(|item| item.get("sprdId").and_then(Value::as_str) == Some(sprd_id));
@@ -412,7 +415,11 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                     state.instrument_queries.lock().await.push(params.clone());
 
                     if params.get("instType").map(String::as_str) == Some("EVENTS") {
-                        return Json(event_instruments_response(&params)).into_response();
+                        return Json(event_instruments_response(
+                            &params,
+                            state.ignore_instrument_id_filters,
+                        ))
+                        .into_response();
                     }
 
                     let mut count = state.request_count.lock().await;
@@ -440,7 +447,8 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                 let state = spreads_state.clone();
                 async move {
                     state.spread_queries.lock().await.push(params.clone());
-                    Json(spread_response(&params)).into_response()
+                    Json(spread_response(&params, state.ignore_instrument_id_filters))
+                        .into_response()
                 }
             }),
         )
@@ -1391,6 +1399,34 @@ async fn test_request_instrument_missing_instrument_returns_lookup_error() {
 
 #[rstest]
 #[tokio::test]
+async fn test_request_instrument_selects_exact_spot_row() {
+    let addr = start_test_server(Arc::new(TestServerState::default())).await;
+    let client = OKXHttpClient::new(
+        Some(format!("http://{addr}")),
+        1,
+        0,
+        1,
+        1,
+        OKXEnvironment::Live,
+        None,
+    )
+    .unwrap();
+    let requested = InstrumentId::from("ETH-USD.OKX");
+
+    let returned = client.request_instrument(requested).await.unwrap();
+
+    assert_eq!(returned.id(), requested);
+    assert_eq!(
+        client
+            .get_instrument(&requested.symbol.inner())
+            .map(|inst| inst.id()),
+        Some(requested)
+    );
+    assert!(client.get_instrument(&Ustr::from("BTC-USD")).is_none());
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_http_get_instruments_returns_data() {
     let addr = start_test_server(Arc::new(TestServerState::default())).await;
     let base_url = format!("http://{addr}");
@@ -1494,9 +1530,30 @@ async fn test_http_request_spread_instruments_parses_and_caches() {
 }
 
 #[rstest]
+#[case::exact_after_unrelated("BTC-USDT_BTC-USDT-SWAP.OKX", true, None)]
+#[case::unrelated_only(
+    "SOL-USDT_SOL-USDT-SWAP.OKX",
+    true,
+    Some(
+        "expected instrument SOL-USDT_SOL-USDT-SWAP.OKX, received ETH-USD-SWAP_ETH-USD-231229.OKX"
+    )
+)]
+#[case::empty(
+    "SOL-USDT_SOL-USDT-SWAP.OKX",
+    false,
+    Some("Spread instrument SOL-USDT_SOL-USDT-SWAP not found")
+)]
 #[tokio::test]
-async fn test_http_request_spread_instrument_by_id() {
-    let state = Arc::new(TestServerState::default());
+async fn test_http_request_spread_instrument_by_id(
+    #[case] requested: &str,
+    #[case] ignore_instrument_id_filters: bool,
+    #[case] expected_error: Option<&str>,
+) {
+    let state = Arc::new(TestServerState {
+        ignore_instrument_id_filters,
+        ..Default::default()
+    });
+
     let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
 
@@ -1511,16 +1568,39 @@ async fn test_http_request_spread_instrument_by_id() {
     )
     .unwrap();
 
-    let instrument = client
-        .request_instrument(InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"))
-        .await
-        .unwrap();
+    let instrument_id = InstrumentId::from(requested);
+    let result = client.request_instrument(instrument_id).await;
     let queries = state.spread_queries.lock().await;
 
-    assert!(matches!(instrument, InstrumentAny::CryptoFuturesSpread(_)));
+    if let Some(expected_error) = expected_error {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert!(
+            client
+                .get_instrument(&instrument_id.symbol.inner())
+                .is_none()
+        );
+    } else {
+        let instrument = result.unwrap();
+        assert!(matches!(instrument, InstrumentAny::CryptoFuturesSpread(_)));
+        assert_eq!(instrument.id(), instrument_id);
+        assert_eq!(
+            client
+                .get_instrument(&instrument_id.symbol.inner())
+                .map(|inst| inst.id()),
+            Some(instrument_id)
+        );
+    }
+
+    assert!(
+        client
+            .get_instrument(&Ustr::from("ETH-USD-SWAP_ETH-USD-231229"))
+            .is_none()
+    );
+    assert_eq!(queries.len(), 1);
     assert_eq!(
         queries[0].get("sprdId").map(String::as_str),
-        Some("BTC-USDT_BTC-USDT-SWAP")
+        Some(instrument_id.symbol.as_str())
     );
 }
 
@@ -2452,9 +2532,15 @@ async fn test_http_request_option_instruments_requires_family() {
 }
 
 #[rstest]
+#[case::match_in_later_series(true)]
+#[case::no_match(false)]
 #[tokio::test]
-async fn test_http_request_event_instrument_scans_series_until_match() {
-    let state = Arc::new(TestServerState::default());
+async fn test_http_request_event_instrument_scans_series_until_match(#[case] matching: bool) {
+    let state = Arc::new(TestServerState {
+        ignore_instrument_id_filters: true,
+        ..Default::default()
+    });
+
     let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
 
@@ -2469,10 +2555,16 @@ async fn test_http_request_event_instrument_scans_series_until_match() {
     )
     .unwrap();
 
-    let instrument = client
-        .request_instrument(InstrumentId::from("ETH-ABOVE-DAILY-260224-1600-3500.OKX"))
-        .await
-        .unwrap();
+    let requested = if matching {
+        "ETH-ABOVE-DAILY-260224-1600-3500.OKX"
+    } else {
+        "ETH-ABOVE-DAILY-260224-1600-99999.OKX"
+    };
+
+    let instrument_id = InstrumentId::from(requested);
+    let unrelated = Ustr::from("BTC-ABOVE-DAILY-260224-1600-65000");
+
+    let result = client.request_instrument(instrument_id).await;
 
     let event_queries: Vec<_> = state
         .instrument_queries
@@ -2483,14 +2575,29 @@ async fn test_http_request_event_instrument_scans_series_until_match() {
         .cloned()
         .collect();
 
-    let InstrumentAny::BinaryOption(binary) = instrument else {
-        panic!("expected binary option");
-    };
+    if matching {
+        let InstrumentAny::BinaryOption(binary) = result.unwrap() else {
+            panic!("expected binary option");
+        };
 
-    assert_eq!(
-        binary.id,
-        InstrumentId::from("ETH-ABOVE-DAILY-260224-1600-3500.OKX")
-    );
+        assert_eq!(binary.id, instrument_id);
+    } else {
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<InstrumentLookupError>().is_none());
+        assert!(
+            error.to_string().contains(&format!(
+                "expected instrument {requested}, received {unrelated}.OKX"
+            )),
+            "{error}"
+        );
+        assert!(
+            client
+                .get_instrument(&Ustr::from("ETH-ABOVE-DAILY-260224-1600-3500"))
+                .is_none()
+        );
+    }
+
+    assert!(client.get_instrument(&unrelated).is_none());
     assert_eq!(state.event_series_queries.lock().await.len(), 1);
     assert_eq!(event_queries.len(), 2);
     assert_eq!(
@@ -2504,14 +2611,8 @@ async fn test_http_request_event_instrument_scans_series_until_match() {
             })
             .collect::<Vec<_>>(),
         vec![
-            (
-                Some("BTC-ABOVE-DAILY"),
-                Some("ETH-ABOVE-DAILY-260224-1600-3500")
-            ),
-            (
-                Some("ETH-ABOVE-DAILY"),
-                Some("ETH-ABOVE-DAILY-260224-1600-3500")
-            ),
+            (Some("BTC-ABOVE-DAILY"), Some(instrument_id.symbol.as_str())),
+            (Some("ETH-ABOVE-DAILY"), Some(instrument_id.symbol.as_str())),
         ]
     );
 }

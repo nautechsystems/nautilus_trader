@@ -141,11 +141,11 @@ use crate::{
             is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
             okx_instrument_type_from_symbol, parse_account_state_with_completeness,
             parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
-            parse_index_price_update, parse_instrument_any, parse_mark_price_update,
-            parse_millisecond_timestamp, parse_order_status_report, parse_position_status_report,
-            parse_price, parse_quantity, parse_spot_position_quantity, parse_spread_fill_report,
-            parse_spread_instrument, parse_spread_order_status_report, parse_trade_tick,
-            prefer_rpi_response_fields,
+            parse_index_price_update, parse_instrument_any, parse_instrument_id,
+            parse_mark_price_update, parse_millisecond_timestamp, parse_order_status_report,
+            parse_position_status_report, parse_price, parse_quantity,
+            parse_spot_position_quantity, parse_spread_fill_report, parse_spread_instrument,
+            parse_spread_order_status_report, parse_trade_tick, prefer_rpi_response_fields,
         },
     },
     http::models::{OKXCandlestick, OKXTrade},
@@ -171,6 +171,23 @@ impl OKXInstrumentDefinitionError {
             symbol: symbol.to_string(),
             source,
         }
+    }
+
+    fn unexpected_id(requested: InstrumentId, received: InstrumentId) -> Self {
+        Self::new(
+            requested.symbol.as_str(),
+            anyhow::anyhow!("expected instrument {requested}, received {received}"),
+        )
+    }
+}
+
+fn unmatched_instrument_error(requested: InstrumentId, received: Option<Ustr>) -> anyhow::Error {
+    match received {
+        Some(symbol) => {
+            OKXInstrumentDefinitionError::unexpected_id(requested, parse_instrument_id(symbol))
+                .into()
+        }
+        None => InstrumentLookupError::not_found(requested).into(),
     }
 }
 
@@ -3339,39 +3356,14 @@ impl OKXHttpClient {
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
-            return self.request_spread_instrument(symbol).await;
+            return self.request_spread_instrument(instrument_id).await;
         }
 
         let instrument_type = okx_instrument_type_from_symbol(symbol);
         let ts_init = self.generate_ts_init();
 
-        let resp = if instrument_type == OKXInstrumentType::Events {
-            let series = self
-                .inner
-                .get_event_contract_series(GetEventContractSeriesParams::default())
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-
-            let mut matched = Vec::new();
-
-            for series in series {
-                let mut params = GetInstrumentsParamsBuilder::default();
-                params.inst_type(OKXInstrumentType::Events);
-                params.series_id(series.series_id);
-                params.inst_id(symbol);
-                let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
-
-                let mut page = self
-                    .inner
-                    .get_instruments(params)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                matched.append(&mut page);
-                if !matched.is_empty() {
-                    break;
-                }
-            }
-            matched
+        let raw_inst = if instrument_type == OKXInstrumentType::Events {
+            self.fetch_event_instrument(instrument_id).await?
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
@@ -3382,16 +3374,19 @@ impl OKXHttpClient {
 
             let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
 
-            self.inner
+            let instruments = self
+                .inner
                 .get_instruments(params)
                 .await
-                .map_err(|e| anyhow::anyhow!(e))?
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let first_symbol = instruments.first().map(|inst| inst.inst_id);
+            instruments
+                .into_iter()
+                .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
+                .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
 
-        let raw_inst = resp
-            .first()
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        self.cache_trade_quote_ccy_list_from_instrument(raw_inst);
+        self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
         if let Some(code) = raw_inst.inst_id_code {
             self.inst_id_codes.insert(raw_inst.inst_id, code);
         }
@@ -3405,7 +3400,7 @@ impl OKXHttpClient {
             .into());
         }
 
-        let Some(instrument) = parse_instrument_any(raw_inst, None, None, ts_init)
+        let Some(instrument) = parse_instrument_any(&raw_inst, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e))?
         else {
             return Err(OKXInstrumentDefinitionError::new(
@@ -3418,7 +3413,48 @@ impl OKXHttpClient {
         Ok(instrument)
     }
 
-    async fn request_spread_instrument(&self, symbol: &str) -> anyhow::Result<InstrumentAny> {
+    async fn fetch_event_instrument(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<OKXInstrument> {
+        let series = self
+            .inner
+            .get_event_contract_series(GetEventContractSeriesParams::default())
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let mut first_symbol = None;
+
+        for series in series {
+            let mut params = GetInstrumentsParamsBuilder::default();
+            params.inst_type(OKXInstrumentType::Events);
+            params.series_id(series.series_id);
+            params.inst_id(instrument_id.symbol.as_str());
+            let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
+
+            let instruments = self
+                .inner
+                .get_instruments(params)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+            first_symbol = first_symbol.or_else(|| instruments.first().map(|inst| inst.inst_id));
+
+            if let Some(instrument) = instruments
+                .into_iter()
+                .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
+            {
+                return Ok(instrument);
+            }
+        }
+
+        Err(unmatched_instrument_error(instrument_id, first_symbol))
+    }
+
+    async fn request_spread_instrument(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let symbol = instrument_id.symbol.as_str();
         let ts_init = self.generate_ts_init();
 
         let resp = self
@@ -3430,9 +3466,19 @@ impl OKXHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let raw_spread = resp
+        let first = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("Spread instrument {symbol} not found"))?;
+
+        let raw_spread = resp
+            .iter()
+            .find(|spread| parse_instrument_id(spread.sprd_id) == instrument_id)
+            .ok_or_else(|| {
+                OKXInstrumentDefinitionError::unexpected_id(
+                    instrument_id,
+                    parse_instrument_id(first.sprd_id),
+                )
+            })?;
 
         parse_spread_instrument(raw_spread, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e).into())
@@ -8355,7 +8401,7 @@ impl OKXHttpClient {
             .context("invalid report instrument symbol")?;
 
         let result = if is_spread {
-            self.request_spread_instrument(symbol.as_str())
+            self.request_spread_instrument(instrument_id)
                 .await
                 .map(|instrument| self.cache_latest_instrument(&instrument))
         } else {

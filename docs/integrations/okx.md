@@ -96,6 +96,11 @@ Each update first writes the data client, HTTP, and WebSocket caches. Then it pu
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
 
+For a single-instrument request, the adapter adds the `.OKX` suffix to the returned instrument or spread
+ID and checks it against the requested ID. For event contracts, it searches the available series until it
+finds a match. If it finds only unrelated definitions, the request fails without updating the instrument
+caches.
+
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
 - Set the interval to `0` to disable periodic reconciliation. Instruments channel updates are always applied.
