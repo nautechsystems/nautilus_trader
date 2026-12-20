@@ -1727,7 +1727,7 @@ impl HyperliquidHttpClient {
     /// # Errors
     ///
     /// Returns an error if any entry is blank or contains `':'`.
-    pub fn set_perp_dexes(&mut self, dexes: Option<&[String]>) -> anyhow::Result<()> {
+    pub(crate) fn set_perp_dexes(&mut self, dexes: Option<&[String]>) -> anyhow::Result<()> {
         self.perp_dexes = match dexes {
             Some(names) => {
                 let normalized = crate::config::normalize_perp_dexes(names)?;
@@ -1751,9 +1751,14 @@ impl HyperliquidHttpClient {
         }
     }
 
+    fn allows_perp_dex_for_symbol(&self, symbol: &str) -> bool {
+        self.perp_dexes.is_none() || self.allows_perp_dex(perp_dex_from_symbol(symbol))
+    }
+
     fn allows_product_coin(&self, product: HyperliquidProductType, coin: &str) -> bool {
         self.allows_product(product)
             && (product != HyperliquidProductType::Perp
+                || self.perp_dexes.is_none()
                 || !is_identifiable_coin(coin)
                 || self.allows_perp_dex(perp_dex_from_activity_coin(coin)))
     }
@@ -1769,7 +1774,7 @@ impl HyperliquidHttpClient {
 
         self.allows_product(product)
             && (product != HyperliquidProductType::Perp
-                || self.allows_perp_dex(perp_dex_from_symbol(instrument_id.symbol.as_str())))
+                || self.allows_perp_dex_for_symbol(instrument_id.symbol.as_str()))
     }
 
     const fn product_type_flag(product: HyperliquidProductType) -> u8 {
@@ -2273,7 +2278,10 @@ impl HyperliquidHttpClient {
     }
 
     fn is_identifiably_excluded_dex_coin(&self, coin: &str) -> bool {
-        is_identifiable_coin(coin) && !self.allows_perp_dex(perp_dex_from_activity_coin(coin))
+        self.perp_dexes.is_some()
+            && is_identifiable_coin(coin)
+            && !self.allows_perp_dex(perp_dex_from_activity_coin(coin))
+            && self.product_type_for_venue_coin(&Ustr::from(coin)) == HyperliquidProductType::Perp
     }
 
     fn decode_scoped_user_fills(
@@ -2980,14 +2988,6 @@ impl HyperliquidHttpClient {
                         }
                     };
 
-                if !self.allows_perp_dex(perp_dex_from_symbol(instrument.id().symbol.as_str())) {
-                    log::warn!(
-                        "Ignoring open order for {} outside perp_dexes scope",
-                        order.coin
-                    );
-                    continue;
-                }
-
                 if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                     continue;
                 }
@@ -2999,7 +2999,16 @@ impl HyperliquidHttpClient {
                     account_id,
                     ts_init,
                 ) {
-                    Ok(report) => reports.push(report),
+                    Ok(report)
+                        if self
+                            .allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
+                    {
+                        reports.push(report);
+                    }
+                    Ok(_) => log::warn!(
+                        "Ignoring open order for {} outside perp_dexes scope",
+                        order.coin
+                    ),
                     Err(e) => {
                         log::error!("Failed to parse order status report: {e}");
                         complete = false;
@@ -3592,11 +3601,6 @@ impl HyperliquidHttpClient {
                     }
                 };
 
-                if !self.allows_perp_dex(perp_dex_from_symbol(instrument.id().symbol.as_str())) {
-                    log::warn!("Ignoring position for {coin} outside perp_dexes scope");
-                    continue;
-                }
-
                 if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                     continue;
                 }
@@ -3607,7 +3611,13 @@ impl HyperliquidHttpClient {
                     account_id,
                     ts_init,
                 ) {
-                    Ok(report) => reports.push(report),
+                    Ok(report)
+                        if self
+                            .allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
+                    {
+                        reports.push(report);
+                    }
+                    Ok(_) => log::warn!("Ignoring position for {coin} outside perp_dexes scope"),
                     Err(e) => {
                         log::error!("Failed to parse position status report: {e}");
                         complete = false;
@@ -4880,9 +4890,9 @@ fn reconciliation_dexes_from_builders(
 // Malformed coins stay in scope so strict decoding and instrument lookup reject them
 fn is_identifiable_coin(coin: &str) -> bool {
     !coin.is_empty()
-        && !coin.contains(char::is_whitespace)
+        && !coin.contains(|ch: char| ch.is_whitespace() || ch.is_control())
         && coin.split_once(':').is_none_or(|(prefix, name)| {
-            !prefix.is_empty() && !name.is_empty() && !name.contains(':')
+            !prefix.is_empty() && prefix.is_ascii() && !name.is_empty() && !name.contains(':')
         })
 }
 
@@ -7200,6 +7210,9 @@ mod tests {
     #[case::empty_vault_name("vntls:", false)]
     #[case::empty_prefix(":ONE", false)]
     #[case::double_colon("flx::XYZ100", false)]
+    #[case::control_character("xyz\0:ONE", false)]
+    #[case::non_ascii_dex_prefix("xyz\u{200B}:ONE", false)]
+    #[case::legacy_builder_dex("i<3fl:ONE", true)]
     fn test_is_identifiable_coin(#[case] coin: &str, #[case] expected: bool) {
         assert_eq!(is_identifiable_coin(coin), expected);
     }
@@ -7262,6 +7275,12 @@ mod tests {
             Some("xyz :ONE"),
             Some(" flx:TEST"),
             Some("flx:"),
+            Some("@107:bad"),
+            Some("PURR/USDC:bad"),
+            Some("#200:bad"),
+            Some("+201:bad"),
+            Some("xyz\0:ONE"),
+            Some("xyz\u{200B}:ONE"),
             None,
         ] {
             let mut bad_row = valid_btc.clone();
@@ -7274,7 +7293,10 @@ mod tests {
             }
             assert!(
                 client
-                    .decode_scoped_user_fills(serde_json::Value::Array(vec![bad_row]))
+                    .decode_scoped_user_fills(serde_json::Value::Array(vec![
+                        valid_btc.clone(),
+                        bad_row,
+                    ]))
                     .is_err(),
                 "expected error for coin={bad_coin:?}"
             );
@@ -7339,6 +7361,12 @@ mod tests {
             Some("xyz :ONE"),
             Some(" flx:TEST"),
             Some("flx:"),
+            Some("@107:bad"),
+            Some("PURR/USDC:bad"),
+            Some("#200:bad"),
+            Some("+201:bad"),
+            Some("xyz\0:ONE"),
+            Some("xyz\u{200B}:ONE"),
             None,
         ] {
             let mut bad_row = valid_btc.clone();
@@ -7351,7 +7379,10 @@ mod tests {
             }
             assert!(
                 client
-                    .decode_scoped_historical_orders(serde_json::Value::Array(vec![bad_row]))
+                    .decode_scoped_historical_orders(serde_json::Value::Array(vec![
+                        valid_btc.clone(),
+                        bad_row,
+                    ]))
                     .is_err(),
                 "expected error for coin={bad_coin:?}"
             );
@@ -7411,5 +7442,352 @@ mod tests {
 
         assert!(fills.is_err());
         assert!(orders.is_err());
+    }
+
+    #[rstest]
+    #[case::default_dex_only(&[], vec!["1001"], vec!["BTC-USD-PERP.HYPERLIQUID"])]
+    #[case::one_builder_dex(
+        &["xyz"],
+        vec!["1001", "3003"],
+        vec!["BTC-USD-PERP.HYPERLIQUID", "xyz:XYZ100-USD-PERP.HYPERLIQUID"]
+    )]
+    #[tokio::test]
+    async fn test_periodic_reports_use_configured_perp_dexes(
+        #[case] perp_dexes: &[&str],
+        #[case] expected_oids: Vec<&str>,
+        #[case] expected_positions: Vec<&str>,
+    ) {
+        let mut responses = vec![(
+            "frontendOpenOrders",
+            None,
+            json!([perp_open_order("BTC", 1001, "0.1")]),
+        )];
+
+        if !perp_dexes.is_empty() {
+            responses.push((
+                "frontendOpenOrders",
+                Some("xyz"),
+                json!([perp_open_order("xyz:XYZ100", 3003, "0.3")]),
+            ));
+        }
+
+        responses.push((
+            "clearinghouseState",
+            None,
+            json!({ "assetPositions": [perp_position("BTC", "0.1")] }),
+        ));
+
+        if !perp_dexes.is_empty() {
+            responses.push((
+                "clearinghouseState",
+                Some("xyz"),
+                json!({ "assetPositions": [perp_position("xyz:XYZ100", "-0.3")] }),
+            ));
+        }
+
+        responses.push(("spotClearinghouseState", None, json!({ "balances": [] })));
+        let request_count = responses.len();
+        let (client, requests) = scoped_perp_report_client(perp_dexes, responses).await;
+
+        let orders = client
+            .request_order_status_reports("0xuser", None)
+            .await
+            .unwrap();
+        let positions = client
+            .request_position_status_reports("0xuser", None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            orders
+                .iter()
+                .map(|report| report.venue_order_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_oids,
+        );
+        assert_eq!(
+            positions
+                .iter()
+                .map(|report| report.instrument_id)
+                .collect::<Vec<_>>(),
+            expected_positions
+                .into_iter()
+                .map(InstrumentId::from)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), request_count);
+    }
+
+    #[rstest]
+    #[case::leading_whitespace(" xyz:XYZ100")]
+    #[case::inner_whitespace("xyz :XYZ100")]
+    #[case::empty_name("flx:")]
+    #[case::double_colon("flx::XYZ100")]
+    #[case::unlisted_other_dex("flx:XYZ100")]
+    #[tokio::test]
+    async fn test_periodic_reports_with_perp_dexes_fail_on_unresolvable_coin(#[case] coin: &str) {
+        let (client, _) = scoped_perp_report_client(
+            &["xyz"],
+            vec![
+                ("frontendOpenOrders", None, json!([])),
+                (
+                    "frontendOpenOrders",
+                    Some("xyz"),
+                    json!([perp_open_order(coin, 3003, "0.3")]),
+                ),
+                ("clearinghouseState", None, json!({ "assetPositions": [] })),
+                (
+                    "clearinghouseState",
+                    Some("xyz"),
+                    json!({ "assetPositions": [perp_position(coin, "-0.3")] }),
+                ),
+                ("spotClearinghouseState", None, json!({ "balances": [] })),
+            ],
+        )
+        .await;
+
+        let orders = client.request_order_status_reports("0xuser", None).await;
+        let positions = client.request_position_status_reports("0xuser", None).await;
+
+        assert!(
+            matches!(orders, Err(Error::BadRequest(ref message)) if message.contains("Open-order snapshot incomplete")),
+            "{orders:?}"
+        );
+        assert!(
+            matches!(positions, Err(Error::BadRequest(ref message)) if message.contains("Position snapshot incomplete")),
+            "{positions:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::valid("0.2", "0.2", false, false)]
+    #[case::invalid_order("not-a-decimal", "0.2", true, false)]
+    #[case::order_remainder_exceeds_original("0.4", "0.2", true, false)]
+    #[case::invalid_position("0.2", "not-a-decimal", false, true)]
+    #[tokio::test]
+    async fn test_periodic_reports_with_perp_dexes_validate_cached_excluded_rows(
+        #[case] excluded_order_size: &str,
+        #[case] excluded_position_size: &str,
+        #[case] order_invalid: bool,
+        #[case] position_invalid: bool,
+    ) {
+        let (client, _) = scoped_perp_report_client(
+            &["xyz"],
+            vec![
+                ("frontendOpenOrders", None, json!([])),
+                (
+                    "frontendOpenOrders",
+                    Some("xyz"),
+                    json!([
+                        perp_open_order("xyz:XYZ100", 3003, "0.3"),
+                        perp_open_order("flx:TEST", 3004, excluded_order_size),
+                    ]),
+                ),
+                ("clearinghouseState", None, json!({ "assetPositions": [] })),
+                (
+                    "clearinghouseState",
+                    Some("xyz"),
+                    json!({ "assetPositions": [
+                    perp_position("xyz:XYZ100", "-0.3"),
+                    perp_position("flx:TEST", excluded_position_size),
+                ] }),
+                ),
+                ("spotClearinghouseState", None, json!({ "balances": [] })),
+            ],
+        )
+        .await;
+
+        let orders = client.request_order_status_reports("0xuser", None).await;
+        let positions = client.request_position_status_reports("0xuser", None).await;
+
+        let expected = vec![InstrumentId::from("xyz:XYZ100-USD-PERP.HYPERLIQUID")];
+
+        if order_invalid {
+            assert!(
+                matches!(orders, Err(Error::BadRequest(ref message)) if message.contains("Open-order snapshot incomplete")),
+                "{orders:?}"
+            );
+        } else {
+            assert_eq!(
+                orders
+                    .unwrap()
+                    .into_iter()
+                    .map(|report| report.instrument_id)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        if position_invalid {
+            assert!(
+                matches!(positions, Err(Error::BadRequest(ref message)) if message.contains("Position snapshot incomplete")),
+                "{positions:?}"
+            );
+        } else {
+            assert_eq!(
+                positions
+                    .unwrap()
+                    .into_iter()
+                    .map(|report| report.instrument_id)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_history_reports_with_perp_dexes_validate_in_scope_rows() {
+        let fill = |coin: &str, oid: u64, fee: &str| {
+            json!({
+                "coin": coin, "px": "50000.0", "sz": "0.001", "side": "B",
+                "time": 1_700_000_000_001_u64, "startPosition": "0",
+                "dir": "Open Long", "closedPnl": "0", "hash": "0xbbbb",
+                "oid": oid, "crossed": true, "fee": fee, "tid": oid,
+                "feeToken": "USDC",
+            })
+        };
+        let order = |coin: &str, oid: u64, size: &str| {
+            json!({
+                "order": perp_open_order(coin, oid, size),
+                "status": "filled",
+                "statusTimestamp": 1_700_000_000_001_u64,
+            })
+        };
+        let (client, _) = scoped_perp_report_client(
+            &[],
+            vec![
+                (
+                    "userFills",
+                    None,
+                    json!([
+                        fill("flx:TEST", 1001, "not-a-decimal"),
+                        fill("BTC", 1002, "0.01"),
+                    ]),
+                ),
+                (
+                    "historicalOrders",
+                    None,
+                    json!([
+                        order("flx:TEST", 2001, "not-a-decimal"),
+                        order("BTC", 2002, "0"),
+                    ]),
+                ),
+                (
+                    "userFills",
+                    None,
+                    json!([fill("BTC", 1002, "not-a-decimal")]),
+                ),
+                (
+                    "historicalOrders",
+                    None,
+                    json!([order("BTC", 2002, "not-a-decimal")]),
+                ),
+            ],
+        )
+        .await;
+
+        let fills = client.request_fill_reports("0xuser", None).await.unwrap();
+        let orders = client
+            .request_historical_order_status_reports("0xuser", None)
+            .await
+            .unwrap();
+        let bad_fills = client.request_fill_reports("0xuser", None).await;
+        let bad_orders = client
+            .request_historical_order_status_reports("0xuser", None)
+            .await;
+
+        assert_eq!(
+            fills
+                .iter()
+                .map(|report| report.venue_order_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1002"]
+        );
+        assert_eq!(
+            orders
+                .iter()
+                .map(|report| report.venue_order_id.as_str())
+                .collect::<Vec<_>>(),
+            ["2002"]
+        );
+        assert!(matches!(bad_fills, Err(Error::Serde(_))), "{bad_fills:?}");
+        assert!(matches!(bad_orders, Err(Error::Serde(_))), "{bad_orders:?}");
+    }
+
+    async fn scoped_perp_report_client(
+        perp_dexes: &[&str],
+        responses: Vec<(&'static str, Option<&'static str>, Value)>,
+    ) -> (HyperliquidHttpClient, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = Arc::new(responses);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_index = Arc::clone(&requests);
+        let router = Router::new().route(
+            "/info",
+            post(move |Json(request): Json<Value>| async move {
+                let index = request_index.fetch_add(1, Ordering::Relaxed);
+                let (kind, dex, body) = &responses[index];
+                assert_eq!(request["type"], *kind);
+                assert_eq!(request.get("dex").and_then(Value::as_str), *dex);
+                Json(body.clone())
+            }),
+        );
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut client = HyperliquidHttpClient::default();
+        client.set_base_info_url(format!("http://{addr}/info"));
+        client.set_account_id(AccountId::from("HYPERLIQUID-001"));
+        let perp_dexes: Vec<_> = perp_dexes.iter().map(|dex| (*dex).to_string()).collect();
+        client.set_perp_dexes(Some(&perp_dexes)).unwrap();
+        let mut meta = perp_meta_with_assets(&["BTC", "flx:TEST", "xyz:XYZ100"]);
+        for asset in &mut meta.universe {
+            asset.sz_decimals = 5;
+        }
+
+        for definition in parse_perp_instruments(&meta, 0).unwrap() {
+            client.cache_instrument(
+                &create_instrument_from_def(&definition, UnixNanos::default()).unwrap(),
+            );
+        }
+
+        (client, requests)
+    }
+
+    fn perp_open_order(coin: &str, oid: u64, size: &str) -> Value {
+        json!({
+            "coin": coin,
+            "side": "B",
+            "limitPx": "100.0",
+            "sz": size,
+            "oid": oid,
+            "timestamp": 1_700_000_000_000_u64,
+            "origSz": "0.3",
+        })
+    }
+
+    fn perp_position(coin: &str, size: &str) -> Value {
+        json!({
+            "type": "oneWay",
+            "position": {
+                "coin": coin,
+                "cumFunding": {
+                    "allTime": "0.0",
+                    "sinceOpen": "0.0",
+                    "sinceChange": "0.0",
+                },
+                "entryPx": "100.0",
+                "leverage": { "type": "cross", "value": 2 },
+                "liquidationPx": null,
+                "marginUsed": "1.0",
+                "maxLeverage": 10,
+                "positionValue": "10.0",
+                "returnOnEquity": "0.0",
+                "szi": size,
+                "unrealizedPnl": "0.0",
+            },
+        })
     }
 }
