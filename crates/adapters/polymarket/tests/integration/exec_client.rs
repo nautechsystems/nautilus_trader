@@ -17,7 +17,10 @@
 
 use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::atomic::Ordering, time::Duration};
 
-use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, HeaderName, Method, StatusCode, Uri},
+};
 use indexmap::IndexMap;
 use nautilus_common::{
     cache::Cache,
@@ -87,12 +90,13 @@ use nautilus_polymarket::{
     http::{
         clob::PolymarketClobHttpClient, models::PolymarketOrder, query::GetBalanceAllowanceParams,
     },
-    signing::eip712::{OrderSigningContext, order_hash, order_hash_with_context},
+    signing::eip712::{CTF_EXCHANGE, OrderSigningContext, order_hash, order_hash_with_context},
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use ustr::Ustr;
 
 use crate::mock_venue::{
@@ -17334,6 +17338,89 @@ async fn test_submit_order_rejected_on_http_failure_response() {
 }
 
 #[rstest]
+#[case::single("/order", &["O-APPROVAL-1"])]
+#[case::batch("/orders", &["O-APPROVAL-1", "O-APPROVAL-2"])]
+#[tokio::test]
+async fn test_submit_missing_approval_rejects_without_retry(
+    #[case] path: &str,
+    #[case] client_order_ids: &[&str],
+) {
+    let reason = format!(
+        "not enough balance / allowance: the allowance is not enough -> spender: {CTF_EXCHANGE:#x}, missing approvals: [pUSD]"
+    );
+    let response = json!({"error": reason});
+    let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+
+    let router = Router::new().fallback(move |method: Method, uri: Uri| {
+        let response = response.clone();
+        requests.send((method, uri.path().to_string())).unwrap();
+        async move { (StatusCode::BAD_REQUEST, Json(response)) }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (mut client, mut rx, cache) = create_test_execution_client_with_retries(addr, 2);
+    client.start().unwrap();
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache(&cache, instrument_id);
+
+    let orders: Vec<_> = client_order_ids
+        .iter()
+        .zip([OrderSide::Buy, OrderSide::Sell])
+        .map(|(id, side)| {
+            make_limit_order(
+                id,
+                instrument_id,
+                side,
+                false,
+                false,
+                false,
+                TimeInForce::Gtc,
+            )
+        })
+        .collect();
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+
+    if let [order] = orders.as_slice() {
+        client
+            .submit_order(make_submit_cmd(order, instrument_id))
+            .unwrap();
+    } else {
+        client
+            .submit_order_list(make_submit_order_list_cmd(instrument_id, &orders))
+            .unwrap();
+    }
+
+    for order in &orders {
+        let submitted = assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+        assert_eq!(submitted.client_order_id(), order.client_order_id());
+    }
+
+    for order in &orders {
+        let rejected = assert_order_event(recv_execution_event(&mut rx).await, "Rejected");
+        assert_eq!(rejected.client_order_id(), order.client_order_id());
+        assert_eq!(order_event_reason(&rejected), reason);
+    }
+
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        captured.try_recv().unwrap(),
+        (Method::POST, path.to_string())
+    );
+    assert!(captured.try_recv().is_err());
+    assert!(rx.try_recv().is_err());
+    server.abort();
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_submit_order_fak_no_match_rejects_immediately(#[values("v1", "v2")] version: &str) {
     let state = TestServerState::default();
@@ -20117,6 +20204,110 @@ async fn test_submit_order_list_does_not_retry_batch_post_on_http_error() {
         rx.try_recv().is_err(),
         "no further events expected after unknown batch outcome"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_order_list_transport_failure_stays_unknown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+
+    let peer = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+
+            let request_line = headers.lines().next().unwrap();
+            if !request_line.starts_with("POST ") {
+                continue;
+            }
+
+            let content_length: usize = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .unwrap()
+                .1
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; content_length];
+            stream.read_exact(&mut body).await.unwrap();
+            let orders: Vec<Value> = serde_json::from_slice(&body).unwrap();
+            requests
+                .send((request_line.to_owned(), orders.len()))
+                .unwrap();
+        }
+    });
+
+    let (mut client, mut rx, cache) = create_test_execution_client_with_retries(addr, 2);
+    client.start().unwrap();
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache(&cache, instrument_id);
+
+    let orders = [("O-LOST-1", OrderSide::Buy), ("O-LOST-2", OrderSide::Sell)].map(|(id, side)| {
+        make_limit_order(
+            id,
+            instrument_id,
+            side,
+            false,
+            false,
+            false,
+            TimeInForce::Gtc,
+        )
+    });
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+
+    client
+        .submit_order_list(make_submit_order_list_cmd(instrument_id, &orders))
+        .unwrap();
+
+    for order in &orders {
+        let submitted = assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+        assert_eq!(submitted.client_order_id(), order.client_order_id());
+        cache.borrow_mut().update_order(&submitted).unwrap();
+    }
+
+    let request = tokio::time::timeout(Duration::from_secs(5), captured.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let expected =
+        "cannot generate mass status: 2 Polymarket order(s) have an unknown submit outcome";
+    wait_until_async(
+        || async {
+            client
+                .generate_mass_status(None)
+                .await
+                .is_err_and(|e| e.to_string() == expected)
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(request, ("POST /orders HTTP/1.1".to_string(), 2));
+    assert!(matches!(
+        captured.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    peer.abort();
 }
 
 #[rstest]

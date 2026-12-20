@@ -142,8 +142,10 @@ pub fn approval_plan() -> impl Iterator<Item = PolymarketApproval> {
 
 /// Returns the V2 trading approvals for a pUSD allowance in six-decimal base units.
 ///
-/// The asset holder submits these calls. The collateral limit must cover BUY spend plus fees.
-/// This plan grants neither Router nor `AutoRedeemer` permission.
+/// The asset holder submits these calls. Starting with Polymarket's December 29, 2026 cutover,
+/// CLOB BUY orders require `U256::MAX` even when a lower amount covers spend and fees. The maximum
+/// gives `ExchangeV3` uncapped access to the wallet's pUSD. Authorize it explicitly.
+/// Router and `AutoRedeemer` permissions require separate grants.
 #[must_use]
 pub fn approval_plan_v2(collateral_allowance: U256) -> [PolymarketApproval; 2] {
     [

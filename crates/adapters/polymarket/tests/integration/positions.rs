@@ -60,6 +60,27 @@ const CONDITION_ID_2: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddd
 
 #[cfg(feature = "allowances")]
 #[rstest]
+fn test_allowance_help_without_credentials(#[values("--help", "-h")] flag: &str) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+        .arg(flag)
+        .env_clear()
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--v2-pusd-limit <amount>"));
+    assert!(help.contains("In EOA mode, both V2 flags grant ExchangeV3 operator approval on PositionManager for all V2 positions."));
+    assert!(help.contains("December 29, 2026"));
+    assert!(help.contains("uint256 maximum (2^256 - 1)"));
+    assert!(
+        help.contains("https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals")
+    );
+}
+
+#[cfg(feature = "allowances")]
+#[rstest]
 fn test_maximum_allowance_rejects_deposit_wallet_before_rpc() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
         .arg("--v2-pusd-max")

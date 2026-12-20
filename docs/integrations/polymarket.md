@@ -170,19 +170,31 @@ configure separate execution client instances.
 Fund your wallet with pUSD before submitting orders. An unfunded wallet produces the
 "not enough balance or allowance" API error.
 
+Starting with the [December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions#dec-29-only-maximum-pusd-approvals-will-be-accepted)
+(15:00 to 16:00 UTC), CLOB BUY orders require the maximum pUSD allowance (`2^256 - 1` in base
+units) for each required spender. The CLOB rejects lower allowances even when the wallet balance
+and allowance cover the order and fees. A maximum approval lets that contract spend the funding
+wallet's pUSD without an allowance cap until the wallet changes or revokes the approval.
+Confirm the funding wallet and spender before explicitly authorizing the grant.
+
 ### Setting EOA allowances
 
 Without arguments, the allowance command submits CTF approvals from the EOA signer. Use this mode
-only when the funding wallet is the signer (`PolymarketSignatureType::Eoa`). Fund the EOA with POL for gas, set
-`POLYMARKET_PK`, and run:
+only when the funding wallet is the signer (`PolymarketSignatureType::Eoa`). Fund the EOA with POL
+for gas, set `POLYMARKET_PK`, and run:
 
 ```bash
 cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances
 ```
 
-The command grants maximum pUSD and CTF approvals to the CTF Exchange, Neg Risk CTF Exchange, and
-`NegRiskCtfCollateralAdapter`. It uses `https://polygon.drpc.org` by default. Set `POLYGON_RPC_URL` to use
-another Polygon RPC endpoint. Run it again if Polymarket changes the required contracts.
+The command grants maximum pUSD and CTF operator approvals to the CTF Exchange, Neg Risk CTF Exchange,
+and `NegRiskCtfCollateralAdapter`. For CTF negative-risk trading, submit two additional approvals
+from the EOA. Grant the separate Neg Risk Adapter a maximum pUSD allowance and set it as a
+Conditional Tokens operator. See the explicit Neg Risk Adapter calls in
+[Polymarket's trading approvals](https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals)
+and submit them using the [EOA flow](https://docs.polymarket.com/trading/wallets-auth#set-up-eoa-trading).
+The command uses `https://polygon.drpc.org` by default. Set `POLYGON_RPC_URL` to use another Polygon
+RPC endpoint. Run it again if Polymarket changes the required contracts.
 
 The command grants approvals only. It does not revoke approvals for contracts that are no longer targets.
 Treat revocation as a separate on-chain operation. Before submitting it, confirm that no remaining redemption
@@ -195,54 +207,52 @@ and approve it as a `PositionManager` operator:
 cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-max
 ```
 
-The [December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions)
-ends support for partial pUSD allowances. The maximum approval authorizes the exchange to spend
-pUSD without an allowance cap. Use this option only from the EOA that holds the funds.
-
-### Setting smart-wallet allowances
-
-Do not use the command without arguments for a smart-wallet funder: it approves the EOA's assets.
-Proxy and Safe Wallets require their wallet-specific SDK approval payloads.
-
-Use Polymarket's [wallet and authentication flow](https://docs.polymarket.com/trading/wallets-auth)
-to submit the approvals from the account wallet. Deposit Wallet approvals use an ordered `WALLET`
-batch authorized by the signer and submitted through the Relayer.
-
-V2 trading requires an `ExchangeV3` pUSD allowance for BUY spend and fees and `PositionManager`
-operator permission for SELL. For a Deposit Wallet, verify the full `uint256` maximum in the
-`ExchangeV3` entry of the [CLOB allowance map](#refreshing-and-verifying-allowances).
-CTF approvals do not grant V2 permissions.
-
-:::warning
-The Relayer requires unlimited ExchangeV3 approvals and rejects the adapter's bounded ExchangeV3
-approval requests with HTTP 400. Deposit Wallet V2 trading therefore relies on existing approvals,
-such as those granted through Polymarket's wallet flow. The adapter does not fall back to an unlimited approval.
-
-A rejected submission blocks further position operations for that wallet in the same process, even
-if the client is recreated. Follow [submission recovery](#recover-an-unknown-submission) before
-restarting; a restart does not cancel a signed batch.
-:::
-
-The allowance command can set a fixed EOA limit until the
-[December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions):
+For EOA use of either V2 flag, leave `POLYMARKET_FUNDER` unset or set it to the signing EOA that
+holds the funds. Both flags grant `ExchangeV3` operator approval on `PositionManager` for all
+V2 positions in that wallet. Before the cutover, an EOA can use `--v2-pusd-limit <amount>` to cap
+`ExchangeV3` pUSD spending:
 
 ```bash
 cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-limit 5
 ```
 
-With `POLYMARKET_FUNDER` different from the signer address, this mode attempts submission from a verified Deposit
-Wallet through the Relayer and requires the [Relayer credentials](#relayer-credentials). Wallet
-verification refuses Safe and Proxy funders. Otherwise, it submits from the EOA signer.
-Callers can also use `PolymarketPositionClient::approve_v2_trading` in Rust or
-`PolymarketPositionClient.approve_v2_trading` in Python; both use the same blocked Deposit Wallet route.
-The explicit limit is in pUSD and includes fees. These approvals grant neither `Router` nor
-`AutoRedeemer` permission.
-BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit.
-The adapter uses available pUSD to size market BUYs and leaves room for taker fees. Refresh and
-check the remaining allowance before trading. The venue rejects orders that exceed the allowance.
-See [Balance calculation](#balance-calculation).
-[AutoRedeemer permission](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations#enable-v2-automatic-redemption)
+BUY fills and fees consume that allowance. Running the command again replaces the remaining limit.
+Before submitting a BUY, [refresh and verify the allowance](#refreshing-and-verifying-allowances).
+Check that the remaining limit covers the order and fees. The CLOB rejects orders above the limit.
+From the cutover, use the maximum allowance for CLOB BUYs.
+
+The adapter uses available pUSD to size market BUYs and leaves room for taker fees.
+See [Balance calculation](#balance-calculation) for how the adapter tracks available pUSD.
+
+### Setting smart-wallet allowances
+
+Submit approvals from the smart-wallet funder that holds the assets. The allowance command's
+default mode submits CTF approvals from the signer. With a distinct funder, `--v2-pusd-max` exits
+before submission and directs you to Polymarket's wallet flow.
+
+Use [Polymarket's trading approval flow](https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals).
+For a Deposit Wallet, the signer authorizes an ordered `WALLET` batch submitted through the Relayer.
+For Proxy and Safe Wallets, use Polymarket's SDK to submit the wallet-specific approval payload.
+Authorize any additional CTF Neg Risk Adapter approvals from the same funding wallet.
+
+Grant V2 trading permissions separately from CTF approvals. V2 BUYs require the `ExchangeV3`
+pUSD allowance. V2 SELLs require `ExchangeV3` operator approval on
+`PositionManager`. Grant [Router permissions](#inputs-and-approvals) separately for V2 position
+operations. [AutoRedeemer permission](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations#enable-v2-automatic-redemption)
 is optional, does not schedule redemption, and is not required to trade.
+
+:::warning
+The Relayer rejects bounded Deposit Wallet ExchangeV3 approvals with HTTP 400, including
+`approve_v2_trading` in Rust and Python. With `POLYMARKET_FUNDER` set to an address different from
+the signer, `--v2-pusd-limit` also attempts this bounded Relayer path and requires
+[Relayer credentials](#relayer-credentials). Wallet verification refuses Proxy and Safe funders.
+The adapter submits only the requested bounded amount and propagates the Relayer rejection.
+Authorize the maximum grant separately through Polymarket's wallet flow.
+
+A rejected submission blocks further position operations for that wallet in the same process, even
+if the client is recreated. Follow [submission recovery](#recover-an-unknown-submission) before
+restarting; a restart does not cancel a signed batch.
+:::
 
 ### Refreshing and verifying allowances
 
@@ -260,12 +270,34 @@ The balance-allowance endpoint has two decoding paths:
 | `PolymarketClobHttpClient::get_balance_allowance` | Reading spender allowance evidence.                  | Requires the plural `allowances` map; rejects a missing map, a non-null legacy singular value, malformed or non-canonical keys, and semantic duplicates such as case variants. | Balance plus an unambiguous map; required targets and amounts still need checking. |
 | Internal balance-only projection                  | Account state refresh and market-buy fee adjustment. | Ignores allowance fields; its return type cannot expose or grant approval authority.                                                                                           | Balance only; required CLOB spender approvals remain unproven.                     |
 
-Use the strict path whenever a decision depends on allowance evidence so ambiguous wire data cannot
-become approval authority. After refreshing, read with the same asset ID and signature type, and check
-the selected exchange's allowance entry. Rust callers can use the public `EXCHANGE_V3`, `CTF_EXCHANGE`,
-and `NEG_RISK_CTF_EXCHANGE` constants in `signing::eip712` as spender addresses.
-API authentication identifies the signer; the balance and
-permissions belong to the maker holding the assets.
+Use the strict map for approval decisions. It rejects ambiguous spender data. After refreshing,
+read it with the same asset type, token ID where applicable, and signature type (`0` EOA, `1` Proxy,
+`2` Safe, `3` Deposit Wallet). API credentials authenticate the signer. Check the balance and
+permissions for the maker that holds the assets, using the configured funder for a smart wallet.
+
+Use the [Polygon contract addresses](https://docs.polymarket.com/resources/contracts) to find the
+required entries. Whenever you verify a maximum grant, including `ExchangeV3` for a Deposit Wallet,
+check the refreshed pUSD entry for the full `uint256` maximum. Starting at the cutover, verify the
+maximum for every required pUSD spender before placing BUYs.
+For SELLs, check the required operator entries in the refreshed conditional map for that token.
+
+| Market            | Required pUSD spenders                     | SELL operator approvals               |
+| ----------------- | ------------------------------------------ | ------------------------------------- |
+| Protocol V2       | `ExchangeV3`                               | `ExchangeV3` on `PositionManager`.    |
+| Standard CTF      | CTF Exchange                               | CTF Exchange on Conditional Tokens.   |
+| Negative-risk CTF | Neg Risk CTF Exchange and Neg Risk Adapter | Both contracts on Conditional Tokens. |
+
+Rust callers can use `EXCHANGE_V3`, `CTF_EXCHANGE`, and `NEG_RISK_CTF_EXCHANGE` from
+`signing::eip712`. Compare spender keys by EVM address and parse allowance strings as `uint256`
+base-unit values.
+
+If the CLOB map omits a required entry, check `allowance(wallet, spender)` on the pUSD contract or
+`isApprovedForAll(wallet, operator)` on the matching token ledger. Resolve any discrepancy with the
+CLOB before trading.
+
+A [missing-approval rejection](https://docs.polymarket.com/resources/error-codes#post-order)
+identifies a spender to check. An HTTP 400 for a batch rejects every order in that request.
+NautilusTrader leaves approval grants to the operator and does not retry the rejected batch.
 
 ### Account balances
 
@@ -638,9 +670,10 @@ Grant Router permissions from the Deposit Wallet through the venue's
 PositionManager operator approval covers **all V2 holdings**, without a per-position amount limit.
 A pUSD approval sets the remaining Router allowance; splits consume it.
 
-The standard collateral adapter is absent from the CTF approval plan in `polymarket-set-allowances`.
-The negative-risk adapter is included. The command's default mode submits CTF approvals from the EOA;
-its V2 mode requests ExchangeV3 trading permissions, not CTF or Router position-operation approvals.
+The CTF approval plan in `polymarket-set-allowances` includes `NegRiskCtfCollateralAdapter` and
+omits `CtfCollateralAdapter`. The command's default mode submits CTF approvals from the EOA.
+Its V2 mode requests ExchangeV3 trading permissions. Grant CTF and Router position-operation
+permissions separately.
 Use the [wallet and authentication flow](https://docs.polymarket.com/trading/wallets-auth)
 to grant CTF position-operation approvals from the Deposit Wallet.
 
@@ -675,8 +708,8 @@ transaction = await client.redeem_position(v2_condition_id, 1, Decimal("0.25"))
 outcome = await transaction.wait()
 ```
 
-`approve_v2_trading` takes an explicit positive pUSD
-limit, which the Relayer rejects under the [approval policy](#setting-smart-wallet-allowances).
+`approve_v2_trading` requests a positive, bounded pUSD allowance. The Relayer rejects that request.
+Use the [smart-wallet approval flow](#setting-smart-wallet-allowances) for trading.
 After a successful Relayer submission, each method returns a `PolymarketPositionTransaction`.
 Call `wait()` once to poll until a `PolymarketPositionOutcome` is available.
 A second `wait()` on the same Python handle raises. The

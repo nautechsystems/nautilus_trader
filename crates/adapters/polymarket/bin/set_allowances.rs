@@ -16,8 +16,7 @@
 //! Sets Polygon CTF approvals, or V2 trading approvals with `--v2-pusd-max` or
 //! `--v2-pusd-limit <amount>`.
 //!
-//! EOA mode submits directly on-chain. For a Deposit Wallet, use Polymarket's wallet flow.
-//! The Relayer rejects bounded Deposit Wallet exchange approvals.
+//! Run with `--help` for the cutover rule and wallet-specific approval options.
 //!
 //! # Usage
 //!
@@ -51,6 +50,23 @@ use zeroize::Zeroizing;
 
 const DEFAULT_POLYGON_RPC_URL: &str = "https://polygon.drpc.org";
 const POLYGON_CHAIN_ID: u64 = 137;
+const USAGE: &str = "\
+Usage: polymarket-set-allowances [--v2-pusd-max | --v2-pusd-limit <amount>]
+
+With no arguments, the command grants maximum pUSD and CTF operator approvals from the EOA.
+For the separate CTF Neg Risk Adapter approvals, use Polymarket's wallet flow.
+In EOA mode, both V2 flags grant ExchangeV3 operator approval on PositionManager for all V2 positions.
+
+  --v2-pusd-max             Grant uncapped pUSD spending to ExchangeV3 from the funding EOA.
+  --v2-pusd-limit <amount>  Cap ExchangeV3 pUSD spending at the specified amount. Starting with the
+                            December 29, 2026 cutover (15:00 to 16:00 UTC), CLOB BUYs
+                            require the uint256 maximum (2^256 - 1), even with ample
+                            balance and a partial allowance covering the order and fees.
+  -h, --help                Show this help.
+
+The Relayer rejects bounded ExchangeV3 approvals from Deposit Wallets. For Deposit,
+Proxy, and Safe Wallets, explicitly authorize trading approvals from the funder using
+https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals";
 
 enum V2Allowance {
     Limited(Decimal),
@@ -71,18 +87,13 @@ alloy::sol! {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
-
-    let private_key = Zeroizing::new(
-        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set"),
-    );
-
-    let rpc_url =
-        std::env::var("POLYGON_RPC_URL").unwrap_or_else(|_| DEFAULT_POLYGON_RPC_URL.to_string());
-
     let mut args = std::env::args().skip(1);
     let allowance = match args.next().as_deref() {
         None => None,
+        Some("-h" | "--help") if args.len() == 0 => {
+            println!("{USAGE}");
+            return Ok(());
+        }
         Some("--v2-pusd-limit") => Some(V2Allowance::Limited(Decimal::from_str(
             &args.next().ok_or("Missing V2 pUSD limit")?,
         )?)),
@@ -93,6 +104,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("Unexpected allowance argument".into());
     }
+
+    dotenvy::dotenv().ok();
+
+    let private_key = Zeroizing::new(
+        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set"),
+    );
+
+    let rpc_url =
+        std::env::var("POLYGON_RPC_URL").unwrap_or_else(|_| DEFAULT_POLYGON_RPC_URL.to_string());
 
     let funder = std::env::var("POLYMARKET_FUNDER").ok();
     let deposit_wallet = if allowance.is_some() {
