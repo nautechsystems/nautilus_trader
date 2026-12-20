@@ -4241,20 +4241,6 @@ impl OKXHttpClient {
                 out.extend(page);
             }
 
-            // Deduplicate by (trade_id, ts_event) composite key
-            let mut dedup_keys = AHashSet::new();
-            let pre_dedup_len = out.len();
-            out.retain(|trade| {
-                dedup_keys.insert((trade.trade_id.to_string(), trade.ts_event.as_i64()))
-            });
-
-            if out.len() < pre_dedup_len {
-                log::debug!(
-                    "Removed {} duplicate trades during final dedup",
-                    pre_dedup_len - out.len()
-                );
-            }
-
             if let Some(lim) = limit
                 && lim > 0
                 && out.len() > lim as usize

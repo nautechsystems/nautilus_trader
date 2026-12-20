@@ -4028,7 +4028,7 @@ async fn test_request_trades_overlapping_pages_chronological_order() {
                                 // Page 2: Older trades, BUT with one overlapping trade ID
                                 vec![
                                     json!({"instId": "BTC-USD", "side": "buy", "sz": "0.01", "px": "100000.0", "tradeId": "1008", "ts": "1747087168000"}), // Same as page 1 last trade!
-                                    json!({"instId": "BTC-USD", "side": "sell", "sz": "0.01", "px": "100000.0", "tradeId": "1007", "ts": "1747087167000"}),
+                                    json!({"instId": "BTC-USD", "side": "sell", "sz": "0.01", "px": "100000.0", "tradeId": "1007", "ts": "1747087168000"}),
                                     json!({"instId": "BTC-USD", "side": "buy", "sz": "0.01", "px": "100000.0", "tradeId": "1006", "ts": "1747087166000"}),
                                 ]
                             },
@@ -4072,44 +4072,26 @@ async fn test_request_trades_overlapping_pages_chronological_order() {
         client.cache_instrument(instrument);
     }
 
-    // Use Range mode with end timestamp to trigger backward pagination
     let end = Timestamp::now();
     let trades = client
         .request_trades(InstrumentId::from("BTC-USD.OKX"), None, Some(end), Some(10))
         .await
         .unwrap();
 
-    // Should have 5 unique trades after deduplication: 1006, 1007, 1008, 1009, 1010
-    // (trade 1008 appears in both pages but should only appear once)
+    let trade_keys: Vec<_> = trades
+        .iter()
+        .map(|trade| (trade.trade_id.as_str(), trade.ts_event.as_i64()))
+        .collect();
     assert_eq!(
-        trades.len(),
-        5,
-        "Expected 5 unique trades after deduplication"
+        trade_keys,
+        [
+            ("1006", 1_747_087_166_000_000_000),
+            ("1007", 1_747_087_168_000_000_000),
+            ("1008", 1_747_087_168_000_000_000),
+            ("1009", 1_747_087_169_000_000_000),
+            ("1010", 1_747_087_170_000_000_000),
+        ]
     );
-
-    // Verify strict chronological order
-    for i in 1..trades.len() {
-        assert!(
-            trades[i].ts_event >= trades[i - 1].ts_event,
-            "Trade timestamps must be monotonically increasing. \
-             Found ts[{}]={} < ts[{}]={}",
-            i,
-            trades[i].ts_event,
-            i - 1,
-            trades[i - 1].ts_event
-        );
-    }
-
-    // Verify no duplicate trade IDs (should deduplicate overlapping trade ID 1008)
-    let mut seen_ids = std::collections::HashSet::new();
-
-    for trade in &trades {
-        assert!(
-            seen_ids.insert(trade.trade_id),
-            "Duplicate trade ID: {:?}",
-            trade.trade_id
-        );
-    }
 }
 
 #[tokio::test]
