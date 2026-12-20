@@ -458,7 +458,7 @@ impl HyperliquidHttpClient {
     /// # Errors
     ///
     /// Returns an error if the asset index is not found, no safe modify target
-    /// exists, the venue order ID is invalid, or the API returns an error.
+    /// exists, the replacement order or venue order ID is invalid, or the API returns an error.
     #[pyo3(name = "modify_order")]
     #[expect(clippy::too_many_arguments)]
     fn py_modify_order<'py>(

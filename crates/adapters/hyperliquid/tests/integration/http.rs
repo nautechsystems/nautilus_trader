@@ -2641,8 +2641,13 @@ async fn test_request_position_status_reports_fails_when_later_dex_fetch_fails()
 }
 
 #[rstest]
+#[case::reduce_only_size_decrease(true, "0")]
+#[case::ordinary_size_decrease(false, "0.05")]
 #[tokio::test]
-async fn test_request_order_status_report_open_order() {
+async fn test_request_order_status_report_open_order(
+    #[case] reduce_only: bool,
+    #[case] expected_filled_qty: &str,
+) {
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([{
         "coin": "BTC",
@@ -2657,7 +2662,7 @@ async fn test_request_order_status_report_open_order() {
         "triggerCondition": "N/A",
         "triggerPx": "0.0",
         "tif": "Alo",
-        "reduceOnly": true
+        "reduceOnly": reduce_only
     }]));
 
     let addr = start_mock_server(state).await;
@@ -2670,21 +2675,19 @@ async fn test_request_order_status_report_open_order() {
         .unwrap()
         .expect("should find open order");
 
-    // Status stays Accepted (matching bulk path) because we lack avg_px
-    // for safe PartiallyFilled reconciliation. Real fills arrive via WebSocket.
     assert_eq!(report.order_status, OrderStatus::Accepted);
     assert_eq!(report.order_type, OrderType::Limit);
     assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.quantity, Quantity::from("0.1"));
+    assert_eq!(report.filled_qty, Quantity::from(expected_filled_qty));
+    assert_eq!(report.price, Some(Price::from("95000.0")));
     assert!(report.post_only);
-    assert!(report.reduce_only);
-    assert!(report.price.is_some(), "open order retains limit price");
+    assert_eq!(report.reduce_only, reduce_only);
     assert!(
         report.trigger_price.is_none(),
         "non-conditional limit order must not carry Hyperliquid's placeholder trigger price"
     );
     assert!(report.trigger_type.is_none());
-    assert_eq!(report.filled_qty.as_f64(), 0.05);
-    assert_eq!(report.quantity.as_f64(), 0.1);
 }
 
 #[rstest]
