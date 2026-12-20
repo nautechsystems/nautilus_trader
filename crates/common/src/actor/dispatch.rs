@@ -24,6 +24,7 @@
 )]
 
 use std::{
+    any::{Any, TypeId},
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
@@ -32,6 +33,9 @@ use std::{
 };
 
 use ahash::AHashMap;
+use nautilus_model::data::CustomData;
+
+use crate::signal::Signal;
 
 const MAX_PENDING: usize = 65_536;
 const MAX_KNOWN_BYTES: usize = 128 * 1024 * 1024;
@@ -87,6 +91,7 @@ pub(crate) struct PublicationScope {
     active: bool,
     previous: Option<u64>,
     previous_chain: Option<Rc<Chain>>,
+    previous_shared: Option<SharedPublication>,
     marker: std::marker::PhantomData<Rc<()>>,
 }
 
@@ -97,40 +102,93 @@ impl PublicationScope {
             let ordinal = state.sequence();
             state.depth += 1;
             let previous_chain = state.current.clone();
+            let previous_shared = if state.shared.is_some() {
+                state.shared.take()
+            } else {
+                None
+            };
 
             (
                 std::mem::replace(&mut state.publication, ordinal),
                 previous_chain,
+                previous_shared,
             )
         });
 
         let active = previous.is_ok();
-        let (previous, previous_chain) = previous.unwrap_or_default();
+        let (previous, previous_chain, previous_shared) = previous.unwrap_or_default();
 
         Self {
             active,
             previous,
             previous_chain,
+            previous_shared,
             marker: std::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn share<T: 'static>(&self, payload: &T) {
+        self.set_shared(std::ptr::from_ref(payload).cast::<()>(), TypeId::of::<T>());
+    }
+
+    pub(crate) fn share_any(&self, payload: &dyn Any) {
+        // Signals are published inside CustomData and unwrapped by signal subscribers
+        if let Some(data) = payload.downcast_ref::<CustomData>()
+            && let Some(signal) = data.data.as_any().downcast_ref::<Signal>()
+        {
+            self.set_shared(
+                std::ptr::from_ref(signal).cast::<()>(),
+                TypeId::of::<Signal>(),
+            );
+            return;
+        }
+
+        self.set_shared(std::ptr::from_ref(payload).cast::<()>(), payload.type_id());
+    }
+
+    fn set_shared(&self, ptr: *const (), type_id: TypeId) {
+        if !self.active || !queued() {
+            return;
+        }
+
+        let _ = DISPATCH.try_with(|state| {
+            let mut state = state.borrow_mut();
+            debug_assert!(state.shared.is_none());
+            state.shared = Some(SharedPublication {
+                ptr,
+                type_id,
+                payload: None,
+            });
+        });
     }
 }
 
 impl Drop for PublicationScope {
     fn drop(&mut self) {
         if self.active {
-            let _ = DISPATCH.try_with(|state| {
-                let mut state = state.borrow_mut();
-                state.publication = self.previous;
-                state.depth -= 1;
-                if (state.depth == 0 && state.chain_depth == 0) || self.previous_chain.is_some() {
-                    state.current = self.previous_chain.take();
-                }
+            let dropped = DISPATCH
+                .try_with(|state| {
+                    let mut state = state.borrow_mut();
+                    state.publication = self.previous;
+                    state.depth -= 1;
+                    if (state.depth == 0 && state.chain_depth == 0) || self.previous_chain.is_some()
+                    {
+                        state.current = self.previous_chain.take();
+                    }
 
-                if std::thread::panicking() {
-                    state.fail(DispatchError::PublicationUnwound);
-                }
-            });
+                    if std::thread::panicking() {
+                        state.fail(DispatchError::PublicationUnwound);
+                    }
+
+                    if state.shared.is_some() || self.previous_shared.is_some() {
+                        std::mem::replace(&mut state.shared, self.previous_shared.take())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            drop(dropped);
         }
     }
 }
@@ -138,61 +196,196 @@ impl Drop for PublicationScope {
 // Reserve before constructing owned captures; committing never rejects transferred ownership
 pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
     DISPATCH
+        .try_with(|state| admit_slot(&mut state.borrow_mut(), heap_bytes, Some(0)))
+        .ok()
+        .flatten()
+}
+
+fn admit_slot<T: 'static>(
+    state: &mut Dispatcher,
+    heap_bytes: usize,
+    extra_bytes: Option<usize>,
+) -> Option<Admission<T>> {
+    if state.error.is_some() || state.clearing {
+        return None;
+    }
+
+    let reusable = state.can_reuse_storage();
+
+    let chain = state.chain_with_storage(reusable)?;
+    let idle_slot = if reusable {
+        state.idle_slot.take()
+    } else {
+        None
+    };
+
+    let slot_bytes = heap_bytes
+        .checked_add(size_of::<Delivery<T>>())
+        .and_then(|bytes| bytes.checked_add(SLOT_BYTES));
+    let total_bytes = slot_bytes.and_then(|bytes| bytes.checked_add(extra_bytes?));
+    let (total_bytes, capacity) = state.plan_admission(total_bytes)?;
+    let slot_bytes = slot_bytes?;
+    let publication = match state.publication {
+        Some(value) => value,
+        None => state.sequence()?,
+    };
+
+    let key = (publication, state.sequence()?);
+    state.reserve_pending(total_bytes, capacity)?;
+
+    let accounting = state.accounting.clone();
+    accounting.count.set(accounting.count.get() + 1);
+    accounting.bytes.set(accounting.bytes.get() + total_bytes);
+    accounting
+        .reservations
+        .set(accounting.reservations.get() + 1);
+
+    let slot = if let Some(mut idle_slot) = idle_slot {
+        let idle = Rc::get_mut(&mut idle_slot).expect("idle slot is uniquely owned");
+        idle.chain = Some(chain);
+        idle.bytes = slot_bytes;
+        idle.accounting = accounting;
+        idle_slot
+    } else {
+        Rc::new(Slot {
+            chain: Some(chain),
+            accounting,
+            state: RefCell::new(SlotState::Reserved),
+            repeat: Cell::new(false),
+            bytes: slot_bytes,
+        })
+    };
+
+    state.insert_pending(key, slot.clone());
+    Some(Admission {
+        slot,
+        marker: std::marker::PhantomData,
+    })
+}
+
+pub(super) enum PayloadAdmission<OwnedT, SharedT, E> {
+    Owned(Admission<OwnedT>),
+    Shared(Admission<SharedT>, SharedSlot<E>),
+}
+
+pub(super) enum SharedSlot<E> {
+    Cached(Rc<SharedPayload<E>>),
+    Reserved(SharedReservation<E>),
+}
+
+pub(super) struct SharedPayload<E> {
+    payload: Option<E>,
+    accounting: Rc<Accounting>,
+    bytes: usize,
+}
+
+impl<E> SharedPayload<E> {
+    pub(super) fn get(&self) -> &E {
+        self.payload.as_ref().expect("shared payload is live")
+    }
+}
+
+impl<E> Drop for SharedPayload<E> {
+    fn drop(&mut self) {
+        // Drop the payload before returning its storage charge
+        self.payload.take();
+        self.accounting
+            .bytes
+            .set(self.accounting.bytes.get() - self.bytes);
+    }
+}
+
+pub(super) struct SharedReservation<E> {
+    ptr: *const (),
+    accounting: Rc<Accounting>,
+    bytes: usize,
+    armed: bool,
+    marker: std::marker::PhantomData<E>,
+}
+
+impl<E: 'static> SharedReservation<E> {
+    pub(super) fn commit(mut self, payload: E) -> Rc<SharedPayload<E>> {
+        self.armed = false;
+        let shared = Rc::new(SharedPayload {
+            payload: Some(payload),
+            accounting: Rc::clone(&self.accounting),
+            bytes: self.bytes,
+        });
+
+        let _ = DISPATCH.try_with(|state| {
+            let mut state = state.borrow_mut();
+            if let Some(active) = state.shared.as_mut()
+                && active.ptr == self.ptr
+                && active.type_id == TypeId::of::<E>()
+                && active.payload.is_none()
+            {
+                active.payload = Some(Rc::clone(&shared) as Rc<dyn Any>);
+            }
+        });
+
+        shared
+    }
+}
+
+impl<E> Drop for SharedReservation<E> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.accounting
+                .bytes
+                .set(self.accounting.bytes.get() - self.bytes);
+        }
+    }
+}
+
+pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
+    event: &E,
+    heap_bytes: usize,
+) -> Option<PayloadAdmission<OwnedT, SharedT, E>> {
+    let ptr = std::ptr::from_ref(event).cast::<()>();
+    let type_id = TypeId::of::<E>();
+
+    DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
-            if state.error.is_some() || state.clearing {
-                return None;
+
+            if let Some(active) = state.shared.as_ref()
+                && active.ptr == ptr
+                && active.type_id == type_id
+            {
+                if active.payload.is_some() {
+                    let admission = admit_slot::<SharedT>(&mut state, 0, Some(0))?;
+                    let cached = state
+                        .shared
+                        .as_ref()
+                        .and_then(|active| active.payload.as_ref())
+                        .expect("shared publication payload exists");
+                    let shared = Rc::clone(cached)
+                        .downcast::<SharedPayload<E>>()
+                        .expect("shared publication payload matches TypeId");
+                    return Some(PayloadAdmission::Shared(
+                        admission,
+                        SharedSlot::Cached(shared),
+                    ));
+                }
+
+                let shared_bytes = heap_bytes
+                    .checked_add(size_of::<SharedPayload<E>>())
+                    .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()));
+                let admission = admit_slot::<SharedT>(&mut state, 0, shared_bytes)?;
+                let reservation = SharedReservation {
+                    ptr,
+                    accounting: Rc::clone(&state.accounting),
+                    bytes: shared_bytes.expect("admitted shared bytes"),
+                    armed: true,
+                    marker: std::marker::PhantomData,
+                };
+                return Some(PayloadAdmission::Shared(
+                    admission,
+                    SharedSlot::Reserved(reservation),
+                ));
             }
 
-            let reusable = state.can_reuse_storage();
-
-            let chain = state.chain_with_storage(reusable)?;
-            let idle_slot = if reusable {
-                state.idle_slot.take()
-            } else {
-                None
-            };
-
-            let bytes = heap_bytes
-                .checked_add(size_of::<Delivery<T>>())
-                .and_then(|bytes| bytes.checked_add(SLOT_BYTES));
-            let (bytes, capacity) = state.plan_admission(bytes)?;
-            let publication = match state.publication {
-                Some(value) => value,
-                None => state.sequence()?,
-            };
-
-            let key = (publication, state.sequence()?);
-            state.reserve_pending(bytes, capacity)?;
-
-            let accounting = state.accounting.clone();
-            accounting.count.set(accounting.count.get() + 1);
-            accounting.bytes.set(accounting.bytes.get() + bytes);
-            accounting
-                .reservations
-                .set(accounting.reservations.get() + 1);
-
-            let slot = if let Some(mut idle_slot) = idle_slot {
-                let idle = Rc::get_mut(&mut idle_slot).expect("idle slot is uniquely owned");
-                idle.chain = Some(chain);
-                idle.bytes = bytes;
-                idle.accounting = accounting;
-                idle_slot
-            } else {
-                Rc::new(Slot {
-                    chain: Some(chain),
-                    accounting,
-                    state: RefCell::new(SlotState::Reserved),
-                    repeat: Cell::new(false),
-                    bytes,
-                })
-            };
-
-            state.insert_pending(key, slot.clone());
-            Some(Admission {
-                slot,
-                marker: std::marker::PhantomData,
-            })
+            admit_slot::<OwnedT>(&mut state, heap_bytes, Some(0)).map(PayloadAdmission::Owned)
         })
         .ok()
         .flatten()
@@ -535,6 +728,12 @@ struct Accounting {
     contexts: Cell<usize>,
 }
 
+struct SharedPublication {
+    ptr: *const (),
+    type_id: TypeId,
+    payload: Option<Rc<dyn Any>>,
+}
+
 #[derive(Default)]
 struct Dispatcher {
     pending: VecDeque<((u64, u64), Rc<Slot>)>,
@@ -543,6 +742,7 @@ struct Dispatcher {
     accounting: Rc<Accounting>,
     sequence: u64,
     publication: Option<u64>,
+    shared: Option<SharedPublication>,
     depth: usize,
     chain_depth: usize,
     draining: bool,
@@ -4552,6 +4752,218 @@ bus.subscribe('dispatch.*', raw, priority=100)
             trading_command(id)
         );
         id
+    }
+
+    #[rstest]
+    fn shared_publication_reuses_allocation_and_releases_accounting_on_last_drop() {
+        #[derive(Clone)]
+        struct DropTracker {
+            bytes_at_drop: Rc<Cell<Option<usize>>>,
+            accounting: Rc<Accounting>,
+        }
+
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.bytes_at_drop.set(Some(self.accounting.bytes.get()));
+            }
+        }
+
+        clear().unwrap();
+        let _queued = QueuedCallbackScope::enter();
+        let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
+        let bytes_at_drop = Rc::new(Cell::new(None));
+        let event = DropTracker {
+            bytes_at_drop: Rc::clone(&bytes_at_drop),
+            accounting: Rc::clone(&accounting),
+        };
+        let other = DropTracker {
+            bytes_at_drop: Rc::new(Cell::new(None)),
+            accounting: Rc::clone(&accounting),
+        };
+        let heap_bytes = 64;
+        let shared_bytes =
+            heap_bytes + size_of::<SharedPayload<DropTracker>>() + 2 * size_of::<usize>();
+        let slot_bytes = size_of::<Delivery<Rc<SharedPayload<DropTracker>>>>() + SLOT_BYTES;
+
+        // Outside a shared scope, reserve_payload falls back to owned storage
+        assert!(matches!(
+            reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&event, heap_bytes),
+            Some(PayloadAdmission::Owned(_))
+        ));
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+
+        let ptr_first;
+        let ptr_second;
+
+        {
+            let scope = PublicationScope::enter();
+            scope.share(&event);
+
+            let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(reservation))) =
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
+                    &event, heap_bytes,
+                )
+            else {
+                panic!("expected initial shared reservation");
+            };
+            let first_shared = reservation.commit(event.clone());
+            ptr_first = Rc::as_ptr(&first_shared);
+            assert_eq!(
+                accounting.bytes.get(),
+                CHAIN_BYTES + slot_bytes + shared_bytes
+            );
+            first.commit(first_shared, |_| true);
+
+            let Some(PayloadAdmission::Shared(second, SharedSlot::Cached(second_shared))) =
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
+                    &event, heap_bytes,
+                )
+            else {
+                panic!("expected cached shared payload");
+            };
+            ptr_second = Rc::as_ptr(&second_shared);
+            assert_eq!(ptr_first, ptr_second);
+            assert_eq!(
+                accounting.bytes.get(),
+                CHAIN_BYTES + 2 * slot_bytes + shared_bytes
+            );
+            second.commit(second_shared, |_| true);
+
+            // A distinct local address inside the same scope does not hit the shared slot
+            assert!(matches!(
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
+                    &other, heap_bytes
+                ),
+                Some(PayloadAdmission::Owned(_))
+            ));
+        }
+
+        // Dropping PublicationScope keeps shared bytes charged while slots remain pending
+        assert_eq!(bytes_at_drop.get(), None);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert_eq!(bytes_at_drop.get(), None);
+        assert_eq!(
+            accounting.bytes.get(),
+            CHAIN_BYTES
+                + slot_bytes
+                + shared_bytes
+                + size_of::<Delivery<u8>>()
+                + SLOT_BYTES
+                + heap_bytes
+        );
+
+        // Last shared slot drops payload before returning its storage charge
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert!(
+            bytes_at_drop
+                .get()
+                .is_some_and(|bytes| bytes >= shared_bytes)
+        );
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+
+        drop(_queued);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
+    }
+
+    #[rstest]
+    fn shared_publication_handles_nesting_cancellation_overflow_and_clear() {
+        clear().unwrap();
+        let _queued = QueuedCallbackScope::enter();
+        let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
+        let outer = vec![1_u8; 32];
+        let inner = vec![2_u8; 32];
+
+        {
+            let outer_scope = PublicationScope::enter();
+            outer_scope.share(&outer);
+
+            // Uncommitted reservation refunds shared bytes and leaves cache unpopulated
+            let cancelled =
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32).unwrap();
+            assert!(matches!(
+                cancelled,
+                PayloadAdmission::Shared(_, SharedSlot::Reserved(_))
+            ));
+            drop(cancelled);
+
+            let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(reservation))) =
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32)
+            else {
+                panic!("expected fresh shared reservation after cancellation");
+            };
+            let outer_rc = reservation.commit(outer.clone());
+            first.commit(Rc::clone(&outer_rc), |_| true);
+
+            // Nested unshared scope isolates outer shared payload
+            {
+                let _unshared = PublicationScope::enter();
+                assert!(matches!(
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32),
+                    Some(PayloadAdmission::Owned(_))
+                ));
+            }
+
+            // Nested shared scope caches inner payload and restores outer on drop
+            {
+                let inner_scope = PublicationScope::enter();
+                inner_scope.share(&inner);
+                let Some(PayloadAdmission::Shared(inner_first, SharedSlot::Reserved(res))) =
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, 32)
+                else {
+                    panic!("expected inner shared reservation");
+                };
+                let inner_rc = res.commit(inner.clone());
+                inner_first.commit(Rc::clone(&inner_rc), |_| true);
+
+                let Some(PayloadAdmission::Shared(inner_second, SharedSlot::Cached(cached))) =
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, 32)
+                else {
+                    panic!("expected inner cached payload");
+                };
+                assert!(Rc::ptr_eq(&inner_rc, &cached));
+                inner_second.commit(cached, |_| true);
+            }
+
+            // Outer shared payload is restored for later subscribers
+            let Some(PayloadAdmission::Shared(second, SharedSlot::Cached(cached))) =
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32)
+            else {
+                panic!("expected restored outer cached payload");
+            };
+            assert!(Rc::ptr_eq(&outer_rc, &cached));
+            second.commit(cached, |_| true);
+        }
+
+        drop(_queued);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
+
+        // Overflow on shared admission rejects without caching
+        for overflow_bytes in [MAX_KNOWN_BYTES, usize::MAX] {
+            let _queued = QueuedCallbackScope::enter();
+            {
+                let scope = PublicationScope::enter();
+                scope.share(&outer);
+                assert!(
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(
+                        &outer,
+                        overflow_bytes,
+                    )
+                    .is_none()
+                );
+                assert_eq!(failure(), Some(DispatchError::Overflow));
+                assert!(DISPATCH.with_borrow(|state| {
+                    state
+                        .shared
+                        .as_ref()
+                        .is_some_and(|shared| shared.payload.is_none())
+                }));
+            }
+            drop(_queued);
+            clear().unwrap();
+            assert_eq!(accounting.bytes.get(), 0);
+        }
     }
 
     #[cfg(feature = "live")]

@@ -49,10 +49,11 @@ use ustr::Ustr;
 use super::{
     Actor,
     binding::DataActorBinding,
-    dispatch::queued,
+    dispatch::{SharedPayload, SharedSlot, queued},
     indicators::{Indicators, SharedActorIndicator},
     registry::{
-        ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
+        ActorEntry, ActorPayloadAdmission, actor_exists, advance_lifecycle, reserve_actor,
+        reserve_actor_payload, try_get_actor_unchecked,
     },
     storage::Payload,
     warmup_buffer::{BarReplay, BarWarmupBuffer},
@@ -1426,22 +1427,42 @@ pub trait DataActor {
         Self: DataActorNative + Debug + Sized + 'static,
     {
         let heap_bytes = event.heap_bytes();
+        let admission = if heap_bytes == 0 {
+            reserve_actor::<Self, Queued<Self, E>>(actor_id, 0).map(ActorPayloadAdmission::Owned)
+        } else {
+            reserve_actor_payload::<Self, Queued<Self, E>, Queued<Self, E, Rc<SharedPayload<E>>>, E>(
+                actor_id, event, heap_bytes,
+            )
+        };
 
         // A rejected admission is not a missing destination
-        let Some(admission) = reserve_actor::<Self, Queued<Self, E>>(actor_id, heap_bytes) else {
+        let Some(admission) = admission else {
             return actor_exists(&actor_id);
         };
 
-        let queued = Queued {
-            event: event.clone(),
-            handler,
-        };
+        match admission {
+            ActorPayloadAdmission::Owned(admission) => {
+                admission.commit(
+                    Queued {
+                        event: event.clone(),
+                        handler,
+                    },
+                    |actor, queued, current| {
+                        deliver_queued_event(actor, &queued.event, queued.handler, current);
+                    },
+                );
+            }
+            ActorPayloadAdmission::Shared(admission, slot) => {
+                let event = match slot {
+                    SharedSlot::Cached(shared) => shared,
+                    SharedSlot::Reserved(reservation) => reservation.commit(event.clone()),
+                };
 
-        admission.commit(queued, |actor, queued, current| {
-            actor.core_mut().stale_delivery = !current;
-            let delivery = StaleDelivery(actor);
-            (queued.handler)(&mut *delivery.0, &queued.event);
-        });
+                admission.commit(Queued { event, handler }, |actor, queued, current| {
+                    deliver_queued_event(actor, queued.event.get(), queued.handler, current);
+                });
+            }
+        }
 
         true
     }
@@ -7258,9 +7279,18 @@ impl<T: DataActorNative + ?Sized> Drop for StaleDelivery<'_, T> {
     }
 }
 
-struct Queued<T, E> {
-    event: E,
+struct Queued<T, E, P = E> {
+    event: P,
     handler: fn(&mut T, &E),
+}
+
+fn deliver_queued_event<T, E>(actor: &mut T, event: &E, handler: fn(&mut T, &E), current: bool)
+where
+    T: DataActor + DataActorNative,
+{
+    actor.core_mut().stale_delivery = !current;
+    let delivery = StaleDelivery(actor);
+    handler(&mut *delivery.0, event);
 }
 
 fn check_timestamps(

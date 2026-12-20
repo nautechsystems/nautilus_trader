@@ -1020,7 +1020,7 @@ pub fn exact_subscriber_count_bars(topic: MStr<Topic>) -> usize {
 
 /// Publishes a message to the topic using runtime type dispatch (Any).
 pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
-    let _publication = PublicationScope::enter();
+    let publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)
@@ -1031,6 +1031,10 @@ pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
         let mut bus = bus_rc.borrow_mut();
         bus.fill_matching_any_handlers(topic, &mut handlers);
         bus.increment_pub_count();
+    }
+
+    if handlers.len() > 1 {
+        publication.share_any(message);
     }
 
     for handler in &handlers {
@@ -1055,7 +1059,7 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
         return false;
     }
 
-    let _publication = PublicationScope::enter();
+    let publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     let Ok(mut bus) = bus_rc.try_borrow_mut() else {
@@ -1068,6 +1072,10 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
     bus.fill_matching_any_handlers(topic, &mut handlers);
     bus.increment_pub_count();
     drop(bus);
+
+    if handlers.len() > 1 {
+        publication.share_any(message);
+    }
 
     for handler in &handlers {
         handler.0.handle(message);
@@ -1374,7 +1382,7 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    let _publication = PublicationScope::enter();
+    let publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Move only spilled storage to keep the empty inline buffer in place
@@ -1395,6 +1403,10 @@ fn publish_typed<T: 'static>(
         let mut bus = bus_rc.borrow_mut();
         fill_fn(&mut bus, &mut handlers);
         bus.increment_pub_count();
+    }
+
+    if std::mem::needs_drop::<T>() && handlers.len() > 1 {
+        publication.share(message);
     }
 
     for handler in &handlers {

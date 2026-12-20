@@ -8088,6 +8088,161 @@ fn test_queued_delivery_charges_the_payload_heap(
     assert_eq!(actor.received_signals, []);
 }
 
+#[derive(Debug)]
+struct SharedPayloadTestActor {
+    core: DataActorCore,
+    deltas_ptrs: Vec<*const OrderBookDelta>,
+    signal_ptrs: Vec<*const u8>,
+}
+
+crate::nautilus_actor!(SharedPayloadTestActor);
+
+impl DataActor for SharedPayloadTestActor {
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        self.deltas_ptrs.push(deltas.deltas.as_ptr());
+        Ok(())
+    }
+
+    fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        self.signal_ptrs.push(signal.value.as_ptr());
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_queued_delivery_shares_heap_payloads_across_actors(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+
+    let register_shared = |id: &str| {
+        let mut actor = SharedPayloadTestActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from(id)),
+                ..Default::default()
+            }),
+            deltas_ptrs: Vec::new(),
+            signal_ptrs: Vec::new(),
+        };
+        actor
+            .register(trader_id, clock.clone(), cache.clone())
+            .unwrap();
+        let actor_id = actor.actor_id().inner();
+        register_actor(actor);
+        actor_id
+    };
+
+    let a1 = register_shared("SHARED-001");
+    let a2 = register_shared("SHARED-002");
+    let mut a3_actor = TestDataActor::new(DataActorConfig {
+        actor_id: Some(ActorId::from("SHARED-003")),
+        ..Default::default()
+    });
+    a3_actor.register(trader_id, clock, cache).unwrap();
+    let a3 = a3_actor.actor_id().inner();
+    register_actor(a3_actor);
+
+    for id in [a1, a2] {
+        let mut actor = get_actor_unchecked::<SharedPayloadTestActor>(&id);
+        actor.start().unwrap();
+        actor.subscribe_book_deltas(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
+        actor.subscribe_signal("bulk", None);
+    }
+    {
+        let mut actor = get_actor_unchecked::<TestDataActor>(&a3);
+        actor.start().unwrap();
+        actor.subscribe_book_deltas(audusd_sim.id, BookType::L2_MBP, None, None, false, None);
+        actor.subscribe_signal("bulk", None);
+    }
+
+    let topic = get_book_deltas_topic(audusd_sim.id);
+    let inner_deltas = OrderBookDeltas::new(
+        audusd_sim.id,
+        vec![OrderBookDelta::clear(
+            audusd_sim.id,
+            2,
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )],
+    );
+    msgbus::subscribe_book_deltas(
+        topic.into(),
+        TypedHandler::from(move |deltas: &OrderBookDeltas| {
+            if deltas.sequence == 1 {
+                msgbus::publish_deltas(topic, &inner_deltas);
+            }
+        }),
+        None,
+    );
+
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let outer_deltas = OrderBookDeltas::new(
+        audusd_sim.id,
+        vec![OrderBookDelta::clear(
+            audusd_sim.id,
+            1,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )],
+    );
+    let outer_src_ptr = outer_deltas.deltas.as_ptr();
+    msgbus::publish_deltas(topic, &outer_deltas);
+
+    // 3 * 50 MiB per publish exceeds MAX_KNOWN_BYTES unless shared across subscribers
+    let mut big_value = String::with_capacity(50 * 1024 * 1024);
+    big_value.push_str("bulk");
+    let big_signal_data = {
+        let actor = get_actor_unchecked::<TestDataActor>(&a3);
+        actor
+            .core()
+            .signal_data("bulk", big_value, UnixNanos::from(3))
+    };
+    let big_src_ptr = big_signal_data
+        .data
+        .as_any()
+        .downcast_ref::<Signal>()
+        .unwrap()
+        .value
+        .as_ptr();
+    let signal_topic = crate::msgbus::switchboard::get_custom_topic(&big_signal_data.data_type);
+    msgbus::publish_any(signal_topic, &big_signal_data);
+    assert!(msgbus::try_publish_any(signal_topic, &big_signal_data));
+
+    assert_eq!(super::drain_callbacks(16), Ok(false));
+    assert_eq!(super::callback_failure(), None);
+
+    let actor1 = get_actor_unchecked::<SharedPayloadTestActor>(&a1);
+    let actor2 = get_actor_unchecked::<SharedPayloadTestActor>(&a2);
+    let actor3 = get_actor_unchecked::<TestDataActor>(&a3);
+
+    // Both SharedPayloadTestActors share the single cloned buffer for outer and inner deltas
+    assert_eq!(actor1.deltas_ptrs.len(), 2);
+    assert_eq!(actor1.deltas_ptrs, actor2.deltas_ptrs);
+    assert_ne!(actor1.deltas_ptrs[0], outer_src_ptr);
+    assert_ne!(actor1.deltas_ptrs[0], actor1.deltas_ptrs[1]);
+    assert_eq!(
+        actor3
+            .received_deltas
+            .iter()
+            .map(|d| d.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // Heterogeneous actor types share the single 50 MiB Signal per publish without overflowing
+    assert_eq!(actor1.signal_ptrs.len(), 2);
+    assert_eq!(actor1.signal_ptrs, actor2.signal_ptrs);
+    assert_ne!(actor1.signal_ptrs[0], big_src_ptr);
+    assert_ne!(actor1.signal_ptrs[0], actor1.signal_ptrs[1]);
+    assert_eq!(actor3.received_signals.len(), 2);
+    assert_eq!(actor3.received_signals[0].value, "bulk");
+    assert_eq!(actor3.received_signals[1].value, "bulk");
+}
+
 #[rstest]
 #[case::admitted_while_stopped(true)]
 #[case::stopped_and_resumed_after_admission(false)]

@@ -443,6 +443,44 @@ pub(super) fn reserve_actor<T: Actor, E: 'static>(
     })
 }
 
+pub(super) enum ActorPayloadAdmission<T: Actor, OwnedE, SharedE, E> {
+    Owned(ActorAdmission<T, OwnedE>),
+    Shared(ActorAdmission<T, SharedE>, super::dispatch::SharedSlot<E>),
+}
+
+pub(super) fn reserve_actor_payload<T: Actor, OwnedE: 'static, SharedE: 'static, E: 'static>(
+    id: Ustr,
+    event: &E,
+    heap_bytes: usize,
+) -> Option<ActorPayloadAdmission<T, OwnedE, SharedE, E>> {
+    let registration = Registration::find(&id)?;
+    let generation = registration.lifecycle.get();
+
+    match super::dispatch::reserve_payload::<ActorDelivery<T, OwnedE>, ActorDelivery<T, SharedE>, E>(
+        event, heap_bytes,
+    )? {
+        super::dispatch::PayloadAdmission::Owned(admission) => {
+            Some(ActorPayloadAdmission::Owned(ActorAdmission {
+                id,
+                registration,
+                generation,
+                admission,
+            }))
+        }
+        super::dispatch::PayloadAdmission::Shared(admission, shared) => {
+            Some(ActorPayloadAdmission::Shared(
+                ActorAdmission {
+                    id,
+                    registration,
+                    generation,
+                    admission,
+                },
+                shared,
+            ))
+        }
+    }
+}
+
 pub(super) struct ActorAdmission<T: Actor, E> {
     id: Ustr,
     registration: Registration,

@@ -1483,7 +1483,10 @@ A historical batch view shares its backing rows. Those rows and their allocation
 the byte limit, even when a small view keeps the entire batch alive. If the remaining budget cannot
 cover the envelope and its other measured storage, admission latches a fatal overflow.
 
-Other shared storage, such as request metadata, can count toward more than one callback. Data-type
+Other shared storage, such as request metadata, can count toward more than one callback. Native
+callbacks queued for a heap-owning payload during one multi-subscriber publication share a single
+reference-counted payload allocation, charging its heap bytes and wrapper overhead once until the
+last referencing callback drops. Data-type
 names, topics, and identifiers expose string slices, so their charges cover lengths and exclude
 inaccessible spare capacity. Charges remain held while delivery is in flight.
 
