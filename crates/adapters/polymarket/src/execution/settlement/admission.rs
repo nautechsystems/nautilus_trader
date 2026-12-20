@@ -50,7 +50,7 @@ use crate::{
         parse::{
             checked_taker_trade_id, composite_trade_id_value, compute_commission,
             compute_commission_unrounded, determine_order_side, instrument_fee_exponent,
-            instrument_taker_fee, parse_timestamp,
+            instrument_taker_fee, parse_timestamp, parse_trade_match_time,
         },
         reconciliation::{
             checked_venue_order_id, validate_instrument_binding, validate_price_evidence,
@@ -279,7 +279,8 @@ fn admit_owned_legs(
 /// their exact wire precision rather than the instrument precision. A price off the instrument
 /// precision only by settlement rounding snaps to it on both transports. `match_time_source`
 /// keeps the raw `match_time` for validation messages, and `ts_event` is the venue match
-/// timestamp parsed from it, with the WebSocket `timestamp` as fallback.
+/// timestamp parsed from it, refined by REST `match_time_micro` and falling back to the
+/// WebSocket `timestamp`.
 /// Counterparty executions used to aggregate a taker fill allow historical price precision on
 /// both transports; the resulting fill must preserve the settlement notional.
 struct NormalizedTrade<'a> {
@@ -350,7 +351,7 @@ fn normalize_rest(trade: &PolymarketTradeReport) -> NormalizedTrade<'_> {
         maker_orders: &trade.maker_orders,
         from_rest: true,
         match_time_source: &trade.match_time,
-        ts_event: parse_timestamp(&trade.match_time),
+        ts_event: parse_trade_match_time(trade),
     }
 }
 

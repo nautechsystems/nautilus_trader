@@ -3696,6 +3696,40 @@ async fn test_generate_mass_status_lookback_sets_report_window() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_lookback_drops_trades_matched_after_ts_init() {
+    let state = TestServerState::default();
+    let order = load_json("http_open_orders_page.json")["data"][0].clone();
+    let venue_order_id = order["id"].as_str().unwrap().to_string();
+    // The mock ignores `before`, so a later match stands in for one in the final second
+    let match_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60;
+    let mut trades = recovery_trades_response(&venue_order_id, "4.0000", "0.5000");
+    trades["data"][0]["match_time"] = json!(match_time.to_string());
+    trades["data"][0]["match_time_micro"] = json!(format!("{match_time}250000"));
+    *state.orders_response_override.lock().await =
+        Some(json!({"data": [order], "next_cursor": "LTE="}));
+    *state.trades_response_override.lock().await = Some(trades);
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    client.on_instrument(instrument);
+
+    let mass_status = client
+        .generate_mass_status(Some(60))
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+
+    assert!(mass_status.fill_reports().is_empty());
+}
+
+#[rstest]
 #[case::settlement_progresses("progresses")]
 #[case::bulk_copy_conflicts("conflicts")]
 #[case::unlinked_copy_conflicts("unlinked_copy")]

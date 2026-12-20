@@ -39,6 +39,7 @@ Released on TBD (UTC).
 - Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
 - Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
 - Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
+- Changed Polymarket `PolymarketTradeReport` to add `match_time_micro`. Set it to `None` if unknown
 
 ### Security
 
@@ -100,6 +101,7 @@ Released on TBD (UTC).
 - Fixed Polymarket retries counting HTTP 425 `Retry-After` waits against the request timeout
 - Fixed Polymarket rate-limit waits leaving unsent orders and cancels with unknown outcomes
 - Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
+- Fixed Polymarket fill reports and mass status dropping fills in window boundary seconds
 
 ### Internal Improvements
 

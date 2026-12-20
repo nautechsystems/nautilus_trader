@@ -144,12 +144,15 @@ pub struct PolymarketOpenOrder {
     pub created_at: u64,
 }
 
-/// A trade report returned by REST GET /trades.
+/// A trade report returned by REST `GET /data/trades`.
 ///
 /// Missing, null, and empty `transaction_hash` values deserialize as `None` and are
 /// omitted on serialization.
 ///
-/// References: <https://docs.polymarket.com/#get-trades>
+/// `match_time_micro`, when present, holds the match time in Unix microseconds. A missing or null
+/// value deserializes as `None` and is omitted on serialization.
+///
+/// References: <https://docs.polymarket.com/api-reference/trade/get-trades>
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolymarketTradeReport {
     pub id: String,
@@ -187,6 +190,8 @@ pub struct PolymarketTradeReport {
     pub transaction_hash: Option<String>,
     pub maker_orders: Vec<PolymarketMakerOrder>,
     pub trader_side: PolymarketLiquiditySide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_time_micro: Option<String>,
 }
 
 /// A market response from the Gamma API `GET /markets`.
@@ -905,6 +910,7 @@ mod tests {
         assert_eq!(trade.price, dec!(0.5000));
         assert_eq!(trade.status, PolymarketTradeStatus::Confirmed);
         assert_eq!(trade.outcome, PolymarketOutcome::yes());
+        assert_eq!(trade.match_time, "2024-01-01T00:00:00Z");
         assert_eq!(trade.bucket_index, 0);
         assert_eq!(trade.trader_side, PolymarketLiquiditySide::Taker);
         assert_eq!(trade.maker_orders.len(), 2);
@@ -933,6 +939,22 @@ mod tests {
         let json = serde_json::to_string(&trade).unwrap();
         let trade2: PolymarketTradeReport = serde_json::from_str(&json).unwrap();
         assert_eq!(trade, trade2);
+    }
+
+    #[rstest]
+    #[case::present(Some("1704067200750000"))]
+    #[case::missing(None)]
+    fn test_trade_report_match_time_micro(#[case] micros: Option<&str>) {
+        let baseline: PolymarketTradeReport = load("http_trade_report.json");
+        let mut payload = serde_json::to_value(baseline).unwrap();
+        if let Some(micros) = micros {
+            payload["match_time_micro"] = serde_json::json!(micros);
+        }
+
+        let trade: PolymarketTradeReport = serde_json::from_value(payload.clone()).unwrap();
+
+        assert_eq!(trade.match_time_micro.as_deref(), micros);
+        assert_eq!(serde_json::to_value(trade).unwrap(), payload);
     }
 
     #[rstest]

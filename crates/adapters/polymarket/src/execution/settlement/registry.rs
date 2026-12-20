@@ -54,7 +54,7 @@ use super::{
 };
 use crate::{
     common::enums::PolymarketTradeStatus,
-    execution::parse::{is_composite_taker_trade_id, is_nex_trade_id},
+    execution::parse::{is_composite_taker_trade_id, is_nex_trade_id, match_time_span},
 };
 
 #[derive(Default)]
@@ -838,7 +838,10 @@ impl SettlementRegistry {
                 report.last_qty = stored.last_qty;
                 report.last_px = stored.last_px;
                 report.commission = stored.commission.clone();
-                report.ts_event = stored.ts_event;
+                report.ts_event = stored
+                    .applied_fill
+                    .as_ref()
+                    .map_or(stored.ts_event, |fill| fill.ts_event);
             }
         }
 
@@ -1689,7 +1692,14 @@ fn admitted_economics_diverge(stored: &SettlementLeg, incoming: &AdmittedLeg) ->
     stored.last_qty != incoming.last_qty
         || stored.last_px != incoming.last_px
         || stored.commission != incoming.commission
-        || stored.ts_event != incoming.ts_event
+        || match_times_diverge(stored.ts_event, incoming.ts_event)
+}
+
+// Stream and cached fills can hold the whole second of a match that REST reports in microseconds
+fn match_times_diverge(stored: UnixNanos, incoming: UnixNanos) -> bool {
+    let stored = match_time_span(stored);
+    let incoming = match_time_span(incoming);
+    stored.end() < incoming.start() || incoming.end() < stored.start()
 }
 
 fn legs_materially_equal(previous: &[AdmittedLeg], incoming: &[AdmittedLeg]) -> bool {
@@ -2982,6 +2992,8 @@ pub(crate) mod tests {
     #[case::price(|leg: &mut AdmittedLeg| leg.last_px = Price::from("0.60"), true)]
     #[case::commission(|leg: &mut AdmittedLeg| leg.commission = Money::from("0.01 pUSD"), true)]
     #[case::timestamp(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(2_000), true)]
+    #[case::whole_second_of_timestamp(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(0), false)]
+    #[case::next_whole_second(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(1_000_000_000), true)]
     #[case::side(|leg: &mut AdmittedLeg| leg.order_side = OrderSide::Sell, true)]
     #[case::instrument(|leg: &mut AdmittedLeg| leg.instrument_id = InstrumentId::from("TOKEN-B.POLYMARKET"), true)]
     #[case::liquidity(|leg: &mut AdmittedLeg| leg.liquidity_side = LiquiditySide::Maker, true)]
@@ -3047,6 +3059,83 @@ pub(crate) mod tests {
         assert_eq!(stored.instrument_id, original.instrument_id);
         assert_eq!(stored.order_side, original.order_side);
         assert_eq!(stored.liquidity_side, original.liquidity_side);
+    }
+
+    #[rstest]
+    fn test_report_keeps_time_of_fill_applied_from_rest_report() {
+        let registry = live_registry();
+
+        let stream = AdmittedLeg {
+            ts_event: UnixNanos::from(1_000_000_000),
+            ..taker_leg()
+        };
+
+        registry.note_order_submitted(stream.venue_order_id);
+        registry.admit_stream_trade(&trade(PolymarketTradeStatus::Matched, vec![stream.clone()]));
+        registry.note_leg_enqueued(&stream.trade_id);
+
+        let rest = AdmittedLeg {
+            ts_event: UnixNanos::from(1_750_000_000),
+            ..stream
+        };
+
+        registry.admit_rest_result(&trade(PolymarketTradeStatus::Confirmed, vec![rest.clone()]));
+        registry.observe_fill_applied(&applied_fill(&rest, Some(TRADE)));
+
+        let report = registry
+            .build_fill_report(TRADE, &rest, UnixNanos::from(3_000_000_000_u64))
+            .unwrap();
+
+        assert_eq!(report.ts_event, rest.ts_event);
+    }
+
+    #[rstest]
+    #[case::subsecond_in_applied_second(1_000_000_000, 1_750_000_000, false)]
+    #[case::whole_second_of_applied_subsecond(1_750_000_000, 1_000_000_000, false)]
+    #[case::subsecond_in_next_second(1_000_000_000, 2_250_000_000, true)]
+    #[case::distinct_subseconds(1_250_000_000, 1_750_000_000, true)]
+    #[case::subsecond_in_previous_second(2_000_000_000, 1_750_000_000, true)]
+    fn test_terminal_rest_match_time_against_applied_fill(
+        #[case] applied_ts: u64,
+        #[case] rest_ts: u64,
+        #[case] conflicts: bool,
+    ) {
+        let registry = live_registry();
+
+        let applied = AdmittedLeg {
+            ts_event: UnixNanos::from(applied_ts),
+            ..taker_leg()
+        };
+
+        registry.note_order_submitted(applied.venue_order_id);
+        registry.admit_stream_trade(&trade(
+            PolymarketTradeStatus::Matched,
+            vec![applied.clone()],
+        ));
+        registry.note_leg_enqueued(&applied.trade_id);
+        registry.observe_fill_applied(&applied_fill(&applied, Some(TRADE)));
+
+        let rest = AdmittedLeg {
+            ts_event: UnixNanos::from(rest_ts),
+            ..applied
+        };
+
+        let actions = registry
+            .admit_rest_result(&trade(PolymarketTradeStatus::Confirmed, vec![rest.clone()]));
+        let report = registry.build_fill_report(TRADE, &rest, UnixNanos::from(3_000_000_000_u64));
+
+        assert!(actions.is_empty());
+        assert_eq!(trade_hard_fault(&registry, TRADE).is_some(), conflicts);
+
+        if conflicts {
+            assert!(report.is_err());
+        } else {
+            assert_eq!(
+                settlement_state(&registry, TRADE),
+                Some(SettlementState::RestConfirmed)
+            );
+            assert_eq!(report.unwrap().ts_event, applied.ts_event);
+        }
     }
 
     #[rstest]

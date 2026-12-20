@@ -1972,7 +1972,8 @@ instead uses the quantity and average entry price from confirmed mass-status fil
 
 - The fills build one long position from zero without returning to flat.
 - Their quantity differs from the reported size by less than `0.0001`.
-- No buy and sell have the same match time, which would make their order ambiguous.
+- No buy and sell have overlapping match times, which would make their order ambiguous. A
+  whole-second match time overlaps every match in that second.
 
 Startup applies qualifying fills without a synthetic rounding adjustment.
 
@@ -2099,6 +2100,22 @@ Mass status caps REST matched quantity using fills already applied in core and a
 `CONFIRMED` fill reports that pass settlement validation, counting each fill once. This prevents
 pending settlement from creating an inferred fill, with or without a lookback window. Applied fills
 outside the lookback window still contribute to the cap.
+
+#### Window bounds and match times
+
+- **Bounds**: Fill report time ranges include both bounds. Mass status with a lookback keeps trades
+  matched from the lookback start up to the time the mass status starts.
+- **Match times**: REST fills use the CLOB `match_time_micro` field when it falls in the `match_time`
+  second, and `match_time` otherwise. A whole-second match time stands for that entire second, so the
+  adapter's fill reports for a window that starts later in that second still include it. The live
+  node's periodic position check compares report times exactly and drops such a fill.
+- **Applied fills**: A fill applied from a whole-second observation, such as a user WebSocket fill,
+  keeps that time when REST later reports the trade in microseconds within the same second. A REST
+  time outside that second contradicts the applied fill. See [settlement faults](#settlement-faults).
+- **Repeated reads**: The adapter expects every REST read of a trade to carry the same
+  `match_time_micro`. A read that adds, drops, or changes it contradicts the earlier REST evidence:
+  a later terminal REST result faults the trade, and a fill report or mass status that receives both
+  copies fails.
 
 #### Restarting after order modification
 

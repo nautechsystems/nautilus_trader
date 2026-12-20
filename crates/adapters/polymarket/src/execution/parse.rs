@@ -15,11 +15,13 @@
 
 //! Parsing functions for Polymarket execution reports.
 
+use std::ops::RangeInclusive;
+
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
     STACKSTR_CAPACITY, UUID4, UnixNanos,
-    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -310,7 +312,7 @@ pub fn parse_fill_report(
             currency,
             taker_fee_rate,
             fee_exponent,
-            ts_event: parse_timestamp(&trade.match_time).unwrap_or(ts_init),
+            ts_event: parse_trade_match_time(trade).unwrap_or(ts_init),
             ts_init,
         },
     )
@@ -1088,6 +1090,42 @@ pub fn parse_timestamp(ts_str: &str) -> Option<UnixNanos> {
     Some(UnixNanos::from(u64::try_from(dt.as_nanosecond()).ok()?))
 }
 
+/// Parses the venue match time of a REST trade.
+///
+/// Uses `match_time_micro` when it falls in the `match_time` second, otherwise `match_time`.
+pub(crate) fn parse_trade_match_time(trade: &PolymarketTradeReport) -> Option<UnixNanos> {
+    let match_time = parse_timestamp(&trade.match_time)?;
+
+    let micro_time = trade
+        .match_time_micro
+        .as_deref()
+        .and_then(|micros| micros.parse::<u64>().ok())
+        .and_then(|micros| micros.checked_mul(NANOSECONDS_IN_MICROSECOND))
+        .map(UnixNanos::from)
+        .filter(|micro_time| {
+            micro_time.as_u64() / NANOSECONDS_IN_SECOND
+                == match_time.as_u64() / NANOSECONDS_IN_SECOND
+        });
+
+    Some(micro_time.unwrap_or(match_time))
+}
+
+/// Returns the instants a venue match time can denote.
+///
+/// A time on a whole second can come from a second-precision field, so it spans that second.
+pub(crate) fn match_time_span(ts_event: UnixNanos) -> RangeInclusive<UnixNanos> {
+    let latest = if ts_event.as_u64().is_multiple_of(NANOSECONDS_IN_SECOND) {
+        ts_event
+            .as_u64()
+            .saturating_add(NANOSECONDS_IN_SECOND - 1)
+            .into()
+    } else {
+        ts_event
+    };
+
+    ts_event..=latest
+}
+
 #[cfg(test)]
 mod tests {
     use indexmap::IndexMap;
@@ -1849,6 +1887,52 @@ mod tests {
     }
 
     #[rstest]
+    #[case::micro_in_second(
+        "1797667253",
+        Some("1797667253895127"),
+        Some(1_797_667_253_895_127_000)
+    )]
+    #[case::second_only("1797667253", None, Some(1_797_667_253_000_000_000))]
+    #[case::micro_in_other_second(
+        "1797667253",
+        Some("1797667254100000"),
+        Some(1_797_667_253_000_000_000)
+    )]
+    #[case::micro_finer_than_millis(
+        "1797667253123",
+        Some("1797667253123456"),
+        Some(1_797_667_253_123_456_000)
+    )]
+    #[case::micro_unparsable("1797667253", Some("not-micros"), Some(1_797_667_253_000_000_000))]
+    #[case::match_time_invalid("not-a-timestamp", Some("1797667253895127"), None)]
+    fn test_parse_trade_match_time(
+        #[case] match_time: &str,
+        #[case] match_time_micro: Option<&str>,
+        #[case] expected: Option<u64>,
+    ) {
+        let mut trade: PolymarketTradeReport =
+            serde_json::from_str(include_str!("../../test_data/http_trade_report.json")).unwrap();
+        trade.match_time = match_time.to_string();
+        trade.match_time_micro = match_time_micro.map(str::to_string);
+
+        assert_eq!(
+            parse_trade_match_time(&trade),
+            expected.map(UnixNanos::from)
+        );
+    }
+
+    #[rstest]
+    #[case::whole_second(1_000_000_000, 1_999_999_999)]
+    #[case::subsecond(1_750_000_000, 1_750_000_000)]
+    #[case::max_whole_second(18_446_744_073_000_000_000, u64::MAX)]
+    fn test_match_time_span(#[case] ts_event: u64, #[case] latest: u64) {
+        let span = match_time_span(UnixNanos::from(ts_event));
+
+        assert_eq!(*span.start(), UnixNanos::from(ts_event));
+        assert_eq!(*span.end(), UnixNanos::from(latest));
+    }
+
+    #[rstest]
     fn test_parse_liquidity_side_maker() {
         assert_eq!(
             parse_liquidity_side(PolymarketLiquiditySide::Maker),
@@ -2290,6 +2374,7 @@ mod tests {
         let mut trade: PolymarketTradeReport =
             serde_json::from_str(&content).expect("Failed to parse test data");
         trade.id = trade_id.to_string();
+        trade.match_time_micro = Some("1704067200750000".to_string());
 
         let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
         let account_id = AccountId::from("POLYMARKET-001");
@@ -2315,6 +2400,10 @@ mod tests {
         assert_eq!(report.order_side, OrderSide::Buy);
         assert_eq!(report.liquidity_side, LiquiditySide::Taker);
         assert_eq!(report.commission.as_decimal(), dec!(0.0));
+        assert_eq!(
+            report.ts_event,
+            UnixNanos::from(1_704_067_200_750_000_000_u64)
+        );
     }
 
     #[rstest]
