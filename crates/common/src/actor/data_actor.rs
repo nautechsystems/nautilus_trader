@@ -7296,7 +7296,8 @@ where
             Ok(true)
         }
         ActorSharedAdmission::FallbackOwned(heap_bytes) => Err(heap_bytes),
-        ActorSharedAdmission::Rejected => Ok(actor_exists(&actor_id)),
+        // Registration already matched above, so a rejected admission is not a missing destination
+        ActorSharedAdmission::Rejected => Ok(true),
         ActorSharedAdmission::Missing => Ok(false),
     }
 }

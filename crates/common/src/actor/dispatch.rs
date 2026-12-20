@@ -196,12 +196,6 @@ fn restore_shared(saved_shared: bool) {
 
 impl PublicationScope {
     pub(crate) fn enter() -> Self {
-        let saved_shared = if has_shared_publication() {
-            save_shared()
-        } else {
-            false
-        };
-
         let previous = DISPATCH.try_with(|state| {
             let mut state = state.borrow_mut();
             let ordinal = state.sequence();
@@ -216,6 +210,11 @@ impl PublicationScope {
 
         let active = previous.is_ok();
         let (previous, previous_chain) = previous.unwrap_or_default();
+        let saved_shared = if active && has_shared_publication() {
+            save_shared()
+        } else {
+            false
+        };
 
         Self {
             active,
@@ -5218,6 +5217,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 };
                 let outer_rc = res.commit(outer.clone());
                 first.commit(Rc::clone(&outer_rc), |_| true);
+
+                // A failing nested enter must not move the outer shared slot onto saved_shared
+                DISPATCH.with_borrow_mut(|_| {
+                    assert!(std::panic::catch_unwind(PublicationScope::enter).is_err());
+                });
+                assert!(has_shared_publication());
 
                 let inner_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut inner_scope = PublicationScope::enter();
