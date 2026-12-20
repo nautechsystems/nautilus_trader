@@ -85,7 +85,9 @@ use crate::{
         enums::{LighterCandleResolution, LighterTradeType},
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
-    http::models::{LighterOrder, LighterTrade},
+    http::models::{
+        LighterBinaryOptionPosition, LighterBinaryOptionPositions, LighterOrder, LighterTrade,
+    },
 };
 
 // Lighter control-frame `type` field values that fall outside the typed
@@ -1474,16 +1476,40 @@ impl FeedHandler {
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositionsSnapshot { ref positions, .. } => {
+            LighterWsFrame::AccountAllPositionsSnapshot {
+                ref positions,
+                ref bo_positions,
+                ..
+            } => {
                 let mut msgs =
                     self.handle_account_positions(positions, ts_init, PositionFrameType::Snapshot);
+
+                if let Some(msg) = self
+                    .handle_account_bo_positions(bo_positions.as_ref(), PositionFrameType::Snapshot)
+                {
+                    msgs.push(msg);
+                }
+
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Positions,
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositions { ref positions, .. } => {
-                self.handle_account_positions(positions, ts_init, PositionFrameType::Update)
+            LighterWsFrame::AccountAllPositions {
+                ref positions,
+                ref bo_positions,
+                ..
+            } => {
+                let mut msgs =
+                    self.handle_account_positions(positions, ts_init, PositionFrameType::Update);
+
+                if let Some(msg) = self
+                    .handle_account_bo_positions(bo_positions.as_ref(), PositionFrameType::Update)
+                {
+                    msgs.push(msg);
+                }
+
+                msgs
             }
             LighterWsFrame::AccountAllAssets {
                 ref assets,
@@ -2104,7 +2130,12 @@ impl FeedHandler {
 
         for orders in orders_by_market.values() {
             for order in orders {
-                if !self.instruments.contains_key(&order.market_index) {
+                let is_bo_order = order
+                    .market_kind
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+
+                if !self.instruments.contains_key(&order.market_index) && !is_bo_order {
                     log::debug!(
                         "No instrument cached for Lighter order market_index={}",
                         order.market_index,
@@ -2226,6 +2257,41 @@ impl FeedHandler {
                 closed_market_ids,
                 skipped_market_ids,
             }],
+        }
+    }
+
+    fn handle_account_bo_positions(
+        &self,
+        bo_positions: Option<
+            &LighterBinaryOptionPositions<AHashMap<Ustr, LighterBinaryOptionPosition>>,
+        >,
+        frame_type: PositionFrameType,
+    ) -> Option<NautilusWsMessage> {
+        self.exec_account?;
+        let is_snapshot = matches!(frame_type, PositionFrameType::Snapshot);
+
+        match bo_positions {
+            Some(LighterBinaryOptionPositions::Positions(map)) => {
+                if !is_snapshot && map.is_empty() {
+                    return None;
+                }
+
+                let positions = map.values().cloned().collect();
+                Some(NautilusWsMessage::BinaryOptionPositions {
+                    positions: Some(positions),
+                    is_snapshot,
+                })
+            }
+            Some(LighterBinaryOptionPositions::Malformed(_)) => {
+                log::warn!(
+                    "Lighter account_all_positions returned malformed bo_positions; invalidating cached binary option position offsets",
+                );
+                Some(NautilusWsMessage::BinaryOptionPositions {
+                    positions: None,
+                    is_snapshot,
+                })
+            }
+            None => None,
         }
     }
 
@@ -6665,5 +6731,206 @@ mod tests {
         let bars =
             handler.handle_candles(Ustr::from("candle:18954:1m"), &candles, UnixNanos::from(7));
         assert!(bars.is_empty());
+    }
+
+    #[rstest]
+    fn handle_frame_forwards_binary_option_positions_and_skips_malformed() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 7));
+
+        let snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "100.0000",
+                    "entry_quote": "65.000000",
+                    "avg_entry_price": "0.65"
+                }
+            }
+        });
+        let snapshot_frame: LighterWsFrame = serde_json::from_value(snapshot_json).unwrap();
+        let snapshot_msgs = handler.handle_frame(snapshot_frame, UnixNanos::from(10));
+
+        let bo_snapshot = snapshot_msgs.iter().find_map(|msg| match msg {
+            NautilusWsMessage::BinaryOptionPositions {
+                positions,
+                is_snapshot,
+            } => Some((positions.clone(), is_snapshot)),
+            _ => None,
+        });
+
+        let (positions, is_snapshot) = bo_snapshot.expect("expected BinaryOptionPositions");
+        let positions = positions.expect("expected valid snapshot positions");
+        assert!(is_snapshot);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].market_id, 4206);
+        assert_eq!(positions[0].sign, 1);
+        assert_eq!(positions[0].size, Decimal::new(100, 0));
+
+        // Incremental update clearing position (size = 0)
+        let update_json = json!({
+            "type": "update/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                }
+            }
+        });
+        let update_frame: LighterWsFrame = serde_json::from_value(update_json).unwrap();
+        let update_msgs = handler.handle_frame(update_frame, UnixNanos::from(11));
+
+        let bo_update = update_msgs.iter().find_map(|msg| match msg {
+            NautilusWsMessage::BinaryOptionPositions {
+                positions,
+                is_snapshot,
+            } => Some((positions.clone(), is_snapshot)),
+            _ => None,
+        });
+
+        let (positions, is_snapshot) =
+            bo_update.expect("expected incremental BinaryOptionPositions");
+        let positions = positions.expect("expected valid incremental positions");
+        assert!(!is_snapshot);
+        assert_eq!(positions.len(), 1);
+        assert!(positions[0].size.is_zero());
+
+        // Malformed incremental bo_positions emits invalidation (`positions: None`)
+        let malformed_json = json!({
+            "type": "update/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {"4206": {"market_id": 4206, "sign": 0, "size": "1"}}
+        });
+        let malformed_frame: LighterWsFrame = serde_json::from_value(malformed_json).unwrap();
+        let malformed_msgs = handler.handle_frame(malformed_frame, UnixNanos::from(12));
+        assert!(malformed_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::BinaryOptionPositions {
+                positions: None,
+                is_snapshot: false,
+            }
+        )));
+
+        // Malformed snapshot bo_positions emits invalidation while preserving shared Positions stream sync
+        let malformed_snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {"4206": {"market_id": 4206, "sign": 0, "size": "1"}}
+        });
+        let malformed_snapshot_frame: LighterWsFrame =
+            serde_json::from_value(malformed_snapshot_json).unwrap();
+        let malformed_snapshot_msgs =
+            handler.handle_frame(malformed_snapshot_frame, UnixNanos::from(13));
+        assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::BinaryOptionPositions {
+                positions: None,
+                is_snapshot: true,
+            }
+        )));
+        assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::AccountStreamFirstFrame(AccountStream::Positions)
+        )));
+    }
+
+    #[rstest]
+    fn handle_account_orders_forwards_uncached_bo_orders_but_drops_uncached_non_bo() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 7));
+
+        let bo_order = json!({
+            "order_index": 8801,
+            "client_order_index": 101,
+            "order_id": "8801",
+            "client_order_id": "101",
+            "market_index": 19_999,
+            "market_kind": "bo",
+            "owner_account_index": 7,
+            "initial_base_amount": "50.0000",
+            "price": "0.60",
+            "nonce": 1,
+            "remaining_base_amount": "50.0000",
+            "is_ask": false,
+            "base_size": 500_000,
+            "base_price": 60,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 1,
+            "timestamp": 1_797_490_000,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_000,
+            "transaction_time": 1_797_490_000_000_000_i64,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        });
+        let mut perp_order = bo_order.clone();
+        perp_order["order_index"] = json!(8802);
+        perp_order["order_id"] = json!("8802");
+        perp_order["market_index"] = json!(99);
+        perp_order["market_kind"] = json!("perp");
+
+        let frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "update/account_all_orders",
+            "channel": "account_all_orders:7",
+            "orders": {
+                "19999": [bo_order],
+                "99": [perp_order],
+            }
+        }))
+        .unwrap();
+
+        let msgs = handler.handle_frame(frame, UnixNanos::from(15));
+
+        let forwarded: Vec<i64> = msgs
+            .iter()
+            .filter_map(|msg| match msg {
+                NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|rep| match rep {
+                ExecutionReport::Order(order) => Some(order.market_index),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(forwarded, vec![19_999]);
     }
 }

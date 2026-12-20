@@ -43,7 +43,8 @@ use crate::{
     common::{
         enums::{
             LighterCandleResolution, LighterOrderKind, LighterOrderSide, LighterOrderStatus,
-            LighterOrderTimeInForce, LighterTriggerStatus, order_side_from_is_ask,
+            LighterOrderTimeInForce, LighterTradeType, LighterTriggerStatus,
+            order_side_from_is_ask,
         },
         parse::{
             funding_rate_from_percent, parse_millis_to_nanos, price_from_decimal,
@@ -644,13 +645,15 @@ pub fn parse_ws_fill_report(
 
     let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
-    let fee_value = if liquidity_side == LiquiditySide::Maker {
-        trade.maker_fee
-    } else {
-        trade.taker_fee
-    };
+    let (fee_ticks, integrator_fee_ticks) = trade_fee_ticks(trade, liquidity_side);
 
-    let commission = lighter_fee_to_commission(fee_value, trade, instrument.quote_currency())?;
+    let commission = lighter_fee_to_commission(
+        fee_ticks,
+        integrator_fee_ticks,
+        trade,
+        instrument.quote_currency(),
+    )?;
+
     let client_order_id = if user_is_bidder {
         client_order_id_from(trade.bid_client_id_str.as_deref(), trade.bid_client_id)
     } else {
@@ -1061,13 +1064,14 @@ pub(crate) fn parse_lighter_order_filled(
 
     let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
-    let fee_value = if liquidity_side == LiquiditySide::Maker {
-        trade.maker_fee
-    } else {
-        trade.taker_fee
-    };
+    let (fee_ticks, integrator_fee_ticks) = trade_fee_ticks(trade, liquidity_side);
 
-    let commission = lighter_fee_to_commission(fee_value, trade, instrument.quote_currency())?;
+    let commission = lighter_fee_to_commission(
+        fee_ticks,
+        integrator_fee_ticks,
+        trade,
+        instrument.quote_currency(),
+    )?;
 
     let timestamp_ms =
         u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
@@ -1263,13 +1267,34 @@ fn parse_optional_price(value: Decimal, precision: u8) -> anyhow::Result<Option<
         .map_err(|e| anyhow::anyhow!("invalid price `{value}` at precision {precision}: {e}"))
 }
 
+const fn trade_fee_ticks(
+    trade: &LighterTrade,
+    liquidity_side: LiquiditySide,
+) -> (Option<i32>, Option<i32>) {
+    match liquidity_side {
+        LiquiditySide::Maker => (trade.maker_fee, trade.integrator_maker_fee),
+        _ => (trade.taker_fee, trade.integrator_taker_fee),
+    }
+}
+
 fn lighter_fee_to_commission(
     fee_ticks: Option<i32>,
+    integrator_fee_ticks: Option<i32>,
     trade: &LighterTrade,
     currency: Currency,
 ) -> Result<Money, LighterCommissionError> {
-    let ticks = fee_ticks.unwrap_or(0);
-    let rate = Decimal::new(i64::from(ticks), FEE_DECIMALS);
+    if trade.trade_type == LighterTradeType::MarketSettlement {
+        return Ok(Money::zero(currency));
+    }
+
+    let total_ticks =
+        i64::from(fee_ticks.unwrap_or(0)) + i64::from(integrator_fee_ticks.unwrap_or(0));
+
+    if total_ticks == 0 {
+        return Ok(Money::zero(currency));
+    }
+
+    let rate = Decimal::new(total_ticks, FEE_DECIMALS);
     let amount = rate
         .checked_mul(trade.size)
         .and_then(|amount| amount.checked_mul(trade.price))
@@ -2545,9 +2570,96 @@ mod tests {
         trade.size = Decimal::MAX;
         trade.price = Decimal::MAX;
 
-        let err = lighter_fee_to_commission(Some(196), &trade, Currency::USDC()).unwrap_err();
+        let err = lighter_fee_to_commission(Some(196), None, &trade, Currency::USDC()).unwrap_err();
 
         assert_eq!(err.detail, "overflow calculating fee amount");
+    }
+
+    #[rstest]
+    #[case::effective_taker_buy("100.0000", "0.51", true, true, (Some(4900), None), (None, None), "0.24990000 USDC")]
+    #[case::effective_taker_sell_uses_yes_notional("5.0000", "0.13", false, false, (Some(8700), None), (None, None), "0.00565500 USDC")]
+    #[case::live_mainnet_taker_fill("5.0000", "0.33", true, true, (Some(6700), None), (None, None), "0.01105500 USDC")]
+    #[case::taker_discount("100.0000", "0.50", true, true, (Some(2100), None), (None, None), "0.10500000 USDC")]
+    #[case::maker_rebate_negative_commission("100.0000", "0.50", true, false, (Some(5000), None), (Some(-1200), None), "-0.06000000 USDC")]
+    #[case::taker_with_integrator_fee("100.0000", "0.51", true, true, (Some(4900), Some(2450)), (None, None), "0.37485000 USDC")]
+    #[case::discounted_taker_with_integrator_fee("100.0000", "0.50", true, true, (Some(2100), Some(1250)), (None, None), "0.16750000 USDC")]
+    #[case::maker_rebate_partially_offset_by_integrator_fee("100.0000", "0.50", false, true, (Some(5000), Some(2500)), (Some(-1200), Some(500)), "-0.03500000 USDC")]
+    #[case::zero_maker_fee_with_integrator_fee("100.0000", "0.50", false, true, (Some(5000), None), (Some(0), Some(1250)), "0.06250000 USDC")]
+    #[case::sub_micro_rounding_half_even("5.0001", "0.33", true, true, (Some(6700), None), (None, None), "0.01105522 USDC")]
+    #[case::exact_midpoint_rounds_to_even_down("0.0005", "0.50", true, true, (Some(100), None), (None, None), "0.00000002 USDC")]
+    #[case::exact_midpoint_rounds_to_even_up("0.0007", "0.50", true, true, (Some(100), None), (None, None), "0.00000004 USDC")]
+    fn test_binary_option_commission_effective_rates_rebates_and_integrator_fees(
+        #[case] size: &str,
+        #[case] price: &str,
+        #[case] user_is_bidder: bool,
+        #[case] is_maker_ask: bool,
+        #[case] taker_fees: (Option<i32>, Option<i32>),
+        #[case] maker_fees: (Option<i32>, Option<i32>),
+        #[case] expected: &str,
+    ) {
+        let instrument = create_test_instrument();
+        let mut trade = stub_account_trade(1234, is_maker_ask, user_is_bidder);
+        trade.market_kind = Some(Ustr::from("bo"));
+        trade.size = Decimal::from_str(size).unwrap();
+        trade.price = Decimal::from_str(price).unwrap();
+        trade.usd_amount = trade.size * trade.price;
+        trade.taker_fee = taker_fees.0;
+        trade.integrator_taker_fee = taker_fees.1;
+        trade.maker_fee = maker_fees.0;
+        trade.integrator_maker_fee = maker_fees.1;
+
+        let report =
+            parse_ws_fill_report(&trade, 1234, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap()
+                .expect("user-side fill");
+        let filled = parse_lighter_order_filled(
+            &trade,
+            &instrument,
+            &test_identity(),
+            test_cloid(),
+            account_id(),
+            test_trader_id(),
+            1234,
+            UnixNanos::from(1),
+        )
+        .unwrap()
+        .expect("user-side fill");
+
+        assert_eq!(report.commission, Money::from(expected));
+        assert_eq!(filled.commission, Some(report.commission));
+    }
+
+    #[rstest]
+    fn test_binary_option_settlement_trade_incurs_zero_commission() {
+        let instrument = create_test_instrument();
+        let mut trade = stub_account_trade(1234, true, true);
+        trade.trade_type = LighterTradeType::MarketSettlement;
+        trade.market_kind = Some(Ustr::from("bo"));
+        trade.size = Decimal::from_str("100.0000").unwrap();
+        trade.price = Decimal::from_str("1.00").unwrap();
+        trade.usd_amount = Decimal::from_str("100.000000").unwrap();
+        trade.taker_fee = Some(5000);
+        trade.integrator_taker_fee = Some(2500);
+
+        let report =
+            parse_ws_fill_report(&trade, 1234, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap()
+                .expect("user-side settlement");
+        let filled = parse_lighter_order_filled(
+            &trade,
+            &instrument,
+            &test_identity(),
+            test_cloid(),
+            account_id(),
+            test_trader_id(),
+            1234,
+            UnixNanos::from(1),
+        )
+        .unwrap()
+        .expect("user-side settlement");
+
+        assert_eq!(report.commission, Money::from("0 USDC"));
+        assert_eq!(filled.commission, Some(Money::from("0 USDC")));
     }
 
     #[rstest]

@@ -89,7 +89,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue,
         VenueOrderId,
     },
-    instruments::{Instrument, InstrumentAny},
+    instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Price, Quantity},
@@ -102,6 +102,10 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
+    collateral::{
+        CollateralCreateReservation, CollateralModifyReservation, CollateralOrderKey,
+        CollateralOrderUpdate,
+    },
     common::{
         consts::{
             DISCONNECT_TIMEOUT, LIGHTER_ERROR_CODE_INVALID_NONCE, LIGHTER_MAX_BATCH_TX,
@@ -112,9 +116,10 @@ use crate::{
         deployment,
         enums::{
             LighterAccountTier, LighterCancelAllTimeInForce, LighterDeployment,
-            LighterGroupingType, LighterMarketStatus, LighterOrderStatus,
+            LighterGroupingType, LighterMarketStatus, LighterOrderStatus, LighterOrderTimeInForce,
             LighterPositionMarginMode, LighterProductType, LighterSelfTradeBehaviorMode,
             LighterSelfTradeEqualityMode, LighterTradeType, LighterTxStatus, LighterTxType,
+            order_side_from_is_ask,
         },
         parse::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
@@ -1056,6 +1061,8 @@ impl LighterExecutionClient {
 
         match detail.and_then(|detail| detail.bo_positions.as_ref()) {
             Some(LighterBinaryOptionPositions::Positions(positions)) => {
+                self.dispatch.bo_collateral.apply_positions(positions, true);
+
                 for pos in positions {
                     if pos.market_id > 0 && self.registry.instrument_id(pos.market_id).is_none() {
                         missing_ids.push(pos.market_id);
@@ -1754,6 +1761,17 @@ impl LighterExecutionClient {
                                     clock_for_loop.get_time_ns(),
                                 );
                             }
+                            Some(NautilusWsMessage::BinaryOptionPositions {
+                                positions,
+                                is_snapshot,
+                            }) => match positions {
+                                Some(positions) => {
+                                    dispatch
+                                        .bo_collateral
+                                        .apply_positions(&positions, is_snapshot);
+                                }
+                                None => dispatch.bo_collateral.invalidate_positions(is_snapshot),
+                            },
                             Some(NautilusWsMessage::AccountState(state)) => {
                                 log::debug!(
                                     "Lighter AccountState: balances={} margins={}",
@@ -1771,6 +1789,7 @@ impl LighterExecutionClient {
                             Some(NautilusWsMessage::Reconnected { connection_epoch }) => {
                                 dispatch.terminals_recover.notify_one();
                                 dispatch.invalidate_position_snapshot();
+                                dispatch.bo_collateral.reset_for_reconnect();
                                 dispatch.stop_cancel_probes_before(connection_epoch);
                                 nonce_ready_connection_epoch.store(
                                     NONCE_CONNECTION_EPOCH_UNAVAILABLE,
@@ -1995,6 +2014,7 @@ impl LighterExecutionClient {
                                 // emitted for this frame have already been
                                 // applied by the cases above, so marking
                                 // here is safe to unblock `await_all`.
+                                dispatch.bo_collateral.mark_stream_synced(stream);
                                 match stream {
                                     AccountStream::Orders => {
                                         dispatch.account_streams_ready.mark_orders();
@@ -2822,6 +2842,7 @@ impl LighterExecutionClient {
             tx_hash,
             own_delay_ms,
             mut send_reservation,
+            mut rollback_guard,
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
 
@@ -2865,6 +2886,7 @@ impl LighterExecutionClient {
                 now_ms,
                 own_delay_ms,
             );
+            rollback_guard.disarm();
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
@@ -2960,10 +2982,7 @@ impl LighterExecutionClient {
     ) -> anyhow::Result<PreparedModifyOrder> {
         let mut plan = self.prepare_modify_order_plan(cmd)?;
         let context = self.fanout_dispatch_context(credential)?;
-        context.revalidate_binary_option_modify_plan(&mut plan)?;
-        let signer = credential.tx_signer()?;
-        let reserved = self.build_tx_context(credential)?;
-        context.sign_modify_order(&plan, reserved, signer)
+        context.sign_prepared_modify_plan(&mut plan)
     }
 
     fn prepare_modify_order_plan(&self, cmd: &ModifyOrder) -> anyhow::Result<ModifyOrderPlan> {
@@ -3160,6 +3179,11 @@ impl LighterExecutionClient {
             order_version,
         );
 
+        let new_leaves_qty =
+            (new_qty.as_decimal() - order.filled_qty().as_decimal()).max(Decimal::ZERO);
+        let current_leaves_qty = order.leaves_qty().as_decimal();
+        let current_price = order.price().map(|p| p.as_decimal());
+        let order_side = order.order_side();
         if order_version.is_some() {
             self.dispatch.seed_order_restoration(order);
         }
@@ -3170,11 +3194,15 @@ impl LighterExecutionClient {
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
             venue_order_id: Some(voi),
+            order_side,
             market_index,
             venue_index,
             base_amount,
             reduced_amount,
+            current_leaves_qty,
+            current_price,
             new_qty,
+            new_leaves_qty,
             new_limit_price,
             price: price_ticks,
             price_precision,
@@ -3810,6 +3838,7 @@ struct PreparedCreateOrder {
     tx_hash: String,
     own_delay_ms: u64,
     send_reservation: TxSendReservation,
+    rollback_guard: TxDispatchGuard,
 }
 
 struct CreateOrderPlan {
@@ -4211,8 +4240,47 @@ impl FanoutDispatchContext {
             plan.base_amount,
             plan.reduced_amount,
         )?;
+        let new_price = decimal_from_ticks(plan.price, plan.price_precision);
+        let current_price = plan.current_price.unwrap_or(new_price);
+
+        let reservation = CollateralModifyReservation {
+            client_order_id: plan.client_order_id,
+            venue_order_id: plan.venue_order_id,
+            command_id: plan.command_id,
+            instrument_id: plan.instrument_id,
+            market_id: plan.market_index,
+            side: plan.order_side,
+            current_leaves_qty: plan.current_leaves_qty,
+            current_price,
+            new_leaves_qty: plan.new_leaves_qty,
+            new_price,
+            full_payout: state.full_payout(),
+        };
+
+        self.dispatch.bo_collateral.reserve_modify(reservation)?;
         plan.own_delay_ms = state.effective_taker_delay_ms();
         Ok(())
+    }
+
+    fn sign_prepared_modify_plan(
+        &self,
+        plan: &mut ModifyOrderPlan,
+    ) -> anyhow::Result<PreparedModifyOrder> {
+        self.revalidate_binary_option_modify_plan(plan)?;
+
+        let result = (|| -> anyhow::Result<PreparedModifyOrder> {
+            let signer = self.credential.tx_signer()?;
+            let reserved = self.build_tx_context()?;
+            self.sign_modify_order(plan, reserved, signer)
+        })();
+
+        if result.is_err() && plan.is_binary_option {
+            self.dispatch
+                .bo_collateral
+                .rollback_modify(&plan.client_order_id, plan.command_id);
+        }
+
+        result
     }
 
     fn sign_batch_plan(&self, plan: &BatchOrderPlan) -> anyhow::Result<PreparedBatchTx> {
@@ -4221,11 +4289,7 @@ impl FanoutDispatchContext {
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
                 let mut refreshed_plan = plan.clone();
-                self.revalidate_binary_option_modify_plan(&mut refreshed_plan)?;
-
-                let signer = self.credential.tx_signer()?;
-                let reserved = self.build_tx_context()?;
-                self.sign_modify_order(&refreshed_plan, reserved, signer)
+                self.sign_prepared_modify_plan(&mut refreshed_plan)
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
@@ -4374,6 +4438,9 @@ impl FanoutDispatchContext {
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
         self.validate_signing_expiry(plan)?;
 
+        let cloid = plan.order.client_order_id();
+        let signer = self.credential.tx_signer()?;
+
         let own_delay_ms = if plan.is_binary_option {
             let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
             let state = self
@@ -4401,6 +4468,26 @@ impl FanoutDispatchContext {
                 plan.price_precision,
             )?;
 
+            let price = decimal_from_ticks(plan.price, plan.price_precision);
+            let is_resting = plan.order.order_type() == OrderType::Limit
+                && !matches!(
+                    plan.order.time_in_force(),
+                    TimeInForce::Ioc | TimeInForce::Fok
+                );
+
+            let reservation = CollateralCreateReservation {
+                client_order_id: cloid,
+                instrument_id: plan.order.instrument_id(),
+                market_id: plan.market_index,
+                side: plan.order.order_side(),
+                quantity: plan.order.quantity().as_decimal(),
+                price,
+                full_payout: state.full_payout(),
+                is_resting,
+            };
+
+            self.dispatch.bo_collateral.reserve_create(reservation)?;
+
             if plan.order.is_post_only() {
                 0
             } else {
@@ -4410,9 +4497,16 @@ impl FanoutDispatchContext {
             plan.own_delay_ms
         };
 
-        let signer = self.credential.tx_signer()?;
-        let cloid = plan.order.client_order_id();
-        let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
+        let client_order_index = match self.dispatch.register_create_identity(&plan.order) {
+            Ok(index) => index,
+            Err(e) => {
+                if plan.is_binary_option {
+                    self.dispatch.bo_collateral.release_local_order(&cloid);
+                }
+
+                return Err(e);
+            }
+        };
 
         let ReservedTxContext {
             context,
@@ -4428,7 +4522,7 @@ impl FanoutDispatchContext {
 
         let nonce = context.nonce;
         let api_key_index = context.api_key_index;
-        let mut rollback_guard = TxDispatchGuard::new(
+        let rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
             &self.credential,
             Some(send_reservation.allocation),
@@ -4447,8 +4541,6 @@ impl FanoutDispatchContext {
             serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
-        rollback_guard.disarm();
-
         Ok(PreparedCreateOrder {
             order: plan.order.clone(),
             client_order_index,
@@ -4458,6 +4550,7 @@ impl FanoutDispatchContext {
             tx_hash: signed.tx_hash_hex(),
             own_delay_ms,
             send_reservation,
+            rollback_guard,
         })
     }
 
@@ -4522,6 +4615,7 @@ impl FanoutDispatchContext {
                 tx_hash: signed.tx_hash_hex(),
             },
             send_reservation: reserved.send_reservation,
+            rollback_guard: None,
         })
     }
 
@@ -4567,6 +4661,7 @@ impl FanoutDispatchContext {
             tx_hash,
             own_delay_ms,
             mut send_reservation,
+            mut rollback_guard,
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
         let client_order_id = order.client_order_id();
@@ -4597,6 +4692,8 @@ impl FanoutDispatchContext {
             now_ms,
             own_delay_ms,
         );
+
+        rollback_guard.disarm();
 
         if let Err(e) = self
             .ws_client
@@ -4649,7 +4746,7 @@ impl FanoutDispatchContext {
         let captured_nonce = context.nonce;
         let captured_api_key_index = context.api_key_index;
 
-        let mut rollback_guard = TxDispatchGuard::new(
+        let rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
             &self.credential,
             Some(send_reservation.allocation),
@@ -4701,7 +4798,8 @@ impl FanoutDispatchContext {
             send_reservation.connection_epoch,
             captured_nonce,
         );
-        rollback_guard.disarm();
+        let rollback_guard =
+            rollback_guard.with_modify_command(plan.client_order_id, plan.command_id);
 
         Ok(PreparedModifyOrder {
             command_id: plan.command_id,
@@ -4715,6 +4813,7 @@ impl FanoutDispatchContext {
             tx_hash: signed.tx_hash_hex(),
             own_delay_ms: plan.own_delay_ms,
             send_reservation,
+            rollback_guard,
         })
     }
 
@@ -4901,6 +5000,11 @@ impl FanoutDispatchContext {
             prepared.pending.batch_id = Some(id.clone());
             prepared.pending.submitted_at = submitted_at;
             let expected_delay_ms = self.enqueue_pending_batch_tx(&mut prepared.pending, now_ms);
+
+            if let Some(guard) = prepared.rollback_guard.as_mut() {
+                guard.disarm();
+            }
+
             max_delay_ms = max_delay_ms.max(expected_delay_ms);
         }
 
@@ -5230,6 +5334,7 @@ struct PreparedModifyOrder {
     tx_hash: String,
     own_delay_ms: u64,
     send_reservation: TxSendReservation,
+    rollback_guard: TxDispatchGuard,
 }
 
 #[derive(Clone)]
@@ -5239,11 +5344,15 @@ struct ModifyOrderPlan {
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
     venue_order_id: Option<VenueOrderId>,
+    order_side: OrderSide,
     market_index: i64,
     venue_index: i64,
     base_amount: i64,
     reduced_amount: i64,
+    current_leaves_qty: Decimal,
+    current_price: Option<Decimal>,
     new_qty: Quantity,
+    new_leaves_qty: Decimal,
     new_limit_price: Option<Price>,
     price: u32,
     price_precision: u8,
@@ -5266,6 +5375,7 @@ struct PreparedBatchTx {
     tx_info: Box<serde_json::value::RawValue>,
     pending: PendingSendTx,
     send_reservation: TxSendReservation,
+    rollback_guard: Option<TxDispatchGuard>,
 }
 
 impl From<PreparedCreateOrder> for PreparedBatchTx {
@@ -5289,6 +5399,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            rollback_guard: Some(prepared.rollback_guard),
         }
     }
 }
@@ -5317,6 +5428,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            rollback_guard: Some(prepared.rollback_guard),
         }
     }
 }
@@ -5346,6 +5458,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                 tx_hash: prepared.tx_hash,
             },
             send_reservation: prepared.send_reservation,
+            rollback_guard: None,
         }
     }
 }
@@ -5397,6 +5510,7 @@ struct TxDispatchGuard {
     api_key_index: u8,
     allocation: Option<NonceAllocation>,
     order_identity: Option<(ClientOrderId, i64)>,
+    modify_command: Option<(ClientOrderId, UUID4)>,
 }
 
 impl TxDispatchGuard {
@@ -5411,6 +5525,7 @@ impl TxDispatchGuard {
             api_key_index: credential.api_key_index(),
             allocation,
             order_identity: None,
+            modify_command: None,
         }
     }
 
@@ -5423,9 +5538,15 @@ impl TxDispatchGuard {
         self
     }
 
+    fn with_modify_command(mut self, client_order_id: ClientOrderId, command_id: UUID4) -> Self {
+        self.modify_command = Some((client_order_id, command_id));
+        self
+    }
+
     fn disarm(&mut self) {
         self.allocation = None;
         self.order_identity = None;
+        self.modify_command = None;
     }
 }
 
@@ -5434,6 +5555,12 @@ impl Drop for TxDispatchGuard {
         if let Some((client_order_id, client_order_index)) = self.order_identity {
             self.dispatch.forget_cloid(client_order_index);
             self.dispatch.forget_order_identity(&client_order_id);
+        }
+
+        if let Some((client_order_id, command_id)) = self.modify_command {
+            let _ = self
+                .dispatch
+                .clear_pending_modify_if_command(&client_order_id, command_id);
         }
 
         if let Some(allocation) = self.allocation {
@@ -6660,6 +6787,14 @@ async fn recover_acked_action_report(
         context
             .dispatch
             .clear_pending_order_action(&client_order_id);
+        context
+            .dispatch
+            .bo_collateral
+            .release_local_order(&client_order_id);
+        context
+            .dispatch
+            .bo_collateral
+            .release_external_order(&report.venue_order_id);
     }
 
     let report = if report.order_status.is_closed() {
@@ -6817,6 +6952,13 @@ fn confirm_modify_order(
     context
         .emitter
         .send_order_event(OrderEventAny::Updated(updated));
+    sync_binary_option_order_collateral(
+        order,
+        Some(cloid),
+        Some(&instrument),
+        &context.dispatch,
+        &context.registry,
+    );
     context
         .dispatch
         .clear_pending_modify_if_nonce(&cloid, pending.connection_epoch, pending.nonce);
@@ -13792,15 +13934,7 @@ impl BinaryOptionMarketState {
             .and_then(|params| params.get_i64("end_timestamp"))
             .unwrap_or_else(|| (bo.expiration_ns.as_u64() / 1_000_000) as i64);
 
-        let settlement_cap = info
-            .and_then(|params| params.get_i64("settlement_cap"))
-            .and_then(|cap| i32::try_from(cap).ok())
-            .or_else(|| {
-                let max_price = bo.max_price?;
-                let max_ticks = price_to_ticks(&max_price, bo.price_precision).ok()?;
-                i32::try_from(max_ticks).ok()?.checked_add(1)
-            })
-            .unwrap_or(0);
+        let settlement_cap = binary_option_settlement_cap(bo).unwrap_or(0);
 
         let taker_delay_ms = info
             .and_then(|params| params.get_u64("taker_delay_ms"))
@@ -13828,6 +13962,13 @@ impl BinaryOptionMarketState {
         self.taker_delay_ms
             .unwrap_or(BINARY_OPTION_DEFAULT_TAKER_DELAY_MS)
             .min(MAX_TAKER_DELAY_MS)
+    }
+
+    fn full_payout(&self) -> Decimal {
+        Decimal::new(
+            i64::from(self.settlement_cap),
+            u32::from(self.price_decimals),
+        )
     }
 
     fn update_from(&mut self, incoming: &Self, rest_fetch_epoch: Option<u64>) -> bool {
@@ -14347,6 +14488,72 @@ fn decimal_from_ticks(ticks: u32, decimals: u8) -> Decimal {
     Decimal::from(ticks) / Decimal::from(10_i64.pow(u32::from(decimals)))
 }
 
+fn binary_option_settlement_cap(bo: &BinaryOption) -> Option<i32> {
+    bo.info
+        .as_ref()
+        .and_then(|params| params.get_i64("settlement_cap"))
+        .and_then(|cap| i32::try_from(cap).ok())
+        .or_else(|| {
+            let max_price = bo.max_price?;
+            let max_ticks = price_to_ticks(&max_price, bo.price_precision).ok()?;
+            i32::try_from(max_ticks).ok()?.checked_add(1)
+        })
+}
+
+fn binary_option_full_payout(instrument: &InstrumentAny) -> Option<Decimal> {
+    let InstrumentAny::BinaryOption(bo) = instrument else {
+        return None;
+    };
+
+    let settlement_cap = binary_option_settlement_cap(bo)?;
+    (settlement_cap > 0)
+        .then(|| Decimal::new(i64::from(settlement_cap), u32::from(bo.price_precision)))
+}
+
+fn sync_binary_option_order_collateral(
+    order: &LighterOrder,
+    local_cloid: Option<ClientOrderId>,
+    instrument: Option<&InstrumentAny>,
+    dispatch: &WsDispatchState,
+    registry: &Arc<MarketRegistry>,
+) {
+    if !is_binary_option_order(order) && !is_binary_option_market(registry, order.market_index) {
+        return;
+    }
+
+    let venue_order_id = VenueOrderId::new(order.order_id.as_str());
+    let key = local_cloid.map_or(
+        CollateralOrderKey::External(venue_order_id),
+        CollateralOrderKey::Local,
+    );
+
+    let full_payout = instrument
+        .and_then(binary_option_full_payout)
+        .unwrap_or(Decimal::ONE);
+
+    let is_resting = order.time_in_force != LighterOrderTimeInForce::ImmediateOrCancel;
+    let is_open = !order.status.is_terminal();
+
+    let updated_at_ns = crate::websocket::parse::parse_optional_order_timestamp(order.updated_at)
+        .map_or(0, |ts| ts.as_u64());
+
+    let update = CollateralOrderUpdate {
+        key,
+        venue_order_id: Some(venue_order_id),
+        market_id: order.market_index,
+        side: order_side_from_is_ask(order.is_ask),
+        remaining_qty: order.remaining_base_amount,
+        price: order.price,
+        full_payout,
+        order_version: order.order_version,
+        updated_at_ns,
+        is_resting,
+        is_open,
+    };
+
+    dispatch.bo_collateral.apply_order_update(update);
+}
+
 /// Route a venue `account_orders` payload through the tracked-event path
 /// when the cloid is known, otherwise fall back to the existing
 /// [`OrderStatusReport`] flow used for externally-managed orders.
@@ -14373,6 +14580,10 @@ fn dispatch_lighter_order(
     let instrument_id = match registry.instrument_id(order.market_index) {
         Some(id) => id,
         None => {
+            if is_binary_option_order(order) {
+                sync_binary_option_order_collateral(order, None, None, dispatch, registry);
+            }
+
             log::debug!(
                 "Lighter order frame dropped: no instrument for market_index={}",
                 order.market_index,
@@ -14386,6 +14597,10 @@ fn dispatch_lighter_order(
     let instrument = match LIGHTER_INSTRUMENT_CACHE.get(&instrument_id) {
         Some(inst) => inst.value().clone(),
         None => {
+            if is_binary_option_order(order) {
+                sync_binary_option_order_collateral(order, None, None, dispatch, registry);
+            }
+
             log::debug!("Lighter order frame dropped: instrument {instrument_id} not in cache",);
             return;
         }
@@ -14407,7 +14622,16 @@ fn dispatch_lighter_order(
     });
 
     let Some((cloid, identity)) = identity else {
-        dispatch_unowned_order(order, &instrument, dispatch, emitter, account_id, ts_init);
+        dispatch_unowned_order(
+            order,
+            &instrument,
+            resolved_cloid.is_some(),
+            dispatch,
+            emitter,
+            registry,
+            account_id,
+            ts_init,
+        );
         return;
     };
 
@@ -14423,6 +14647,18 @@ fn dispatch_lighter_order(
                 .record_order_version(venue_order_id, Some(version))
                 .is_some_and(|previous| version < previous)
     });
+
+    if !(stale && order.status.is_working())
+        && !(order.status.is_terminal() && dispatch.has_pending_modify(&cloid))
+    {
+        sync_binary_option_order_collateral(
+            order,
+            Some(cloid),
+            Some(&instrument),
+            dispatch,
+            registry,
+        );
+    }
 
     if defer_owned_order(order, &identity, cloid, &mut events, dispatch, emitter) {
         return;
@@ -14615,11 +14851,17 @@ fn refresh_swept_terminal(dispatch: &WsDispatchState, order: &LighterOrder) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch sink threading order, instrument, retired-replay flag, and registries"
+)]
 fn dispatch_unowned_order(
     order: &LighterOrder,
     instrument: &InstrumentAny,
+    is_retired_local: bool,
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
+    registry: &Arc<MarketRegistry>,
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
@@ -14641,7 +14883,10 @@ fn dispatch_unowned_order(
             report.order_status,
             report.client_order_id,
         );
-        publish_unowned_status(report, dispatch, emitter);
+
+        if publish_unowned_status(report, dispatch, emitter) && !is_retired_local {
+            sync_binary_option_order_collateral(order, None, Some(instrument), dispatch, registry);
+        }
     }
 }
 
@@ -14756,7 +15001,7 @@ fn publish_unowned_status(
     report: OrderStatusReport,
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
-) {
+) -> bool {
     let key = (
         report.venue_order_id,
         report.instrument_id,
@@ -14772,7 +15017,7 @@ fn publish_unowned_status(
     if let Some(pending) = &state.pending_status
         && pending.ts_last > report.ts_last
     {
-        return;
+        return false;
     }
 
     if report.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty) {
@@ -14782,6 +15027,8 @@ fn publish_unowned_status(
         state.pending_status = Some(Arc::new(report));
         dispatch.startup_evidence_changed.notify_waiters();
     }
+
+    true
 }
 
 fn retain_order_shape(report: &mut OrderStatusReport) {
@@ -16832,6 +17079,7 @@ fn dispatch_tracked_order_event(
             // produce `Updated` instead of duplicate `Accepted`. No need
             // to re-synthesize the accept here.
             dispatch.clear_pending_modify_if_update(&cloid, e.quantity, e.price, e.trigger_price);
+            dispatch.bo_collateral.clear_pending_modify(&cloid);
             dispatch.publish_update(cloid, identity, e.event_id);
             OrderEventAny::Updated(e)
         }
@@ -16968,7 +17216,7 @@ mod tests {
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_live::manager::{ExecutionManager, ExecutionManagerConfig};
     use nautilus_model::{
-        accounts::MarginAccount,
+        accounts::{Account, MarginAccount},
         data::QuoteTick,
         enums::{
             ContingencyType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TrailingOffsetType,
@@ -43086,8 +43334,26 @@ mod tests {
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
+        seed_usdc_account_state(&client.dispatch, "10000.000000");
 
         (client, instrument, cache, rx)
+    }
+
+    fn seed_usdc_account_state(dispatch: &WsDispatchState, free_usdc: &str) {
+        let usdc = Currency::USDC();
+        let total = Money::from(format!("{free_usdc} USDC"));
+        let balance = AccountBalance::new(total, Money::zero(usdc), total);
+        dispatch.cache_account_state(AccountState::new(
+            AccountId::from("LIGHTER-001"),
+            AccountType::Margin,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ));
     }
 
     #[rstest]
@@ -46819,5 +47085,1156 @@ mod tests {
         let context = client.fanout_dispatch_context(credential).unwrap();
         let prepared_cancel = context.sign_cancel_order(&cancel_plan).unwrap();
         assert_eq!(prepared_cancel.nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    #[case::buy_below_min_quote(OrderSide::Buy, "5.0000", "0.10", false)]
+    #[case::sell_below_min_quote_despite_high_no_cost(OrderSide::Sell, "5.0000", "0.10", false)]
+    #[case::buy_at_min_quote(OrderSide::Buy, "5.0000", "0.20", true)]
+    #[case::sell_at_min_quote(OrderSide::Sell, "5.0000", "0.20", true)]
+    fn test_binary_option_min_quote_uses_yes_notional_on_both_sides(
+        #[case] side: OrderSide,
+        #[case] qty: &str,
+        #[case] price: &str,
+        #[case] expected_ok: bool,
+    ) {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-MINQ-1"))
+            .side(side)
+            .quantity(Quantity::from(qty))
+            .price(Price::from(price))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+
+        let result = client.prepare_create_order_plan(&order, None);
+        if expected_ok {
+            let plan = result.expect("order at min_quote_amount must pass");
+            let credential = client.credential.as_ref().unwrap();
+            let context = client.fanout_dispatch_context(credential).unwrap();
+            let prepared = context.sign_create_order(&plan).unwrap();
+            assert_eq!(prepared.nonce, TEST_NEXT_NONCE);
+        } else {
+            let err = result
+                .err()
+                .expect("order with P * Q < min_quote_amount must fail");
+            assert!(
+                err.to_string().contains("min_quote_amount"),
+                "expected min_quote_amount error, was: {err}",
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_binary_option_opening_buy_65_and_sell_35_insufficient_funds_consumes_zero_nonces() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+
+        // With 40 USDC free, 100 @ 0.65 BUY (65 USDC) fails without consuming a nonce
+        seed_usdc_account_state(&client.dispatch, "40.000000");
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-OPEN-BUY-65"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let buy_plan = client.prepare_create_order_plan(&buy_order, None).unwrap();
+        let buy_err = context
+            .sign_create_order(&buy_plan)
+            .err()
+            .expect("65 USDC buy must fail with 40 USDC free");
+        assert!(
+            buy_err
+                .to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "unexpected error: {buy_err}",
+        );
+
+        // 100 @ 0.65 SELL (35 USDC) succeeds and receives the very first nonce
+        let sell_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-OPEN-SELL-35"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let sell_plan = client.prepare_create_order_plan(&sell_order, None).unwrap();
+        let prepared_sell = context.sign_create_order(&sell_plan).unwrap();
+        assert_eq!(prepared_sell.nonce, TEST_NEXT_NONCE);
+
+        // An extra 15 @ 0.65 SELL (5.25 USDC -> 40.25 > 40) is denied, confirming exact 35 USDC reserve
+        let extra_sell = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-OPEN-SELL-OVER"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("15.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let extra_sell_plan = client.prepare_create_order_plan(&extra_sell, None).unwrap();
+        let extra_err = context
+            .sign_create_order(&extra_sell_plan)
+            .err()
+            .expect("40.25 USDC total sell reserve must fail with 40 USDC free");
+        assert!(
+            extra_err
+                .to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "unexpected error: {extra_err}",
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_competing_orders_modify_cancel_and_position_offsets() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "65.000000");
+
+        // Resting buy 100 @ 0.65 reserves 65 USDC
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-COMP-BUY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let buy_cloid = buy_order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(buy_order.clone(), None, None, false)
+            .unwrap();
+        let buy_plan = client.prepare_create_order_plan(&buy_order, None).unwrap();
+        let _prepared_buy = context.sign_create_order(&buy_plan).unwrap();
+
+        // Competing resting sell 100 @ 0.65 on the same market requires 0 extra (max(65, 35) = 65)
+        let sell_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-COMP-SELL"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let sell_plan = client.prepare_create_order_plan(&sell_order, None).unwrap();
+        let _prepared_sell = context.sign_create_order(&sell_plan).unwrap();
+
+        // Modifying buy upward to 0.70 (70 > 65) fails before nonce consumption
+        let buy_voi = VenueOrderId::from("77001");
+        client
+            .dispatch
+            .venue_id_map
+            .insert(buy_cloid, VenueOrderBinding::Observed(buy_voi));
+
+        let modify_up = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            buy_cloid,
+            Some(buy_voi),
+            Some(Quantity::from("100.0000")),
+            Some(Price::from("0.70")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        let mod_err = client
+            .prepare_signed_modify_order(&modify_up, credential)
+            .err()
+            .expect("modify above free balance must fail");
+        assert!(
+            mod_err
+                .to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "unexpected modify error: {mod_err}",
+        );
+
+        // Canceling the buy releases it so total reserve falls to the sell side (35 USDC)
+        let buy_client_order_index = client
+            .dispatch
+            .order_identity(&buy_cloid)
+            .unwrap()
+            .client_order_index;
+        let canceled_buy: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 77_001,
+            "client_order_index": buy_client_order_index,
+            "order_id": "77001",
+            "client_order_id": buy_client_order_index.to_string(),
+            "market_index": 17_815,
+            "market_kind": "bo",
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "100.0000",
+            "price": "0.65",
+            "nonce": 1,
+            "remaining_base_amount": "0.0000",
+            "is_ask": false,
+            "base_size": 0,
+            "base_price": 65,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "canceled",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 1,
+            "timestamp": 1_797_490_000,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_000,
+            "transaction_time": 1_797_490_000_000_000_i64,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        }))
+        .unwrap();
+        sync_binary_option_order_collateral(
+            &canceled_buy,
+            Some(buy_cloid),
+            Some(&instrument),
+            &client.dispatch,
+            &client.registry,
+        );
+
+        // With 35 USDC remaining reserved by the sell, an extra 85 @ 0.65 SELL (29.75 -> 64.75 <= 65) succeeds
+        let extra_sell = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-COMP-SELL-EXTRA"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("85.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let extra_plan = client.prepare_create_order_plan(&extra_sell, None).unwrap();
+        let _prepared_extra = context.sign_create_order(&extra_plan).unwrap();
+
+        // A further 5 @ 0.65 SELL (+1.75 -> 66.50 > 65) is denied, confirming the buy release left exactly 35 USDC
+        let over_sell = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-COMP-SELL-OVER"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("5.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let over_plan = client.prepare_create_order_plan(&over_sell, None).unwrap();
+        let over_err = context
+            .sign_create_order(&over_plan)
+            .err()
+            .expect("66.50 USDC total sell reserve must fail with 65 USDC free");
+        assert!(
+            over_err
+                .to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "unexpected error: {over_err}",
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_margin_account_retains_venue_balance_and_avoids_side_agnostic_denial() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (_client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+
+        let usdc = Currency::USDC();
+        let forty = Money::from("40.000000 USDC");
+
+        let state = AccountState::new(
+            AccountId::from("LIGHTER-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(forty, Money::zero(usdc), forty)],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let account = MarginAccount::new(state, false);
+        assert_eq!(account.account_type(), AccountType::Margin);
+        assert!(!account.calculated_account_state());
+        assert_eq!(account.balance_free(Some(usdc)), Some(forty));
+
+        // BinaryOption keeps margin_init == 0 so side-agnostic MarginAccount::calculate_initial_margin
+        // does not falsely deny a 100 @ 0.65 opening Sell (35 USDC actual cost <= 40 USDC free)
+        assert_eq!(instrument.margin_init(), Decimal::ZERO);
+        let qty = Quantity::from("100.0000");
+        let price = Price::from("0.65");
+
+        let initial_margin = match &instrument {
+            InstrumentAny::BinaryOption(bo) => account
+                .calculate_initial_margin(bo, qty, price, None)
+                .unwrap(),
+            other => panic!("expected BinaryOption, was {other:?}"),
+        };
+
+        assert_eq!(initial_margin, Money::zero(usdc));
+
+        // Shared notional calculation remains P * Q for min_notional validation on both sides
+        let notional = instrument
+            .try_calculate_notional_value(qty, price, Some(true))
+            .unwrap();
+        assert_eq!(notional, Money::from("65.000000 USDC"));
+    }
+
+    #[rstest]
+    fn test_binary_option_dispatch_ignores_stale_version_retired_replay_and_tracks_uncached_bo() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "85.000000");
+
+        // Create and bind a resting Buy 100 @ 0.80 (80 USDC) at order_version 2
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-VER-BUY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.80"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let buy_cloid = buy_order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(buy_order.clone(), None, None, false)
+            .unwrap();
+        let buy_plan = client.prepare_create_order_plan(&buy_order, None).unwrap();
+        let prepared = context.sign_create_order(&buy_plan).unwrap();
+        let identity = client.dispatch.order_identity(&buy_cloid).unwrap();
+        let buy_cloid_idx = identity.client_order_index;
+        client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            PendingSendTx {
+                batch_id: None,
+                connection_epoch: 0,
+                kind: PendingSendTxKind::Create {
+                    order: Box::new(buy_order),
+                    client_order_index: buy_cloid_idx,
+                },
+                submitted_at: UnixNanos::from_millis(now_ms),
+                expected_delay_ms: 0,
+                nonce: prepared.nonce,
+                nonce_hold_until: None,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
+                api_key_index: prepared.api_key_index,
+                tx_hash: prepared.tx_hash,
+            },
+            now_ms as i64,
+            0,
+        );
+
+        // 1. Live working frame at order_version 2 binds venue_order_id at 0.80 (80 USDC),
+        // then an out-of-order stale working frame (order_version 1, cheaper 0.40) must NOT lower reserve
+        let open_v2: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 77_010,
+            "client_order_index": buy_cloid_idx,
+            "order_id": "77010",
+            "client_order_id": buy_cloid_idx.to_string(),
+            "market_index": 17_815,
+            "market_kind": "bo",
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "100.0000",
+            "price": "0.80",
+            "nonce": 1,
+            "remaining_base_amount": "100.0000",
+            "is_ask": false,
+            "base_size": 1_000_000,
+            "base_price": 80,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 1,
+            "timestamp": 1_797_490_000,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_000,
+            "transaction_time": 1_797_490_000_000_000_i64,
+            "order_version": 2,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        }))
+        .unwrap();
+        dispatch_lighter_order(
+            &open_v2,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms),
+        );
+
+        let mut stale_frame = open_v2;
+        stale_frame.price = dec!(0.40);
+        stale_frame.base_price = 40;
+        stale_frame.order_version = Some(1);
+        dispatch_lighter_order(
+            &stale_frame,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms),
+        );
+
+        // Extra 20 @ 0.50 (10 USDC -> 80 + 10 = 90 > 85) must still be denied
+        let extra = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-VER-EXTRA"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("20.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let extra_plan = client.prepare_create_order_plan(&extra, None).unwrap();
+        assert!(
+            context
+                .sign_create_order(&extra_plan)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("insufficient Lighter USDC collateral")
+        );
+
+        // 2. Retire local order -> late Open replay must NOT re-insert it into collateral
+        client.dispatch.retire_order_identity(&buy_cloid);
+        let mut late_open = stale_frame.clone();
+        late_open.order_version = Some(3);
+        dispatch_lighter_order(
+            &late_open,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 1),
+        );
+
+        // 3. Uncached external BO market (market_index=19999) reserves 50 USDC (100 @ 0.50)
+        let mut uncached_bo = stale_frame;
+        uncached_bo.order_index = 88_010;
+        uncached_bo.order_id = "88010".to_string();
+        uncached_bo.client_order_index = 999_999;
+        uncached_bo.client_order_id = "999999".to_string();
+        uncached_bo.market_index = 19_999;
+        uncached_bo.price = dec!(0.50);
+        uncached_bo.order_version = None;
+        dispatch_lighter_order(
+            &uncached_bo,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 2),
+        );
+
+        // 50 USDC reserved by uncached market + 40 USDC buy (80 @ 0.50) = 90 > 85 must fail
+        let over = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-UNCACHED-OVER"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("80.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let over_plan = client.prepare_create_order_plan(&over, None).unwrap();
+        assert!(
+            context
+                .sign_create_order(&over_plan)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("insufficient Lighter USDC collateral")
+        );
+
+        // While 35 USDC buy (70 @ 0.50 -> 50 + 35 = 85 <= 85) succeeds, confirming late_open did not leak
+        let fits = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-UNCACHED-FITS"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("70.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let fits_plan = client.prepare_create_order_plan(&fits, None).unwrap();
+        let _prepared_fits = context.sign_create_order(&fits_plan).unwrap();
+    }
+
+    #[rstest]
+    fn test_binary_option_confirm_modify_commits_collateral_before_clearing_pending() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "85.000000");
+
+        // Resting Buy 100 @ 0.50 (50 USDC)
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-REST-MOD"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let buy_cloid = buy_order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(buy_order.clone(), None, None, false)
+            .unwrap();
+        let buy_plan = client.prepare_create_order_plan(&buy_order, None).unwrap();
+        let mut prepared_buy = context.sign_create_order(&buy_plan).unwrap();
+        prepared_buy.rollback_guard.disarm();
+        let buy_cloid_idx = client
+            .dispatch
+            .order_identity(&buy_cloid)
+            .unwrap()
+            .client_order_index;
+        let buy_voi = VenueOrderId::from("77020");
+        client
+            .dispatch
+            .venue_id_map
+            .insert(buy_cloid, VenueOrderBinding::Observed(buy_voi));
+
+        // Modify upward to 100 @ 0.80 (80 USDC) through full admission + pending tx registration
+        let cmd_id = UUID4::new();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            buy_cloid,
+            Some(buy_voi),
+            Some(Quantity::from("100.0000")),
+            Some(Price::from("0.80")),
+            None,
+            cmd_id,
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_cmd));
+        let mut prepared_mod = client
+            .prepare_signed_modify_order(&modify_cmd, credential)
+            .unwrap();
+
+        // Seed initial working order in millisecond-scale `updated_at` (`1_797_490_000_000`) with `Some(0)`
+        // so REST confirmation in second-scale `updated_at` (`1_797_490_001`) exercises ms -> s normalization
+        let mut initial_ws: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 77_020,
+            "client_order_index": buy_cloid_idx,
+            "order_id": "77020",
+            "client_order_id": buy_cloid_idx.to_string(),
+            "market_index": 17_815,
+            "market_kind": "bo",
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "100.0000",
+            "price": "0.50",
+            "nonce": prepared_mod.nonce - 1,
+            "remaining_base_amount": "100.0000",
+            "is_ask": false,
+            "base_size": 1_000_000,
+            "base_price": 50,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 1,
+            "timestamp": 1_797_490_000,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_000_000_i64,
+            "transaction_time": 1_797_490_000_000_000_i64,
+            "order_version": 0,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        }))
+        .unwrap();
+        dispatch_lighter_order(
+            &initial_ws,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms),
+        );
+
+        let pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: prepared_mod.send_reservation.connection_epoch,
+            kind: PendingSendTxKind::Modify {
+                command_id: cmd_id,
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: buy_cloid,
+                venue_order_id: Some(buy_voi),
+            },
+            submitted_at: UnixNanos::from_millis(now_ms),
+            expected_delay_ms: 0,
+            nonce: prepared_mod.nonce,
+            nonce_hold_until: None,
+            nonce_allocation_id: prepared_mod.send_reservation.allocation.id,
+            api_key_index: prepared_mod.api_key_index,
+            tx_hash: prepared_mod.tx_hash.clone(),
+        };
+
+        client.dispatch.enqueue_pending_sendtx_with_delay(
+            credential.account_index(),
+            pending.clone(),
+            now_ms as i64,
+            0,
+        );
+        prepared_mod.rollback_guard.disarm();
+        assert!(client.dispatch.has_pending_modify(&buy_cloid));
+
+        // REST probe confirms the executed modification (100 @ 0.80) using second-scale `updated_at`
+        // (`1_797_490_001` > `1_797_490_000_000` once normalized to nanos) and explicit `order_version: Some(0)`
+        let mut confirmed_order = initial_ws.clone();
+        confirmed_order.price = dec!(0.80);
+        confirmed_order.base_price = 80;
+        confirmed_order.nonce = prepared_mod.nonce;
+        confirmed_order.block_height = 2;
+        confirmed_order.timestamp = 1_797_490_001;
+        confirmed_order.updated_at = 1_797_490_001;
+        confirmed_order.transaction_time = 1_797_490_001_000_000_i64;
+
+        confirm_modify_order(&pending, &acked_probe_context(&client), &confirmed_order).unwrap();
+        assert!(
+            !client.dispatch.has_pending_modify(&buy_cloid),
+            "confirm_modify_order must clear pending modify state",
+        );
+        let events = drain_events(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ExecutionEvent::Order(OrderEventAny::Updated(_)))),
+            "expected OrderUpdated event from REST modify confirmation, was {events:?}",
+        );
+
+        // Delayed pre-modify WS row in millisecond-scale `updated_at` (`1_797_490_000_000` < `1_797_490_001`s)
+        // with `order_version: Some(0)` must NOT reduce committed 80 USDC reserve back to 50 USDC (s -> ms)
+        initial_ws.updated_at = 1_797_490_000_000_i64;
+        dispatch_lighter_order(
+            &initial_ws,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 2),
+        );
+
+        // Reserve must stay at 80 USDC (NOT revert to 50): a 20 @ 0.50 buy (+10 -> 90 > 85) fails
+        let extra = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-POST-REST-MOD-OVER"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("20.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let extra_plan = client.prepare_create_order_plan(&extra, None).unwrap();
+        let err = context
+            .sign_create_order(&extra_plan)
+            .err()
+            .expect("80 + 10 = 90 > 85 must fail after REST-confirmed upward modify");
+        assert!(
+            err.to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "unexpected error: {err}",
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_unowned_stale_report_and_cached_modify_keep_exact_collateral() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "100.000000");
+
+        let voi = VenueOrderId::from("77030");
+        let cached_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-CACHED-UNOWNED"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let (_, cloid) = cache_accepted_order(&cache, cached_order, voi, Some(client_id()));
+
+        // 1. Newer unowned working report at 80 @ 0.80 (64 USDC) with partial fill buffered in pending_status
+        let newer_unowned: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 77_030,
+            "client_order_index": 990_030,
+            "order_id": "77030",
+            "client_order_id": "990030",
+            "market_index": 17_815,
+            "market_kind": "bo",
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "100.0000",
+            "price": "0.80",
+            "nonce": 1,
+            "remaining_base_amount": "80.0000",
+            "is_ask": false,
+            "base_size": 1_000_000,
+            "base_price": 80,
+            "filled_base_amount": "20.0000",
+            "filled_quote_amount": "16.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 2,
+            "timestamp": 1_797_490_005,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_005,
+            "transaction_time": 1_797_490_005_000_000_i64,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        }))
+        .unwrap();
+        dispatch_lighter_order(
+            &newer_unowned,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 5),
+        );
+
+        // 2. Older unowned report (`updated_at = 1_797_490_001`) discarded by publish_unowned_status must NOT reduce reserve (64 -> 40)
+        let mut older_unowned = newer_unowned.clone();
+        older_unowned.price = dec!(0.50);
+        older_unowned.base_price = 50;
+        older_unowned.timestamp = 1_797_490_001;
+        older_unowned.updated_at = 1_797_490_001;
+        older_unowned.transaction_time = 1_797_490_001_000_000_i64;
+        dispatch_lighter_order(
+            &older_unowned,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 6),
+        );
+
+        // 64 USDC (80 @ 0.80) + 40 USDC (80 @ 0.50) = 104 > 100 must fail (proves reserve stayed at 64, not 40)
+        let over = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-STALE-CHECK-OVER"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("80.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let over_plan = client.prepare_create_order_plan(&over, None).unwrap();
+        assert!(
+            context
+                .sign_create_order(&over_plan)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("insufficient Lighter USDC collateral")
+        );
+
+        // 3. Versionless modify on cached unowned order (80 @ 0.85 = 68 USDC) followed by unowned WS working + terminal
+        let cmd_id = UUID4::new();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            Some(voi),
+            Some(Quantity::from("100.0000")),
+            Some(Price::from("0.85")),
+            None,
+            cmd_id,
+            UnixNanos::from_millis(now_ms + 10),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_cmd));
+        let _prepared_mod = client
+            .prepare_signed_modify_order(&modify_cmd, credential)
+            .unwrap();
+
+        // Unowned WS working frame arrives for the same voi: must NOT double-count (68 + 64 = 132)
+        let mut working_after_mod = newer_unowned;
+        working_after_mod.updated_at = 1_797_490_006;
+        working_after_mod.timestamp = 1_797_490_006;
+        working_after_mod.transaction_time = 1_797_490_006_000_000_i64;
+        dispatch_lighter_order(
+            &working_after_mod,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 11),
+        );
+
+        // 100 - 68 = 32 USDC free -> a 20 @ 0.50 buy (10 USDC) must succeed (would fail if double-counted)
+        let fits = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-NO-DOUBLE-COUNT"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("20.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let fits_plan = client.prepare_create_order_plan(&fits, None).unwrap();
+        let _prepared_fits = context.sign_create_order(&fits_plan).unwrap();
+
+        // Unowned WS terminal cancel for voi must release the promoted Local(cloid) reserve completely
+        let mut terminal_unowned = working_after_mod;
+        terminal_unowned.status = LighterOrderStatus::Canceled;
+        terminal_unowned.remaining_base_amount = Decimal::ZERO;
+        terminal_unowned.updated_at = 1_797_490_007;
+        terminal_unowned.timestamp = 1_797_490_007;
+        terminal_unowned.transaction_time = 1_797_490_007_000_000_i64;
+        dispatch_lighter_order(
+            &terminal_unowned,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.core.account_id,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(now_ms + 12),
+        );
+
+        // Remaining reserve is only 10 USDC (`fits`), so an 85 USDC buy (100 @ 0.85) now fits (95 <= 100)
+        let after_cancel = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-AFTER-UNOWNED-CANCEL"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.85"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let after_plan = client
+            .prepare_create_order_plan(&after_cancel, None)
+            .unwrap();
+        let _prepared_after = context.sign_create_order(&after_plan).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_aborted_send_before_tx_releases_collateral() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap().clone();
+        let context = client.fanout_dispatch_context(&credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "65.000000");
+
+        // Hold sequencer turn 0 so the BO create task blocks inside `send_reservation.wait_for_turn()`
+        let blocker = context.build_tx_context().unwrap();
+
+        let buy_1 = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-ABORTED-BEFORE-SEND"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let plan_1 = client.prepare_create_order_plan(&buy_1, None).unwrap();
+        let prepared_1 = context.sign_create_order(&plan_1).unwrap();
+
+        let send_ctx = client.fanout_dispatch_context(&credential).unwrap();
+        let handle = tokio::spawn(async move {
+            send_ctx.send_create_order(prepared_1).await;
+        });
+
+        tokio::task::yield_now().await;
+
+        // Abort before transmission (simulating shutdown during `wait_for_turn`)
+        handle.abort();
+        let _ = handle.await;
+        drop(blocker);
+
+        // Aborted order's 65 USDC collateral reservation must have been released on drop
+        let buy_2 = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-AFTER-ABORT-FITS"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let plan_2 = client.prepare_create_order_plan(&buy_2, None).unwrap();
+        let _prepared_2 = context.sign_create_order(&plan_2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_aborted_modify_before_tx_restores_original_collateral() {
+        let now_ms = 1_797_490_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(0),
+        );
+        let credential = client.credential.as_ref().unwrap().clone();
+        let context = client.fanout_dispatch_context(&credential).unwrap();
+        seed_usdc_account_state(&client.dispatch, "85.000000");
+
+        // Resting Buy 100 @ 0.50 (50 USDC)
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-MOD-ABORT-BASE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let buy_cloid = buy_order.client_order_id();
+        let buy_voi = VenueOrderId::from("77050");
+        cache
+            .borrow_mut()
+            .add_order(buy_order.clone(), None, None, false)
+            .unwrap();
+        let buy_plan = client.prepare_create_order_plan(&buy_order, None).unwrap();
+        let mut prepared_buy = context.sign_create_order(&buy_plan).unwrap();
+        prepared_buy.rollback_guard.disarm();
+        prepared_buy.send_reservation.release();
+        client
+            .dispatch
+            .venue_id_map
+            .insert(buy_cloid, VenueOrderBinding::Observed(buy_voi));
+
+        // 1. Single modify upward 50 -> 80 USDC aborted while waiting for sequencer turn
+        let blocker = context.build_tx_context().unwrap();
+        let cmd_id_1 = UUID4::new();
+
+        let modify_1 = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            buy_cloid,
+            Some(buy_voi),
+            Some(Quantity::from("100.0000")),
+            Some(Price::from("0.80")),
+            None,
+            cmd_id_1,
+            UnixNanos::from_millis(now_ms + 1),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_1));
+        let prepared_mod_1 = client
+            .prepare_signed_modify_order(&modify_1, &credential)
+            .unwrap();
+
+        let mod_res = prepared_mod_1.send_reservation;
+        let mod_guard = prepared_mod_1.rollback_guard;
+        let handle = tokio::spawn(async move {
+            let _guard = mod_guard;
+            mod_res.wait_for_turn().await;
+        });
+
+        tokio::task::yield_now().await;
+        handle.abort();
+        let _ = handle.await;
+        drop(blocker);
+
+        assert!(!client.dispatch.has_pending_modify(&buy_cloid));
+
+        // 2. Batch modify upward 50 -> 80 USDC dropped before enqueue also rolls back cleanly
+        let cmd_id_2 = UUID4::new();
+
+        let modify_2 = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            buy_cloid,
+            Some(buy_voi),
+            Some(Quantity::from("100.0000")),
+            Some(Price::from("0.80")),
+            None,
+            cmd_id_2,
+            UnixNanos::from_millis(now_ms + 2),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_2));
+        let prepared_mod_2 = client
+            .prepare_signed_modify_order(&modify_2, &credential)
+            .unwrap();
+        let batch_tx = PreparedBatchTx::from(prepared_mod_2);
+        drop(batch_tx);
+
+        assert!(!client.dispatch.has_pending_modify(&buy_cloid));
+
+        // 50 USDC original resting reserve stays intact: 70 @ 0.50 (+35 -> 85 <= 85) fits,
+        // whereas 80 @ 0.50 (+40 -> 90 > 85) is denied (proves original 50 USDC reserve was preserved)
+        let over = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-AFTER-MOD-ABORT-OVER"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("80.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let over_plan = client.prepare_create_order_plan(&over, None).unwrap();
+        assert!(
+            context
+                .sign_create_order(&over_plan)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("insufficient Lighter USDC collateral")
+        );
+
+        let fits = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-AFTER-MOD-ABORT-FITS"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("70.0000"))
+            .price(Price::from("0.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let fits_plan = client.prepare_create_order_plan(&fits, None).unwrap();
+        let _prepared_fits = context.sign_create_order(&fits_plan).unwrap();
     }
 }

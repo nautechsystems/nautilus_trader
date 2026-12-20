@@ -636,6 +636,7 @@ impl LighterDataClient {
                                 NautilusWsMessage::ExecutionReports(_)
                                 | NautilusWsMessage::PositionSnapshot { .. }
                                 | NautilusWsMessage::PositionUpdate { .. }
+                                | NautilusWsMessage::BinaryOptionPositions { .. }
                                 | NautilusWsMessage::AccountState(_)
                                 | NautilusWsMessage::AccountTx { .. }
                                 | NautilusWsMessage::SendTxAck { .. }

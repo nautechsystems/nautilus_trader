@@ -156,10 +156,33 @@ live market data, full market lifecycle tracking, and limit/market order executi
   probes, batch acknowledgement waits, and reconnect nonce holds (persisting until definitive
   resolution or signed transaction expiry) account for this delay so delayed responses do not
   trigger duplicate submissions or nonce regression.
-- **Execution limits**: Collateral and fee accounting, binary option position reporting, and
-  execution-side settlement or close-barrier release are not implemented. Startup mass-status
-  reconciliation omits binary option orders and fills, and scoped position reports reject binary
-  option IDs.
+- **Collateral checks**: Keeps Lighter's venue-reported USDC `AccountType::Margin` balances
+  (`is_reported = true`) and sets `BinaryOption::margin_init = 0` so shared `MarginAccount` and
+  `RiskEngine` initial-margin checks do not misprice NO-side sells or sum competing resting orders.
+  Instead, `LighterExecutionClient` checks free USDC before nonce allocation: for full payout `F`,
+  YES price `P`, and quantity `Q`, opening buys cost `P * Q`, opening sells cost `(F - P) * Q`,
+  and both sides validate `min_quote_amount` and positive `order_quote_limit` against `P * Q`.
+- **Resting-order reserves**: Resting orders reserve
+  `max(0, sum(buy costs) - held_no_shares * F, sum(sell costs) - held_yes_shares * F)`
+  independently per market. `IOC` and market orders fund at fill time: they count toward required
+  collateral while in flight (using the signed worst price for market orders) and do not persist in
+  the resting reserve once closed. When free USDC drops below active binary option reserves, all
+  new binary option orders and modifications are denied, including closing orders, until enough
+  resting orders are canceled (a closing order needs no free balance only when the account's
+  aggregate reserve is zero). Because venue order, balance, and position updates arrive on separate WebSocket channels without a shared
+  sequence number, rapid submissions between a fill and its subsequent `AccountState` or
+  `bo_positions` frame can evaluate against the previous venue snapshot until those streams update
+  (the venue sequencer remains authoritative).
+- **Fill commissions**: Multiplies YES fill notional `P * Q` on both sides by Lighter's effective
+  reported fee ticks plus applicable integrator fee ticks (without re-applying `(1 - P / F)`),
+  preserving maker rebates and taker discounts. Execution skips `market-settlement` rows, and
+  direct fill parsing assigns zero trading fee to settlement rows.
+- **Execution limits**: Venue binary option positions offset local collateral reserves, but
+  `PositionStatusReport` reporting, execution-side settlement, and close-barrier release are not
+  implemented. Startup mass-status reconciliation omits binary option orders and fills, and scoped
+  position reports reject binary option IDs. On reconnect, external reserves clear while local
+  resting reserves remain tracked until retired by venue updates or reconciliation, so a local order
+  that closed during a disconnect can hold its reserve until retired.
 
 ## Limitations
 

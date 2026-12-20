@@ -91,6 +91,10 @@ pub enum NautilusWsMessage {
         closed_market_ids: Vec<i64>,
         skipped_market_ids: Vec<i64>,
     },
+    BinaryOptionPositions {
+        positions: Option<Vec<LighterBinaryOptionPosition>>,
+        is_snapshot: bool,
+    },
     AccountState(Box<AccountState>),
     SendTxAck {
         connection_epoch: u64,

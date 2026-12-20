@@ -59,6 +59,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use zeroize::Zeroizing;
 
 use crate::{
+    collateral::BinaryOptionCollateralLedger,
     common::{
         credential::Credential,
         enums::{LighterOrderType, LighterProductType, LighterTimeInForce},
@@ -1235,6 +1236,7 @@ pub(crate) struct WsDispatchState {
     delayed_exec_until_ms: Arc<Mutex<AHashMap<(i64, u8), i64>>>,
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
+    pub(crate) bo_collateral: Arc<BinaryOptionCollateralLedger>,
 }
 
 type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
@@ -1460,6 +1462,7 @@ impl WsDispatchState {
             delayed_exec_until_ms: Arc::new(Mutex::new(AHashMap::new())),
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
+            bo_collateral: Arc::new(BinaryOptionCollateralLedger::new()),
         }
     }
 
@@ -2342,6 +2345,7 @@ impl WsDispatchState {
         cloid: &ClientOrderId,
         command_id: UUID4,
     ) -> bool {
+        self.bo_collateral.rollback_modify(cloid, command_id);
         self.clear_pending_modify_matching(cloid, true, |modify| modify.command_id == command_id)
     }
 
@@ -2369,7 +2373,7 @@ impl WsDispatchState {
         release_delayed_hold: bool,
         matches: impl FnOnce(&PendingModify) -> bool,
     ) -> bool {
-        let submission = {
+        let (submission, command_id) = {
             let Entry::Occupied(mut entry) = self.pending_order_actions.entry(*cloid) else {
                 return false;
             };
@@ -2379,14 +2383,19 @@ impl WsDispatchState {
             }
 
             let submission = entry.get().modify.as_ref().and_then(|m| m.submission);
+            let command_id = entry.get().modify.as_ref().map(|m| m.command_id);
             if entry.get().action == PendingOrderAction::Modify {
                 entry.remove();
             } else {
                 entry.get_mut().modify = None;
             }
 
-            submission
+            (submission, command_id)
         };
+
+        if let Some(command_id) = command_id {
+            self.bo_collateral.rollback_modify(cloid, command_id);
+        }
 
         if release_delayed_hold && let Some((connection_epoch, nonce)) = submission {
             self.acked_delayed_txs.lock().retain(|entry| {
@@ -2731,6 +2740,7 @@ impl WsDispatchState {
         self.triggered_emitted.remove(cloid);
         self.order_snapshots.remove(cloid);
         self.clear_pending_order_action(cloid);
+        self.bo_collateral.release_local_order(cloid);
         true
     }
 
@@ -2741,11 +2751,13 @@ impl WsDispatchState {
         self.triggered_emitted.remove(cloid);
         self.order_snapshots.remove(cloid);
         self.clear_pending_order_action(cloid);
+        self.bo_collateral.release_local_order(cloid);
     }
 
     /// Move a terminal order from active maps into the bounded replay cache.
     pub(crate) fn retire_order_identity(&self, cloid: &ClientOrderId) {
         self.clear_pending_order_action(cloid);
+        self.bo_collateral.release_local_order(cloid);
 
         let Entry::Occupied(entry) = self.order_identities.entry(*cloid) else {
             return;
@@ -3682,6 +3694,7 @@ impl WsDispatchState {
     /// Cache the most recent [`AccountState`] from the WS feed so
     /// `query_account` can serve a snapshot synchronously.
     pub(crate) fn cache_account_state(&self, state: AccountState) {
+        self.bo_collateral.update_account_state(&state);
         let mut guard = self.last_account_state.lock();
         *guard = Some(state);
     }
@@ -3695,6 +3708,7 @@ impl WsDispatchState {
     /// stale prior-session snapshot cannot satisfy the strict-await gate
     /// when an initial venue frame fails to parse or omits balances.
     pub(crate) fn clear_account_state_cache(&self) {
+        self.bo_collateral.clear_account_state();
         let mut guard = self.last_account_state.lock();
         *guard = None;
     }
@@ -3704,6 +3718,8 @@ impl WsDispatchState {
     /// the strict-await gate before the next `account_all_positions` frame
     /// replaces the cache.
     pub(crate) fn clear_position_cache(&self) {
+        self.bo_collateral.apply_positions(&[], true);
+        self.bo_collateral.clear_external_orders();
         let mut snapshot = self.position_snapshot.lock();
         snapshot.reports.clear();
         snapshot.skipped_market_ids = None;
@@ -4671,11 +4687,15 @@ mod tests {
         identifiers::{AccountId, StrategyId, TradeId, TraderId},
         orders::Order,
         reports::FillReport,
-        types::Money,
+        types::{AccountBalance, Currency, Money},
     };
     use rstest::rstest;
 
     use super::*;
+    use crate::{
+        collateral::{CollateralCreateReservation, CollateralOrderKey, CollateralOrderUpdate},
+        http::models::LighterBinaryOptionPosition,
+    };
 
     impl RetiredOrderCache {
         fn cloid_for_index(&self, index: i64) -> Option<ClientOrderId> {
@@ -7232,6 +7252,91 @@ mod tests {
         let (reports, coverage) = state.snapshot_positions_with_coverage();
         assert!(reports.is_empty());
         assert_eq!(coverage, None);
+    }
+
+    #[rstest]
+    fn clear_position_cache_resets_binary_option_positions_and_external_orders() {
+        let state = WsDispatchState::new();
+        let usdc = Currency::USDC();
+        let forty = Money::from("40.000000 USDC");
+        state.cache_account_state(AccountState::new(
+            AccountId::from("LIGHTER-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(forty, Money::zero(usdc), forty)],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ));
+
+        // Seed a prior-session external BO order reserving 35 USDC and a held YES position
+        state.bo_collateral.apply_positions(
+            &[LighterBinaryOptionPosition {
+                market_id: 4206,
+                sign: 1,
+                size: Decimal::new(100, 0),
+                entry_quote: Decimal::ZERO,
+                avg_entry_price: Decimal::ZERO,
+            }],
+            true,
+        );
+
+        state
+            .bo_collateral
+            .apply_order_update(CollateralOrderUpdate {
+                key: CollateralOrderKey::External(VenueOrderId::from("ext-9001")),
+                venue_order_id: Some(VenueOrderId::from("ext-9001")),
+                market_id: 4207,
+                side: OrderSide::Sell,
+                remaining_qty: Decimal::new(100, 0),
+                price: Decimal::new(65, 2),
+                full_payout: Decimal::ONE,
+                order_version: None,
+                updated_at_ns: 0,
+                is_resting: true,
+                is_open: true,
+            });
+
+        // Clear session position cache (as `connect()` does on a new session)
+        state.clear_position_cache();
+
+        // Prior external order on 4207 was cleared, so a fresh 35 USDC sell on 4208 fits inside 40 USDC
+        state
+            .bo_collateral
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: ClientOrderId::from("BO-NEW-SESSION-OK"),
+                instrument_id: InstrumentId::from("ETH-UPDOWN-5M-1-4208-BO.LIGHTER"),
+                market_id: 4208,
+                side: OrderSide::Sell,
+                quantity: Decimal::new(100, 0),
+                price: Decimal::new(65, 2),
+                full_payout: Decimal::ONE,
+                is_resting: true,
+            })
+            .unwrap();
+
+        // Prior YES position on 4206 was cleared, so a 100 @ 0.65 sell on 4206 needs 35 USDC (total 70 > 40)
+        let err = state
+            .bo_collateral
+            .reserve_create(CollateralCreateReservation {
+                client_order_id: ClientOrderId::from("BO-OLD-POS-CLEARED"),
+                instrument_id: InstrumentId::from("ETH-UPDOWN-5M-1-4206-BO.LIGHTER"),
+                market_id: 4206,
+                side: OrderSide::Sell,
+                quantity: Decimal::new(100, 0),
+                price: Decimal::new(65, 2),
+                full_payout: Decimal::ONE,
+                is_resting: true,
+            })
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("insufficient Lighter USDC collateral"),
+            "expected cleared position to deny unfunded sell, was {err}",
+        );
     }
 
     #[rstest]

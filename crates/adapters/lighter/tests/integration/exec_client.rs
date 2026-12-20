@@ -16249,6 +16249,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
     config.binary_options = Some(LighterBinaryOptionsConfig::default());
     let (mut client, mut rx, cache) = build_client_with(config);
     client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
 
     // Verify bo_market_stats/all was subscribed on the execution socket
     let subs = state.subscribes().await;
@@ -16669,6 +16670,7 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
     config.binary_options = Some(LighterBinaryOptionsConfig::default());
     let (mut client, mut rx, cache) = build_client_with(config);
     client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
 
     let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
     let bo_instrument = LIGHTER_INSTRUMENT_CACHE
@@ -16875,6 +16877,8 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
     )
     .await;
 
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
+
     // Verify zero duplicate submission for the first order and next order takes nonce N + 1
     assert_eq!(state.send_txs().await.len(), 1);
     let follow_up = OrderTestBuilder::new(OrderType::Limit)
@@ -16909,5 +16913,1009 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
     assert_eq!(second_info["Nonce"], TEST_NEXT_NONCE + 1);
     assert_eq!(second_info["TimeInForce"], 2);
 
+    client.disconnect().await.unwrap();
+}
+
+async fn push_usdc_balance(
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    amount: &str,
+) {
+    let ts_ms = 1_700_000_000_100_u64;
+    state.push_frame(&json!({
+        "type": "update/account_all_assets",
+        "channel": format!("account_all_assets:{TEST_ACCOUNT_INDEX}"),
+        "assets": {
+            "3": {
+                "symbol": "USDC",
+                "asset_id": 3,
+                "balance": "0.000000",
+                "locked_balance": "0.000000",
+                "margin_balance": amount,
+                "margin_mode": "enabled",
+                "multiplier": "1.000000000000000000"
+            }
+        },
+        "timestamp": ts_ms,
+    }));
+    state.push_frame(&json!({
+        "type": "update/user_stats",
+        "channel": format!("user_stats:{TEST_ACCOUNT_INDEX}"),
+        "stats": {
+            "account_trading_mode": 0,
+            "available_balance": amount,
+            "buying_power": amount,
+            "collateral": amount,
+            "leverage": "0",
+            "margin_usage": "0.00",
+            "portfolio_value": amount
+        },
+        "timestamp": ts_ms,
+    }));
+
+    let expected = Money::from(format!("{amount} USDC"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = next_event_matching(rx, remaining, |e| matches!(e, ExecutionEvent::Account(_)))
+            .await
+            .expect("expected AccountState update after pushing USDC balance");
+
+        if let ExecutionEvent::Account(account_state) = event
+            && account_state
+                .balances
+                .iter()
+                .any(|b| b.currency == Currency::USDC() && b.free == expected)
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accounting() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+
+    let mut second_book = first_book.clone();
+    second_book["market_id"] = json!(17_816);
+    second_book["symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+    second_book["stats"]["market_id"] = json!(17_816);
+    second_book["stats"]["symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+
+    active_event["order_books"] = json!([first_book, second_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let bo_id_1 = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_id_2 = InstrumentId::from("BTC-UPDOWN-15M-1797489900-17816-BO.LIGHTER");
+    for id in [bo_id_1, bo_id_2] {
+        let inst = LIGHTER_INSTRUMENT_CACHE
+            .get(&id)
+            .expect("binary option instrument cached")
+            .value()
+            .clone();
+        cache.borrow_mut().add_instrument(inst).unwrap();
+    }
+
+    // 1. Opening Buy 100 @ 0.65 on market 17815 uses all 65 USDC
+    let buy_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-BUY-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_1_id = buy_1.client_order_id();
+    let buy_1_init = buy_1.init_event().clone();
+    cache_order(&cache, buy_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            buy_1_id,
+            buy_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let buy_1_cloid_idx = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+
+    // 2. Competing Sell 100 @ 0.65 on the SAME market (35 <= 65) succeeds with 0 extra reserve
+    let sell_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-SELL-1"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_1_id = sell_1.client_order_id();
+    let sell_1_init = sell_1.init_event().clone();
+    cache_order(&cache, sell_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            sell_1_id,
+            sell_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 2).await;
+
+    // 3. Independent market 17816 Sell 10 @ 0.65 (3.5 USDC -> total 68.5 > 65) is denied before nonce
+    let sell_2_denied = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_2)
+        .client_order_id(ClientOrderId::from("BO-COL-M2-DENY"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_2_denied_id = sell_2_denied.client_order_id();
+    let sell_2_denied_init = sell_2_denied.init_event().clone();
+    cache_order(&cache, sell_2_denied);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_2,
+            sell_2_denied_id,
+            sell_2_denied_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    let denied = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&denied, Some(OrderEventAny::Denied(e)) if e.reason.as_str().contains("insufficient Lighter USDC collateral")),
+        "expected insufficient collateral denial, was {denied:?}",
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    // 4. Venue confirms cancel of buy_1 -> market 17815 reserve drops from 65 to 35 -> market 17816 now admitted
+    let mut buy_1_canceled =
+        http_order_fixture("92001", &buy_1_cloid_idx.to_string(), "canceled", "0.0000");
+    buy_1_canceled["market_index"] = json!(17_815);
+    buy_1_canceled["market_kind"] = json!("bo");
+    buy_1_canceled["is_ask"] = json!(false);
+    buy_1_canceled["price"] = json!("0.65");
+    buy_1_canceled["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_1_canceled] },
+    }));
+
+    loop {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Canceled(_)) => break,
+            Some(_) => {}
+            None => panic!("timed out waiting for buy_1 Canceled event"),
+        }
+    }
+
+    let sell_2_ok = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_2)
+        .client_order_id(ClientOrderId::from("BO-COL-M2-OK"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_2_ok_id = sell_2_ok.client_order_id();
+    let sell_2_ok_init = sell_2_ok.init_event().clone();
+    cache_order(&cache, sell_2_ok);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_2,
+            sell_2_ok_id,
+            sell_2_ok_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 3).await;
+    let sell_2_cloid_idx = send_tx_info(&state.send_txs().await[2])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+
+    // 5. Verify live binary option fills: effective taker rate + integrator fee, and maker rebate
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": {
+            "17816": [
+                {
+                    "trade_id": 990_001,
+                    "trade_id_str": "990001",
+                    "tx_hash": "0xabc1",
+                    "type": "trade",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "0.51",
+                    "usd_amount": "5.100000",
+                    "ask_id": 92002,
+                    "ask_id_str": "92002",
+                    "bid_id": 99999,
+                    "bid_id_str": "99999",
+                    "ask_client_id": sell_2_cloid_idx,
+                    "ask_client_id_str": sell_2_cloid_idx.to_string(),
+                    "bid_client_id": 1,
+                    "bid_client_id_str": "1",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 888_888,
+                    "is_maker_ask": false,
+                    "block_height": 100,
+                    "timestamp": now_ms,
+                    "taker_fee": 4900,
+                    "integrator_taker_fee": 2450,
+                    "integrator_taker_fee_collector_index": 723_813,
+                    "maker_fee": 0,
+                    "transaction_time": now_ms * 1000
+                },
+                {
+                    "trade_id": 990_002,
+                    "trade_id_str": "990002",
+                    "tx_hash": "0xabc2",
+                    "type": "trade",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "0.50",
+                    "usd_amount": "5.000000",
+                    "ask_id": 92002,
+                    "ask_id_str": "92002",
+                    "bid_id": 99998,
+                    "bid_id_str": "99998",
+                    "ask_client_id": sell_2_cloid_idx,
+                    "ask_client_id_str": sell_2_cloid_idx.to_string(),
+                    "bid_client_id": 2,
+                    "bid_client_id_str": "2",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 888_888,
+                    "is_maker_ask": true,
+                    "block_height": 101,
+                    "timestamp": now_ms + 10,
+                    "taker_fee": 5000,
+                    "maker_fee": -1200,
+                    "transaction_time": (now_ms + 10) * 1000
+                },
+                {
+                    "trade_id": 990_003,
+                    "trade_id_str": "990003",
+                    "tx_hash": "0xabc3",
+                    "type": "market-settlement",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "1.00",
+                    "usd_amount": "0.000000",
+                    "ask_id": 0,
+                    "ask_id_str": "0",
+                    "bid_id": 0,
+                    "bid_id_str": "0",
+                    "ask_client_id": 0,
+                    "ask_client_id_str": "0",
+                    "bid_client_id": 0,
+                    "bid_client_id_str": "0",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 281_474_976_710_655_i64,
+                    "is_maker_ask": false,
+                    "block_height": 102,
+                    "timestamp": now_ms + 20,
+                    "transaction_time": (now_ms + 20) * 1000
+                }
+            ]
+        }
+    }));
+
+    let mut commissions = Vec::new();
+    while commissions.len() < 2 {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Filled(fill)) => commissions.push(fill.commission),
+            Some(OrderEventAny::Accepted(_)) => {}
+            other => panic!("unexpected event waiting for BO fills: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        commissions,
+        vec![
+            Some(Money::from("0.03748500 USDC")),
+            Some(Money::from("-0.00600000 USDC")),
+        ]
+    );
+
+    // 6. Push held YES position via account_all_positions bo_positions and verify reversing offset
+    let sell_1_cloid_idx = send_tx_info(&state.send_txs().await[1])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let mut sell_1_canceled =
+        http_order_fixture("92003", &sell_1_cloid_idx.to_string(), "canceled", "0.0000");
+    sell_1_canceled["market_index"] = json!(17_815);
+    sell_1_canceled["market_kind"] = json!("bo");
+    sell_1_canceled["is_ask"] = json!(true);
+    sell_1_canceled["price"] = json!("0.65");
+    sell_1_canceled["remaining_base_amount"] = json!("0.0000");
+    let mut sell_2_filled =
+        http_order_fixture("92002", &sell_2_cloid_idx.to_string(), "filled", "10.0000");
+    sell_2_filled["market_index"] = json!(17_816);
+    sell_2_filled["market_kind"] = json!("bo");
+    sell_2_filled["is_ask"] = json!(true);
+    sell_2_filled["price"] = json!("0.65");
+    sell_2_filled["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {
+            "17815": [sell_1_canceled],
+            "17816": [sell_2_filled],
+        },
+    }));
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "100.0000",
+                "entry_quote": "65.000000",
+                "avg_entry_price": "0.65"
+            }
+        }
+    }));
+    push_usdc_balance(&state, &mut rx, "5.000000").await;
+
+    // With 100 YES held and 5 USDC free, reversing Sell 300 @ 0.65 (105 - 100 = 5) is admitted
+    let rev_ok = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-REV-OK"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("300.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let rev_ok_id = rev_ok.client_order_id();
+    let rev_ok_init = rev_ok.init_event().clone();
+    cache_order(&cache, rev_ok);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            rev_ok_id,
+            rev_ok_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    loop {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Submitted(e)) if e.client_order_id == rev_ok_id => break,
+            Some(_) => {}
+            None => panic!("timed out waiting for rev_ok Submitted event"),
+        }
+    }
+
+    await_send_tx_count(&state, 4).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+    active_event["order_books"] = json!([first_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = LIGHTER_INSTRUMENT_CACHE
+        .get(&bo_id)
+        .expect("binary option instrument cached")
+        .value()
+        .clone();
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // Submit a batch of two 40 USDC buys on the same market (40 + 40 = 80 > 65):
+    // first order is signed and sent, second is denied pre-nonce
+    let order_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-BATCH-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("80.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-BATCH-2"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("80.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_1_id = order_1.client_order_id();
+    let order_2_id = order_2.client_order_id();
+    let order_inits = vec![order_1.init_event().clone(), order_2.init_event().clone()];
+
+    let order_list = OrderList::new(
+        OrderListId::from("OL-BO-COLLATERAL"),
+        bo_id,
+        strategy_id(),
+        vec![order_1_id, order_2_id],
+        UnixNanos::from_millis(now_ms as u64),
+    );
+
+    cache_order(&cache, order_1);
+    cache_order(&cache, order_2);
+
+    // Arm the mock server to reject the batch tx so we also prove rejection releases collateral
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "code": 21_704,
+        "message": "invalid order",
+    }));
+
+    client
+        .submit_order_list(SubmitOrderList::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            order_list,
+            order_inits,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    let mut saw_order_1_submitted = false;
+    let mut saw_order_1_rejected = false;
+    let mut saw_order_2_denied = false;
+    while !(saw_order_1_submitted && saw_order_1_rejected && saw_order_2_denied) {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Submitted(e)) if e.client_order_id == order_1_id => {
+                saw_order_1_submitted = true;
+            }
+            Some(OrderEventAny::Rejected(e)) if e.client_order_id == order_1_id => {
+                saw_order_1_rejected = true;
+            }
+            Some(OrderEventAny::Denied(e)) if e.client_order_id == order_2_id => {
+                assert!(
+                    e.reason
+                        .as_str()
+                        .contains("insufficient Lighter USDC collateral"),
+                    "unexpected denial reason: {}",
+                    e.reason,
+                );
+                saw_order_2_denied = true;
+            }
+            other => panic!("unexpected event during batch collateral test: {other:?}"),
+        }
+    }
+
+    await_send_tx_count(&state, 1).await;
+
+    // Because order_1 was rejected and released, a fresh 60 USDC buy now fits inside 65 USDC
+    let order_3 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-POST-REJ-OK"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("120.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_3_id = order_3.client_order_id();
+    let order_3_init = order_3.init_event().clone();
+    cache_order(&cache, order_3);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            order_3_id,
+            order_3_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&submitted, Some(OrderEventAny::Submitted(e)) if e.client_order_id == order_3_id),
+        "unexpected event waiting for order_3 Submitted: {submitted:?}",
+    );
+
+    await_send_tx_count(&state, 2).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_without_ws_terminal() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+    active_event["order_books"] = json!([first_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = LIGHTER_INSTRUMENT_CACHE
+        .get(&bo_id)
+        .expect("binary option instrument cached")
+        .value()
+        .clone();
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // 0. Unowned external resting Buy 100 @ 0.65 (uses all 65 USDC under External(93000))
+    let ext_voi = VenueOrderId::from("93000");
+    let mut ext_open = http_order_fixture("93000", "999999", "open", "0.0000");
+    ext_open["market_index"] = json!(17_815);
+    ext_open["market_kind"] = json!("bo");
+    ext_open["is_ask"] = json!(false);
+    ext_open["price"] = json!("0.65");
+    ext_open["initial_base_amount"] = json!("100.0000");
+    ext_open["remaining_base_amount"] = json!("100.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [ext_open.clone()] },
+    }));
+
+    let ext_report = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == ext_voi
+                    && report.order_status == OrderStatus::Accepted
+        )
+    })
+    .await;
+
+    assert!(
+        ext_report.is_some(),
+        "expected unowned external order report",
+    );
+
+    // Cancel external order via REST recovery only (no WS terminal frame)
+    let ext_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-EXT"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let ext_id = ext_order.client_order_id();
+    cache_order(&cache, ext_order);
+
+    let mut ext_canceled = ext_open;
+    ext_canceled["status"] = json!("canceled");
+    ext_canceled["remaining_base_amount"] = json!("0.0000");
+    *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[ext_canceled], None));
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 2,
+        "event_info": json!({"ae": ""}).to_string(),
+    }));
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            ext_id,
+            Some(ext_voi),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms - 5) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let ext_recovered = next_event_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == ext_voi
+                    && report.order_status == OrderStatus::Canceled
+        )
+    })
+    .await;
+
+    assert!(
+        ext_recovered.is_some(),
+        "expected REST-recovered Canceled report for external order",
+    );
+
+    // 1. Submit resting Buy 100 @ 0.65 (uses all 65 USDC; proves external reserve was released)
+    let buy_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_1_id = buy_1.client_order_id();
+    let buy_1_init = buy_1.init_event().clone();
+    cache_order(&cache, buy_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_1_id,
+            buy_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 2).await;
+    let buy_1_idx = send_tx_info(&state.send_txs().await[1])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let buy_1_voi = VenueOrderId::from("93001");
+    let mut buy_1_open = http_order_fixture("93001", &buy_1_idx.to_string(), "open", "0.0000");
+    buy_1_open["market_index"] = json!(17_815);
+    buy_1_open["market_kind"] = json!("bo");
+    buy_1_open["is_ask"] = json!(false);
+    buy_1_open["price"] = json!("0.65");
+    buy_1_open["initial_base_amount"] = json!("100.0000");
+    buy_1_open["remaining_base_amount"] = json!("100.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_1_open.clone()] },
+    }));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(matches!(accepted, Some(OrderEventAny::Accepted(_))));
+
+    if let Some(accepted) = accepted {
+        cache.borrow_mut().update_order(&accepted).unwrap();
+    }
+
+    // 2. Cancel via REST recovery only (no WS terminal frame): arm REST inactive_orders with canceled row
+    let mut buy_1_canceled = buy_1_open;
+    buy_1_canceled["status"] = json!("canceled");
+    buy_1_canceled["remaining_base_amount"] = json!("0.0000");
+    *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[buy_1_canceled], None));
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 2,
+        "event_info": json!({"ae": ""}).to_string(),
+    }));
+
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_1_id,
+            Some(buy_1_voi),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 10) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 3).await;
+
+    let recovered = next_event_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == buy_1_voi
+                    && report.order_status == OrderStatus::Canceled
+        )
+    })
+    .await;
+
+    assert!(
+        recovered.is_some(),
+        "expected REST-recovered Canceled report",
+    );
+
+    // 3. Because REST cancel recovery released the 65 USDC reserve, a fresh 100 @ 0.65 buy is admitted
+    let buy_2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-2"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_2_id = buy_2.client_order_id();
+    let buy_2_init = buy_2.init_event().clone();
+    cache_order(&cache, buy_2);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_2_id,
+            buy_2_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
+        ))
+        .unwrap();
+    let submitted_2 = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&submitted_2, Some(OrderEventAny::Submitted(e)) if e.client_order_id == buy_2_id),
+        "expected follow-up buy to be admitted after REST cancel release, was {submitted_2:?}",
+    );
+    await_send_tx_count(&state, 4).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_non_binary_client_connects_when_positions_snapshot_has_null_bo_positions() {
+    let (addr, state) = start_server().await;
+    state
+        .auto_emit_account_subscribed_frames
+        .store(false, Ordering::Relaxed);
+
+    let config = build_config(addr);
+    assert!(config.binary_options.is_none());
+    let (mut client, _rx, _cache) = build_client_with(config);
+
+    let state_pusher = state.clone();
+    let pusher = tokio::spawn(async move {
+        await_subscribe_count(&state_pusher, 4).await;
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {},
+        }));
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_trades",
+            "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+            "trades": [],
+            "total_volume": "0",
+            "monthly_volume": "0",
+            "weekly_volume": "0",
+            "daily_volume": "0",
+        }));
+        let mut positions_snapshot = load_json("ws_account_all_positions_update.json");
+        positions_snapshot["type"] = json!("subscribed/account_all_positions");
+        positions_snapshot["channel"] =
+            json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+        positions_snapshot["bo_positions"] = json!(null);
+        state_pusher.push_frame(&positions_snapshot);
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_assets",
+            "channel": format!("account_all_assets:{TEST_ACCOUNT_INDEX}"),
+            "assets": {},
+            "timestamp": 1_700_000_000_000_u64,
+        }));
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/user_stats",
+            "channel": format!("user_stats:{TEST_ACCOUNT_INDEX}"),
+            "stats": {
+                "account_trading_mode": 0,
+                "available_balance": "100.000000",
+                "buying_power": "100.000000",
+                "collateral": "100.000000",
+                "leverage": "0",
+                "margin_usage": "0",
+                "portfolio_value": "100.000000"
+            },
+            "timestamp": 1_700_000_000_000_u64,
+        }));
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), client.connect())
+        .await
+        .expect("non-binary execution client must not time out on null bo_positions")
+        .expect("connect must succeed");
+    pusher.await.unwrap();
     client.disconnect().await.unwrap();
 }
