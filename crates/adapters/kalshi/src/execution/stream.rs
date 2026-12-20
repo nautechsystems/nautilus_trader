@@ -15,6 +15,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -183,11 +184,11 @@ impl PrivateStream {
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
-        self.scope_position_notices().await?;
+        let mut notices = RecoveryNotices::default();
+        self.scope_position_notices(receiver, &mut notices).await?;
 
         let query = self.config.account_query();
 
-        let mut notices = RecoveryNotices::default();
         let CollectedRecovery {
             balance,
             ts_event,
@@ -197,15 +198,9 @@ impl PrivateStream {
             notices_cutoff,
         } = self.collect(receiver, &query, &mut notices).await?;
 
-        let prepared = async {
-            let settlements = self.prepare_settlements(&snapshot).await?;
-            self.load_definitions(&snapshot, &settlements).await?;
-            // Plans hold cancellations against every notice received so far
-            self.check_preparation(receiver, &mut notices)?;
-            let orders = self.prepare_orders(&snapshot, started_at)?;
-            Ok::<_, anyhow::Error>((settlements, orders))
-        }
-        .await;
+        let prepared = self
+            .prepare(receiver, &mut notices, &snapshot, started_at)
+            .await;
 
         let (
             settlements,
@@ -403,7 +398,7 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         notices: &mut RecoveryNotices,
     ) {
-        let _ = self.check_preparation(receiver, notices);
+        let _ = self.check_preparation(receiver, notices, Ok(()));
 
         if self.ws_client.connection_epoch() != Some(epoch) {
             return;
@@ -436,28 +431,47 @@ impl PrivateStream {
         let _ = state.check_order_notices(orders, u64::MAX);
     }
 
-    async fn scope_position_notices(&self) -> anyhow::Result<()> {
-        let pending: Vec<_> = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .notices_positions
-            .keys()
-            .copied()
-            .collect();
+    async fn scope_position_notices(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+    ) -> anyhow::Result<()> {
+        let pending: Vec<_> = {
+            let state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
 
-        for id in pending {
+            // A fill received during a lookup cannot narrow the window for this pass
+            state
+                .notices_positions
+                .keys()
+                .map(|&id| (id, state.has_fill_notice(id)))
+                .collect()
+        };
+
+        let mut coverage = Ok(());
+
+        for (id, had_fill_notice) in pending {
             if !self
                 .definitions
                 .read()
                 .expect("instrument definitions lock is not poisoned")
                 .contains_key(&id)
             {
-                let market = crate::providers::KalshiInstrumentProvider::load_market(
+                let read = crate::providers::KalshiInstrumentProvider::load_market(
                     &self.http,
                     id.symbol.as_str(),
-                )
-                .await?;
+                );
+                let market = self
+                    .service_recovery(receiver, read, |message| {
+                        let result = self.notice(message, Some(notices)).map(|_| ());
+                        if coverage.is_ok() {
+                            coverage = result;
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 anyhow::ensure!(
                     market.ticker == id.symbol.as_str(),
                     "private position market identity mismatch"
@@ -477,16 +491,15 @@ impl PrivateStream {
                 }
             }
 
+            // Explicit fills supersede cumulative volume, which includes pre-recovery trades
+            if had_fill_notice {
+                continue;
+            }
+
             let mut state = self
                 .state
                 .lock()
                 .expect("private state lock is not poisoned");
-
-            // Explicit fills supersede cumulative volume, which includes pre-recovery trades
-            if state.has_fill_notice(id) {
-                continue;
-            }
-
             state.start = state
                 .orders
                 .values()
@@ -496,7 +509,7 @@ impl PrivateStream {
                 });
         }
 
-        Ok(())
+        coverage
     }
 
     fn notice(
@@ -527,9 +540,8 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         notices: &mut RecoveryNotices,
+        mut coverage: anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let mut coverage = Ok(());
-
         while let Ok(event) = receiver.try_recv() {
             match event {
                 KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. } => {
@@ -651,24 +663,66 @@ impl PrivateStream {
             })
         };
 
-        tokio::pin!(collection);
+        self.service_recovery(receiver, collection, |message| {
+            self.notice(message, Some(notices)).map(|_| ())
+        })
+        .await
+    }
+
+    async fn service_recovery<T>(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        read: impl Future<Output = anyhow::Result<T>>,
+        mut on_notice: impl FnMut(&KalshiWsMessage) -> anyhow::Result<()>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(read);
 
         loop {
             tokio::select! {
                 biased;
                 event = receiver.recv() => match event {
                     Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
+                        self.invalidate();
                         anyhow::bail!("private transport changed during recovery");
                     }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
+                        on_notice(&message)?;
                     }
                     Some(_) => {},
                 },
-                result = &mut collection => return result,
-
+                result = &mut read => return result,
             }
         }
+    }
+
+    async fn prepare(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+        snapshot: &KalshiExecutionSnapshot,
+        started_at: UnixNanos,
+    ) -> anyhow::Result<(Vec<Settlement>, PreparedOrders)> {
+        let reads = async {
+            let settlements = self.prepare_settlements(snapshot).await?;
+            self.load_definitions(snapshot, &settlements).await?;
+            Ok(settlements)
+        };
+
+        let mut coverage = Ok(());
+        let settlements = self
+            .service_recovery(receiver, reads, |message| {
+                let result = self.notice(message, Some(notices)).map(|_| ());
+                if coverage.is_ok() {
+                    coverage = result;
+                }
+                Ok(())
+            })
+            .await?;
+
+        // Plans hold cancellations against every notice received so far
+        self.check_preparation(receiver, notices, coverage)?;
+        let orders = self.prepare_orders(snapshot, started_at)?;
+        Ok((settlements, orders))
     }
 
     async fn prepare_settlements(
@@ -1195,7 +1249,11 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_model::identifiers::ClientOrderId;
     use nautilus_model::{enums::AccountType, types::Currency};
+    #[cfg(all(feature = "simulation", madsim))]
+    use nautilus_network::dst::net::TcpListener as RecoveryListener;
     use rstest::rstest;
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    use tokio::net::TcpListener as RecoveryListener;
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
@@ -1294,7 +1352,7 @@ mod tests {
         sender.send(event).unwrap();
         assert_eq!(
             stream
-                .check_preparation(&mut receiver, &mut RecoveryNotices::default())
+                .check_preparation(&mut receiver, &mut RecoveryNotices::default(), Ok(()))
                 .unwrap_err()
                 .to_string(),
             "private connection changed during preparation"
@@ -1748,7 +1806,6 @@ mod tests {
         clippy::duplicate_mod,
         reason = "reuse the authentication fixtures in the library tests"
     )]
-    #[cfg(not(all(feature = "simulation", madsim)))]
     mod keys {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2009,10 +2066,21 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     async fn serve_recovery(
-        listener: tokio::net::TcpListener,
+        listener: RecoveryListener,
         observed: Arc<Mutex<Vec<String>>>,
         reply: impl Fn(&str) -> (u16, serde_json::Value) + Send + 'static,
     ) {
+        serve_recovery_responses(listener, move |target| {
+            observed.lock().unwrap().push(target.clone());
+            std::future::ready(reply(&target))
+        })
+        .await;
+    }
+
+    async fn serve_recovery_responses<F>(listener: RecoveryListener, reply: impl Fn(String) -> F)
+    where
+        F: Future<Output = (u16, serde_json::Value)>,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         loop {
@@ -2029,15 +2097,16 @@ mod tests {
                 .unwrap()
                 .split_whitespace()
                 .nth(1)
-                .unwrap();
-            observed.lock().unwrap().push(target.to_owned());
-            let (status, body) = reply(target);
+                .unwrap()
+                .to_owned();
+            let (status, body) = reply(target).await;
             let body = body.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
         }
     }
 
@@ -2530,6 +2599,527 @@ mod tests {
         socket.abort();
     }
 
+    #[derive(Clone, Copy)]
+    enum HeldReadEvent {
+        Notice,
+        MalformedThenNotice,
+        MalformedThenNoticeWithMarketError,
+        Error,
+        Ready,
+        Closed,
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        PeerClose,
+    }
+
+    async fn bind_recovery_peer() -> (RecoveryListener, std::net::SocketAddr) {
+        use std::net::SocketAddr;
+
+        #[cfg(all(feature = "simulation", madsim))]
+        let port = {
+            static NEXT_PORT: std::sync::atomic::AtomicU16 =
+                std::sync::atomic::AtomicU16::new(44_000);
+            NEXT_PORT.fetch_add(1, Ordering::Relaxed)
+        };
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        let port = 0;
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = RecoveryListener::bind(address).await.unwrap();
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    async fn held_recovery_read_preserves_rewind_for_second_pending_market() {
+        use futures_util::poll;
+        use nautilus_model::{
+            enums::OrderType,
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        use nautilus_network::dst::task;
+        use serde_json::{Value, json};
+
+        time::timeout(Duration::from_secs(10), async {
+            let (listener, address) = bind_recovery_peer().await;
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("held-recovery".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{address}").into()),
+                ..Default::default()
+            };
+            let mut private = stream(&transport);
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            private.config.exchange_index = 2;
+
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let account: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let messages: Value =
+                serde_json::from_str(include_str!("../../test_data/websocket_messages.json"))
+                    .unwrap();
+            let mut position = messages["position_notice"].clone();
+            let start = UnixNanos::from(1_792_800_000_000_000_000);
+            let order_start = UnixNanos::from(1_792_700_000_000_000_000);
+            let (first, second) = {
+                let mut state = private.state.lock().unwrap();
+
+                for key in ["live", "settled"] {
+                    position["msg"]["market_ticker"] =
+                        fixtures["definitions"][key]["market"]["ticker"].clone();
+                    state
+                        .notice(&serde_json::from_value(position.clone()).unwrap(), false)
+                        .unwrap();
+                }
+
+                // Use the map's iteration order to hold the first lookup for either fixture
+                let mut pending = state.notices_positions.keys().copied();
+                let first = pending.next().unwrap();
+                let second = pending.next().unwrap();
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(second)
+                    .quantity(Quantity::from("1.00"))
+                    .price(Price::from("0.600000"))
+                    .ts_init(order_start)
+                    .build();
+                state.restore(order);
+                state.start = start;
+                (first, second)
+            };
+            let blocked = Arc::new(tokio::sync::Notify::new());
+            let resume = CancellationToken::new();
+
+            let server = task::spawn(serve_recovery_responses(listener, {
+                let blocked = Arc::clone(&blocked);
+                let resume = resume.clone();
+                move |target: String| {
+                    let path = target.split('?').next().unwrap();
+                    let ticker = path.strip_prefix("/markets/");
+                    let body = match path {
+                        "/account/limits" => account["limits"].clone(),
+                        "/account/endpoint_costs" => account["costs"].clone(),
+                        _ => {
+                            let market = ["live", "settled"]
+                                .into_iter()
+                                .map(|key| &fixtures["definitions"][key]["market"])
+                                .find(|market| ticker == market["ticker"].as_str())
+                                .unwrap_or_else(|| panic!("unexpected scoping request {target}"));
+                            json!({"market": market})
+                        }
+                    };
+                    let hold = ticker == Some(first.symbol.as_str());
+                    let blocked = Arc::clone(&blocked);
+                    let resume = resume.clone();
+                    async move {
+                        if hold {
+                            blocked.notify_one();
+                            resume.cancelled().await;
+                        }
+                        (200, body)
+                    }
+                }
+            }));
+
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut notices = RecoveryNotices::default();
+            let mut scoping = Box::pin(private.scope_position_notices(&mut receiver, &mut notices));
+            tokio::select! {
+                biased;
+                result = &mut scoping => panic!("scoping finished before the held read: {result:?}"),
+                () = blocked.notified() => {},
+            }
+            let mut fill = messages["fill"].clone();
+            let fill_start = UnixNanos::from(1_792_750_000_000_000_000);
+            fill["msg"]["market_ticker"] = second.symbol.as_str().into();
+            fill["msg"]["order_id"] = "external-order".into();
+            fill["msg"]["ts"] = (fill_start.as_u64() / 1_000_000_000).into();
+            sender
+                .send(KalshiWsEvent::Message {
+                    generation: 1,
+                    message: serde_json::from_value(fill).unwrap(),
+                })
+                .unwrap();
+
+            assert!(poll!(scoping.as_mut()).is_pending());
+            {
+                let state = private.state.lock().unwrap();
+                assert!(state.has_fill_notice(second));
+                assert_eq!(state.start, fill_start);
+            }
+            resume.cancel();
+            scoping.await.unwrap();
+            assert_eq!(private.state.lock().unwrap().start, order_start);
+            assert!(notices.received());
+            server.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        case::position_scope_peer_close("/markets/", true, HeldReadEvent::PeerClose)
+    )]
+    #[case::position_scope_notice("/markets/", true, HeldReadEvent::Notice)]
+    #[case::position_scope_malformed_notice("/markets/", true, HeldReadEvent::MalformedThenNotice)]
+    #[case::position_scope_market_error_takes_precedence(
+        "/markets/",
+        true,
+        HeldReadEvent::MalformedThenNoticeWithMarketError
+    )]
+    #[case::settlement_market_notice("/markets/", false, HeldReadEvent::Notice)]
+    #[case::settlement_counts_notice("/portfolio/settlements", false, HeldReadEvent::Notice)]
+    #[case::definition_notice("/events/", false, HeldReadEvent::Notice)]
+    #[case::definition_notice_after_malformed(
+        "/events/",
+        false,
+        HeldReadEvent::MalformedThenNotice
+    )]
+    #[case::position_scope_transport_drop("/markets/", true, HeldReadEvent::Error)]
+    #[case::settlement_market_transport_drop("/markets/", false, HeldReadEvent::Ready)]
+    #[case::settlement_counts_transport_drop("/portfolio/settlements", false, HeldReadEvent::Error)]
+    #[case::definition_transport_drop("/events/", false, HeldReadEvent::Closed)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    async fn held_recovery_read_services_private_receiver(
+        #[case] held_path: &'static str,
+        #[case] scoping: bool,
+        #[case] incoming: HeldReadEvent,
+    ) {
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        use futures_util::StreamExt;
+        use futures_util::poll;
+        use nautilus_network::dst::task;
+        use serde_json::{Value, json};
+
+        use crate::http::error::KalshiHttpError;
+
+        time::timeout(Duration::from_secs(10), async {
+            let definitions: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let market = &definitions["definitions"]["settled"]["market"];
+            let id = crate::common::parse::parse_instrument_id(market["ticker"].as_str().unwrap())
+                .unwrap();
+            let mut fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["balance"]["balance_dollars"] = "1.0001".into();
+            let mut position = fixtures["positions"]["market_positions"][0].clone();
+            position["ticker"] = market["ticker"].clone();
+            position["exchange_index"] = 2.into();
+            position["position_fp"] = "0.00".into();
+            let snapshot = KalshiExecutionSnapshot {
+                orders: Vec::new(),
+                fills: Vec::new(),
+                positions: Vec::new(),
+                positions_settled: vec![serde_json::from_value(position.clone()).unwrap()],
+                cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+                lookback_start: None,
+                ts_init: UnixNanos::from(1),
+            };
+
+            let blocked = Arc::new(tokio::sync::Notify::new());
+            let resume = CancellationToken::new();
+            let market_reply = json!({"market": market});
+            let event_reply =
+                json!({"event": definitions["definitions"]["settled"]["event"], "markets": []});
+            let positions_reply =
+                json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+            let (listener, http_address) = bind_recovery_peer().await;
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let (websocket, ws_address) = bind_recovery_peer().await;
+            let server = serve_recovery_responses(listener, {
+                let blocked = Arc::clone(&blocked);
+                let resume = resume.clone();
+                move |target: String| {
+                    let path = target.split('?').next().unwrap();
+                    let body = match path {
+                        "/account/limits" => &fixtures["limits"],
+                        "/account/endpoint_costs" => &fixtures["costs"],
+                        "/portfolio/balance" => &fixtures["balance"],
+                        "/historical/cutoff" => &fixtures["cutoff"],
+                        "/portfolio/orders" | "/historical/orders" => &fixtures["empty_orders"],
+                        "/portfolio/fills" | "/historical/fills" => &fixtures["empty_fills"],
+                        "/portfolio/positions"
+                            if target.contains("settlement_status=settled") =>
+                        {
+                            &positions_reply
+                        }
+                        "/portfolio/positions" | "/historical/positions" => &fixtures["empty_positions"],
+                        "/portfolio/settlements" => &fixtures["empty_settlements"],
+                        _ if path.starts_with("/markets/") => &market_reply,
+                        _ if path.starts_with("/events/") => &event_reply,
+                        _ if path.starts_with("/series/") => &definitions["series"],
+                        _ => panic!("unexpected recovery request {target}"),
+                    }
+                    .clone();
+                    let hold = path.starts_with(held_path);
+                    let blocked = Arc::clone(&blocked);
+                    let resume = resume.clone();
+                    async move {
+                        if hold {
+                            blocked.notify_one();
+                            resume.cancelled().await;
+
+                            if matches!(incoming, HeldReadEvent::MalformedThenNoticeWithMarketError) {
+                                return (400, json!({}));
+                            }
+                        }
+                        (200, body)
+                    }
+                }
+            });
+
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("held-recovery".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{http_address}").into()),
+                #[cfg(not(all(feature = "simulation", madsim)))]
+                base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+                ..Default::default()
+            };
+
+            let http = task::spawn(server);
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let close_peer = CancellationToken::new();
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let socket = task::spawn({
+                let close_peer = close_peer.clone();
+                async move {
+                    let (socket, _) = websocket.accept().await.unwrap();
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
+                    loop {
+                        tokio::select! {
+                            () = close_peer.cancelled() => {
+                                socket.close(None).await.unwrap();
+                                break;
+                            }
+                            frame = socket.next() => {
+                                if frame.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut private = stream(&transport);
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let (ws_client, mut transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            if scoping {
+                ws_client.connect_private().await.unwrap();
+                private.ws_client = ws_client.clone();
+            }
+            private.config.exchange_index = 2;
+            let (output, _events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+
+            let messages: Value =
+                serde_json::from_str(include_str!("../../test_data/websocket_messages.json"))
+                    .unwrap();
+            let mut notice = messages["position_notice"].clone();
+            notice["msg"]["market_ticker"] = id.symbol.as_str().into();
+            notice["msg"]["position_fp"] = "0.75".into();
+            notice["msg"]["volume_fp"] = "0.00".into();
+            notice["msg"]["realized_pnl_dollars"] = "-0.070007".into();
+            notice["msg"]["fees_paid_dollars"] = "0.040004".into();
+
+            let session = {
+                let mut state = private.state.lock().unwrap();
+                if scoping || held_path == "/portfolio/settlements" {
+                    state.notice(&serde_json::from_value(notice.clone()).unwrap(), false)
+                        .unwrap();
+                }
+
+                if held_path != "/portfolio/settlements" {
+                    let net = if scoping { Decimal::ZERO } else { Decimal::ONE };
+                    state.positions.insert(id, net);
+                }
+                state.session.clone()
+            };
+
+            let mut notices = RecoveryNotices::default();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            if matches!(incoming, HeldReadEvent::PeerClose) {
+                assert!(matches!(
+                    transport_events.recv().await,
+                    Some(KalshiWsEvent::Ready { .. })
+                ));
+                receiver = transport_events;
+            }
+            let mut recovery = Box::pin(async {
+                if scoping {
+                    #[cfg(not(all(feature = "simulation", madsim)))]
+                    match private.recover(&mut receiver).await? {
+                        RecoveryOutcome::Complete => Ok(()),
+                        RecoveryOutcome::Incomplete(e) => Err(e),
+                    }
+                    // The simulated network supports HTTP, while Kalshi's WebSocket needs Sockudo
+                    #[cfg(all(feature = "simulation", madsim))]
+                    {
+                        private.scope_position_notices(&mut receiver, &mut notices).await?;
+                        let collected = private
+                            .collect(&mut receiver, &private.config.account_query(), &mut notices)
+                            .await?;
+                        let (_, orders) = private
+                            .prepare(
+                                &mut receiver,
+                                &mut notices,
+                                &collected.snapshot,
+                                collected.started_at,
+                            )
+                            .await?;
+                        private.state.lock().unwrap().check_recovery_notices(
+                            &collected.snapshot,
+                            &orders.plans,
+                            &notices,
+                            collected.notices_cutoff,
+                        )
+                    }
+                } else {
+                    private
+                        .prepare(&mut receiver, &mut notices, &snapshot, snapshot.ts_init)
+                        .await
+                        .map(|_| ())
+                }
+            });
+            tokio::select! {
+                biased;
+                result = &mut recovery => panic!("recovery finished before the held read: {result:?}"),
+                () = blocked.notified() => {},
+            }
+            assert!(private.ready.load(Ordering::Acquire));
+
+            match incoming {
+                HeldReadEvent::Notice
+                | HeldReadEvent::MalformedThenNotice
+                | HeldReadEvent::MalformedThenNoticeWithMarketError => {
+                    if !matches!(incoming, HeldReadEvent::Notice) {
+                        let mut malformed = notice.clone();
+                        malformed["msg"]["market_ticker"] = Value::Null;
+                        sender
+                            .send(KalshiWsEvent::Message {
+                                generation: 1,
+                                message: serde_json::from_value(malformed).unwrap(),
+                            })
+                            .unwrap();
+                    }
+
+                    if scoping && !matches!(incoming, HeldReadEvent::Notice) {
+                        notice["msg"]["market_ticker"] = "MARKET-AFTER-MALFORMED".into();
+                    }
+                    let notice_id = crate::common::parse::parse_instrument_id(
+                        notice["msg"]["market_ticker"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    notice["msg"]["position_fp"] = "0.00".into();
+                    sender
+                        .send(KalshiWsEvent::Message {
+                            generation: 1,
+                            message: serde_json::from_value(notice).unwrap(),
+                        })
+                        .unwrap();
+
+                    assert!(poll!(recovery.as_mut()).is_pending());
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    {
+                        let state = private.state.lock().unwrap();
+                        assert_ne!(state.session, session);
+                        assert!(state.notices_positions.contains_key(&notice_id));
+                    }
+
+                    match incoming {
+                        HeldReadEvent::Notice if scoping => {
+                            resume.cancel();
+                            recovery.as_mut().await.unwrap();
+                            #[cfg(not(all(feature = "simulation", madsim)))]
+                            {
+                                assert!(private.ready.load(Ordering::Acquire));
+                                let state = private.state.lock().unwrap();
+                                assert!(!state.has_market_notice(id));
+                                assert!(state.barrier.lock().unwrap().sealed(id));
+                            }
+                        }
+                        HeldReadEvent::MalformedThenNotice => {
+                            resume.cancel();
+                            assert_eq!(
+                                recovery.as_mut().await.unwrap_err().to_string(),
+                                "private position notification lacks market identity"
+                            );
+                        }
+                        HeldReadEvent::MalformedThenNoticeWithMarketError => {
+                            resume.cancel();
+                            let e = recovery.as_mut().await.unwrap_err();
+                            assert!(matches!(
+                                e.downcast_ref::<KalshiHttpError>(),
+                                Some(KalshiHttpError::Http { status: 400, .. })
+                            ), "{e:#}");
+                        }
+                        _ => {}
+                    }
+                }
+                HeldReadEvent::Error | HeldReadEvent::Ready | HeldReadEvent::Closed => {
+                    match incoming {
+                        HeldReadEvent::Error => sender
+                            .send(KalshiWsEvent::Error {
+                                generation: 1,
+                                message: "transport lost".into(),
+                            })
+                            .unwrap(),
+                        HeldReadEvent::Ready => {
+                            sender.send(KalshiWsEvent::Ready { generation: 2 }).unwrap();
+                        }
+                        HeldReadEvent::Closed => drop(sender),
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(
+                        recovery.as_mut().await.unwrap_err().to_string(),
+                        "private transport changed during recovery"
+                    );
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    assert_ne!(private.state.lock().unwrap().session, session);
+                }
+                #[cfg(not(all(feature = "simulation", madsim)))]
+                HeldReadEvent::PeerClose => {
+                    close_peer.cancel();
+                    assert_eq!(
+                        recovery.as_mut().await.unwrap_err().to_string(),
+                        "private transport changed during recovery"
+                    );
+                    assert!(!resume.is_cancelled());
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    assert_ne!(private.state.lock().unwrap().session, session);
+                }
+            }
+
+            drop(recovery);
+
+            if !scoping
+                && matches!(
+                    incoming,
+                    HeldReadEvent::Notice | HeldReadEvent::MalformedThenNotice
+                )
+            {
+                assert!(notices.received());
+            }
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            {
+                ws_client.stop().await.unwrap();
+                socket.abort();
+            }
+            http.abort();
+        })
+        .await
+        .unwrap();
+    }
+
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
     #[case::transport_epoch(false)]
@@ -2957,7 +3547,11 @@ mod tests {
         let position_notice = serde_json::from_value(position_notice).unwrap();
         assert!(private.notice(&position_notice, None).unwrap());
 
-        private.scope_position_notices().await.unwrap();
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        private
+            .scope_position_notices(&mut receiver, &mut RecoveryNotices::default())
+            .await
+            .unwrap();
 
         assert_eq!(private.state.lock().unwrap().start, start);
     }
@@ -3050,7 +3644,11 @@ mod tests {
             start,
             "unscoped position notice must not rewind history"
         );
-        stream.scope_position_notices().await.unwrap();
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        stream
+            .scope_position_notices(&mut receiver, &mut RecoveryNotices::default())
+            .await
+            .unwrap();
         assert_eq!(
             stream.state.lock().unwrap().start,
             if owned { UnixNanos::from(0) } else { start }

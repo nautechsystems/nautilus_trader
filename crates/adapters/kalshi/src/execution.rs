@@ -959,7 +959,7 @@ impl ExecutionClient for KalshiExecutionClient {
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
         let result = async {
-            ws_client.connect().await?;
+            ws_client.connect_private().await?;
             nautilus_common::live::dst::time::timeout(
                 Duration::from_secs(self.config.ws_timeout_secs),
                 initialized,
