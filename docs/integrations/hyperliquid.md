@@ -1794,7 +1794,7 @@ CARGO_BUILD_JOBS=16 bash scripts/strip-adapter-env.bash \
 
 `--timeout` sets the snapshot timeout in seconds, where `0` disables snapshot deadlines, and
 `--rounds` sets the number of rounds (12 by default). The harness enables stale stream recovery
-with a 20-second threshold, since the venue pushes `l2Book` about every five seconds.
+with a 20-second threshold.
 
 The harness requires the mainnet WebSocket stream and the public info API. See
 [Stress harnesses](../developer_guide/spec_data_testing.md#stress-harnesses) for the shared flags
