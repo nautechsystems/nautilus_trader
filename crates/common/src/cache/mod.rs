@@ -2815,10 +2815,6 @@ impl Cache {
                 format_args!("persist order {client_order_id}"),
                 database.add_order(&order.borrow(), client_id),
             )?;
-            // TODO: Implement
-            // if self.config.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())
@@ -3614,14 +3610,6 @@ impl Cache {
                 format_args!("persist position {position_id}"),
                 database.add_position_with_oms(&position_cell.borrow(), oms_type),
             )?;
-            // TODO: Implement position snapshots
-            // if self.snapshot_positions {
-            //     database.snapshot_position_state(
-            //         position,
-            //         position.ts_last,
-            //         self.calculate_unrealized_pnl(&position),
-            //     )?;
-            // }
         }
 
         Ok(())
@@ -4057,10 +4045,6 @@ impl Cache {
                 format_args!("persist order {}", order.client_order_id()),
                 database.update_order_from_state(order),
             )?;
-            // TODO: Implement order snapshots
-            // if self.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())
@@ -4113,10 +4097,6 @@ impl Cache {
                 format_args!("persist position {}", position.id),
                 database.update_position(position),
             )?;
-            // TODO: Implement order snapshots
-            // if self.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())

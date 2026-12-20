@@ -236,7 +236,6 @@ impl PartialEq for OrderAny {
     }
 }
 
-// TODO: fix equality
 impl Eq for OrderAny {}
 
 impl Display for OrderAny {
@@ -365,7 +364,6 @@ impl PassiveOrderAny {
     }
 }
 
-// TODO: Derive equality
 impl PartialEq for PassiveOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
         match self {
@@ -446,7 +444,6 @@ impl StopOrderAny {
     }
 }
 
-// TODO: Derive equality
 impl PartialEq for StopOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
         match self {
