@@ -46,27 +46,12 @@ use tokio_util::sync::ReusableBoxFuture;
 
 use super::{
     error::{TransportError, retryable_status},
+    headers::validate_upgrade_header,
     message::{CloseFrame, Message},
     stream::WsTransport,
 };
 
 const MAX_HTTP_HEADER_SIZE: usize = 8192;
-
-// WebSocket upgrade headers we always set, plus body-framing headers that have
-// no place on a GET upgrade.
-const RESERVED_UPGRADE_HEADERS: &[&str] = &[
-    "host",
-    "upgrade",
-    "connection",
-    "sec-websocket-key",
-    "sec-websocket-version",
-    "sec-websocket-protocol",
-    "sec-websocket-extensions",
-    "content-length",
-    "transfer-encoding",
-    "te",
-    "trailer",
-];
 
 /// Performs the client handshake, building the upgrade request with sockudo's
 /// header-aware builder and reading the response locally.
@@ -74,20 +59,29 @@ const RESERVED_UPGRADE_HEADERS: &[&str] = &[
 /// The local response loop preserves the rejection status for
 /// [`TransportError::UpgradeRejected`] and the retry-aware log severity; caller
 /// pre-validates `extra_headers` via [`validate_extra_headers`].
-pub(crate) async fn client_handshake_with_headers<S>(
+pub(crate) async fn client_handshake_with_headers<S, H>(
     stream: &mut S,
     host: &str,
     path: &str,
-    extra_headers: &[(String, String)],
+    extra_headers: H,
 ) -> Result<HandshakeResult, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    H: AsRef<[(String, String)]>,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let key = handshake::generate_key();
-    let request =
-        handshake::build_request_with_headers(host, path, &key, None, None, Some(extra_headers))?;
+    let request = handshake::build_request_with_headers(
+        host,
+        path,
+        &key,
+        None,
+        None,
+        Some(extra_headers.as_ref()),
+    )?;
+    // Drop owned header buffers (including ZeroizingHeaders) before awaiting network I/O
+    drop(extra_headers);
 
     stream
         .write_all(&request)
@@ -210,19 +204,7 @@ pub(crate) fn validate_extra_headers(headers: &[(String, String)]) -> Result<(),
 }
 
 fn validate_extra_header(name: &str, value: &str) -> Result<(), SockudoError> {
-    let parsed_name = name
-        .parse::<http::HeaderName>()
-        .map_err(|_| SockudoError::InvalidHttp("invalid header name"))?;
-
-    if RESERVED_UPGRADE_HEADERS.contains(&parsed_name.as_str()) {
-        return Err(SockudoError::InvalidHttp(
-            "reserved upgrade header not allowed in extra_headers",
-        ));
-    }
-
-    http::HeaderValue::from_bytes(value.as_bytes())
-        .map_err(|_| SockudoError::InvalidHttp("invalid header value"))?;
-    Ok(())
+    validate_upgrade_header(name, value).map_err(SockudoError::InvalidHttp)
 }
 
 /// Replay bytes read during the handshake before forwarding to the inner IO.
@@ -983,6 +965,69 @@ mod tests {
 
         assert_eq!(handshake.path, "/ws/v5/public-sbe?instId=BTC-USDT");
         assert!(handshake.leftover.is_none());
+        server_task.await.unwrap();
+    }
+
+    #[cfg(not(feature = "turmoil"))]
+    #[tokio::test]
+    async fn client_handshake_with_headers_drops_headers_before_response() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct DropObserver {
+            headers: Vec<(String, String)>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl AsRef<[(String, String)]> for DropObserver {
+            fn as_ref(&self) -> &[(String, String)] {
+                &self.headers
+            }
+        }
+
+        impl Drop for DropObserver {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Tiny duplex buffer forces `write_all` to suspend before completing, proving
+        // `extra_headers` is dropped immediately after request construction rather than after I/O.
+        let (mut client, mut server) = duplex(16);
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let observer = DropObserver {
+            headers: vec![("X-Secret".to_string(), "value".to_string())],
+            dropped: Arc::clone(&dropped),
+        };
+
+        let handshake = client_handshake_with_headers(&mut client, "example.com", "/ws", observer);
+        tokio::pin!(handshake);
+
+        assert!(futures_util::poll!(&mut handshake).is_pending());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "owned headers must be dropped before write_all completes"
+        );
+
+        let server_task = tokio::spawn(async move {
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0_u8; 64];
+            while !request_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = server.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before finishing upgrade request");
+                request_bytes.extend_from_slice(&chunk[..n]);
+            }
+
+            let request = std::str::from_utf8(&request_bytes).unwrap();
+            let key = extract_header(request, "Sec-WebSocket-Key").unwrap();
+            let response = build_test_response(key, &[]);
+            server.write_all(&response).await.unwrap();
+        });
+
+        handshake.await.unwrap();
         server_task.await.unwrap();
     }
 

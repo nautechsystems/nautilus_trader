@@ -33,6 +33,8 @@ pub mod message;
 pub mod stream;
 pub mod tungstenite;
 
+pub(crate) mod headers;
+
 #[cfg(feature = "transport-sockudo")]
 pub mod sockudo;
 
