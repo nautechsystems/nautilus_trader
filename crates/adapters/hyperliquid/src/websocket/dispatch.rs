@@ -132,17 +132,36 @@ pub struct ModifyIntent {
 }
 
 /// A corrective reduce queued for the WebSocket consumer loop to post.
+/// Corrective action queued when a cancel-replace promotion needs to adjust
+/// or cancel a replacement leg.
 ///
-/// The reduce registers its own modify intent, so a failed post clears only
+/// `Reduce` registers its own modify intent, so a failed post clears only
 /// that intent and leaves other modifies of the order queued.
 #[derive(Clone, Debug)]
-pub struct CorrectiveReduce {
-    /// Venue order id of the oversized replacement the reduce modifies.
-    pub oid: u64,
-    /// Generation of the modify intent the reduce registered.
-    pub generation: u64,
-    /// Reduced request to send.
-    pub request: HyperliquidExchangePlaceOrderRequest,
+pub enum CorrectiveAction {
+    /// Modify the oversized replacement down to the true remaining quantity.
+    Reduce {
+        /// Venue order id of the oversized replacement the reduce modifies.
+        oid: u64,
+        /// Generation of the modify intent the reduce registered.
+        generation: u64,
+        /// Reduced request to send.
+        request: HyperliquidExchangePlaceOrderRequest,
+    },
+    /// Cancel a still-live replacement leg after cumulative fills reached target.
+    Cancel {
+        /// Venue asset index for the instrument.
+        asset: u32,
+        /// Venue order id of the replacement leg to cancel.
+        oid: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveReplacementLeg {
+    venue_order_id: VenueOrderId,
+    asset: u32,
+    sent_size: rust_decimal::Decimal,
 }
 
 /// Bounded FIFO chain of in-flight modify intents for one order.
@@ -256,9 +275,11 @@ pub struct WsDispatchState {
     order_filled_qty_by_venue: Mutex<AHashMap<ClientOrderId, AHashMap<VenueOrderId, Quantity>>>,
     pending_cancels: Mutex<AHashMap<ClientOrderId, PendingCancel>>,
     pending_cancel_notify: tokio::sync::Notify,
-    /// Corrective reduce queued by the cancel-replace promotion, keyed by
-    /// client order id. Drained by the WS loop.
-    pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
+    /// Corrective action queued by the cancel-replace promotion or terminal fill,
+    /// keyed by client order id. Drained by the WS loop.
+    pub pending_corrective: DashMap<ClientOrderId, CorrectiveAction>,
+    active_replacement_legs: DashMap<ClientOrderId, ActiveReplacementLeg>,
+    filled_replacement_venue_order_ids: Mutex<FifoCache<VenueOrderId, DEDUP_CAPACITY>>,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
     clearing: AtomicBool,
@@ -283,6 +304,8 @@ impl Default for WsDispatchState {
             pending_cancels: Mutex::new(AHashMap::new()),
             pending_cancel_notify: tokio::sync::Notify::new(),
             pending_corrective: DashMap::new(),
+            active_replacement_legs: DashMap::new(),
+            filled_replacement_venue_order_ids: Mutex::new(FifoCache::new()),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
             clearing: AtomicBool::new(false),
@@ -632,14 +655,29 @@ impl WsDispatchState {
         self.closed_venue_order_ids.lock().add(venue_order_id);
     }
 
-    /// Queues a corrective reduce for the WebSocket consumer loop to post.
-    pub fn queue_corrective(&self, client_order_id: ClientOrderId, corrective: CorrectiveReduce) {
+    pub(crate) fn record_filled_replacement_venue_order_id(&self, venue_order_id: VenueOrderId) {
+        self.filled_replacement_venue_order_ids
+            .lock()
+            .add(venue_order_id);
+    }
+
+    /// Returns whether `venue_order_id` was a still-live replacement leg when its
+    /// parent order reached `FILLED`.
+    #[must_use]
+    pub fn is_filled_replacement_venue_order_id(&self, venue_order_id: &VenueOrderId) -> bool {
+        self.filled_replacement_venue_order_ids
+            .lock()
+            .contains(venue_order_id)
+    }
+
+    /// Queues a corrective action for the WebSocket consumer loop to post.
+    pub fn queue_corrective(&self, client_order_id: ClientOrderId, corrective: CorrectiveAction) {
         self.pending_corrective.insert(client_order_id, corrective);
     }
 
-    /// Removes and returns a queued corrective reduce, if any.
+    /// Removes and returns a queued corrective action, if any.
     #[must_use]
-    pub fn take_corrective(&self, client_order_id: &ClientOrderId) -> Option<CorrectiveReduce> {
+    pub fn take_corrective(&self, client_order_id: &ClientOrderId) -> Option<CorrectiveAction> {
         self.pending_corrective
             .remove(client_order_id)
             .map(|(_, v)| v)
@@ -841,7 +879,11 @@ impl WsDispatchState {
         self.pending_submissions.remove(client_order_id);
         self.cached_venue_order_ids.remove(client_order_id);
         self.pending_modify_chains.remove(client_order_id);
-        self.pending_corrective.remove(client_order_id);
+        self.active_replacement_legs.remove(client_order_id);
+        self.pending_corrective
+            .remove_if(client_order_id, |_, action| {
+                !matches!(action, CorrectiveAction::Cancel { .. })
+            });
         self.buffered_fills.remove(client_order_id);
         self.order_filled_qty.remove(client_order_id);
         self.order_filled_qty_by_venue
@@ -972,6 +1014,11 @@ pub fn dispatch_order_fill(
     ts_init: UnixNanos,
 ) -> DispatchOutcome {
     let Some(client_order_id) = report.client_order_id else {
+        if state.is_filled_replacement_venue_order_id(&report.venue_order_id)
+            && state.check_and_insert_trade(report.trade_id)
+        {
+            return DispatchOutcome::Skip;
+        }
         return DispatchOutcome::External;
     };
 
@@ -1030,6 +1077,17 @@ pub fn dispatch_order_fill(
         );
         // Re-read the context advanced by the promotion (quantity and price)
         context = state.lookup_context(&client_order_id).unwrap_or(context);
+
+        if let Some(ref sent_request) = sent_request {
+            state.active_replacement_legs.insert(
+                client_order_id,
+                ActiveReplacementLeg {
+                    venue_order_id: report.venue_order_id,
+                    asset: sent_request.asset,
+                    sent_size: sent_request.size,
+                },
+            );
+        }
 
         if let (Some(target), Some(sent_request)) = (target, sent_request) {
             promoted_corrective = Some((target, sent_request));
@@ -1101,7 +1159,7 @@ pub fn dispatch_order_fill(
 
     // Cumulative now includes this fill, so the reduce sizes against the true remaining
     if let Some((target, sent_request)) = promoted_corrective {
-        maybe_queue_corrective_reduce(
+        maybe_queue_corrective(
             state,
             client_order_id,
             report.venue_order_id,
@@ -1111,6 +1169,34 @@ pub fn dispatch_order_fill(
     }
 
     if is_terminal_fill {
+        if !state.pending_corrective.contains_key(&client_order_id)
+            && let Some((_, leg)) = state.active_replacement_legs.remove(&client_order_id)
+            && !state
+                .closed_venue_order_ids
+                .lock()
+                .contains(&leg.venue_order_id)
+            && let Ok(oid) = leg.venue_order_id.as_str().parse::<u64>()
+        {
+            let venue_filled = filled_qty_for_venue(state, client_order_id, leg.venue_order_id)
+                .as_decimal()
+                .normalize();
+            if venue_filled < leg.sent_size {
+                state.queue_corrective(
+                    client_order_id,
+                    CorrectiveAction::Cancel {
+                        asset: leg.asset,
+                        oid,
+                    },
+                );
+                state.record_filled_replacement_venue_order_id(leg.venue_order_id);
+                log::warn!(
+                    "Order {client_order_id} reached FILLED with replacement leg {} still live \
+                     (filled {venue_filled}, sent {}); queuing corrective cancel",
+                    leg.venue_order_id,
+                    leg.sent_size,
+                );
+            }
+        }
         state.cleanup_terminal(&client_order_id);
         return DispatchOutcome::Tracked;
     }
@@ -1193,14 +1279,19 @@ fn handle_accepted(
             ts_init,
         );
 
-        if let (Some(target), Some(sent_request)) = (target_total_qty, sent_request) {
-            maybe_queue_corrective_reduce(
-                state,
+        if let Some(ref sent_request) = sent_request {
+            state.active_replacement_legs.insert(
                 client_order_id,
-                venue_order_id,
-                target,
-                sent_request,
+                ActiveReplacementLeg {
+                    venue_order_id,
+                    asset: sent_request.asset,
+                    sent_size: sent_request.size,
+                },
             );
+        }
+
+        if let (Some(target), Some(sent_request)) = (target_total_qty, sent_request) {
+            maybe_queue_corrective(state, client_order_id, venue_order_id, target, sent_request);
         }
 
         return DispatchOutcome::Tracked;
@@ -1380,9 +1471,10 @@ pub fn promote_replacement_from_query(
     promoted
 }
 
-// Queue a corrective reduce when a fill that raced the modify left the replacement
-// oversized. Reached from both promotion paths; the engine overfill guard backstops.
-fn maybe_queue_corrective_reduce(
+// Queue a corrective reduce or cancel when a fill that raced the modify left
+// the replacement oversized or the order already reached target. Reached from
+// both promotion paths; the engine overfill guard backstops.
+fn maybe_queue_corrective(
     state: &WsDispatchState,
     client_order_id: ClientOrderId,
     venue_order_id: VenueOrderId,
@@ -1405,7 +1497,25 @@ fn maybe_queue_corrective_reduce(
     let filled = state
         .previous_filled_qty(&client_order_id)
         .unwrap_or_else(|| Quantity::zero(target.precision));
-    if filled >= target {
+    if state.filled_orders.contains(&client_order_id) || filled >= target {
+        let venue_filled = filled_qty_for_venue(state, client_order_id, venue_order_id)
+            .as_decimal()
+            .normalize();
+        if venue_filled < sent_request.size {
+            state.queue_corrective(
+                client_order_id,
+                CorrectiveAction::Cancel {
+                    asset: sent_request.asset,
+                    oid: new_oid,
+                },
+            );
+            state.record_filled_replacement_venue_order_id(venue_order_id);
+            log::warn!(
+                "Cancel-replace left {client_order_id} live on {venue_order_id} after reaching \
+                 target (filled {venue_filled}, sent {}); queuing corrective cancel",
+                sent_request.size,
+            );
+        }
         return;
     }
 
@@ -1420,7 +1530,7 @@ fn maybe_queue_corrective_reduce(
         state.stash_modify_request(client_order_id, corrective.clone());
         state.queue_corrective(
             client_order_id,
-            CorrectiveReduce {
+            CorrectiveAction::Reduce {
                 oid: new_oid,
                 generation,
                 request: corrective,
@@ -2081,7 +2191,7 @@ mod tests {
         state.stash_modify_request(cid, request.clone());
         state.queue_corrective(
             cid,
-            CorrectiveReduce {
+            CorrectiveAction::Reduce {
                 oid: 1,
                 generation: 0,
                 request,
@@ -2095,6 +2205,108 @@ mod tests {
         assert!(state.modify_request(&cid).is_none());
         assert!(state.take_corrective(&cid).is_none());
         assert!(state.pending_modify(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_cleanup_terminal_preserves_corrective_cancel() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-022");
+        state.queue_corrective(
+            cid,
+            CorrectiveAction::Cancel {
+                asset: 3,
+                oid: 999_001,
+            },
+        );
+
+        state.cleanup_terminal(&cid);
+
+        assert!(matches!(
+            state.take_corrective(&cid),
+            Some(CorrectiveAction::Cancel {
+                asset: 3,
+                oid: 999_001
+            })
+        ));
+        assert!(state.take_corrective(&cid).is_none());
+    }
+
+    fn make_fill(cid: Option<ClientOrderId>, voi: &str, trade_id: &str, qty: &str) -> FillReport {
+        FillReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            VenueOrderId::new(voi),
+            TradeId::new(trade_id),
+            OrderSide::Buy,
+            Quantity::from(qty),
+            Price::from("56730.0"),
+            Money::from("0.17 USD"),
+            LiquiditySide::Taker,
+            cid,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    #[rstest]
+    fn test_fill_promotion_at_target_queues_corrective_cancel_and_tracks_voi() {
+        let (emitter, _rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-023");
+        let old_voi = VenueOrderId::new("1000");
+        let new_voi = VenueOrderId::new("1001");
+        let target = Quantity::from("1.000");
+
+        let mut ctx = make_context(cid);
+        ctx.quantity = target;
+        ctx.price = Some(Price::from("56730.0"));
+        state.register_context(ctx);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, old_voi);
+        state.mark_pending_modify(cid, old_voi, target);
+        state.stash_modify_request(cid, sample_request(Decimal::from(1)));
+
+        let old_fill = make_fill(Some(cid), "1000", "T-1", "0.600");
+        assert_eq!(
+            dispatch_order_fill(&old_fill, &state, &emitter, UnixNanos::from(1)),
+            DispatchOutcome::Tracked
+        );
+
+        let new_fill = make_fill(Some(cid), "1001", "T-2", "0.400");
+        assert_eq!(
+            dispatch_order_fill(&new_fill, &state, &emitter, UnixNanos::from(2)),
+            DispatchOutcome::Tracked
+        );
+
+        assert!(matches!(
+            state.take_corrective(&cid),
+            Some(CorrectiveAction::Cancel {
+                asset: 0,
+                oid: 1001
+            })
+        ));
+        assert!(state.is_filled_replacement_venue_order_id(&new_voi));
+    }
+
+    #[rstest]
+    fn test_post_filled_replacement_fill_without_cloid_dedups_and_returns_external() {
+        let (emitter, _rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let voi = VenueOrderId::new("2001");
+        state.record_filled_replacement_venue_order_id(voi);
+
+        let fill = make_fill(None, "2001", "T-2001", "0.500");
+
+        assert_eq!(
+            dispatch_order_fill(&fill, &state, &emitter, UnixNanos::from(1)),
+            DispatchOutcome::External
+        );
+        assert_eq!(
+            dispatch_order_fill(&fill, &state, &emitter, UnixNanos::from(2)),
+            DispatchOutcome::Skip
+        );
     }
 
     fn sample_request(size: Decimal) -> HyperliquidExchangePlaceOrderRequest {

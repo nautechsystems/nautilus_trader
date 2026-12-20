@@ -103,7 +103,7 @@ use crate::{
         ExecutionReport, NautilusWsMessage, USER_STREAMS_ENDPOINT,
         client::{HyperliquidWebSocketClient, PostRequestError},
         dispatch::{
-            CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
+            CorrectiveAction, DispatchOutcome, WsDispatchState, dispatch_order_event,
             dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
     },
@@ -3210,7 +3210,7 @@ impl HyperliquidExecutionClient {
                                 );
 
                                 if let Some((cid, corrective)) = corrective {
-                                    spawn_corrective_reduce(
+                                    spawn_corrective_action(
                                         &ws_client,
                                         &http_client,
                                         &dispatch_state,
@@ -5258,7 +5258,7 @@ fn handle_execution_report(
     http_client: &HyperliquidHttpClient,
     pending_filled_cloids: &mut FifoCache<ClientOrderId, 10_000>,
     ts_init: UnixNanos,
-) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
+) -> (bool, Option<(ClientOrderId, CorrectiveAction)>) {
     match report {
         ExecutionReport::Order(order_report) => {
             let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
@@ -5327,12 +5327,25 @@ fn handle_execution_report(
             emitter.send_fill_report(fill_report);
             (false, None)
         }
-        ExecutionReport::Fill(fill_report) => {
+        ExecutionReport::Fill(mut fill_report) => {
             let client_order_id = fill_report.client_order_id;
 
             let outcome = dispatch_order_fill(&fill_report, dispatch_state, emitter, ts_init);
 
             if outcome == DispatchOutcome::External {
+                if dispatch_state.is_filled_replacement_venue_order_id(&fill_report.venue_order_id)
+                {
+                    let original_voi = fill_report.venue_order_id;
+                    let external_voi = VenueOrderId::from(format!("{original_voi}-overfill"));
+                    log::warn!(
+                        "Detaching post-FILLED fill on replacement leg {original_voi} as \
+                         external order {external_voi}: trade_id={}, last_qty={}",
+                        fill_report.trade_id,
+                        fill_report.last_qty,
+                    );
+                    fill_report.client_order_id = None;
+                    fill_report.venue_order_id = external_voi;
+                }
                 emitter.send_fill_report(fill_report);
             }
 
@@ -5367,70 +5380,128 @@ fn handle_execution_report(
     }
 }
 
-/// Posts a corrective reduce queued by the cancel-replace promotion.
+async fn post_corrective_cancel(
+    ws_client: &HyperliquidWebSocketClient,
+    http_client: &HyperliquidHttpClient,
+    client_order_id: ClientOrderId,
+    asset: u32,
+    oid: u64,
+    context_label: &str,
+) {
+    let action = HyperliquidExchangeAction::Cancel {
+        cancels: vec![HyperliquidExchangeCancelOrderRequest { asset, oid }],
+        fast: None,
+    };
+    match ws_client.post_action_exec(http_client, &action).await {
+        Ok(resp) if resp.is_ok() && extract_inner_error(&resp).is_none() => {
+            log::debug!("{context_label} acknowledged for {client_order_id} on oid {oid}");
+        }
+        Ok(resp) => {
+            let reason = extract_inner_error(&resp).unwrap_or_else(|| extract_error_message(&resp));
+            log::warn!("{context_label} rejected for {client_order_id} on oid {oid}: {reason}");
+        }
+        Err(e) => {
+            log::warn!("{context_label} failed for {client_order_id} on oid {oid}: {e}");
+        }
+    }
+}
+
+/// Posts a corrective reduce or cancel queued by cancel-replace promotion or terminal fill.
 ///
 /// Runs on the runtime (not the WS receive loop) so the post does not block
-/// event processing. Keeps the re-armed pending-modify marker only while the
+/// event processing. Keeps the re-armed pending-modify marker only while a
 /// reduce may still be live (a clean ack, or a transport failure the WS may
 /// reconcile); clears it otherwise so a stale marker cannot hold a later real
 /// `CANCELED(oid)` as a cancel-before-accept leg. Clears only the reduce's own
 /// marker, so a modify of the order still in flight keeps its own.
-fn spawn_corrective_reduce(
+fn spawn_corrective_action(
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &Arc<WsDispatchState>,
     client_order_id: ClientOrderId,
-    corrective: CorrectiveReduce,
+    corrective: CorrectiveAction,
     task_spawner: &TaskSpawner,
 ) {
     let ws_client = ws_client.clone();
     let http_client = http_client.clone();
     let dispatch_state = dispatch_state.clone();
-    let CorrectiveReduce {
-        oid,
-        generation,
-        request,
-    } = corrective;
 
     if let Err(e) = task_spawner.spawn(async move {
-        let action = HyperliquidExchangeAction::Modify {
-            modify: HyperliquidExchangeModifyOrderRequest {
-                oid: oid.into(),
-                order: request,
-            },
-        };
+        match corrective {
+            CorrectiveAction::Reduce {
+                oid,
+                generation,
+                request,
+            } => {
+                if dispatch_state.filled_orders.contains(&client_order_id) {
+                    dispatch_state.clear_modify_generation(&client_order_id, generation);
+                    post_corrective_cancel(
+                        &ws_client,
+                        &http_client,
+                        client_order_id,
+                        request.asset,
+                        oid,
+                        "Corrective cancel (converted from reduce)",
+                    )
+                    .await;
+                    return;
+                }
 
-        let keep_marker = match ws_client.post_action_exec(&http_client, &action).await {
-            Ok(resp) if resp.is_ok() && extract_inner_error(&resp).is_none() => {
-                log::debug!("Corrective reduce acknowledged for {client_order_id} on oid {oid}");
-                true
-            }
-            Ok(resp) => {
-                let reason =
-                    extract_inner_error(&resp).unwrap_or_else(|| extract_error_message(&resp));
-                log::warn!(
-                    "Corrective reduce rejected for {client_order_id} on oid {oid}: {reason}"
-                );
-                false
-            }
-            Err(e) if e.is_transport_error() => {
-                log::warn!(
-                    "Corrective reduce transport failure for {client_order_id} on oid {oid}: \
-                     {e}; awaiting WS reconciliation",
-                );
-                true
-            }
-            Err(e) => {
-                log::warn!("Corrective reduce failed for {client_order_id} on oid {oid}: {e}");
-                false
-            }
-        };
+                let action = HyperliquidExchangeAction::Modify {
+                    modify: HyperliquidExchangeModifyOrderRequest {
+                        oid: oid.into(),
+                        order: request,
+                    },
+                };
 
-        if !keep_marker {
-            dispatch_state.clear_modify_generation(&client_order_id, generation);
+                let keep_marker = match ws_client.post_action_exec(&http_client, &action).await {
+                    Ok(resp) if resp.is_ok() && extract_inner_error(&resp).is_none() => {
+                        log::debug!(
+                            "Corrective reduce acknowledged for {client_order_id} on oid {oid}"
+                        );
+                        true
+                    }
+                    Ok(resp) => {
+                        let reason = extract_inner_error(&resp)
+                            .unwrap_or_else(|| extract_error_message(&resp));
+                        log::warn!(
+                            "Corrective reduce rejected for {client_order_id} on oid {oid}: {reason}"
+                        );
+                        false
+                    }
+                    Err(e) if e.is_transport_error() => {
+                        log::warn!(
+                            "Corrective reduce transport failure for {client_order_id} on oid \
+                             {oid}: {e}; awaiting WS reconciliation",
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Corrective reduce failed for {client_order_id} on oid {oid}: {e}"
+                        );
+                        false
+                    }
+                };
+
+                if !keep_marker {
+                    dispatch_state.clear_modify_generation(&client_order_id, generation);
+                }
+            }
+            CorrectiveAction::Cancel { asset, oid } => {
+                post_corrective_cancel(
+                    &ws_client,
+                    &http_client,
+                    client_order_id,
+                    asset,
+                    oid,
+                    "Corrective cancel",
+                )
+                .await;
+            }
         }
     }) {
-        log::warn!("Skipping Hyperliquid corrective reduce after shutdown began: {e}");
+        log::warn!("Skipping Hyperliquid corrective action after shutdown began: {e}");
     }
 }
 
@@ -5471,6 +5542,8 @@ mod tests {
         sync::Arc,
         time::Duration,
     };
+
+    use crate::websocket::dispatch::CorrectiveAction;
 
     use alloy::signers::local::PrivateKeySigner;
     use axum::{
@@ -8756,15 +8829,25 @@ mod tests {
         let (corr_cid, queued) =
             corrective.expect("oversized replacement must queue a corrective reduce");
         assert_eq!(corr_cid, cid);
-        assert_eq!(queued.oid, 445_117_686_214);
-        assert_eq!(queued.request.size, "0.835".parse::<Decimal>().unwrap());
+        let generation = match queued {
+            CorrectiveAction::Reduce {
+                oid,
+                generation,
+                request,
+            } => {
+                assert_eq!(oid, 445_117_686_214);
+                assert_eq!(request.size, "0.835".parse::<Decimal>().unwrap());
+                generation
+            }
+            other => panic!("expected CorrectiveAction::Reduce, found {other:?}"),
+        };
         // Marker re-armed on the new voi so the corrective's own cancel leg
         // is suppressed and a further in-flight fill chains another reduce.
         assert_eq!(state.pending_modify(&cid), Some(VenueOrderId::new(new_voi)));
         assert_eq!(state.pending_modify_target_qty(&cid), Some(target_total));
 
         // The queued generation is the reduce's own marker
-        state.clear_modify_generation(&cid, queued.generation);
+        state.clear_modify_generation(&cid, generation);
         assert!(!state.has_pending_modify(&cid));
     }
 
@@ -8822,8 +8905,13 @@ mod tests {
         let (corr_cid, queued) =
             corrective.expect("oversized replacement must queue a corrective reduce");
         assert_eq!(corr_cid, cid);
-        assert_eq!(queued.oid, 445_117_686_214);
-        assert_eq!(queued.request.size, "0.735".parse::<Decimal>().unwrap());
+        match queued {
+            CorrectiveAction::Reduce { oid, request, .. } => {
+                assert_eq!(oid, 445_117_686_214);
+                assert_eq!(request.size, "0.735".parse::<Decimal>().unwrap());
+            }
+            other => panic!("expected CorrectiveAction::Reduce, found {other:?}"),
+        }
         assert_eq!(state.pending_modify(&cid), Some(VenueOrderId::new(new_voi)));
     }
 
@@ -8919,7 +9007,12 @@ mod tests {
         let _ = drain_events(&mut rx);
         let (_, queued) =
             corrective.expect("buffered fill drained before compute must still queue a corrective");
-        assert_eq!(queued.request.size, "0.835".parse::<Decimal>().unwrap());
+        match queued {
+            CorrectiveAction::Reduce { request, .. } => {
+                assert_eq!(request.size, "0.835".parse::<Decimal>().unwrap());
+            }
+            other => panic!("expected CorrectiveAction::Reduce, found {other:?}"),
+        }
     }
 
     /// When an in-flight fill brings cumulative filled to exactly the target,
@@ -8961,8 +9054,159 @@ mod tests {
         );
 
         let _ = drain_events(&mut rx);
-        assert!(corrective.is_none());
+        let (corr_cid, queued) = corrective.expect(
+            "when cumulative filled already equals target, live replacement must be canceled",
+        );
+        assert_eq!(corr_cid, cid);
+        assert!(matches!(
+            queued,
+            CorrectiveAction::Cancel {
+                asset: 0,
+                oid: 445_117_686_214
+            }
+        ));
         assert!(state.pending_modify(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_handle_execution_report_terminal_fill_on_promoted_replacement_queues_cancel() {
+        let ws_client = make_ws_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
+
+        let cid = ClientOrderId::from("O-HER-5979-PROMOTED");
+        let old_voi = "445117664938";
+        let new_voi = "445117686214";
+        let target_total = Quantity::from("1.000");
+
+        let mut context = test_context(cid);
+        context.quantity = target_total;
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new(old_voi));
+        state.mark_pending_modify(cid, VenueOrderId::new(old_voi), target_total);
+        state.stash_modify_request(cid, limit_request(Decimal::from(1)));
+
+        let accepted = make_status_report_with_quantity(
+            Some("O-HER-5979-PROMOTED"),
+            new_voi,
+            OrderStatus::Accepted,
+            target_total,
+        );
+        let (_, corrective) = handle_execution_report(
+            ExecutionReport::Order(accepted),
+            &state,
+            &emitter,
+            &ws_client,
+            &make_http_client(),
+            &mut pending_cloids,
+            UnixNanos::default(),
+        );
+        assert!(corrective.is_none());
+
+        let old_fill = make_fill_report_with_qty(
+            Some("O-HER-5979-PROMOTED"),
+            old_voi,
+            "T-5979-1",
+            Quantity::from("0.600"),
+        );
+        let (_, corrective) = handle_execution_report(
+            ExecutionReport::Fill(old_fill),
+            &state,
+            &emitter,
+            &ws_client,
+            &make_http_client(),
+            &mut pending_cloids,
+            UnixNanos::default(),
+        );
+        assert!(corrective.is_none());
+
+        let new_fill = make_fill_report_with_qty(
+            Some("O-HER-5979-PROMOTED"),
+            new_voi,
+            "T-5979-2",
+            Quantity::from("0.400"),
+        );
+        let (_, corrective) = handle_execution_report(
+            ExecutionReport::Fill(new_fill),
+            &state,
+            &emitter,
+            &ws_client,
+            &make_http_client(),
+            &mut pending_cloids,
+            UnixNanos::default(),
+        );
+
+        let _ = drain_events(&mut rx);
+        let (corr_cid, queued) =
+            corrective.expect("terminal fill with live replacement must queue cancel");
+        assert_eq!(corr_cid, cid);
+        assert!(matches!(
+            queued,
+            CorrectiveAction::Cancel {
+                asset: 0,
+                oid: 445_117_686_214
+            }
+        ));
+        assert!(state.is_filled_replacement_venue_order_id(&VenueOrderId::new(new_voi)));
+    }
+
+    #[rstest]
+    fn test_handle_execution_report_post_filled_replacement_fill_rewrites_to_external() {
+        let ws_client = make_ws_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
+
+        let cid = ClientOrderId::from("O-HER-5979-OVERFILL");
+        let new_voi = "445117686214";
+        state.filled_orders.insert(cid);
+        state.record_filled_replacement_venue_order_id(VenueOrderId::new(new_voi));
+
+        let late_fill_with_cid = make_fill_report_with_qty(
+            Some("O-HER-5979-OVERFILL"),
+            new_voi,
+            "T-5979-LATE-1",
+            Quantity::from("0.200"),
+        );
+        handle_execution_report(
+            ExecutionReport::Fill(late_fill_with_cid),
+            &state,
+            &emitter,
+            &ws_client,
+            &make_http_client(),
+            &mut pending_cloids,
+            UnixNanos::default(),
+        );
+
+        let mut late_fill_no_cid =
+            make_fill_report_with_qty(None, new_voi, "T-5979-LATE-2", Quantity::from("0.100"));
+        late_fill_no_cid.client_order_id = None;
+        handle_execution_report(
+            ExecutionReport::Fill(late_fill_no_cid),
+            &state,
+            &emitter,
+            &ws_client,
+            &make_http_client(),
+            &mut pending_cloids,
+            UnixNanos::default(),
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2);
+        for event in events {
+            match event {
+                ExecutionEvent::Report(nautilus_common::messages::ExecutionReport::Fill(fill)) => {
+                    assert!(fill.client_order_id.is_none());
+                    assert_eq!(
+                        fill.venue_order_id,
+                        VenueOrderId::new("445117686214-overfill")
+                    );
+                }
+                other => panic!("expected external FillReport, found {other:?}"),
+            }
+        }
     }
 
     /// A further in-flight fill during the corrective's own modify chains
@@ -9008,8 +9252,13 @@ mod tests {
         let _ = drain_events(&mut rx);
         let (_, queued) =
             corrective.expect("a further in-flight fill must chain another corrective");
-        assert_eq!(queued.oid, 445_117_699_999);
-        assert_eq!(queued.request.size, "0.535".parse::<Decimal>().unwrap());
+        match queued {
+            CorrectiveAction::Reduce { oid, request, .. } => {
+                assert_eq!(oid, 445_117_699_999);
+                assert_eq!(request.size, "0.535".parse::<Decimal>().unwrap());
+            }
+            other => panic!("expected CorrectiveAction::Reduce, found {other:?}"),
+        }
         assert_eq!(state.pending_modify(&cid), Some(VenueOrderId::new(voi3)));
     }
 
