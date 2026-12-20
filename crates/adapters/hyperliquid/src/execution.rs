@@ -2196,7 +2196,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             .await?;
                         }
 
-                        attach_known_client_order_id(&mut report, client_order_id);
+                        attach_known_client_order_id(
+                            &mut report,
+                            client_order_id,
+                            http_client.cached_client_order_id_cloid(&client_order_id),
+                        );
                         log::debug!(
                             "Queried order status for {client_order_id} with oid {}",
                             report.venue_order_id
@@ -2705,7 +2709,12 @@ impl HyperliquidReportClient {
         if let Some(report) = &mut report
             && let Some(client_order_id) = cmd.client_order_id
         {
-            attach_known_client_order_id(report, client_order_id);
+            attach_known_client_order_id(
+                report,
+                client_order_id,
+                self.http_client
+                    .cached_client_order_id_cloid(&client_order_id),
+            );
         }
 
         if let Some(report) = &mut report {
@@ -4271,8 +4280,20 @@ fn validate_query_order_fills(
     Ok(fills)
 }
 
-fn attach_known_client_order_id(report: &mut OrderStatusReport, client_order_id: ClientOrderId) {
-    if report.client_order_id.is_none() {
+fn attach_known_client_order_id(
+    report: &mut OrderStatusReport,
+    client_order_id: ClientOrderId,
+    cached_cloid: Option<Cloid>,
+) {
+    let should_attach = match report.client_order_id {
+        None => true,
+        Some(reported_id) => Cloid::from_hex(reported_id.as_str()).is_ok_and(|reported_cloid| {
+            reported_cloid == Cloid::from_client_order_id(client_order_id)
+                || cached_cloid.is_some_and(|cached| reported_cloid == cached)
+        }),
+    };
+
+    if should_attach {
         report.client_order_id = Some(client_order_id);
     }
 }
@@ -6255,7 +6276,7 @@ mod tests {
         let mut report = make_status_report(None, "55030848197", OrderStatus::Accepted);
         let client_order_id = ClientOrderId::new("O-ATTACH-001");
 
-        attach_known_client_order_id(&mut report, client_order_id);
+        attach_known_client_order_id(&mut report, client_order_id, None);
 
         assert_eq!(report.client_order_id, Some(client_order_id));
         assert_eq!(report.venue_order_id, VenueOrderId::new("55030848197"));
@@ -6263,22 +6284,50 @@ mod tests {
     }
 
     #[rstest]
-    fn oid_query_keeps_the_api_reported_client_order_id() {
+    fn oid_query_rewrites_matching_derived_cloid_to_known_client_order_id() {
+        let client_order_id = ClientOrderId::new("O-20240101-000002");
+        let cloid_hex = Cloid::from_client_order_id(client_order_id).to_hex();
+        let mut report =
+            make_status_report(Some(cloid_hex.as_str()), "222222", OrderStatus::Canceled);
+
+        attach_known_client_order_id(&mut report, client_order_id, None);
+
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, VenueOrderId::new("222222"));
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+    }
+
+    #[rstest]
+    fn oid_query_rewrites_matching_cached_cloid_to_known_client_order_id() {
+        let client_order_id = ClientOrderId::new("O-CUSTOM-001");
+        let explicit_cloid = Cloid::from_hex("0x0123456789abcdef0123456789abcdef").unwrap();
         let mut report = make_status_report(
-            Some("0x72a3c2f2de33c2c74640ad7f8d11ed74"),
-            "222222",
+            Some("0x0123456789ABCDEF0123456789ABCDEF"),
+            "222223",
             OrderStatus::Canceled,
         );
-        let client_order_id = ClientOrderId::new("O-20240101-000002");
 
-        attach_known_client_order_id(&mut report, client_order_id);
+        attach_known_client_order_id(&mut report, client_order_id, Some(explicit_cloid));
+
+        assert_eq!(report.client_order_id, Some(client_order_id));
+    }
+
+    #[rstest]
+    #[case::different_cloid_hex(
+        Cloid::from_client_order_id(ClientOrderId::new("O-OTHER-001")).to_hex()
+    )]
+    #[case::different_logical_id("O-OTHER-001".to_string())]
+    fn oid_query_preserves_different_api_reported_client_order_id(#[case] reported: String) {
+        let client_order_id = ClientOrderId::new("O-20240101-000002");
+        let mut report =
+            make_status_report(Some(reported.as_str()), "222224", OrderStatus::Canceled);
+
+        attach_known_client_order_id(&mut report, client_order_id, None);
 
         assert_eq!(
             report.client_order_id,
-            Some(ClientOrderId::new("0x72a3c2f2de33c2c74640ad7f8d11ed74"))
+            Some(ClientOrderId::new(reported.as_str()))
         );
-        assert_eq!(report.venue_order_id, VenueOrderId::new("222222"));
-        assert_eq!(report.order_status, OrderStatus::Canceled);
     }
 
     fn make_status_report(

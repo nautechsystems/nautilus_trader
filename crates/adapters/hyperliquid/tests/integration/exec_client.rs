@@ -6542,9 +6542,8 @@ async fn test_generate_order_status_report_terminal_oid_fallback_returns_report(
     #[values(false, true)] worker: bool,
 ) {
     // Live order no longer in frontendOpenOrders (cloid-open miss), oid fallback
-    // finds the terminal record. The returned report carries the API-reported
-    // cloid (as hex) on `client_order_id`; downstream Python resolver remaps
-    // it to the logical identifier.
+    // finds the terminal record and remaps the matching cloid hex back to the
+    // queried logical `client_order_id`.
     let coid = ClientOrderId::new("O-20240101-000002");
     let cloid_hex = Cloid::from_client_order_id(coid).to_hex();
 
@@ -6583,9 +6582,65 @@ async fn test_generate_order_status_report_terminal_oid_fallback_returns_report(
     assert_eq!(report.venue_order_id, VenueOrderId::from("222222"));
     assert_eq!(
         report.client_order_id,
-        Some(ClientOrderId::new(cloid_hex.as_str())),
-        "report preserves the API-reported cloid for downstream resolution",
+        Some(coid),
+        "report remaps matching cloid hex to the queried client_order_id",
     );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_query_order_oid_fallback_rewrites_matching_cloid_to_client_order_id() {
+    let order = query_recovery_order();
+    let coid = order.client_order_id();
+    let cloid_hex = Cloid::from_client_order_id(coid).to_hex();
+    let oid = order.venue_order_id().expect("recovery order has oid");
+
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.order_status_response.lock().await = Some(json!({
+        "status": "order",
+        "order": {
+            "order": {
+                "coin": "ETH",
+                "side": "B",
+                "limitPx": "2000.0",
+                "sz": "0.0",
+                "oid": 900_029,
+                "timestamp": 1_700_000_000_000_u64,
+                "origSz": "1.0",
+                "cloid": cloid_hex,
+            },
+            "status": "canceled",
+            "statusTimestamp": 1_700_001_000_000_u64,
+        }
+    }));
+    *state.user_fills_response.lock().await = Some(json!([]));
+
+    let (mut client, mut rx, _cache, _engine) = query_recovery_client(state.clone(), order).await;
+
+    client
+        .query_order(make_query_order_cmd(coid, Some(oid)))
+        .unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut report = None;
+    while let Ok(event) = rx.try_recv() {
+        if let ExecutionEvent::Report(nautilus_common::messages::ExecutionReport::Order(r)) = event
+        {
+            report = Some(r);
+            break;
+        }
+    }
+    let report = report.expect("expected OrderStatusReport from query_order");
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.venue_order_id, oid);
+    assert_eq!(report.client_order_id, Some(coid));
 
     client.disconnect().await.unwrap();
 }
