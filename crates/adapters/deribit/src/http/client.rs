@@ -87,8 +87,8 @@ use crate::{
         consts::{
             DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_API_PATH, DERIBIT_GLOBAL_RATE_KEY,
             DERIBIT_HTTP_ACCOUNT_QUOTA, DERIBIT_HTTP_ORDER_QUOTA, DERIBIT_HTTP_REST_QUOTA,
-            DERIBIT_HTTP_TRANSACTION_LOG_QUOTA, DERIBIT_ORDER_RATE_KEY, DERIBIT_VENUE,
-            JSONRPC_VERSION,
+            DERIBIT_HTTP_TICKER_BOOK_QUOTA, DERIBIT_HTTP_TRANSACTION_LOG_QUOTA,
+            DERIBIT_ORDER_RATE_KEY, DERIBIT_TICKER_BOOK_RATE_KEY, DERIBIT_VENUE, JSONRPC_VERSION,
         },
         credential::{Credential, credential_env_vars},
         enums::DeribitEnvironment,
@@ -120,6 +120,8 @@ pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
 const INSTRUMENT_METHOD: &str = "public/get_instrument";
 const INSTRUMENT_REQUEST_CONCURRENCY: usize = 4;
+const ORDER_BOOK_METHOD: &str = "public/get_order_book";
+const TICKER_METHOD: &str = "public/ticker";
 const TRANSACTION_LOG_METHOD: &str = "private/get_transaction_log";
 const RETRY_AFTER_HEADER: &str = "Retry-After";
 
@@ -200,6 +202,10 @@ impl DeribitRawHttpClient {
                 *DERIBIT_HTTP_ACCOUNT_QUOTA,
             ),
             (
+                DERIBIT_TICKER_BOOK_RATE_KEY.to_string(),
+                *DERIBIT_HTTP_TICKER_BOOK_QUOTA,
+            ),
+            (
                 format!("deribit:{TRANSACTION_LOG_METHOD}"),
                 *DERIBIT_HTTP_TRANSACTION_LOG_QUOTA,
             ),
@@ -219,8 +225,12 @@ impl DeribitRawHttpClient {
             keys.push(DERIBIT_ACCOUNT_RATE_KEY.to_string());
         }
 
-        // Add method-specific key
-        keys.push(format!("deribit:{method}"));
+        let method_key = match method {
+            ORDER_BOOK_METHOD | TICKER_METHOD => DERIBIT_TICKER_BOOK_RATE_KEY.to_string(),
+            _ => format!("deribit:{method}"),
+        };
+
+        keys.push(method_key);
 
         keys
     }
@@ -718,8 +728,7 @@ impl DeribitRawHttpClient {
         &self,
         params: GetOrderBookParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitOrderBook>, DeribitHttpError> {
-        self.send_request("public/get_order_book", params, false)
-            .await
+        self.send_request(ORDER_BOOK_METHOD, params, false).await
     }
 
     /// Gets a single order by its ID.
@@ -860,7 +869,7 @@ impl DeribitRawHttpClient {
         &self,
         params: GetTickerParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitTicker>, DeribitHttpError> {
-        self.send_request("public/ticker", params, false).await
+        self.send_request(TICKER_METHOD, params, false).await
     }
 
     /// Gets positions for a specific currency.
@@ -2670,6 +2679,9 @@ fn option_payout(option: &CryptoOption, delivery_price: Decimal) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+    use std::{future::poll_fn, pin::pin, sync::mpsc, task::Poll, time::Duration};
+
+    use futures_util::poll;
     use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
@@ -2883,16 +2895,71 @@ mod tests {
     }
 
     #[rstest]
-    #[case("private/buy", vec![DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY])]
-    #[case("private/get_account_summaries", vec![DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ACCOUNT_RATE_KEY])]
-    #[case("public/get_instruments", vec![DERIBIT_GLOBAL_RATE_KEY])]
+    #[case(ORDER_BOOK_METHOD, vec![DERIBIT_GLOBAL_RATE_KEY, DERIBIT_TICKER_BOOK_RATE_KEY])]
+    #[case(TICKER_METHOD, vec![DERIBIT_GLOBAL_RATE_KEY, DERIBIT_TICKER_BOOK_RATE_KEY])]
+    #[case("public/get_instruments", vec![DERIBIT_GLOBAL_RATE_KEY, "deribit:public/get_instruments"])]
+    #[case("private/buy", vec![DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY, "deribit:private/buy"])]
+    #[case("private/get_account_summaries", vec![
+        DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ACCOUNT_RATE_KEY, "deribit:private/get_account_summaries"
+    ])]
+    #[case(TRANSACTION_LOG_METHOD, vec![DERIBIT_GLOBAL_RATE_KEY, "deribit:private/get_transaction_log"])]
     fn test_rate_limit_keys(#[case] method: &str, #[case] expected_keys: Vec<&str>) {
-        let keys = DeribitRawHttpClient::rate_limit_keys(method);
+        assert_eq!(DeribitRawHttpClient::rate_limit_keys(method), expected_keys);
+    }
 
-        for key in &expected_keys {
-            assert!(keys.contains(&key.to_string()));
-        }
-        assert!(keys.contains(&format!("deribit:{method}")));
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn ticker_and_book_share_burst_and_refill_with_global_quota() {
+        let client = probe_client(
+            "http://127.0.0.1:1/api/v2",
+            probe_retry_config(0, 5_000, 5_000),
+        );
+
+        let keys = |method| {
+            DeribitRawHttpClient::rate_limit_keys(method)
+                .iter()
+                .map(|key| Ustr::from(key.as_str()))
+                .collect::<Vec<_>>()
+        };
+
+        let book = keys(ORDER_BOOK_METHOD);
+        let ticker = keys(TICKER_METHOD);
+        let instruments = keys("public/get_instruments");
+        let global = [Ustr::from(DERIBIT_GLOBAL_RATE_KEY); 94];
+        let reserve = |keys| client.client.await_rate_limits(Some(keys));
+
+        reserve(&global).await.unwrap();
+
+        let mixed_burst = async {
+            tokio::try_join!(
+                reserve(&book),
+                reserve(&ticker),
+                reserve(&book),
+                reserve(&ticker),
+                reserve(&book),
+            )
+        };
+
+        assert!(matches!(poll!(pin!(mixed_burst)), Poll::Ready(Ok(_))));
+        assert!(poll!(pin!(reserve(&ticker))).is_pending());
+        assert!(matches!(
+            poll!(pin!(reserve(&instruments))),
+            Poll::Ready(Ok(()))
+        ));
+
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(poll!(pin!(reserve(&instruments))).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            poll!(pin!(reserve(&instruments))),
+            Poll::Ready(Ok(()))
+        ));
+
+        tokio::time::advance(Duration::from_millis(949)).await;
+        assert!(poll!(pin!(reserve(&book))).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(poll!(pin!(reserve(&ticker))), Poll::Ready(Ok(()))));
+        assert!(poll!(pin!(reserve(&book))).is_pending());
     }
 
     #[rstest]
@@ -3236,6 +3303,107 @@ mod tests {
         assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(2)));
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(started.elapsed() < tokio::time::Duration::from_millis(500));
+    }
+
+    #[rstest]
+    #[case::retry_exhaustion(false, 2)]
+    #[case::cancellation(true, 1)]
+    #[tokio::test(start_paused = true)]
+    async fn throttled_book_retry_waits_for_shared_quota(
+        #[case] cancel: bool,
+        #[case] expected_attempts: usize,
+    ) {
+        // Keep the paused clock from auto-advancing while the loopback peer handles I/O
+        let (release_clock, hold_clock) = mpsc::channel();
+
+        let clock_guard =
+            tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(30)));
+        let rejected: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/ws_error.json")).unwrap();
+        let mut rejected_retry = rejected.clone();
+        rejected_retry["id"] = json!(2);
+
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Json(rejected),
+            ProbeStep::Json(rejected_retry),
+        ])
+        .await;
+        let mut config = probe_retry_config(1, 5_000, 5_000);
+        config.immediate_first = true;
+        let client = probe_client(&probe.url, config);
+        let ticker_keys = DeribitRawHttpClient::rate_limit_keys(TICKER_METHOD)
+            .iter()
+            .map(|key| Ustr::from(key.as_str()))
+            .collect::<Vec<_>>();
+
+        for _ in 0..4 {
+            client
+                .client
+                .await_rate_limits(Some(&ticker_keys))
+                .await
+                .unwrap();
+        }
+
+        let params = GetOrderBookParams::new("BTC-PERPETUAL".to_string(), Some(5));
+        let mut request = pin!(client.get_order_book(params));
+
+        let retry_started = poll_fn(|context| {
+            assert!(request.as_mut().poll(context).is_pending());
+
+            // Each attempt allocates its request ID before transport quota admission
+            if client.request_id.load(Ordering::Relaxed) == 3 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), retry_started)
+            .await
+            .expect("retry must reach the quota wait");
+        assert_eq!(probe.requests.lock().await.len(), 1);
+
+        if cancel {
+            client.cancellation_token().cancel();
+        } else {
+            tokio::time::advance(Duration::from_millis(1001)).await;
+        }
+
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap_err();
+        let requests = probe.requests.lock().await;
+        probe.server.abort();
+
+        if cancel {
+            assert!(matches!(error, DeribitHttpError::Canceled(_)));
+        } else {
+            assert!(matches!(
+                error,
+                DeribitHttpError::DeribitError {
+                    error_code: 10028,
+                    ref message,
+                    retry_after: None,
+                } if message == "too_many_requests"
+            ));
+            let reserve = client.client.await_rate_limits(Some(&ticker_keys));
+            assert!(poll!(pin!(reserve)).is_pending());
+        }
+
+        assert_eq!(requests.len(), expected_attempts);
+
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(request["id"], index + 1);
+            assert_eq!(request["method"], ORDER_BOOK_METHOD);
+            assert_eq!(
+                request["params"],
+                json!({"instrument_name": "BTC-PERPETUAL", "depth": 5})
+            );
+        }
+
+        release_clock.send(()).unwrap();
+        clock_guard.await.unwrap().unwrap();
     }
 
     #[rstest]

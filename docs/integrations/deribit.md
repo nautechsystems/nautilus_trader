@@ -851,15 +851,30 @@ server-side checks.
 
 ### HTTP limits
 
-Every HTTP request consumes the global bucket and a `deribit:{method}` bucket. Per-method buckets
-default to the global quota. Order and account methods also consume their category bucket.
+Every HTTP request consumes `deribit:global`. Ticker and book snapshot requests use the shared
+`deribit:ticker_book` bucket in place of `deribit:{method}`. Order and account methods also
+consume their category buckets.
 
-| Bucket / key       | Adapter bucket        | Notes                                                          |
-| ------------------ | --------------------- | -------------------------------------------------------------- |
-| `deribit:global`   | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
-| `deribit:orders`   | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
-| `deribit:account`  | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
-| `deribit:{method}` | 20 req/sec, 100 burst | Per-method bucket; falls back to the global quota.             |
+| Bucket / key          | Adapter bucket        | Notes                                                          |
+| --------------------- | --------------------- | -------------------------------------------------------------- |
+| `deribit:global`      | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
+| `deribit:orders`      | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
+| `deribit:account`     | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
+| `deribit:ticker_book` | 1 req/sec, 5 burst    | Shared by HTTP ticker and book snapshot requests.              |
+| `deribit:{method}`    | 20 req/sec, 100 burst | Default per-method quota for other HTTP requests.              |
+
+Deribit applies a combined production limit of 1 request per second with a burst of 5 to
+`public/ticker`, `public/get_order_book`, and `public/get_order_book_by_instrument_id`.
+Each call also counts against the default non-matching-engine budget. Deribit counts
+authenticated requests per sub-account and unauthenticated requests per IP address.
+Production and Testnet use separate venue credit pools. See the
+[Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+The adapter applies this local limit to unauthenticated `public/ticker` and `public/get_order_book`
+requests on both networks. Each HTTP client has its own local buckets, which its clones share.
+Clients on the same network and outgoing IP address can draw from the same venue pool.
+
+Use ticker and book WebSocket subscriptions for continuous updates.
 
 ### WebSocket limits
 
@@ -910,6 +925,7 @@ The Nautilus adapter implements broad token bucket rate limiters configured as:
 - `DERIBIT_HTTP_REST_QUOTA`: 20 req/sec with 100 burst (global and per-method HTTP)
 - `DERIBIT_HTTP_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine HTTP)
 - `DERIBIT_HTTP_ACCOUNT_QUOTA`: 5 req/sec with 5 burst (account HTTP)
+- `DERIBIT_HTTP_TICKER_BOOK_QUOTA`: 1 req/sec with 5 burst (HTTP ticker and book snapshots combined)
 - `DERIBIT_HTTP_TRANSACTION_LOG_QUOTA`: 1 req/sec (`private/get_transaction_log`)
 - `DERIBIT_WS_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine WebSocket)
 - `DERIBIT_WS_SUBSCRIPTION_QUOTA`: 3 req/sec with 10 burst (subscribe, unsubscribe, and other non-order requests)
@@ -918,7 +934,7 @@ For more details, see the
 [Rate limits article](https://docs.deribit.com/articles/rate-limits).
 
 :::warning
-Deribit returns error code `10028` (too_many_requests) when you exceed the allowed quota.
+When credits run out, Deribit returns `too_many_requests` (code `10028`) and can close the session.
 Repeated violations may result in temporary throttling.
 :::
 
