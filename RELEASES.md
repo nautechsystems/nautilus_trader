@@ -113,6 +113,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Added sequence-based comparisons to the Polymarket live book stress harness
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
 - Optimized order book snapshot export, market-by-order deletion, and price grouping

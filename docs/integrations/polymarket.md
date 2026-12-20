@@ -2740,22 +2740,28 @@ recovery. It uses Polymarket public market data, submits no orders, and subscrib
 from each of the six open, order-accepting markets with the highest 24-hour volume. Each book has
 its own connection (`ws_max_subscriptions` is 1).
 
-The harness checks legacy-feed batches against the book stream contract. Its oracles use timestamps and
-hashes for comparisons. The adapter's NEX tests separately exercise sequence gaps and replays.
-Two oracles compare the best 20 levels:
+The harness checks emitted batches against the book stream contract. The adapter's NEX tests cover
+sequence gaps and replays separately. The harness uses two oracles to compare the best 20 levels.
 
-- **Same connection**: reconstructs the raw feed and aligns `book` snapshots and `price_change`
-  updates by timestamp. The emitted deltas carry no venue sequence. Unaligned batches are skipped.
-- **Separate connections**: compare full venue snapshots with emitted states at matching hashes and timestamps.
-  A later comparable incremental batch completes the preceding burst; snapshots and skipped batches discard
-  unfinished incremental state. Intermediate batches can share the final hash and are not compared with that final state.
+- The **same-connection oracle** reconstructs the raw feed and aligns emitted batches with raw
+  `book` snapshots or `price_change` updates by event kind and timestamp. An emitted batch with no
+  matching raw event fails the check. The oracle skips comparison if it recorded the event but has
+  no usable view, for example when conflicting states share the same event kind and timestamp.
+  Identical replays remain comparable.
+- The **separate-connection oracle** takes the outcome token, publisher `epoch`, and `seq` from
+  that raw event and finds an independent snapshot at the same position. Emitted deltas carry no
+  venue sequence, and the independent snapshot can have a different timestamp. The oracle skips
+  attribution when one timestamp covers different comparison keys or a raw batch includes a sequence
+  replay. For legacy frames carrying a non-empty hash and neither `epoch` nor `seq`, it compares
+  by hash and timestamp.
+  The next comparable update with a strictly newer event timestamp completes the preceding legacy
+  burst. An equal-timestamp update replaces its pending sample. Snapshots and skipped batches
+  discard unfinished bursts because intermediate updates can carry the final hash.
 
-Both oracles skip conflicting raw states with the same event kind and timestamp as ambiguous;
-identical replays remain comparable.
-
-The raw oracle records timestamp regressions even for dropped events, including gated updates before
-an older initial snapshot. Independent incremental comparisons resume only after a current snapshot
-restores the baseline; `oracle_skipped` counts skipped incremental states.
+The same-connection oracle records timestamp regressions even for dropped events, including gated
+updates before an older initial snapshot. Independent incremental comparisons resume after a current
+snapshot restores the baseline. For samples with a comparison key, `oracle_skipped` counts those
+excluded by the timestamp checks.
 
 Each book needs at least one aligned independent comparison per session. Before restart or stop,
 the harness waits up to 120 seconds for missing samples, then fails if any remain missing.
