@@ -46,7 +46,7 @@ use ustr::Ustr;
 
 use crate::{
     actor::{
-        BarWarmupBuffer, DataActor, DataActorNative, ResponseScope, callbacks_queued,
+        BarWarmupBuffer, DataActor, DataActorNative, GroupStep, ResponseScope, callbacks_queued,
         data_actor::queue_released_bars,
         indicators::Indicators,
         registry::{
@@ -595,6 +595,7 @@ fn queue_response<T>(
             scope: None,
             wrapper: None,
             group: None,
+            group_step: None,
         })
     });
 
@@ -603,12 +604,15 @@ fn queue_response<T>(
     }
 }
 
-// Queues the delivery of the ready groups behind the replay they wait for. The terminal envelope
-// only names the origin request and reaches no hook
+// Queues the delivery of the ready groups behind the replay they wait for, unless a pending group
+// step delivers them. The terminal envelope only names the origin request and reaches no hook
 fn queue_groups<T>(actor: &T, origin: ResponseScope, request_id: UUID4)
 where
     T: DataActor + HookOwner + Debug + 'static,
 {
+    let Some(group_step) = actor.core().queue_group_step() else {
+        return;
+    };
     let actor_id = actor.core().actor_id().inner();
     let instance = actor.instance();
     let envelope = DataResponseEnvelope::terminal(request_id, None);
@@ -623,6 +627,7 @@ where
             scope: Some(origin),
             wrapper: None,
             group: None,
+            group_step: Some(group_step),
         })
     });
 }
@@ -639,6 +644,7 @@ struct ResponseCallback {
     scope: Option<ResponseScope>,
     wrapper: Option<PyDataResponse>,
     group: Option<ResponseGroup>,
+    group_step: Option<GroupStep>,
 }
 
 // `scope` is `None` for a group that its request state does not accept, which calls no hook
@@ -731,6 +737,8 @@ where
                     }
                 }
                 ResponseStage::Groups => {
+                    // Once the step runs, groups that wait for a later replay queue the next one
+                    self.group_step = None;
                     let origin = self.scope.as_mut()?;
                     origin.leave();
                     if !core.is_response_current(origin) {

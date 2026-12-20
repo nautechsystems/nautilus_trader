@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
+use std::rc::Weak;
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use ahash::{AHashMap, AHashSet};
@@ -28,6 +30,8 @@ pub(super) struct RequestLifecycle {
     ready: VecDeque<UUID4>,
     generation: Rc<()>,
     depth: Rc<Cell<usize>>,
+    #[cfg(feature = "python")]
+    group_step: Weak<()>,
 }
 
 impl RequestLifecycle {
@@ -140,10 +144,22 @@ impl RequestLifecycle {
         true
     }
 
-    // Ready groups notify once every response scope ends, as in `next_group_response`
     #[cfg(feature = "python")]
-    pub(super) fn has_deliverable_groups(&self) -> bool {
-        self.depth.get() == 0 && !self.ready.is_empty()
+    pub(super) fn has_ready_groups(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    // A queued group step delivers every group ready when it runs, so a pending step also serves
+    // the groups that become ready before it
+    #[cfg(feature = "python")]
+    pub(super) fn queue_group_step(&mut self) -> Option<GroupStep> {
+        if self.group_step.strong_count() != 0 {
+            return None;
+        }
+
+        let step = Rc::new(());
+        self.group_step = Rc::downgrade(&step);
+        Some(GroupStep { _pending: step })
     }
 
     pub(super) fn next_group_response(
@@ -202,6 +218,8 @@ impl Clone for RequestLifecycle {
             ready: self.ready.clone(),
             generation: Rc::new(()),
             depth: Rc::default(),
+            #[cfg(feature = "python")]
+            group_step: Weak::new(),
         }
     }
 }
@@ -217,6 +235,12 @@ struct RequestGroup {
     children: Vec<UUID4>,
     remaining: usize,
     handler: Option<TypedHandler<DataResponseEnvelope>>,
+}
+
+/// Keeps a queued group step pending until the step runs or is dropped.
+#[cfg(feature = "python")]
+pub(crate) struct GroupStep {
+    _pending: Rc<()>,
 }
 
 pub(crate) struct ResponseScope {
