@@ -684,7 +684,10 @@ pub trait Order: 'static + Send {
         Some(report)
     }
 
-    fn is_triggered(&self) -> Option<bool>; // TODO: Temporary on trait
+    /// Returns the recorded trigger flag, or `None` for `Market`, `Limit`, and `MarketToLimit`.
+    ///
+    /// Market-style conditional orders can execute on trigger while the flag is `Some(false)`.
+    fn is_triggered(&self) -> Option<bool>;
 
     fn set_position_id(&mut self, position_id: Option<PositionId>);
 

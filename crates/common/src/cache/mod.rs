@@ -2045,10 +2045,6 @@ impl Cache {
     pub fn add_mark_price(&mut self, mark_price: MarkPriceUpdate) -> anyhow::Result<()> {
         log::debug!("Adding `MarkPriceUpdate` for {}", mark_price.instrument_id);
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let mark_prices_deque = self
             .mark_prices
             .entry(mark_price.instrument_id)
@@ -2070,10 +2066,6 @@ impl Cache {
             index_price.instrument_id
         );
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let index_prices_deque = self
             .index_prices
             .entry(index_price.instrument_id)
@@ -2094,10 +2086,6 @@ impl Cache {
             "Adding `FundingRateUpdate` for {}",
             funding_rate.instrument_id
         );
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let funding_rates_deque = self
             .funding_rates
@@ -2152,10 +2140,6 @@ impl Cache {
     )]
     pub fn add_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentStatus` for {}", status.instrument_id);
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let statuses_deque = self
             .instrument_statuses

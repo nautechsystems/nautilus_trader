@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use super::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit, order::BookOrder};
+#[cfg(any(test, feature = "test-support", feature = "python"))]
+use crate::types::{Price, Quantity};
 use crate::{
     enums::OrderSide,
     identifiers::InstrumentId,
@@ -258,6 +260,60 @@ impl OrderBookDepth {
             ARROW_TIMESTAMP_NANOSECOND.to_string(),
         );
         metadata
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "python"))]
+    pub(crate) fn stub(levels: usize) -> Self {
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let flags = 0;
+        let sequence = 0;
+        let ts_event = 1;
+        let ts_init = 2;
+
+        let mut bids = SmallVec::<[BookOrder; DEPTH_INLINE_LEN]>::with_capacity(levels);
+        let mut asks = SmallVec::<[BookOrder; DEPTH_INLINE_LEN]>::with_capacity(levels);
+
+        let mut price = 99.00;
+        let mut quantity = 100.0;
+
+        for i in 0..levels {
+            bids.push(BookOrder::new(
+                OrderSide::Buy,
+                Price::new(price, 2),
+                Quantity::new(quantity, 0),
+                (i + 1) as u64,
+            ));
+
+            price -= 1.0;
+            quantity += 100.0;
+        }
+
+        let mut price = 100.00;
+        let mut quantity = 100.0;
+
+        for i in 0..levels {
+            asks.push(BookOrder::new(
+                OrderSide::Sell,
+                Price::new(price, 2),
+                Quantity::new(quantity, 0),
+                (i + levels + 1) as u64,
+            ));
+
+            price += 1.0;
+            quantity += 100.0;
+        }
+
+        Self::new(
+            instrument_id,
+            bids,
+            asks,
+            std::iter::repeat_n(1, levels),
+            std::iter::repeat_n(1, levels),
+            flags,
+            sequence,
+            ts_event.into(),
+            ts_init.into(),
+        )
     }
 }
 
@@ -1053,10 +1109,29 @@ mod tests {
         assert_eq!(depth.asks[0].price, Price::from("100.0"));
         assert_eq!(depth.bids[0].price, Price::from("99.0"));
         assert_eq!(depth.bids[9].price, Price::from("90.0"));
-        assert_eq!(depth.bid_counts.len(), 10);
-        assert_eq!(depth.ask_counts.len(), 10);
-        assert_eq!(depth.bid_counts[0], 1);
-        assert_eq!(depth.ask_counts[0], 1);
+        assert_eq!(depth.bid_counts.as_slice(), &[1; 10]);
+        assert_eq!(depth.ask_counts.as_slice(), &[1; 10]);
+        assert_eq!(
+            depth
+                .bids
+                .iter()
+                .map(|order| order.order_id)
+                .collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            depth
+                .asks
+                .iter()
+                .map(|order| order.order_id)
+                .collect::<Vec<_>>(),
+            (11..=20).collect::<Vec<_>>(),
+        );
+
+        for order in depth.bids.iter().chain(&depth.asks) {
+            assert_eq!((order.price.precision, order.size.precision), (2, 0));
+        }
+
         assert_eq!(depth.flags, 0);
         assert_eq!(depth.sequence, 0);
         assert_eq!(depth.ts_event, UnixNanos::from(1));

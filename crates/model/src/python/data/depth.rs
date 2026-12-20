@@ -36,10 +36,8 @@ use crate::{
         depth::{DEPTH10_LEN, OrderBookDepth},
         order::BookOrder,
     },
-    enums::OrderSide,
     identifiers::InstrumentId,
     python::common::PY_MODULE_MODEL,
-    types::{Price, Quantity},
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -200,65 +198,10 @@ impl OrderBookDepth {
         Ok(py_dict)
     }
 
-    // TODO: Expose this properly from a test stub provider
     #[staticmethod]
     #[pyo3(name = "get_stub")]
     fn py_get_stub() -> Self {
-        let instrument_id = InstrumentId::from("AAPL.XNAS");
-        let flags = 0;
-        let sequence = 0;
-        let ts_event = 1;
-        let ts_init = 2;
-
-        let mut bids: [BookOrder; DEPTH10_LEN] = [BookOrder::default(); DEPTH10_LEN];
-        let mut asks: [BookOrder; DEPTH10_LEN] = [BookOrder::default(); DEPTH10_LEN];
-
-        // Create bids
-        let mut price = 99.00;
-        let mut quantity = 100.0;
-
-        for (i, order) in bids.iter_mut().take(DEPTH10_LEN).enumerate() {
-            *order = BookOrder::new(
-                OrderSide::Buy,
-                Price::new(price, 2),
-                Quantity::new(quantity, 0),
-                (i + 1) as u64,
-            );
-
-            price -= 1.0;
-            quantity += 100.0;
-        }
-
-        // Create asks
-        let mut price = 100.00;
-        let mut quantity = 100.0;
-
-        for (i, order) in asks.iter_mut().take(DEPTH10_LEN).enumerate() {
-            *order = BookOrder::new(
-                OrderSide::Sell,
-                Price::new(price, 2),
-                Quantity::new(quantity, 0),
-                (i + 11) as u64,
-            );
-
-            price += 1.0;
-            quantity += 100.0;
-        }
-
-        let bid_counts: [u32; 10] = [1; 10];
-        let ask_counts: [u32; 10] = [1; 10];
-
-        Self::new(
-            instrument_id,
-            bids,
-            asks,
-            bid_counts,
-            ask_counts,
-            flags,
-            sequence,
-            ts_event.into(),
-            ts_init.into(),
-        )
+        Self::stub(DEPTH10_LEN)
     }
 
     /// Returns a new object from the given dictionary representation.
@@ -306,5 +249,31 @@ impl OrderBookDepth {
         #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
     ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::data::stubs::stub_depth10;
+
+    #[rstest]
+    fn test_get_stub_matches_rust_fixture() {
+        Python::initialize();
+        Python::attach(|py| {
+            let depth = py
+                .get_type::<OrderBookDepth>()
+                .call_method0("get_stub")
+                .unwrap()
+                .extract::<OrderBookDepth>()
+                .unwrap();
+
+            assert_eq!(
+                depth.to_json_bytes().unwrap(),
+                stub_depth10().to_json_bytes().unwrap(),
+            );
+        });
     }
 }

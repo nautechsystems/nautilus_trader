@@ -70,7 +70,7 @@ use crate::{
     clock::{Clock, ClockApi},
     component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
     enums::{ComponentState, ComponentTrigger},
-    logging::{CMD, RECV, REQ, SEND},
+    logging::{CMD, RECV, SEND},
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
@@ -4735,18 +4735,6 @@ impl DataActorCore {
             .into_unsubscribe(UUID4::new(), self.timestamp_ns())
             .unwrap_or(fallback);
         self.send_data_cmd(command);
-    }
-
-    #[allow(dead_code)]
-    fn send_data_req(&self, request: &RequestCommand) {
-        if self.config.log_commands {
-            log::info!("{REQ}{SEND} {request:?}");
-        }
-
-        // For now, simplified approach - data requests without dynamic handlers
-        // TODO: Implement proper dynamic dispatch for response handlers
-        let endpoint = MessagingSwitchboard::data_engine_queue_execute();
-        msgbus::send_any(endpoint, request.as_any());
     }
 
     /// Sends a shutdown command to the system with an optional reason.

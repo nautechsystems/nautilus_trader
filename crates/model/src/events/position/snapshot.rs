@@ -116,8 +116,8 @@ impl PositionSnapshot {
             realized_return: Some(position.realized_return), // TODO: Standardize
             realized_pnl: position.realized_pnl,
             unrealized_pnl,
-            commissions: position.commissions.values().copied().collect(), // TODO: Optimize
-            duration_ns: Some(position.duration_ns),                       // TODO: Standardize
+            commissions: position.commissions(),
+            duration_ns: Some(position.duration_ns), // TODO: Standardize
             ts_opened: position.ts_opened,
             ts_closed: position.ts_closed,
             ts_init: position.ts_init,
@@ -231,6 +231,7 @@ mod tests {
         assert_eq!(snapshot.realized_return, Some(position.realized_return));
         assert_eq!(snapshot.realized_pnl, position.realized_pnl);
         assert_eq!(snapshot.unrealized_pnl, unrealized_pnl);
+        assert_eq!(snapshot.commissions, vec![Money::from("2.0 USD")]);
         assert_eq!(snapshot.duration_ns, Some(position.duration_ns));
         assert_eq!(snapshot.ts_opened, position.ts_opened);
         assert_eq!(snapshot.ts_closed, position.ts_closed);
