@@ -2074,13 +2074,16 @@ impl ExecutionClient for DeriveExecutionClient {
             // Pre-flight debug log so a venue 11012-style rejection can be
             // diagnosed without re-running with full payload tracing.
             log::debug!(
-                "Derive submit payload client_order_id={client_order_id} instrument_name={} direction={} order_type={} time_in_force={} amount={} limit_price={}",
+                "Derive submit payload client_order_id={client_order_id} instrument_name={} direction={} order_type={} time_in_force={} amount={} limit_price={} trigger_price={:?} trigger_type={:?} trigger_price_type={:?}",
                 payload.instrument_name.as_str(),
                 payload.direction,
                 payload.order_type,
                 payload.time_in_force,
                 payload.amount,
                 payload.limit_price,
+                payload.trigger_price,
+                payload.trigger_type,
+                payload.trigger_price_type,
             );
 
             let outcome = ws_exec
@@ -7321,12 +7324,12 @@ fn market_order_limit_price(
         OrderSide::Sell => quote.bid_price.as_decimal() * (one - bps / scale),
     };
 
-    let rounded = round_to_tick(raw, tick_size, side);
-    if rounded <= Decimal::ZERO {
+    if raw <= Decimal::ZERO {
         return None;
     }
 
-    Some(rounded)
+    // A positive sell bound below one tick floors to zero, so clamp it to the lowest valid price
+    Some(round_to_tick(raw, tick_size, side).max(tick_size))
 }
 
 fn trigger_market_limit_price(
@@ -7343,12 +7346,12 @@ fn trigger_market_limit_price(
         OrderSide::Sell => trigger_price * (one - bps / scale),
     };
 
-    let rounded = round_to_tick(raw, tick_size, side);
-    if rounded <= Decimal::ZERO {
+    if raw <= Decimal::ZERO {
         return None;
     }
 
-    Some(rounded)
+    // A positive sell bound below one tick floors to zero, so clamp it to the lowest valid price
+    Some(round_to_tick(raw, tick_size, side).max(tick_size))
 }
 
 fn is_derive_trigger_order_type(order_type: OrderType) -> bool {
@@ -8550,6 +8553,33 @@ mod tests {
         assert_eq!(buy, dec!(3618));
         assert_eq!(sell, dec!(3582));
         assert!(zero.is_none());
+    }
+
+    #[rstest]
+    #[case::bid_at_one_tick("0.1", 50)]
+    #[case::max_slippage("12.3", 9_999)]
+    fn test_limit_price_sell_clamps_sub_tick_bound_to_tick(
+        #[case] bid: &str,
+        #[case] slippage_bps: u32,
+    ) {
+        let bid = Price::from(bid);
+
+        let quote = QuoteTick::new(
+            InstrumentId::from("ETH-20270101-1800-C.DERIVE"),
+            bid,
+            Price::from("15.0"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(0),
+            UnixNanos::from(0),
+        );
+
+        let market = market_order_limit_price(&quote, OrderSide::Sell, slippage_bps, dec!(0.1));
+        let trigger =
+            trigger_market_limit_price(bid.as_decimal(), OrderSide::Sell, slippage_bps, dec!(0.1));
+
+        assert_eq!(market, Some(dec!(0.1)));
+        assert_eq!(trigger, Some(dec!(0.1)));
     }
 
     #[rstest]

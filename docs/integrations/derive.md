@@ -530,8 +530,18 @@ types are denied locally with `OrderDenied` before submission, so they cannot fi
 The adapter prices a market order from the cached quote at submission; pricing makes no venue
 request. It applies `market_order_slippage_bps` above the ask for a buy or below the bid for a
 sell, then rounds the limit price up for a buy or down for a sell to the instrument's price
-increment. An order that waits for matching quota signs this bound from submission. If the bound
-is not positive, the adapter emits `OrderRejected` and sends nothing.
+increment. A sell bound below one increment signs at one increment. An order that waits for
+matching quota signs this bound from submission. If the bound is not positive, the adapter emits
+`OrderRejected` and sends nothing.
+
+For an option priced at 200 price increments or less, such as 20 USDC at a 0.1 increment, the
+default 50 bps bound is at most one increment beyond the touch. If the best price moves further
+before the order matches, Derive rejects it with `11009`, and a close on stop leaves the position
+open. The cached quote refreshes once per ticker interval, 1000 ms by default, and keeps its last
+two-sided value while either side of the book is empty. To close options on a thin book, raise
+`market_order_slippage_bps` or submit a reduce-only `IOC` limit order. A ticker interval of 100 ms
+shortens the lag only while both sides are quoted, and only when the first ticker feed for the
+instrument requests it (see [Shared ticker subscription](#shared-ticker-subscription)).
 
 A ticker with an empty side does not remove the last published quote from the cache (see
 [Quotes](#quotes)). A market order on that side still signs its bound from that quote. While the
@@ -972,8 +982,8 @@ and a replace submits no new order. The adapter reports `Expired` when it receiv
 expired status. Market orders never rest.
 [Derive time in force](https://docs.derive.xyz/trading/order-types#time-in-force)
 
-For passive IOC and FOK limits with no liquidity within the limit price, Derive returns
-`11009: Zero liquidity for market or IOC/FOK order`. The order follows the event sequence
+For a market order, or a passive IOC or FOK limit, with no liquidity within its limit price, Derive
+returns `11009: Zero liquidity for market or IOC/FOK order`. The order follows the event sequence
 `OrderInitialized` -> `OrderSubmitted` -> `OrderRejected`. It ends in `Rejected` with zero filled
 quantity and the venue's rejection reason. [Derive error codes](https://docs.derive.xyz/error-codes)
 
