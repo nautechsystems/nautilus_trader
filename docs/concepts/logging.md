@@ -370,6 +370,23 @@ The logging system uses reference counting to track active `LogGuard` instances:
 Abrupt termination can still lose buffered logs. Dispose engines and nodes normally, and keep the guard
 returned by direct `init_logging` calls until the application no longer needs logging.
 
+### Bypass between node sessions
+
+In Rust applications, `nautilus_common::logging::logging_set_bypass` drops new records from log
+output without stopping the writer. Bypass applies to every caller in the process, and a successful
+clear resumes output for all of them. Armed shutdown-on-error handling can still trigger. Use
+`logging_sync_to_disk` to flush queued records during bypass. Calls to `log::logger().flush()`
+skip the flush while bypass is active.
+
+- **Start muted.** Call `logging_set_bypass` before the first logger initialization. Keep
+  `LoggerConfig::bypass_logging` set to `false` so the writer starts and opens any configured log
+  file. For backtests, also keep `BacktestEngineConfig::bypass_logging` set to `false`. Setting either
+  option to `true` at first initialization skips writer creation.
+- **Resume output.** `logging_clear_bypass` resumes output with the same writer and filters. It
+  returns `true` when a writer is running in the current process, including when bypass is already
+  clear. Otherwise it returns `false` and leaves bypass unchanged. `logging_shutdown` ends logging
+  permanently in the current process.
+
 ## Tracing subscriber for external Rust libraries
 
 External Rust crates that use the `tracing` crate can have their log output displayed by enabling

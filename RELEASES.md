@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
+- Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models

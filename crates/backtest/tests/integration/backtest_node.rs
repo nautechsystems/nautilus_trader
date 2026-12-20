@@ -24,6 +24,7 @@ use std::{
     any::Any,
     cell::RefCell,
     fmt::Debug,
+    process::Command,
     rc::Rc,
     str::FromStr,
     sync::{
@@ -32,6 +33,8 @@ use std::{
     },
 };
 
+use ahash::AHashMap;
+use log::LevelFilter;
 use nautilus_backtest::{
     config::{
         BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
@@ -49,6 +52,10 @@ use nautilus_common::{
     actor::{DataActor, DataActorNative},
     component::{Component, component_state},
     enums::ComponentState,
+    logging::{
+        arm_shutdown_on_error, config::LoggerConfig, logging_clear_bypass, logging_set_bypass,
+        logging_shutdown, take_shutdown_on_error_trigger, writer::FileWriterConfig,
+    },
     messages::data::{
         DataCommand, DataResponse, DataResponseEnvelope, RequestCommand, RequestQuotes,
     },
@@ -270,6 +277,111 @@ fn run_config(
         .maybe_chunk_size(chunk_size)
         .build()
         .unwrap()
+}
+
+#[rstest]
+fn test_logging_bypass_resumes_across_node_sessions() {
+    const CHILD: &str = "NAUTILUS_TEST_NODE_LOGGING_BYPASS_CHILD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backtest_node::test_logging_bypass_resumes_across_node_sessions",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let directory = TempDir::new().unwrap();
+    let log_path = directory.path().join("sessions.log");
+    let second_log_path = directory.path().join("second-session.log");
+
+    let file_config = FileWriterConfig {
+        directory: Some(directory.path().to_str().unwrap().to_string()),
+        file_name: Some("sessions".to_string()),
+        ..Default::default()
+    };
+
+    let first_logging = LoggerConfig {
+        stdout_level: LevelFilter::Off,
+        fileout_level: LevelFilter::Info,
+        component_level: [(Ustr::from("SessionFilter"), LevelFilter::Error)].into(),
+        file_config: Some(file_config.clone()),
+        ..Default::default()
+    };
+
+    let second_logging = LoggerConfig {
+        component_level: AHashMap::new(),
+        file_config: Some(FileWriterConfig {
+            file_name: Some("second-session".to_string()),
+            ..file_config
+        }),
+        ..first_logging.clone()
+    };
+
+    let run_config = |logging| {
+        let engine = BacktestEngineConfig::builder().logging(logging).build();
+        BacktestRunConfig::builder()
+            .venues(vec![binance_venue_config()])
+            .data(Vec::new())
+            .engine(engine)
+            .raise_exception(true)
+            .build()
+            .unwrap()
+    };
+
+    logging_set_bypass();
+    let first_config = run_config(first_logging);
+    let mut first = BacktestNode::new(vec![first_config]).unwrap();
+    first.build().unwrap();
+    arm_shutdown_on_error(true);
+    log::error!(target: "SessionError", "First session error");
+    let trigger = take_shutdown_on_error_trigger().unwrap();
+    first.dispose();
+
+    assert_eq!(trigger.component, Ustr::from("SessionError"));
+    assert_eq!(trigger.message, "First session error");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "");
+    assert!(logging_clear_bypass());
+    assert!(
+        logging_clear_bypass(),
+        "the same session setting must be repeatable"
+    );
+
+    let second_config = run_config(second_logging);
+    let mut second = BacktestNode::new(vec![second_config]).unwrap();
+    second.build().unwrap();
+    log::info!(target: "SessionFilter", "Filtered second session record");
+    logging_set_bypass();
+    log::info!("Muted second session record");
+    assert!(logging_clear_bypass());
+    log::info!("Resumed second session record");
+    second.dispose();
+    logging_shutdown();
+    assert!(!logging_clear_bypass());
+    log::info!("Record after shutdown");
+
+    let contents = std::fs::read_to_string(log_path).unwrap();
+    assert!(!second_log_path.exists());
+    assert_eq!(contents.matches("Building system kernel").count(), 1);
+    assert_eq!(contents.matches("First session error").count(), 0);
+    assert_eq!(
+        contents.matches("Filtered second session record").count(),
+        0
+    );
+    assert_eq!(contents.matches("Muted second session record").count(), 0);
+    assert_eq!(contents.matches("Resumed second session record").count(), 1);
+    assert_eq!(contents.matches("Record after shutdown").count(), 0);
 }
 
 struct CountingStrategy {

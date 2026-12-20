@@ -1355,6 +1355,20 @@ pub(crate) fn shutdown_graceful() {
     *lifecycle = LoggerLifecycle::Terminated;
 }
 
+pub(super) fn clear_bypass() -> bool {
+    if LOGGER_WRITER_PID.load(Ordering::Acquire) != std::process::id() {
+        return false;
+    }
+
+    let lifecycle = LOGGER_LIFECYCLE.lock();
+    if *lifecycle != LoggerLifecycle::Running || LOGGER_WRITER_PID.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+
+    LOGGING_BYPASSED.store(false, Ordering::Relaxed);
+    true
+}
+
 /// Returns whether the process-global logger is running.
 pub(crate) fn is_running() -> bool {
     *LOGGER_LIFECYCLE.lock() == LoggerLifecycle::Running
@@ -2853,7 +2867,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             drop(guard);
 
-            // Bypass flag remains permanently set (no reset mechanism)
             assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
         }
 
@@ -3095,7 +3108,10 @@ mod tests {
         use super::*;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         use crate::logging::ensure_logging_initialized;
-        use crate::logging::{logging_is_initialized, logging_shutdown, logging_sync_to_disk};
+        use crate::logging::{
+            logging_clear_bypass, logging_is_initialized, logging_set_bypass, logging_shutdown,
+            logging_sync_to_disk,
+        };
 
         const LIFECYCLE_CHILD_ENV: &str = "NAUTILUS_LOGGER_LIFECYCLE_CHILD";
 
@@ -3301,6 +3317,64 @@ mod tests {
         }
 
         #[rstest]
+        fn test_logging_clear_bypass_resumes_local_writer() {
+            const MARKER: &str = "clear-bypass";
+
+            if !in_lifecycle_child(MARKER) {
+                run_lifecycle_child("test_logging_clear_bypass_resumes_local_writer", MARKER);
+                return;
+            }
+
+            logging_set_bypass();
+            assert!(!logging_clear_bypass());
+            assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
+
+            let directory = tempdir().unwrap();
+            let log_path = directory.path().join("runtime-bypass.jsonl");
+
+            let config = LoggerConfig {
+                stdout_level: LevelFilter::Off,
+                fileout_level: LevelFilter::Info,
+                ..Default::default()
+            };
+
+            let file_config = FileWriterConfig {
+                directory: Some(directory.path().to_str().unwrap().to_string()),
+                file_name: Some("runtime-bypass".to_string()),
+                file_format: Some("json".to_string()),
+                ..Default::default()
+            };
+
+            let guard = Logger::init_with_config(
+                TraderId::from("TRADER-BYPASS"),
+                UUID4::new(),
+                config,
+                file_config,
+            )
+            .unwrap();
+
+            log::info!("Suppressed during startup bypass");
+            assert!(logging_clear_bypass());
+            log::info!("Queued before bypass");
+            logging_set_bypass();
+            log::info!("Suppressed during runtime bypass");
+            logging_sync_to_disk().unwrap();
+
+            let contents = std::fs::read_to_string(log_path).unwrap();
+            let messages: Vec<_> = contents
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["message"].clone())
+                .collect();
+            assert_eq!(messages, [Value::from("Queued before bypass")]);
+            assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
+
+            logging_shutdown();
+            assert!(!logging_clear_bypass());
+            assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
+            drop(guard);
+        }
+
+        #[rstest]
         fn test_bypassed_init_skips_writer() {
             const MARKER: &str = "bypassed-init";
 
@@ -3338,6 +3412,8 @@ mod tests {
                     .is_none()
             );
             assert!(logging_is_initialized());
+            assert!(!logging_clear_bypass());
+            assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
             let second_guard = LogGuard::new().expect("bypassed logger must support guard reuse");
             drop((guard, second_guard));
             logging_sync_to_disk().unwrap();
@@ -3396,6 +3472,9 @@ mod tests {
                 );
                 assert!(LogGuard::new().is_none());
                 assert!(!ensure_logging_initialized());
+                logging_set_bypass();
+                assert!(!logging_clear_bypass());
+                assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
                 logging_shutdown();
                 assert!(writer_is_inherited());
                 // SAFETY: End the child without running the inherited test harness or destructors
@@ -3500,7 +3579,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         use super::*;
-        use crate::logging::LOGGING_BYPASSED;
+        use crate::logging::{LOGGING_BYPASSED, logging_clear_bypass};
 
         #[rstest]
         fn test_init_under_madsim_skips_writer_thread_and_forces_bypass() {
@@ -3525,6 +3604,7 @@ mod tests {
             .expect("init should succeed under simulation");
 
             assert!(LOGGING_INITIALIZED.load(Ordering::SeqCst));
+            assert!(!logging_clear_bypass());
             assert!(
                 LOGGING_BYPASSED.load(Ordering::SeqCst),
                 "bypass must be forced under cfg(madsim) even when config disables it"
