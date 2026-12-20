@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, OrderBookDelta, OrderBookDeltas, TradeTick},
     enums::{
@@ -720,6 +720,10 @@ pub fn parse_order_status_report(
     Ok(report)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to build commission Money")]
+pub(crate) struct CoinbaseFillCommissionError(#[source] CorrectnessError);
+
 /// Parses a Coinbase [`Fill`] into a [`FillReport`].
 ///
 /// Commission currency defaults to the instrument's quote currency, as reported for spot products.
@@ -758,7 +762,7 @@ pub fn parse_fill_report(
 
     let commission_currency = instrument.quote_currency();
     let commission = Money::from_decimal(fill.commission, commission_currency)
-        .context("failed to build commission Money")?;
+        .map_err(CoinbaseFillCommissionError)?;
 
     let liquidity_side = parse_liquidity_side(&fill.liquidity_indicator);
     let ts_event = parse_rfc3339_timestamp(&fill.trade_time)?;
@@ -2149,6 +2153,7 @@ mod tests {
         )
         .unwrap_err();
 
+        assert!(err.is::<CoinbaseFillCommissionError>());
         let chain = format!("{err:#}");
         assert!(
             chain.contains("failed to build commission Money"),

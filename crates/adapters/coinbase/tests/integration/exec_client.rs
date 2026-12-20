@@ -50,7 +50,7 @@ use nautilus_coinbase::{
     },
     config::CoinbaseExecutionClientConfig,
     execution::CoinbaseExecutionClient,
-    http::client::CoinbaseHttpClient,
+    http::{client::CoinbaseHttpClient, parse::parse_instrument},
 };
 use nautilus_common::{
     cache::Cache,
@@ -98,6 +98,15 @@ fn load_json(filename: &str) -> Value {
     let content = std::fs::read_to_string(data_path().join(filename))
         .unwrap_or_else(|_| panic!("failed to read {filename}"));
     serde_json::from_str(&content).expect("invalid json")
+}
+
+fn cfm_perpetual_product() -> Value {
+    load_json("http_products_future.json")["products"][0].clone()
+}
+
+fn cfm_perpetual() -> InstrumentAny {
+    let product = serde_json::from_value(cfm_perpetual_product()).unwrap();
+    parse_instrument(&product, UnixNanos::default()).unwrap()
 }
 
 // Generates an ES256 EC private key in SEC1 PEM format. Coinbase's credential
@@ -273,10 +282,7 @@ async fn handle_product(
     if product_id == "BTC-USD" {
         Json(load_json("http_product.json"))
     } else if product_id == "BIP-20DEC30-CDE" {
-        // Return the first (perpetual) entry from the futures fixture.
-        let payload = load_json("http_products_future.json");
-        let product = payload["products"][0].clone();
-        Json(product)
+        Json(cfm_perpetual_product())
     } else {
         Json(json!({"error": "not found"}))
     }
@@ -1946,7 +1952,8 @@ async fn test_exec_submit_order_list_denies_all_orders() {
 async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let reports = client
         .generate_position_status_reports(&position_status_reports_cmd(None))
@@ -1964,6 +1971,11 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
             .requests_for("/cfm/positions/BIP-20DEC30-CDE")
             .is_empty()
     );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -1971,7 +1983,8 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
 async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
     let reports = client
@@ -1990,6 +2003,11 @@ async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() 
         1
     );
     assert!(state.requests_for("/cfm/positions").is_empty());
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -2165,7 +2183,8 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
         json!({"fills": [], "cursor": ""}),
     );
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let mass_status = client
         .generate_mass_status(Some(60))
@@ -2181,6 +2200,11 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
         position_reports.get(&instrument_id).map(Vec::len),
         Some(1),
         "Margin mass status must carry the CFM position"
+    );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
     );
 }
 

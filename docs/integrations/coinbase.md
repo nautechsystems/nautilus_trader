@@ -468,14 +468,8 @@ type. The product family is selected by the `account_type` field on
 Other account types are rejected at factory creation. OMS is always
 `Netting` because the venue does not expose hedge mode.
 
-To prevent cross-account bleed-through:
-
-1. Connect-time instrument bootstrap is limited to the configured product family. The other family's products
-   never enter the in-process cache.
-2. `submit_order` denies any order whose instrument is outside that cache.
-3. `generate_order_status_report(s)` and `generate_fill_reports` post-filter their output through the same
-   cache. Thus, a single client never exposes the other scope's reports, even for an account with both spot
-   and derivative activity.
+The Margin client requests the futures catalog and loads supported crypto contracts. `submit_order`
+denies orders whose instrument is absent from the client's execution cache.
 
 Run one execution client per scope. For both spot and CFM activity on the same trader, create two clients with
 distinct `account_type` values and `account_id`s. Configure an explicit `COINBASE` venue route or a default
@@ -718,12 +712,25 @@ a lower cumulative fill total as a fill correction.
 For Cash (spot) accounts the client returns no position reports. Periodic position checks retain
 cached spot positions when reports omit them. For Margin accounts position reports come
 from the REST `cfm/positions` (list) and `cfm/positions/{product_id}` (single) endpoints.
-Periodic position checks treat an absent report as flat only for instruments in the Margin client's
-bootstrapped futures scope.
+After a successful bulk position check, the engine can infer flatness from a Margin client's omission
+only for futures in that client's execution cache.
 
 Open orders and historical fills are reconciled from REST via
 `generate_order_status_report(s)` and `generate_fill_reports` on connect
 and on the standard reconciliation interval set by `LiveExecutionEngineConfig`.
+
+Cash reports cover spot instruments. Margin reports cover supported CFM derivatives. The client drops
+out-of-scope records with a debug log and resolves in-scope instruments from its execution cache.
+Startup reconciliation also filters by `reconciliation_instrument_ids` when configured. During
+periodic checks, the manager applies these IDs after report collection. A missing instrument in the
+client's product scope can fail a periodic report request before the manager applies the filter.
+When an in-scope instrument is missing, the outcome depends on the report.
+
+- **Nonterminal order or position.** The client returns an error.
+- **Closed order or fill in bulk history.** The client logs a warning, skips that record, and marks
+  bounded mass status incomplete.
+- **Targeted lookup for a closed order or fill.** The client returns an error because an empty result
+  signals a successful lookup with no matching record.
 
 ## Rate limiting
 

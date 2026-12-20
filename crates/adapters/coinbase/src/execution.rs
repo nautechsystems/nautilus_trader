@@ -15,6 +15,8 @@
 
 //! Live execution client implementation for the Coinbase Advanced Trade adapter.
 
+mod reports;
+
 use std::{
     collections::hash_map::Entry,
     future::Future,
@@ -33,10 +35,8 @@ use nautilus_common::{
         ExecutionReport,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-            GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
-            GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
-            GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder,
-            SubmitOrder, SubmitOrderList,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
     msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
@@ -76,8 +76,9 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::CoinbaseHttpClient, error::Error as CoinbaseHttpError,
-        parse::parse_ws_cfm_account_state,
+        client::CoinbaseHttpClient,
+        error::Error as CoinbaseHttpError,
+        parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
     websocket::{
         client::CoinbaseWebSocketClient,
@@ -108,6 +109,7 @@ pub struct CoinbaseExecutionClient {
     pending_tasks: TaskGroup,
     shutdown_errors: Vec<String>,
     instruments_cache: Arc<AtomicMap<String, InstrumentAny>>,
+    unsupported_futures: AHashSet<Ustr>,
     fills_observed: Arc<Mutex<AHashMap<VenueOrderId, AHashSet<TradeId>>>>,
     fills_pending: Arc<Mutex<AHashMap<VenueOrderId, OrderStatusReport>>>,
     fills_published: Arc<tokio::sync::Mutex<AHashMap<VenueOrderId, OrderStatusReport>>>,
@@ -215,6 +217,7 @@ impl CoinbaseExecutionClient {
             pending_tasks,
             shutdown_errors: Vec::new(),
             instruments_cache: Arc::new(AtomicMap::new()),
+            unsupported_futures: AHashSet::new(),
             fills_observed: Arc::new(Mutex::new(AHashMap::new())),
             fills_pending: Arc::new(Mutex::new(AHashMap::new())),
             fills_published: Arc::new(tokio::sync::Mutex::new(AHashMap::new())),
@@ -362,11 +365,48 @@ impl CoinbaseExecutionClient {
         self.core.account_type == AccountType::Margin
     }
 
-    // The Cash factory caches spot instruments. The Margin factory caches CFM futures and perps
-    fn is_instrument_cached(&self, instrument_id: &InstrumentId) -> bool {
-        self.instruments_cache
-            .load()
-            .contains_key(instrument_id.symbol.as_str())
+    async fn load_instruments(&mut self) -> anyhow::Result<()> {
+        let product_type = self.report_product_type();
+        let ts_init = self.clock.get_time_ns();
+        let products = self
+            .http_client
+            .fetch_products(self.is_margin().then_some(product_type))
+            .await
+            .with_context(|| format!("Failed to load Coinbase {product_type} products"))?;
+
+        if self.is_margin() {
+            self.unsupported_futures = products
+                .iter()
+                .filter(|product| {
+                    product.product_type == CoinbaseProductType::Future
+                        && product
+                            .future_product_details
+                            .as_ref()
+                            .is_some_and(|details| !is_supported_futures_asset(details))
+                })
+                .map(|product| product.product_id)
+                .collect();
+        }
+
+        let instruments = self
+            .http_client
+            .load_products(&products, Some(product_type), ts_init);
+
+        if instruments.is_empty() {
+            log::warn!("Coinbase instrument bootstrap returned no {product_type} instruments");
+        } else {
+            log::debug!(
+                "Coinbase exec client loaded {} {product_type} instruments",
+                instruments.len()
+            );
+        }
+
+        for instrument in instruments {
+            self.on_instrument(instrument);
+        }
+
+        self.core.set_instruments_initialized();
+        Ok(())
     }
 
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
@@ -490,13 +530,24 @@ impl ExecutionClient for CoinbaseExecutionClient {
         self.core.oms_type
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.report_target_in_scope(instrument_id)
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         self.is_margin()
             && self
                 .instruments_cache
                 .load()
                 .get(instrument_id.symbol.as_str())
-                .is_some_and(|instrument| instrument.id() == instrument_id)
+                .is_some_and(|instrument| {
+                    instrument.id() == instrument_id
+                        && self.report_product_in_scope(
+                            instrument_id.symbol.inner(),
+                            CoinbaseProductType::Unknown,
+                            true,
+                        )
+                })
     }
 
     fn get_account(&self) -> Option<AccountAny> {
@@ -580,39 +631,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                 self.ws_user.initialize_instruments(cached).await;
             }
         } else {
-            // The Cash (spot) factory loads only spot products; the Margin
-            // (derivatives) factory loads the futures universe so CFM perps
-            // and dated futures can be reconciled. Mixing the two through a
-            // single client is intentionally unsupported, so each factory
-            // picks one branch.
-            let instruments = if self.is_margin() {
-                self.http_client
-                    .request_instruments(Some(CoinbaseProductType::Future))
-                    .await
-                    .context("failed to load Coinbase futures instruments")?
-            } else {
-                self.http_client
-                    .request_instruments(Some(CoinbaseProductType::Spot))
-                    .await
-                    .context("failed to load Coinbase instruments")?
-            };
-
-            let product_kind = if self.is_margin() { "futures" } else { "spot" };
-
-            if instruments.is_empty() {
-                log::warn!("Coinbase instrument bootstrap returned no {product_kind} instruments");
-            } else {
-                log::debug!(
-                    "Coinbase exec client loaded {} {product_kind} instruments",
-                    instruments.len()
-                );
-            }
-
-            for instrument in instruments {
-                self.on_instrument(instrument);
-            }
-
-            self.core.set_instruments_initialized();
+            self.load_instruments().await?;
         }
 
         if self.fills_start.is_none() {
@@ -807,52 +826,14 @@ impl ExecutionClient for CoinbaseExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let report = self
-            .http_client
-            .request_order_status_report(
-                self.core.account_id,
-                cmd.client_order_id,
-                cmd.venue_order_id,
-            )
-            .await
-            .ok();
-
-        // Filter reports to instruments this client bootstrapped. A Cash
-        // client drops derivatives reports (and vice-versa) so mixed activity
-        // on the same venue account does not poison the engine state
-        // associated with either exec client.
-        Ok(report.filter(|r| self.is_instrument_cached(&r.instrument_id)))
+        self.collect_order_status_report(cmd).await
     }
 
     async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let start = cmd.start.map(|ts| ts.to_datetime_utc());
-        let end = cmd.end.map(|ts| ts.to_datetime_utc());
-
-        let mut reports = self
-            .http_client
-            .request_order_status_reports(
-                self.core.account_id,
-                cmd.instrument_id,
-                cmd.open_only,
-                start,
-                end,
-                None,
-            )
-            .await?;
-
-        let before = reports.len();
-        reports.retain(|r| self.is_instrument_cached(&r.instrument_id));
-        if reports.len() != before {
-            let scope = if self.is_margin() {
-                "non-futures"
-            } else {
-                "non-spot"
-            };
-            log::debug!("Filtered {} {scope} order reports", before - reports.len());
-        }
+        let (reports, _) = self.collect_order_status_reports(cmd, None).await?;
         Ok(reports)
     }
 
@@ -860,31 +841,13 @@ impl ExecutionClient for CoinbaseExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let start = cmd.start.map(|ts| ts.to_datetime_utc());
-        let end = cmd.end.map(|ts| ts.to_datetime_utc());
+        let (reports, complete) = self.collect_fill_reports(&cmd, None).await?;
+        let targeted = cmd.instrument_id.is_some() || cmd.venue_order_id.is_some();
+        anyhow::ensure!(
+            !targeted || complete,
+            "Coinbase targeted fill reports are incomplete: {cmd}"
+        );
 
-        let mut reports = self
-            .http_client
-            .request_fill_reports(
-                self.core.account_id,
-                cmd.instrument_id,
-                cmd.venue_order_id,
-                start,
-                end,
-                None,
-            )
-            .await?;
-
-        let before = reports.len();
-        reports.retain(|r| self.is_instrument_cached(&r.instrument_id));
-        if reports.len() != before {
-            let scope = if self.is_margin() {
-                "non-futures"
-            } else {
-                "non-spot"
-            };
-            log::debug!("Filtered {} {scope} fill reports", before - reports.len());
-        }
         Ok(reports)
     }
 
@@ -892,81 +855,22 @@ impl ExecutionClient for CoinbaseExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        // Coinbase spot has no positions.
-        if !self.is_margin() {
-            return Ok(Vec::new());
-        }
-
-        // Errors propagate (matching `generate_order_status_reports` /
-        // `generate_fill_reports`) so `generate_mass_status` and the live
-        // manager's reconciliation path see venue failures rather than
-        // receive a silently-empty report set.
-        if let Some(instrument_id) = cmd.instrument_id {
-            let report = self
-                .http_client
-                .request_position_status_report(self.core.account_id, instrument_id)
-                .await
-                .with_context(|| format!("failed to request CFM position for {instrument_id}"))?;
-            Ok(report.map_or_default(|r| vec![r]))
-        } else {
-            self.http_client
-                .request_position_status_reports(self.core.account_id)
-                .await
-                .context("failed to request CFM positions")
-        }
+        self.collect_position_status_reports(cmd, None).await
     }
 
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        log::info!("Generating ExecutionMassStatus (lookback_mins={lookback_mins:?})");
+        Box::pin(self.collect_mass_status(lookback_mins, &[])).await
+    }
 
-        let ts_now = self.clock.get_time_ns();
-        let start = lookback_mins
-            .map(DurationNanos::try_from_mins)
-            .transpose()?
-            .map(|lookback| ts_now.saturating_sub(lookback));
-
-        let order_cmd = GenerateOrderStatusReportsBuilder::default()
-            .ts_init(ts_now)
-            .open_only(false)
-            .start(start)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let fill_cmd = GenerateFillReportsBuilder::default()
-            .ts_init(ts_now)
-            .start(start)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let position_cmd = GeneratePositionStatusReportsBuilder::default()
-            .ts_init(ts_now)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let (order_reports, fill_reports, position_reports) = tokio::try_join!(
-            self.generate_order_status_reports(&order_cmd),
-            self.generate_fill_reports(fill_cmd),
-            self.generate_position_status_reports(&position_cmd),
-        )?;
-
-        log::info!("Received {} OrderStatusReports", order_reports.len());
-        log::info!("Received {} FillReports", fill_reports.len());
-        log::info!("Received {} PositionReports", position_reports.len());
-
-        let mut mass_status = ExecutionMassStatus::new(
-            self.core.client_id,
-            self.core.account_id,
-            *COINBASE_VENUE,
-            ts_now,
-            None,
-        );
-
-        mass_status.add_order_reports(order_reports);
-        mass_status.add_fill_reports(fill_reports);
-        mass_status.add_position_reports(position_reports);
-
-        Ok(Some(mass_status))
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        Box::pin(self.collect_mass_status(lookback_mins, instrument_ids)).await
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
@@ -2430,6 +2334,8 @@ struct OrderContext {
 
 #[cfg(test)]
 mod tests {
+    mod reports;
+
     use std::{cell::RefCell, rc::Rc};
 
     use nautilus_common::{
