@@ -8234,8 +8234,31 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
         .value
         .as_ptr();
     let signal_topic = crate::msgbus::switchboard::get_custom_topic(&big_signal_data.data_type);
+    // Also subscribe a3 as raw CustomData to confirm mixed Signal + CustomData fallback
+    {
+        let mut actor = get_actor_unchecked::<TestDataActor>(&a3);
+        actor.subscribe_data(big_signal_data.data_type.clone(), None, None);
+    }
     msgbus::publish_any(signal_topic, &big_signal_data);
     assert!(msgbus::try_publish_any(signal_topic, &big_signal_data));
+
+    // Single-subscriber heap publication skips shared-slot setup and delivers owned copy
+    let solo_id = InstrumentId::from("GBP/USD.SIM");
+    let solo_topic = get_book_deltas_topic(solo_id);
+    {
+        let mut actor = get_actor_unchecked::<TestDataActor>(&a3);
+        actor.subscribe_book_deltas(solo_id, BookType::L2_MBP, None, None, false, None);
+    }
+    let solo_deltas = OrderBookDeltas::new(
+        solo_id,
+        vec![OrderBookDelta::clear(
+            solo_id,
+            9,
+            UnixNanos::from(9),
+            UnixNanos::from(9),
+        )],
+    );
+    msgbus::publish_deltas(solo_topic, &solo_deltas);
 
     // Non-Signal CustomData hits the direct share_any path
     let custom_src_ptr = std::ptr::from_ref(&custom);
@@ -8260,7 +8283,7 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
             .iter()
             .map(|d| d.sequence)
             .collect::<Vec<_>>(),
-        vec![1, 2]
+        vec![1, 2, 9]
     );
 
     // Heterogeneous actor types share the single 50 MiB Signal per publish without overflowing
@@ -8272,12 +8295,12 @@ fn test_queued_delivery_shares_heap_payloads_across_actors(
     assert_eq!(actor3.received_signals[0].value, "bulk");
     assert_eq!(actor3.received_signals[1].value, "bulk");
 
-    // Non-Signal CustomData shares one Rc allocation per publish_any / try_publish_any
+    // Non-Signal CustomData shares one Rc per publish; mixed Signal+CustomData also reaches a3
     assert_eq!(actor1.custom_data_ptrs.len(), 2);
     assert_eq!(actor1.custom_data_ptrs, actor2.custom_data_ptrs);
     assert_ne!(actor1.custom_data_ptrs[0], custom_src_ptr);
     assert_ne!(actor1.custom_data_ptrs[0], actor1.custom_data_ptrs[1]);
-    assert_eq!(actor3.received_custom_data.len(), 2);
+    assert_eq!(actor3.received_custom_data.len(), 4);
 }
 
 #[rstest]

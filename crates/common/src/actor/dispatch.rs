@@ -98,14 +98,14 @@ pub(crate) struct PublicationScope {
 
 #[must_use]
 pub(crate) struct SharedGuard<'a> {
-    active: bool,
+    scope: Option<&'a mut PublicationScope>,
     marker: std::marker::PhantomData<(&'a (), Rc<()>)>,
 }
 
 impl SharedGuard<'_> {
     const fn inactive() -> Self {
         Self {
-            active: false,
+            scope: None,
             marker: std::marker::PhantomData,
         }
     }
@@ -113,7 +113,7 @@ impl SharedGuard<'_> {
 
 impl Drop for SharedGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
+        if self.scope.is_some() {
             let dropped = DISPATCH
                 .try_with(|state| {
                     state
@@ -162,29 +162,53 @@ impl PublicationScope {
         }
     }
 
-    pub(crate) fn share<'a, T: 'static>(&'a self, payload: &'a T) -> SharedGuard<'a> {
+    #[cfg(test)]
+    pub(crate) fn share<'a, T: 'static>(&'a mut self, payload: &'a T) -> SharedGuard<'a> {
         self.set_shared(NonNull::from(payload).cast::<()>(), TypeId::of::<T>())
     }
 
-    pub(crate) fn share_any<'a>(&'a self, payload: &'a dyn Any) -> SharedGuard<'a> {
+    pub(crate) fn share_if<'a, T: 'static>(
+        &'a mut self,
+        payload: &'a T,
+        predicate: impl FnOnce(&T) -> bool,
+    ) -> SharedGuard<'a> {
+        if !self.active || !queued() || !predicate(payload) {
+            return SharedGuard::inactive();
+        }
+
+        self.set_shared(NonNull::from(payload).cast::<()>(), TypeId::of::<T>())
+    }
+
+    pub(crate) fn share_any<'a>(&'a mut self, payload: &'a dyn Any) -> SharedGuard<'a> {
         if !self.active || !queued() {
             return SharedGuard::inactive();
         }
 
         let type_id = payload.type_id();
 
-        // Signals are published inside CustomData and unwrapped by signal subscribers
-        if type_id == TypeId::of::<CustomData>()
-            && let Some(data) = payload.downcast_ref::<CustomData>()
-            && let Some(signal) = data.data.as_any().downcast_ref::<Signal>()
+        if type_id == TypeId::of::<CustomData>() {
+            if let Some(data) = payload.downcast_ref::<CustomData>() {
+                // Signals are published inside CustomData and unwrapped by signal subscribers
+                if let Some(signal) = data.data.as_any().downcast_ref::<Signal>()
+                    && signal.value.capacity() > 0
+                {
+                    return self
+                        .set_shared(NonNull::from(signal).cast::<()>(), TypeId::of::<Signal>());
+                }
+
+                return self.set_shared(NonNull::from(data).cast::<()>(), type_id);
+            }
+        } else if type_id == TypeId::of::<Signal>()
+            && let Some(signal) = payload.downcast_ref::<Signal>()
+            && signal.value.capacity() > 0
         {
-            return self.set_shared(NonNull::from(signal).cast::<()>(), TypeId::of::<Signal>());
+            return self.set_shared(NonNull::from(signal).cast::<()>(), type_id);
         }
 
-        self.set_shared(NonNull::from(payload).cast::<()>(), type_id)
+        SharedGuard::inactive()
     }
 
-    fn set_shared(&self, ptr: NonNull<()>, type_id: TypeId) -> SharedGuard<'_> {
+    fn set_shared(&mut self, ptr: NonNull<()>, type_id: TypeId) -> SharedGuard<'_> {
         if !self.active || !queued() {
             return SharedGuard::inactive();
         }
@@ -207,7 +231,7 @@ impl PublicationScope {
         drop(replaced);
 
         SharedGuard {
-            active,
+            scope: active.then_some(self),
             marker: std::marker::PhantomData,
         }
     }
@@ -384,7 +408,7 @@ impl<E: 'static> SharedReservation<E> {
 
 pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
     event: &E,
-    heap_bytes: usize,
+    heap_bytes: impl FnOnce() -> usize,
 ) -> Option<PayloadAdmission<OwnedT, SharedT, E>> {
     let ptr = NonNull::from(event).cast::<()>();
     let type_id = TypeId::of::<E>();
@@ -413,6 +437,12 @@ pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
                     ));
                 }
 
+                let heap_bytes = heap_bytes();
+                if heap_bytes == 0 {
+                    return admit_slot::<OwnedT>(&mut state, 0, Some(0))
+                        .map(PayloadAdmission::Owned);
+                }
+
                 let shared_bytes = heap_bytes
                     .checked_add(size_of::<SharedPayload<E>>())
                     .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()));
@@ -431,7 +461,7 @@ pub(super) fn reserve_payload<OwnedT: 'static, SharedT: 'static, E: 'static>(
                 ));
             }
 
-            admit_slot::<OwnedT>(&mut state, heap_bytes, Some(0)).map(PayloadAdmission::Owned)
+            admit_slot::<OwnedT>(&mut state, heap_bytes(), Some(0)).map(PayloadAdmission::Owned)
         })
         .ok()
         .flatten()
@@ -4842,7 +4872,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         // Outside a shared scope, reserve_payload falls back to owned storage
         assert!(matches!(
-            reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&event, heap_bytes),
+            reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&event, || {
+                heap_bytes
+            }),
             Some(PayloadAdmission::Owned(_))
         ));
         assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
@@ -4851,13 +4883,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let ptr_second;
 
         {
-            let scope = PublicationScope::enter();
+            let mut scope = PublicationScope::enter();
             let _shared = scope.share(&event);
 
             let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(reservation))) =
-                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
-                    &event, heap_bytes,
-                )
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&event, || {
+                    heap_bytes
+                })
             else {
                 panic!("expected initial shared reservation");
             };
@@ -4869,10 +4901,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
             );
             first.commit(first_shared, |_| true);
 
+            // Cached hit must not recompute heap_bytes
             let Some(PayloadAdmission::Shared(second, SharedSlot::Cached(second_shared))) =
-                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
-                    &event, heap_bytes,
-                )
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&event, || {
+                    panic!("cached hit must not recompute heap_bytes")
+                })
             else {
                 panic!("expected cached shared payload");
             };
@@ -4886,9 +4919,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
             // A distinct local address inside the same scope does not hit the shared slot
             assert!(matches!(
-                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
-                    &other, heap_bytes
-                ),
+                reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(&other, || {
+                    heap_bytes
+                }),
                 Some(PayloadAdmission::Owned(_))
             ));
         }
@@ -4916,6 +4949,24 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
         assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
 
+        // Equal address with distinct TypeId falls back to owned storage
+        {
+            #[repr(C)]
+            struct Wrapper(Vec<u8>);
+            let wrapped = Wrapper(vec![7_u8; 16]);
+            let mut scope = PublicationScope::enter();
+            let _shared = scope.share(&wrapped);
+            assert_eq!(
+                NonNull::from(&wrapped).cast::<()>(),
+                NonNull::from(&wrapped.0).cast::<()>()
+            );
+            assert!(matches!(
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&wrapped.0, || 16),
+                Some(PayloadAdmission::Owned(_))
+            ));
+        }
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+
         // Guard drop releases the last shared payload outside DISPATCH borrow
         let guard_drop_bytes = Rc::new(Cell::new(None));
         let guard_event = DropTracker {
@@ -4924,12 +4975,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
             access_dispatch: true,
         };
         {
-            let scope = PublicationScope::enter();
+            let mut scope = PublicationScope::enter();
             let _shared = scope.share(&guard_event);
             let Some(PayloadAdmission::Shared(slot, SharedSlot::Reserved(reservation))) =
                 reserve_payload::<u8, Rc<SharedPayload<DropTracker>>, DropTracker>(
                     &guard_event,
-                    heap_bytes,
+                    || heap_bytes,
                 )
             else {
                 panic!("expected shared reservation");
@@ -4957,22 +5008,24 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
         let outer = vec![1_u8; 32];
         let inner = vec![2_u8; 32];
+        let slot_bytes = size_of::<Delivery<Rc<SharedPayload<Vec<u8>>>>>() + SLOT_BYTES;
 
         {
-            let outer_scope = PublicationScope::enter();
+            let mut outer_scope = PublicationScope::enter();
             let _outer_shared = outer_scope.share(&outer);
 
-            // Uncommitted reservation refunds shared bytes and leaves cache unpopulated
+            // Uncommitted reservation immediately refunds shared bytes and leaves cache empty
             let cancelled =
-                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32).unwrap();
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || 32).unwrap();
             assert!(matches!(
                 cancelled,
                 PayloadAdmission::Shared(_, SharedSlot::Reserved(_))
             ));
             drop(cancelled);
+            assert_eq!(accounting.bytes.get(), CHAIN_BYTES + slot_bytes);
 
             let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(reservation))) =
-                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32)
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || 32)
             else {
                 panic!("expected fresh shared reservation after cancellation");
             };
@@ -4983,17 +5036,17 @@ bus.subscribe('dispatch.*', raw, priority=100)
             {
                 let _unshared = PublicationScope::enter();
                 assert!(matches!(
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32),
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || 32),
                     Some(PayloadAdmission::Owned(_))
                 ));
             }
 
             // Nested shared scope caches inner payload and restores outer on drop
             {
-                let inner_scope = PublicationScope::enter();
+                let mut inner_scope = PublicationScope::enter();
                 let _inner_shared = inner_scope.share(&inner);
                 let Some(PayloadAdmission::Shared(inner_first, SharedSlot::Reserved(res))) =
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, 32)
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, || 32)
                 else {
                     panic!("expected inner shared reservation");
                 };
@@ -5001,7 +5054,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 inner_first.commit(Rc::clone(&inner_rc), |_| true);
 
                 let Some(PayloadAdmission::Shared(inner_second, SharedSlot::Cached(cached))) =
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, 32)
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&inner, || {
+                        panic!("cached hit must not recompute heap_bytes")
+                    })
                 else {
                     panic!("expected inner cached payload");
                 };
@@ -5011,7 +5066,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
             // Outer shared payload is restored for later subscribers
             let Some(PayloadAdmission::Shared(second, SharedSlot::Cached(cached))) =
-                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32)
+                reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || {
+                    panic!("cached hit must not recompute heap_bytes")
+                })
             else {
                 panic!("expected restored outer cached payload");
             };
@@ -5028,13 +5085,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let _queued = QueuedCallbackScope::enter();
             let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
             {
-                let scope = PublicationScope::enter();
+                let mut scope = PublicationScope::enter();
                 let _shared = scope.share(&outer);
                 assert!(
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(
-                        &outer,
-                        overflow_bytes,
-                    )
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || {
+                        overflow_bytes
+                    })
                     .is_none()
                 );
                 assert_eq!(failure(), Some(DispatchError::Overflow));
@@ -5054,7 +5110,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         {
             let _queued = QueuedCallbackScope::enter();
             let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
-            let slot_bytes = size_of::<Delivery<Rc<SharedPayload<Vec<u8>>>>>() + SLOT_BYTES;
             let shared_header = size_of::<SharedPayload<Vec<u8>>>() + 2 * size_of::<usize>();
             let probe = reserve::<()>(0).unwrap();
             let queue_bytes = DISPATCH.with_borrow(|state| {
@@ -5066,17 +5121,21 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let first_heap =
                 MAX_KNOWN_BYTES - queue_bytes - CHAIN_BYTES - slot_bytes - shared_header;
             {
-                let scope = PublicationScope::enter();
+                let mut scope = PublicationScope::enter();
                 let _shared = scope.share(&outer);
                 let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(res))) =
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, first_heap)
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || {
+                        first_heap
+                    })
                 else {
                     panic!("expected first shared reservation at byte limit");
                 };
                 first.commit(res.commit(outer.clone()), |_| true);
                 assert!(
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, first_heap)
-                        .is_none()
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || {
+                        panic!("cached hit must not recompute heap_bytes")
+                    })
+                    .is_none()
                 );
                 assert_eq!(failure(), Some(DispatchError::Overflow));
             }
@@ -5085,20 +5144,46 @@ bus.subscribe('dispatch.*', raw, priority=100)
             assert_eq!(accounting.bytes.get(), 0);
         }
 
-        // Unwinding mid-publication after caching releases state.shared and latches failure
+        // Caught inner unwind restores outer saved slot, and full unwind clears both scopes
         {
             let _queued = QueuedCallbackScope::enter();
             let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scope = PublicationScope::enter();
-                let _shared = scope.share(&outer);
+                let mut outer_scope = PublicationScope::enter();
+                let _outer_shared = outer_scope.share(&outer);
                 let Some(PayloadAdmission::Shared(first, SharedSlot::Reserved(res))) =
-                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, 32)
+                    reserve_payload::<u8, Rc<SharedPayload<Vec<u8>>>, Vec<u8>>(&outer, || 32)
                 else {
-                    panic!("expected shared reservation");
+                    panic!("expected outer shared reservation");
                 };
-                first.commit(res.commit(outer.clone()), |_| true);
-                panic!("injected publication unwind");
+                let outer_rc = res.commit(outer.clone());
+                first.commit(Rc::clone(&outer_rc), |_| true);
+
+                let inner_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut inner_scope = PublicationScope::enter();
+                    let _inner_shared = inner_scope.share(&inner);
+                    panic!("injected inner publication unwind");
+                }));
+                assert!(inner_err.is_err());
+                assert!(DISPATCH.with_borrow(|state| {
+                    state.saved_shared.is_empty()
+                        && state
+                            .shared
+                            .as_ref()
+                            .and_then(|shared| shared.payload.as_ref())
+                            .is_some_and(|cached| {
+                                Rc::ptr_eq(
+                                    &Rc::clone(cached)
+                                        .downcast::<SharedPayload<Vec<u8>>>()
+                                        .unwrap(),
+                                    &outer_rc,
+                                )
+                            })
+                }));
+
+                let mut inner_scope = PublicationScope::enter();
+                let _inner_shared = inner_scope.share(&inner);
+                panic!("injected propagating nested unwind");
             }));
             assert!(result.is_err());
             assert_eq!(failure(), Some(DispatchError::PublicationUnwound));
@@ -5107,6 +5192,40 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     state.shared.is_none() && state.saved_shared.is_empty()
                 })
             );
+            drop(_queued);
+            clear().unwrap();
+            assert_eq!(accounting.bytes.get(), 0);
+        }
+
+        // Payload destructor panic still refunds SharedCharge bytes
+        {
+            struct PanicDrop(bool);
+
+            impl Drop for PanicDrop {
+                fn drop(&mut self) {
+                    assert!(!self.0, "injected payload drop panic");
+                }
+            }
+
+            let _queued = QueuedCallbackScope::enter();
+            let accounting = DISPATCH.with_borrow(|state| Rc::clone(&state.accounting));
+            let sentinel = PanicDrop(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut scope = PublicationScope::enter();
+                let _shared = scope.share(&sentinel);
+                let Some(PayloadAdmission::Shared(slot, SharedSlot::Reserved(res))) =
+                    reserve_payload::<u8, Rc<SharedPayload<PanicDrop>>, PanicDrop>(
+                        &sentinel,
+                        || 64,
+                    )
+                else {
+                    panic!("expected shared reservation");
+                };
+                let shared = res.commit(PanicDrop(true));
+                drop(slot);
+                drop(shared);
+            }));
+            assert!(result.is_err());
             drop(_queued);
             clear().unwrap();
             assert_eq!(accounting.bytes.get(), 0);

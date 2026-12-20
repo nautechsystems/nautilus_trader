@@ -451,7 +451,7 @@ pub(super) enum ActorPayloadAdmission<T: Actor, OwnedE, SharedE, E> {
 pub(super) fn reserve_actor_payload<T: Actor, OwnedE: 'static, SharedE: 'static, E: 'static>(
     id: Ustr,
     event: &E,
-    heap_bytes: usize,
+    heap_bytes: impl FnOnce() -> usize,
 ) -> Option<ActorPayloadAdmission<T, OwnedE, SharedE, E>> {
     let registration = Registration::find(&id)?;
     let generation = registration.lifecycle.get();

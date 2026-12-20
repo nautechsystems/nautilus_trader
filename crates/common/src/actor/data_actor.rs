@@ -1426,13 +1426,14 @@ pub trait DataActor {
     where
         Self: DataActorNative + Debug + Sized + 'static,
     {
-        let heap_bytes = event.heap_bytes();
-        let admission = if heap_bytes == 0 {
-            reserve_actor::<Self, Queued<Self, E>>(actor_id, 0).map(ActorPayloadAdmission::Owned)
-        } else {
+        let admission = if std::mem::needs_drop::<E>() {
             reserve_actor_payload::<Self, Queued<Self, E>, Queued<Self, E, Rc<SharedPayload<E>>>, E>(
-                actor_id, event, heap_bytes,
+                actor_id,
+                event,
+                || event.heap_bytes(),
             )
+        } else {
+            reserve_actor::<Self, Queued<Self, E>>(actor_id, 0).map(ActorPayloadAdmission::Owned)
         };
 
         // A rejected admission is not a missing destination

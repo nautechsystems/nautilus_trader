@@ -1020,7 +1020,7 @@ pub fn exact_subscriber_count_bars(topic: MStr<Topic>) -> usize {
 
 /// Publishes a message to the topic using runtime type dispatch (Any).
 pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
-    let publication = PublicationScope::enter();
+    let mut publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)
@@ -1059,7 +1059,7 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
         return false;
     }
 
-    let publication = PublicationScope::enter();
+    let mut publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     let Ok(mut bus) = bus_rc.try_borrow_mut() else {
@@ -1093,7 +1093,7 @@ pub fn publish_instrument(topic: MStr<Topic>, instrument: &InstrumentAny) {
         &INSTRUMENT_HANDLERS,
         |bus, h| bus.router_instruments.fill_matching_handlers(topic, h),
         instrument,
-        instrument.info().is_some(),
+        |inst| inst.info().is_some(),
     );
 
     forward_to_external_egress(topic, BusPayloadType::Instrument, instrument);
@@ -1106,7 +1106,7 @@ pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
         &DELTAS_HANDLERS,
         |bus, h| bus.router_deltas.fill_matching_handlers(topic, h),
         deltas,
-        true,
+        |_| true,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
@@ -1119,7 +1119,7 @@ pub fn publish_depth(topic: MStr<Topic>, depth: &OrderBookDepth) {
         &DEPTH_HANDLERS,
         |bus, h| bus.router_depth.fill_matching_handlers(topic, h),
         depth,
-        CallbackPayload::heap_bytes(depth) > 0,
+        |d| CallbackPayload::heap_bytes(d) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderBookDepth, depth);
@@ -1132,7 +1132,7 @@ pub fn publish_book(topic: MStr<Topic>, book: &OrderBook) {
         &BOOK_HANDLERS,
         |bus, h| bus.router_book_snapshots.fill_matching_handlers(topic, h),
         book,
-        book.has_bid() || book.has_ask(),
+        |b| b.has_bid() || b.has_ask(),
     );
 }
 
@@ -1237,7 +1237,7 @@ pub fn publish_option_chain(topic: MStr<Topic>, slice: &OptionChainSlice) {
         &OPTION_CHAIN_HANDLERS,
         |bus, h| bus.router_option_chain.fill_matching_handlers(topic, h),
         slice,
-        !slice.calls.is_empty() || !slice.puts.is_empty(),
+        |s| !s.calls.is_empty() || !s.puts.is_empty(),
     );
 }
 
@@ -1274,7 +1274,7 @@ pub fn publish_order_event(topic: MStr<Topic>, event: &OrderEventAny) {
         &ORDER_EVENT_HANDLERS,
         |bus, h| bus.router_order_events.fill_matching_handlers(topic, h),
         event,
-        CallbackPayload::heap_bytes(event) > 0,
+        |e| CallbackPayload::heap_bytes(e) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::OrderEvent, event);
@@ -1300,7 +1300,7 @@ pub fn publish_defi_block(topic: MStr<Topic>, block: &Block) {
         &DEFI_BLOCK_HANDLERS,
         |bus, h| bus.router_defi_blocks.fill_matching_handlers(topic, h),
         block,
-        CallbackPayload::heap_bytes(block) > 0,
+        |b| CallbackPayload::heap_bytes(b) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::Block, block);
@@ -1314,7 +1314,7 @@ pub fn publish_defi_pool(topic: MStr<Topic>, pool: &Pool) {
         &DEFI_POOL_HANDLERS,
         |bus, h| bus.router_defi_pools.fill_matching_handlers(topic, h),
         pool,
-        CallbackPayload::heap_bytes(pool) > 0,
+        |p| CallbackPayload::heap_bytes(p) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::Pool, pool);
@@ -1328,7 +1328,7 @@ pub fn publish_defi_swap(topic: MStr<Topic>, swap: &PoolSwap) {
         &DEFI_SWAP_HANDLERS,
         |bus, h| bus.router_defi_swaps.fill_matching_handlers(topic, h),
         swap,
-        CallbackPayload::heap_bytes(swap) > 0,
+        |s| CallbackPayload::heap_bytes(s) > 0,
     );
 }
 
@@ -1340,7 +1340,7 @@ pub fn publish_defi_liquidity(topic: MStr<Topic>, update: &PoolLiquidityUpdate) 
         &DEFI_LIQUIDITY_HANDLERS,
         |bus, h| bus.router_defi_liquidity.fill_matching_handlers(topic, h),
         update,
-        CallbackPayload::heap_bytes(update) > 0,
+        |u| CallbackPayload::heap_bytes(u) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolLiquidityUpdate, update);
@@ -1354,7 +1354,7 @@ pub fn publish_defi_collect(topic: MStr<Topic>, collect: &PoolFeeCollect) {
         &DEFI_COLLECT_HANDLERS,
         |bus, h| bus.router_defi_collects.fill_matching_handlers(topic, h),
         collect,
-        CallbackPayload::heap_bytes(collect) > 0,
+        |c| CallbackPayload::heap_bytes(c) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolFeeCollect, collect);
@@ -1368,7 +1368,7 @@ pub fn publish_defi_flash(topic: MStr<Topic>, flash: &PoolFlash) {
         &DEFI_FLASH_HANDLERS,
         |bus, h| bus.router_defi_flash.fill_matching_handlers(topic, h),
         flash,
-        CallbackPayload::heap_bytes(flash) > 0,
+        |f| CallbackPayload::heap_bytes(f) > 0,
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolFlash, flash);
@@ -1394,7 +1394,7 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    publish_typed_shared(topic, tls, fill_fn, message, false);
+    publish_typed_shared(topic, tls, fill_fn, message, |_| false);
 }
 
 #[inline]
@@ -1403,9 +1403,9 @@ fn publish_typed_shared<T: 'static>(
     tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
-    share: bool,
+    should_share: impl FnOnce(&T) -> bool,
 ) {
-    let publication = PublicationScope::enter();
+    let mut publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Move only spilled storage to keep the empty inline buffer in place
@@ -1429,7 +1429,7 @@ fn publish_typed_shared<T: 'static>(
     }
 
     {
-        let _shared = (share && handlers.len() > 1).then(|| publication.share(message));
+        let _shared = (handlers.len() > 1).then(|| publication.share_if(message, should_share));
 
         for handler in &handlers {
             handler.handle(message);
