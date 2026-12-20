@@ -270,7 +270,6 @@ pub fn is_depth_level_present(order: &BookOrder) -> bool {
         && order.size.is_positive()
 }
 
-// TODO: Exact format for Debug and Display TBD
 impl Display for OrderBookDepth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -771,12 +770,20 @@ mod tests {
     #[rstest]
     fn test_order_book_depths_debug() {
         let depth = create_test_depth();
-        let debug_str = format!("{depth:?}");
 
-        assert!(debug_str.contains("OrderBookDepth"));
-        assert!(debug_str.contains("EURUSD.SIM"));
-        assert!(debug_str.contains("flags: 32"));
-        assert!(debug_str.contains("sequence: 12345"));
+        let expected = format!(
+            "OrderBookDepth {{ instrument_id: {:?}, bids: {:?}, asks: {:?}, bid_counts: {:?}, \
+             ask_counts: {:?}, flags: 32, sequence: 12345, ts_event: {:?}, ts_init: {:?} }}",
+            depth.instrument_id,
+            depth.bids,
+            depth.asks,
+            depth.bid_counts,
+            depth.ask_counts,
+            depth.ts_event,
+            depth.ts_init,
+        );
+
+        assert_eq!(format!("{depth:?}"), expected);
     }
 
     #[rstest]

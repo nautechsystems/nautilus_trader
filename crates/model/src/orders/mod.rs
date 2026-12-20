@@ -2070,16 +2070,6 @@ mod tests {
         },
     };
 
-    // TODO: WIP
-    // fn test_display_market_order() {
-    //     let order = MarketOrder::default();
-    //     assert_eq!(order.events().len(), 1);
-    //     assert_eq!(
-    //         stringify!(order.events().get(0)),
-    //         stringify!(OrderInitialized)
-    //     );
-    // }
-
     #[rstest]
     #[case(OrderSide::Buy, OrderSide::Sell)]
     #[case(OrderSide::Sell, OrderSide::Buy)]

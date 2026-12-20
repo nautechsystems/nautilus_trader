@@ -236,6 +236,18 @@ mod tests {
     }
 
     #[test]
+    fn test_function_rejects_invalid_signature_argument() {
+        let item = quote! {
+            #[pyfunction(signature = (42))]
+            fn invalid_signature(x: i32) {}
+        };
+
+        let error = pyfunction(quote! {}, item).unwrap_err();
+
+        assert_eq!(error.to_string(), "expected a parameter name, `/`, or `*`");
+    }
+
+    #[test]
     fn test_function_rejects_empty_type_ignore() {
         let item = quote! {
             #[pyfunction]
