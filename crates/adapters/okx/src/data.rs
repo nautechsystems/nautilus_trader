@@ -79,8 +79,8 @@ use crate::{
             resolve_book_depth, resolve_instrument_families, select_book_channel,
         },
         enums::{
-            OKXBookAction, OKXBookChannel, OKXGreeksType, OKXInstrumentStatus, OKXInstrumentType,
-            OKXVipLevel,
+            OKXBookAction, OKXBookChannel, OKXContractType, OKXGreeksType, OKXInstrumentStatus,
+            OKXInstrumentType, OKXVipLevel,
         },
         models::OKXInstrument,
         parse::{
@@ -2854,7 +2854,6 @@ impl DataClient for OKXDataClient {
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-
             let instrument = match http
                 .fetch_instrument(instrument_id)
                 .await
@@ -2876,34 +2875,33 @@ impl DataClient for OKXDataClient {
                 }
             };
 
-            let inst_id = instrument.id();
-            let symbol = inst_id.symbol.as_str();
-
-            if instrument.is_spread() && !load_spreads {
-                log::error!("Instrument {instrument_id} is a spread but load_spreads is false");
-                return;
-            }
-
-            if !instrument.is_spread() {
-                let inst_type = okx_instrument_type_from_symbol(symbol);
-                if !instrument_types.contains(&inst_type) {
-                    log::error!(
-                        "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
-                    );
-                    return;
-                }
-            }
-
-            if !contract_filter_with_config_types(contract_types.as_ref(), &instrument) {
-                log::error!(
-                    "Instrument {instrument_id} filtered out by contract_types config"
-                );
-                return;
-            }
+            let rejection = instrument_filter_rejection(
+                instrument_id,
+                &instrument,
+                &instrument_types,
+                contract_types.as_ref(),
+                load_spreads,
+            );
 
             let _update_guard = update_lock.lock();
 
             if cancel.is_cancelled() {
+                return;
+            }
+
+            if let Some(reason) = rejection {
+                log::error!("{reason}");
+
+                let event = DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason,
+                    response: None,
+                });
+
+                if let Err(e) = sender.send(event) {
+                    log::error!("Failed to send instrument request failure: {e}");
+                }
+
                 return;
             }
 
@@ -3183,6 +3181,37 @@ impl DataClient for OKXDataClient {
 
         Ok(())
     }
+}
+
+fn instrument_filter_rejection(
+    instrument_id: InstrumentId,
+    instrument: &InstrumentAny,
+    instrument_types: &[OKXInstrumentType],
+    contract_types: Option<&Vec<OKXContractType>>,
+    load_spreads: bool,
+) -> Option<String> {
+    if instrument.is_spread() {
+        if !load_spreads {
+            return Some(format!(
+                "Instrument {instrument_id} is a spread but load_spreads is false"
+            ));
+        }
+    } else {
+        let inst_type = okx_instrument_type_from_symbol(instrument.id().symbol.as_str());
+        if !instrument_types.contains(&inst_type) {
+            return Some(format!(
+                "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
+            ));
+        }
+    }
+
+    if !contract_filter_with_config_types(contract_types, instrument) {
+        return Some(format!(
+            "Instrument {instrument_id} filtered out by contract_types config"
+        ));
+    }
+
+    None
 }
 
 /// Resolves the set of [`OKXGreeksType`] conventions for an option greeks subscription.
