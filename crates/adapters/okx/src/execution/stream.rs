@@ -362,7 +362,10 @@ impl ExecutionStream {
                 }
                 message = stream.next() => {
                     let Some(message) = message else {
-                        self.state.fail("execution streams closed unexpectedly".into());
+                        // Shutdown can start between the cancellation and stream polls.
+                        if !cancel.is_cancelled() {
+                            self.state.fail("execution streams closed unexpectedly".into());
+                        }
                         break;
                     };
 
@@ -850,8 +853,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unexpected(false, Some("execution streams closed unexpectedly"))]
+    #[case::shutdown(true, None)]
     #[tokio::test]
-    async fn closed_stream_reports_failure() {
+    async fn closed_stream_reports_failure_only_outside_shutdown(
+        #[case] cancel_on_poll: bool,
+        #[case] expected: Option<&str>,
+    ) {
         let http = OKXHttpClient::new(
             Some("http://127.0.0.1:1".into()),
             1,
@@ -863,16 +871,20 @@ mod tests {
         )
         .unwrap();
         let (worker, state, mut events) = stream_with_http(http);
+        let cancel = CancellationToken::new();
 
-        worker
-            .run(futures_util::stream::empty(), CancellationToken::new())
-            .await;
+        let input = futures_util::stream::poll_fn(|_| {
+            if cancel_on_poll {
+                cancel.cancel();
+            }
 
-        assert!(!state.is_healthy());
-        assert_eq!(
-            state.take_failure().as_deref(),
-            Some("execution streams closed unexpectedly")
-        );
+            std::task::Poll::Ready(None)
+        });
+
+        worker.run(input, cancel.clone()).await;
+
+        assert_eq!(state.is_healthy(), expected.is_none());
+        assert_eq!(state.take_failure().as_deref(), expected);
         assert!(events.try_recv().is_err());
     }
 
