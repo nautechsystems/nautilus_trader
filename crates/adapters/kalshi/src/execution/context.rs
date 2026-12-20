@@ -75,6 +75,7 @@ pub struct PrivateState {
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
     fills: FifoCache<TradeId, 100_000>,
+    logged_fill_mismatches: Option<FifoCache<TradeId, 1_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
@@ -115,6 +116,7 @@ impl PrivateState {
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
             fills: FifoCache::new(),
+            logged_fill_mismatches: None,
             positions: HashMap::new(),
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
@@ -1794,6 +1796,81 @@ impl PrivateState {
         })
     }
 
+    pub(super) fn log_fill_mismatch(&mut self, order: &OrderAny, report: &FillReport) {
+        if self
+            .logged_fill_mismatches
+            .as_ref()
+            .is_some_and(|logged| logged.contains(&report.trade_id))
+        {
+            return;
+        }
+
+        let Some(recorded) = order
+            .events_ref()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        let client_order_id = order.client_order_id();
+
+        if recorded.account_id != report.account_id
+            || recorded.instrument_id != report.instrument_id
+            || recorded.venue_order_id != report.venue_order_id
+            || recorded.client_order_id != client_order_id
+            || report
+                .client_order_id
+                .is_some_and(|id| id != client_order_id)
+            || recorded.order_side != report.order_side
+        {
+            return;
+        }
+
+        if recorded.last_qty == report.last_qty
+            && recorded.last_px == report.last_px
+            && recorded.commission == Some(report.commission)
+            && recorded.liquidity_side == report.liquidity_side
+            && recorded.ts_event == report.ts_event
+        {
+            return;
+        }
+
+        if self
+            .logged_fill_mismatches
+            .get_or_insert_with(FifoCache::new)
+            .insert(report.trade_id)
+        {
+            log::error!(
+                "Kalshi repeated execution mismatch account_id={} instrument_id={} \
+                 client_order_id={} venue_order_id={} trade_id={} order_side={} \
+                 recorded[last_qty={} last_px={} commission={:?} liquidity_side={} ts_event_ns={}] \
+                 received[last_qty={} last_px={} commission={} liquidity_side={} ts_event_ns={}] \
+                 continuing recovery",
+                report.account_id.as_str().escape_debug(),
+                report.instrument_id,
+                client_order_id.as_str().escape_debug(),
+                report.venue_order_id.as_str().escape_debug(),
+                report.trade_id.as_str().escape_debug(),
+                report.order_side,
+                recorded.last_qty,
+                recorded.last_px,
+                recorded.commission,
+                recorded.liquidity_side,
+                recorded.ts_event.as_u64(),
+                report.last_qty,
+                report.last_px,
+                report.commission,
+                report.liquidity_side,
+                report.ts_event.as_u64(),
+            );
+        }
+    }
+
     pub(super) fn admit_reports(
         &mut self,
         cache: &Cache,
@@ -1805,6 +1882,19 @@ impl PrivateState {
             !fills.iter().any(|fill| self.mismatched_fill_notice(fill)),
             "REST fill report conflicts with a pending Kalshi fill notice"
         );
+
+        for report in fills {
+            if omissions.is_some_and(|(omitted, _)| omitted.contains(&report.venue_order_id)) {
+                continue;
+            }
+
+            let id = report
+                .client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
+            if let Some(order) = id.and_then(|id| cache.order_ref(&id)) {
+                self.log_fill_mismatch(&order, report);
+            }
+        }
 
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
