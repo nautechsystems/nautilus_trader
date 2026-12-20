@@ -2341,17 +2341,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.session_established()
-            && self.pending_tasks.is_open()
-            && self.session_tasks.is_open()
-        {
+        let restart_tasks = !self.pending_tasks.is_open() || !self.session_tasks.is_open();
+        if self.core.session_established() && !restart_tasks {
             return Ok(());
         }
 
         log::info!("Connecting Hyperliquid execution client");
 
-        if !self.pending_tasks.is_open() || !self.session_tasks.is_open() {
+        if restart_tasks {
             self.teardown_partial_connect().await?;
+        }
+
+        self.http_client.validate_perp_dexes().await?;
+
+        if restart_tasks {
             self.pending_tasks
                 .start_generation()
                 .map_err(|e| anyhow::anyhow!("Failed to start Hyperliquid task generation: {e}"))?;
@@ -6188,6 +6191,64 @@ mod tests {
         }
 
         assert!(client.ws_client.instruments_cache().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_perp_dex_validation_failure_preserves_instrument_subscription() {
+        let app = Router::new().route("/info", post(|| async { Json(json!([null])) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = make_execution_client();
+        client
+            .http_client
+            .set_base_info_url(format!("http://{address}/info"));
+        client
+            .http_client
+            .set_base_exchange_url(format!("http://{address}/exchange"));
+        client
+            .http_client
+            .set_perp_dexes(Some(&["xyz".to_owned()]))
+            .unwrap();
+
+        client.ws_client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{address}/ws")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let defs = parse_perp_instruments(&meta, 0).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap();
+        let topic = get_instrument_topic(instrument.id());
+
+        for _ in 0..2 {
+            let error = client.connect().await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Unknown Hyperliquid builder dex \"xyz\" in execution perp_dexes. Names are case-sensitive",
+            );
+        }
+
+        assert!(client.pending_tasks.is_open() && client.pending_tasks.is_empty());
+        assert!(client.session_tasks.is_open() && client.session_tasks.is_empty());
+        assert!(!client.ws_client.is_active());
+        publish_instrument(topic, &instrument);
+        assert_eq!(
+            client.instruments_pending.borrow().as_deref(),
+            Some(std::slice::from_ref(&instrument)),
+        );
+
+        client.stop().unwrap();
+        client.disconnect().await.unwrap();
+        publish_instrument(topic, &instrument);
+        assert_eq!(
+            client.instruments_pending.borrow().as_deref(),
+            Some(std::slice::from_ref(&instrument)),
+        );
+        server.abort();
     }
 
     #[rstest]

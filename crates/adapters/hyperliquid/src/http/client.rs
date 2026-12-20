@@ -1746,6 +1746,61 @@ impl HyperliquidHttpClient {
         Ok(())
     }
 
+    pub(crate) async fn validate_perp_dexes(&self) -> anyhow::Result<()> {
+        let mut configured = self
+            .perp_dexes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .flatten()
+            .peekable();
+
+        if configured.peek().is_none() {
+            return Ok(());
+        }
+
+        let read_failed = "Failed to validate Hyperliquid execution perp_dexes using perpDexs";
+        let request_failed = "perpDexs request failed";
+
+        let dexes = self
+            .inner
+            .load_perp_dexs()
+            .await
+            .map_err(|e| match e {
+                Error::Http { status, .. } => Error::http(status, request_failed),
+                Error::Transport(_) => Error::transport(request_failed),
+                Error::Serde(_) => Error::decode("invalid perpDexs response"),
+                other => other,
+            })
+            .and_then(|dexes| {
+                if dexes.is_empty() {
+                    Err(Error::decode(
+                        "perpDexs response lacks the default dex slot",
+                    ))
+                } else {
+                    Ok(dexes)
+                }
+            })
+            .context(read_failed)
+            .inspect_err(|_| log::error!("{read_failed}"))?;
+
+        let mut listed = AHashSet::with_capacity(dexes.len() - 1);
+        listed.extend(dexes.iter().skip(1).flatten().map(|dex| dex.name.as_str()));
+
+        if let Some(dex) = configured.find(|dex| !listed.contains(dex.as_str())) {
+            let case_sensitive = "Names are case-sensitive";
+            log::error!(
+                "Unknown Hyperliquid builder dex in execution perp_dexes. {case_sensitive}"
+            );
+            anyhow::bail!(
+                "Unknown Hyperliquid builder dex {:?} in execution perp_dexes. {case_sensitive}",
+                dex.as_str(),
+            );
+        }
+
+        Ok(())
+    }
+
     fn allows_product(&self, product: HyperliquidProductType) -> bool {
         self.product_type_mask & Self::product_type_flag(product) != 0
     }

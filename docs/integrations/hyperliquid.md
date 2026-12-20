@@ -249,7 +249,13 @@ reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexe
   cached instruments, and startup reconciliation falls back to querying every listed builder dex
   (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
 - `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
-- `["xyz", ...]`: covers the default dex plus the named builder dexes.
+- `["xyz", ...]`: covers the default dex plus the named builder dexes. Match the case of the
+  names in `perpDexs`. The client trims surrounding whitespace from configured names.
+
+When the execution client connects at startup or after a full disconnect, it checks a non-empty
+list against Hyperliquid's `perpDexs` response. This check also applies when `product_types`
+excludes `PERP`. If the lookup fails or the response omits a configured name, the client stops
+startup before arming scheduled cancellation or opening its WebSocket.
 
 Excluded builder dexes are treated as outside the client's order-query and bulk position coverage
 (`supports_order_status_query` and `provides_bulk_position_coverage` return `false`), so cached

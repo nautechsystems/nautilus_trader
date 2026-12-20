@@ -2700,6 +2700,220 @@ async fn test_exec_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::unknown(&["xyz", "zzz"], "zzz", HyperliquidProductType::Perp)]
+#[case::wrong_case(&["flx"], "flx", HyperliquidProductType::Perp)]
+#[case::reserved_default(&["default"], "default", HyperliquidProductType::Perp)]
+#[case::spot_only(&["missing"], "missing", HyperliquidProductType::Spot)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_rejects_unlisted_perp_dex(
+    #[case] dexes: &[&str],
+    #[case] bad_dex: &str,
+    #[case] product: HyperliquidProductType,
+) {
+    let state = TestServerState::default();
+    *state.perp_dexs_response.lock().await =
+        Some(json!([{"name": "default"}, {"name": "xyz"}, {"name": "Flx"}]));
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(dexes.iter().map(|&dex| dex.to_owned()).collect());
+    config.product_types = vec![product];
+    config.scheduled_cancel_timeout_secs = Some(15);
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+
+    let error = client.connect().await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Unknown Hyperliquid builder dex {bad_dex:?} in execution perp_dexes. Names are case-sensitive"
+        ),
+    );
+    assert!(!client.is_connected());
+    assert_eq!(
+        *state.info_requests.lock().await,
+        vec![json!({"type": "perpDexs"})]
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[case::listed(Some([" xyz ", "Flx", "xyz"].as_slice()), [true, true, false], 1)]
+#[case::empty(Some([].as_slice()), [false, false, false], 0)]
+#[case::unset(None, [true, true, true], 0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_connect_preserves_perp_dex_scope(
+    #[case] dexes: Option<&[&str]>,
+    #[case] covered: [bool; 3],
+    #[case] dex_list_requests: usize,
+) {
+    let state = TestServerState::default();
+    *state.perp_dexs_response.lock().await = Some(if dex_list_requests == 0 {
+        json!({"invalid": true})
+    } else {
+        json!([null, {"name": "xyz"}, null, {"name": ""}, {"name": "Flx"}, {"name": "other"}])
+    });
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = dexes.map(|dexes| dexes.iter().map(|&dex| dex.to_owned()).collect());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+
+    client.connect().await.unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        state
+            .info_requests
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r["type"] == "perpDexs")
+            .count(),
+        dex_list_requests,
+    );
+    assert!(client.supports_order_status_query(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT)));
+
+    for (symbol, covered) in ["xyz:ONE", "Flx:TEST", "other:ONE"]
+        .into_iter()
+        .zip(covered)
+    {
+        let id = InstrumentId::from(format!("{symbol}-USD-PERP.HYPERLIQUID").as_str());
+        assert_eq!(client.supports_order_status_query(id), covered, "{symbol}");
+        assert_eq!(
+            client.provides_bulk_position_coverage(id),
+            covered,
+            "{symbol}"
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::http_error(true, json!([null, {"name": "xyz"}]))]
+#[case::invalid_response(false, json!({"invalid": true}))]
+#[case::missing_default(false, json!([]))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_retries_connect_after_perp_dex_list_failure(
+    #[case] reject_info: bool,
+    #[case] dex_response: Value,
+) {
+    let state = TestServerState::default();
+    *state.perp_dexs_response.lock().await = Some(dex_response.clone());
+    state
+        .reject_info_requests
+        .store(reject_info, Ordering::Relaxed);
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(vec!["xyz".to_owned()]);
+    config.scheduled_cancel_timeout_secs = Some(15);
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+
+    let error = client.connect().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Failed to validate Hyperliquid execution perp_dexes using perpDexs",
+    );
+
+    if reject_info {
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Http { status: 400, message }) if message == "perpDexs request failed"
+        ));
+    } else if dex_response == json!([]) {
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Decode(reason)) if reason == "perpDexs response lacks the default dex slot"
+        ));
+    } else {
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Decode(reason)) if reason == "invalid perpDexs response"
+        ));
+    }
+
+    assert!(!client.is_connected());
+    assert_eq!(
+        *state.info_requests.lock().await,
+        vec![json!({"type": "perpDexs"})]
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 0);
+
+    state.reject_info_requests.store(false, Ordering::Relaxed);
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "xyz"}]));
+    client.connect().await.unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::disconnect(false)]
+#[case::stop(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_revalidates_perp_dexes_on_new_session(#[case] stop: bool) {
+    let state = TestServerState::default();
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "xyz"}]));
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(vec!["xyz".to_owned()]);
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, _rx, cache) =
+        registry.scope(|| create_test_execution_client_from_config(config));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    let endpoint = Ustr::from("hyperliquid-user-streams");
+
+    client.connect().await.unwrap();
+    *state.perp_dexs_response.lock().await = Some(json!([null]));
+    client.connect().await.unwrap();
+    assert!(registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_some());
+    wait_until_async(
+        || async { state.stream_frames.receiver_count() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    if stop {
+        client.stop().unwrap();
+    } else {
+        client.disconnect().await.unwrap();
+    }
+
+    let error = client.connect().await.unwrap_err();
+    wait_until_async(
+        || async { state.stream_frames.receiver_count() == 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(
+        error.to_string(),
+        "Unknown Hyperliquid builder dex \"xyz\" in execution perp_dexes. Names are case-sensitive",
+    );
+    assert!(!client.is_connected());
+    assert!(registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_none());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        state
+            .info_requests
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r["type"] == "perpDexs")
+            .count(),
+        2,
+    );
+}
+
+#[rstest]
 #[case::rejected(false)]
 #[case::transport_error(true)]
 #[tokio::test(flavor = "multi_thread")]
@@ -18326,6 +18540,7 @@ async fn test_generate_mass_status_validates_in_scope_and_unidentifiable_history
     let state = TestServerState::default();
     *state.all_perp_metas_response.lock().await =
         Some(perp_metas([builder_perp_meta("xyz", &["ONE"])]));
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "xyz"}]));
     let mut fill = user_fill(coin, 1_001);
     if corrupt_fill {
         fill["fee"] = json!("not-a-decimal");
