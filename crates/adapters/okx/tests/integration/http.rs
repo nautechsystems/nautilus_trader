@@ -71,15 +71,17 @@ use nautilus_okx::{
         error::OKXHttpError,
         models::{
             OKXAmendOrderRequest, OKXAttachAlgoOrdRequest, OKXCancelAlgoOrderRequest,
-            OKXCancelOrderRequest, OKXCancelSpreadOrderRequest, OKXPlaceOrderRequest,
+            OKXCancelOrderRequest, OKXCancelSpreadOrderRequest, OKXDeltaHedgeCurrency,
+            OKXPlaceOrderRequest,
         },
         query::{
-            ActivateFeatureParams, GetAlgoOrdersParamsBuilder,
-            GetEventContractMarketsParamsBuilder, GetEventContractSeriesParamsBuilder,
-            GetInstrumentsParamsBuilder, GetOptionSummaryParamsBuilder, GetOrderHistoryParams,
-            GetOrderListParams, GetOrderParamsBuilder, GetPositionTiersParamsBuilder,
-            GetPositionsParamsBuilder, GetPriceLimitParamsBuilder, GetRpiOrderBookParams,
-            GetSpreadsParamsBuilder, GetTradeFeeParamsBuilder, GetTransactionDetailsParamsBuilder,
+            ActivateFeatureParams, GetAlgoOrdersParamsBuilder, GetDeltaHedgeCurrenciesParams,
+            GetDeltaHedgeCurrenciesParamsBuilder, GetEventContractMarketsParamsBuilder,
+            GetEventContractSeriesParamsBuilder, GetInstrumentsParamsBuilder,
+            GetOptionSummaryParamsBuilder, GetOrderHistoryParams, GetOrderListParams,
+            GetOrderParamsBuilder, GetPositionTiersParamsBuilder, GetPositionsParamsBuilder,
+            GetPriceLimitParamsBuilder, GetRpiOrderBookParams, GetSpreadsParamsBuilder,
+            GetTradeFeeParamsBuilder, GetTransactionDetailsParamsBuilder,
             SetPositionModeParamsBuilder,
         },
     },
@@ -8968,6 +8970,97 @@ async fn test_http_get_price_limit_returns_data() {
     let queries = state.price_limit_queries.lock().await;
     assert_eq!(queries.len(), 1);
     assert_eq!(queries[0].get("instId"), Some(&"BTC-USDT-SWAP".to_string()));
+}
+
+#[rstest]
+#[case::without_credentials(false)]
+#[case::with_credentials(true)]
+#[tokio::test]
+async fn test_http_get_delta_hedge_currencies_returns_all_or_filtered(
+    #[case] with_credentials: bool,
+) {
+    let router = Router::new().route(
+        "/api/v5/public/delta-hedge-currencies",
+        get(|headers: HeaderMap, uri: Uri| async move {
+            if headers
+                .keys()
+                .any(|name| name.as_str().starts_with("ok-access-"))
+            {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+
+            let mut response = load_test_data("http_get_delta_hedge_currencies.json");
+
+            match uri.query() {
+                None => {}
+                Some("ccy=AAPL") => response["data"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|entry| entry["ccy"] == "AAPL"),
+                Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+            }
+
+            Json(response).into_response()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+
+    let client = if with_credentials {
+        OKXRawHttpClient::with_credentials(
+            "test-key".to_string(),
+            "test-secret".to_string(),
+            "test-passphrase".to_string(),
+            base_url,
+            2,
+            0,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+    } else {
+        OKXRawHttpClient::new(
+            Some(base_url),
+            2,
+            0,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+    }
+    .unwrap();
+
+    let filter = GetDeltaHedgeCurrenciesParamsBuilder::default()
+        .ccy("AAPL")
+        .build()
+        .unwrap();
+
+    let all = client
+        .get_delta_hedge_currencies(GetDeltaHedgeCurrenciesParams::default())
+        .await
+        .unwrap();
+    let filtered = client.get_delta_hedge_currencies(filter).await.unwrap();
+
+    let apple = OKXDeltaHedgeCurrency {
+        ccy: "AAPL".to_string(),
+        hedge_ccy: vec!["XAAPL".to_string()],
+    };
+
+    let gold = OKXDeltaHedgeCurrency {
+        ccy: "XAU".to_string(),
+        hedge_ccy: vec!["XAUT".to_string(), "PAXG".to_string()],
+    };
+
+    assert_eq!(all, [gold, apple.clone()]);
+    assert_eq!(filtered, [apple]);
 }
 
 #[rstest]

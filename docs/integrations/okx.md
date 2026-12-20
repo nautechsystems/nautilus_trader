@@ -1588,6 +1588,14 @@ funding timestamps returned by the
 [Get Funding Rate History](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history)
 endpoint.
 
+## Delta hedge currencies
+
+The Rust method `OKXRawHttpClient::get_delta_hedge_currencies` returns OKX's public mapping of
+currencies that share an underlying asset. Set `ccy` in `GetDeltaHedgeCurrenciesParams` to select
+one currency, or leave it unset to retrieve the full mapping. For example, the `AAPL` row lists
+`XAAPL` in `hedge_ccy`. See
+[Get Delta hedge currencies](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-delta-hedge-currencies).
+
 ## Historical requests
 
 Bar, trade, and funding rate requests report whether OKX returned the whole requested window. The data
@@ -1671,6 +1679,7 @@ available.
 | `/api/v5/public/time`                   | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/mark-price`             | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/funding-rate-history`   | 5               | OKX 10 requests / 2 seconds.              |
+| `/api/v5/public/delta-hedge-currencies` | 10              | OKX 20 requests / 2 seconds per IP.       |
 | `/api/v5/market/index-tickers`          | 10              | OKX 20 requests / 2 seconds.              |
 | `/api/v5/market/books`                  | 20              | OKX 40 requests / 2 seconds.              |
 | `/api/v5/market/books-rpi`              | 20              | Adapter bucket; OKX publishes 20 / 2 sec. |

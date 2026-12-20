@@ -124,6 +124,16 @@ pub struct OKXPriceLimit {
     pub enabled: bool,
 }
 
+/// Represents a currency and the currencies that share its underlying asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXDeltaHedgeCurrency {
+    /// Currency code for this row.
+    pub ccy: String,
+    /// Codes of currencies that share the same underlying asset.
+    pub hedge_ccy: Vec<String>,
+}
+
 /// Represents an option summary row from the GET /api/v5/public/opt-summary endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -92,29 +92,31 @@ use super::{
         OKXAmendAlgoOrderResponse, OKXAmendOrderRequest, OKXAttachAlgoOrdRequest,
         OKXCancelAlgoOrderRequest, OKXCancelAlgoOrderResponse, OKXCancelAllSpreadOrdersRequest,
         OKXCancelOrderRequest, OKXCancelOrderResponse, OKXCancelSpreadOrderRequest,
-        OKXEventContractEvent, OKXEventContractMarket, OKXEventContractSeries, OKXFeeRate,
-        OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice, OKXOptionSummary, OKXOrderAlgo,
-        OKXOrderBookSnapshot, OKXOrderHistory, OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse,
-        OKXPlaceOrderRequest, OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition,
-        OKXPositionHistory, OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime,
-        OKXSpread, OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
+        OKXDeltaHedgeCurrency, OKXEventContractEvent, OKXEventContractMarket,
+        OKXEventContractSeries, OKXFeeRate, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
+        OKXOptionSummary, OKXOrderAlgo, OKXOrderBookSnapshot, OKXOrderHistory,
+        OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
+        OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
+        OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
+        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
         GetAlgoOrderParamsBuilder, GetAlgoOrdersParams, GetAlgoOrdersParamsBuilder,
-        GetCandlesticksParams, GetCandlesticksParamsBuilder, GetEventContractEventsParams,
-        GetEventContractMarketsParams, GetEventContractSeriesParams, GetFundingRateHistoryParams,
-        GetIndexTickerParams, GetIndexTickerParamsBuilder, GetInstrumentsParams,
-        GetInstrumentsParamsBuilder, GetMarkPriceParams, GetMarkPriceParamsBuilder,
-        GetOptionSummaryParams, GetOrderBookParams, GetOrderHistoryParams,
-        GetOrderHistoryParamsBuilder, GetOrderListParams, GetOrderListParamsBuilder,
-        GetOrderParams, GetOrderParamsBuilder, GetPositionTiersParams, GetPositionsHistoryParams,
-        GetPositionsParams, GetPositionsParamsBuilder, GetPriceLimitParams,
-        GetPriceLimitParamsBuilder, GetRpiOrderBookParams, GetSpreadOrderParams,
-        GetSpreadOrderParamsBuilder, GetSpreadOrdersParams, GetSpreadOrdersParamsBuilder,
-        GetSpreadTradesParams, GetSpreadTradesParamsBuilder, GetSpreadsParams, GetTradeFeeParams,
-        GetTradesParams, GetTradesParamsBuilder, GetTransactionDetailsParams,
-        GetTransactionDetailsParamsBuilder, SetPositionModeParams, SetPositionModeParamsBuilder,
+        GetCandlesticksParams, GetCandlesticksParamsBuilder, GetDeltaHedgeCurrenciesParams,
+        GetEventContractEventsParams, GetEventContractMarketsParams, GetEventContractSeriesParams,
+        GetFundingRateHistoryParams, GetIndexTickerParams, GetIndexTickerParamsBuilder,
+        GetInstrumentsParams, GetInstrumentsParamsBuilder, GetMarkPriceParams,
+        GetMarkPriceParamsBuilder, GetOptionSummaryParams, GetOrderBookParams,
+        GetOrderHistoryParams, GetOrderHistoryParamsBuilder, GetOrderListParams,
+        GetOrderListParamsBuilder, GetOrderParams, GetOrderParamsBuilder, GetPositionTiersParams,
+        GetPositionsHistoryParams, GetPositionsParams, GetPositionsParamsBuilder,
+        GetPriceLimitParams, GetPriceLimitParamsBuilder, GetRpiOrderBookParams,
+        GetSpreadOrderParams, GetSpreadOrderParamsBuilder, GetSpreadOrdersParams,
+        GetSpreadOrdersParamsBuilder, GetSpreadTradesParams, GetSpreadTradesParamsBuilder,
+        GetSpreadsParams, GetTradeFeeParams, GetTradesParams, GetTradesParamsBuilder,
+        GetTransactionDetailsParams, GetTransactionDetailsParamsBuilder, SetPositionModeParams,
+        SetPositionModeParamsBuilder,
     },
 };
 use crate::{
@@ -153,6 +155,7 @@ use crate::{
 const OKX_SUCCESS_CODE: &str = "0";
 const OKX_PARTIAL_SUCCESS_CODE: &str = "2";
 const RETRY_AFTER_HEADER: &str = "Retry-After";
+const OKX_DELTA_HEDGE_CURRENCIES_PATH: &str = "/api/v5/public/delta-hedge-currencies";
 
 #[derive(Debug, Error)]
 #[error("Failed to parse instrument {symbol}: {source}")]
@@ -489,16 +492,16 @@ mod tests {
     #[rstest]
     #[case("/api/v5/account/bills", 200)]
     #[case("/api/v5/account/bills-archive", 400)]
-    fn test_account_bills_quotas(#[case] endpoint: &str, #[case] interval_ms: u64) {
+    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
+    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
         let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
         assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
         assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
         let quota = OKXRawHttpClient::rate_limiter_quotas()
             .into_iter()
             .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("account bills quota");
+            .expect("endpoint quota");
 
-        // Pace requests without a burst to stay within each endpoint's five-request window
         assert_eq!(quota.burst_size().get(), 1);
         assert_eq!(
             quota.replenish_interval(),
@@ -1025,6 +1028,10 @@ impl OKXRawHttpClient {
             (
                 "okx:/api/v5/public/price-limit".to_string(),
                 Quota::per_second(NonZeroU32::new(10).expect("non-zero")).expect("valid constant"),
+            ),
+            (
+                format!("okx:{OKX_DELTA_HEDGE_CURRENCIES_PATH}"),
+                Quota::with_period(Duration::from_millis(100)).expect("valid constant"),
             ),
             (
                 "okx:/api/v5/sprd/spreads".to_string(),
@@ -2147,6 +2154,31 @@ impl OKXRawHttpClient {
         self.send_request(
             Method::GET,
             "/api/v5/market/history-candles",
+            Some(&params),
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Requests currencies that share an underlying asset.
+    ///
+    /// Omit the currency filter to retrieve the full mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client fails to retrieve a valid mapping from OKX.
+    ///
+    /// # References
+    ///
+    /// <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-delta-hedge-currencies>
+    pub async fn get_delta_hedge_currencies(
+        &self,
+        params: GetDeltaHedgeCurrenciesParams,
+    ) -> Result<Vec<OKXDeltaHedgeCurrency>, OKXHttpError> {
+        self.send_request(
+            Method::GET,
+            OKX_DELTA_HEDGE_CURRENCIES_PATH,
             Some(&params),
             None,
             false,
