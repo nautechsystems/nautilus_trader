@@ -6142,294 +6142,6 @@ fn test_submit_order_list_check_order_uses_each_orders_own_instrument(
     }));
 }
 
-// Test that order lists with BUY orders are denied when in REDUCING state and already LONG.
-//
-// This test verifies the risk engine correctly prevents adding to existing positions
-// when the trading state is set to REDUCING (position reduction mode only).
-//
-// TODO: Complete implementation - similar to single order reducing tests but for order lists.
-// The test logic needs to properly track portfolio position state through message bus updates.
-#[ignore = "Under development - requires portfolio state tracking integration"]
-#[rstest]
-fn test_submit_order_list_buys_when_trading_reducing_then_denies_orders(
-    strategy_id_ema_cross: StrategyId,
-    client_id_binance: ClientId,
-    trader_id: TraderId,
-    instrument_btcusd_bybit: InstrumentAny,
-    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
-    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
-    bybit_cash_account_state_multi: AccountState,
-    mut simple_cache: Cache,
-) {
-    consume_fixture(process_order_event_handler);
-    simple_cache
-        .add_instrument(instrument_btcusd_bybit.clone())
-        .unwrap();
-
-    simple_cache
-        .add_account(AccountAny::Cash(cash_account(
-            bybit_cash_account_state_multi,
-        )))
-        .unwrap();
-
-    let quote = QuoteTick::new(
-        instrument_btcusd_bybit.id(),
-        Price::from("0.075000"),
-        Price::from("0.075005"),
-        Quantity::from("50000"),
-        Quantity::from("50000"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-
-    simple_cache.add_quote(quote).unwrap();
-
-    let mut risk_engine =
-        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
-
-    risk_engine.set_max_notional_per_order(instrument_btcusd_bybit.id(), dec!(10000));
-
-    let long = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from_str("100").unwrap())
-        .build();
-
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(long.clone(), None, Some(client_id_binance), false)
-        .unwrap();
-
-    let submit_order = SubmitOrder::new(
-        trader_id,
-        Some(client_id_binance),
-        strategy_id_ema_cross,
-        instrument_btcusd_bybit.id(),
-        long.client_order_id(),
-        long.init_event().clone(),
-        None,
-        None,
-        None, // params
-        UUID4::new(),
-        risk_engine.clock().borrow().timestamp_ns(),
-        None, // correlation_id
-    );
-
-    risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
-    risk_engine.set_trading_state(TradingState::Reducing);
-
-    let entry = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from_str("100").unwrap())
-        .build();
-
-    let stop_loss = OrderTestBuilder::new(OrderType::StopMarket)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from_str("100").unwrap())
-        .trigger_price(Price::new(1.1, 1))
-        .build();
-
-    // TODO: attempt to add with overflow
-    // let take_profit = OrderTestBuilder::new(OrderType::Limit)
-    //     .instrument_id(instrument_btcusd_bybit.id())
-    //     .side(OrderSide::Buy)
-    //     .quantity(Quantity::from_str("100").unwrap())
-    //     .price(Price::new(1.2, 1))
-    //     .build();
-
-    let orders = [entry, stop_loss];
-
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(orders[0].clone(), None, Some(client_id_binance), true)
-        .unwrap();
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(orders[1].clone(), None, Some(client_id_binance), true)
-        .unwrap();
-
-    let bracket = OrderList::new(
-        OrderListId::new("1"),
-        instrument_btcusd_bybit.id(),
-        StrategyId::new("S-001"),
-        vec![orders[0].client_order_id(), orders[1].client_order_id()],
-        risk_engine.clock().borrow().timestamp_ns(),
-    );
-
-    let submit_order_list = SubmitOrderList::new(
-        trader_id,
-        Some(client_id_binance),
-        strategy_id_ema_cross,
-        bracket,
-        orders.iter().map(|o| o.init_event().clone()).collect(),
-        None,
-        None,
-        None, // params
-        UUID4::new(),
-        risk_engine.clock().borrow().timestamp_ns(),
-        None, // correlation_id
-    );
-
-    risk_engine.execute(TradingCommand::SubmitOrderList(submit_order_list));
-
-    let saved_execute_messages =
-        get_execute_order_event_handler_messages(&execute_order_event_handler);
-    assert_eq!(saved_execute_messages.len(), 1);
-}
-
-// Test that order lists with SELL orders are denied when in REDUCING state and already SHORT.
-//
-// This test verifies the risk engine correctly prevents adding to existing short positions
-// when the trading state is set to REDUCING (position reduction mode only).
-//
-// TODO: Re-enable after high-precision decimal work is merged and stable.
-// The test may have precision-related issues with position calculations.
-#[ignore = "Waiting on high-precision decimal merge"]
-#[rstest]
-fn test_submit_order_list_sells_when_trading_reducing_then_denies_orders(
-    strategy_id_ema_cross: StrategyId,
-    client_id_binance: ClientId,
-    trader_id: TraderId,
-    instrument_btcusd_bybit: InstrumentAny,
-    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
-    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
-    bybit_cash_account_state_multi: AccountState,
-    mut simple_cache: Cache,
-) {
-    consume_fixture(process_order_event_handler);
-    simple_cache
-        .add_instrument(instrument_btcusd_bybit.clone())
-        .unwrap();
-
-    simple_cache
-        .add_account(AccountAny::Cash(cash_account(
-            bybit_cash_account_state_multi,
-        )))
-        .unwrap();
-
-    let quote = QuoteTick::new(
-        instrument_btcusd_bybit.id(),
-        Price::from("0.075000"),
-        Price::from("0.075005"),
-        Quantity::from("50000"),
-        Quantity::from("50000"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-
-    simple_cache.add_quote(quote).unwrap();
-
-    let mut risk_engine =
-        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
-
-    risk_engine.set_max_notional_per_order(instrument_btcusd_bybit.id(), dec!(10000));
-
-    let short = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Sell)
-        .quantity(Quantity::from_str("100").unwrap())
-        .build();
-
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(short.clone(), None, Some(client_id_binance), false)
-        .unwrap();
-
-    let submit_order = SubmitOrder::new(
-        trader_id,
-        Some(client_id_binance),
-        strategy_id_ema_cross,
-        instrument_btcusd_bybit.id(),
-        short.client_order_id(),
-        short.init_event().clone(),
-        None,
-        None,
-        None, // params
-        UUID4::new(),
-        risk_engine.clock().borrow().timestamp_ns(),
-        None, // correlation_id
-    );
-
-    risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
-    risk_engine.set_trading_state(TradingState::Reducing);
-
-    let entry = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Sell)
-        .quantity(Quantity::from_str("100").unwrap())
-        .build();
-
-    let stop_loss = OrderTestBuilder::new(OrderType::StopMarket)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Sell)
-        .quantity(Quantity::from_str("100").unwrap())
-        .trigger_price(Price::new(1.1, 1))
-        .build();
-
-    let take_profit = OrderTestBuilder::new(OrderType::Limit)
-        .instrument_id(instrument_btcusd_bybit.id())
-        .side(OrderSide::Sell)
-        .quantity(Quantity::from_str("100").unwrap())
-        .price(Price::new(1.2, 1))
-        .build();
-
-    let orders = [entry, stop_loss, take_profit];
-
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(orders[0].clone(), None, Some(client_id_binance), true)
-        .unwrap();
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(orders[1].clone(), None, Some(client_id_binance), true)
-        .unwrap();
-    risk_engine
-        .cache()
-        .borrow_mut()
-        .add_order(orders[2].clone(), None, Some(client_id_binance), true)
-        .unwrap();
-
-    let bracket = OrderList::new(
-        OrderListId::new("1"),
-        instrument_btcusd_bybit.id(),
-        StrategyId::new("S-001"),
-        vec![
-            orders[0].client_order_id(),
-            orders[1].client_order_id(),
-            orders[2].client_order_id(),
-        ],
-        risk_engine.clock().borrow().timestamp_ns(),
-    );
-
-    let submit_order_list = SubmitOrderList::new(
-        trader_id,
-        Some(client_id_binance),
-        strategy_id_ema_cross,
-        bracket,
-        orders.iter().map(|o| o.init_event().clone()).collect(),
-        None,
-        None,
-        None, // params
-        UUID4::new(),
-        risk_engine.clock().borrow().timestamp_ns(),
-        None, // correlation_id
-    );
-
-    risk_engine.execute(TradingCommand::SubmitOrderList(submit_order_list));
-
-    let saved_execute_messages =
-        get_execute_order_event_handler_messages(&execute_order_event_handler);
-    assert_eq!(saved_execute_messages.len(), 1);
-}
-
 // SUBMIT BRACKET ORDER TESTS
 
 // Verify bracket orders with emulated orders are sent to emulator.
@@ -11532,7 +11244,6 @@ fn test_submit_order_with_gtd_expire_time_already_passed(
     bybit_cash_account_state_multi: AccountState,
     mut simple_cache: Cache,
 ) {
-    consume_fixture((process_order_event_handler, execute_order_event_handler));
     let quote = QuoteTick::new(
         instrument_btcusd_bybit.id(),
         Price::from("0.6109"),
@@ -11556,15 +11267,16 @@ fn test_submit_order_with_gtd_expire_time_already_passed(
     simple_cache.add_quote(quote).unwrap();
 
     let cache = Rc::new(RefCell::new(simple_cache));
+    let clock = Rc::new(RefCell::new(clock));
 
-    let mut risk_engine = get_risk_engine(Some(cache), None, None, false);
+    let mut risk_engine = get_risk_engine(Some(cache), None, Some(Rc::clone(&clock)), false);
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument_btcusd_bybit.id())
         .side(OrderSide::Buy)
         .price(Price::from("100_000.0"))
         .quantity(Quantity::from_str("440").unwrap())
         .time_in_force(TimeInForce::Gtd)
-        .expire_time(UnixNanos::from(1_000)) // <-- Set expire time in the past
+        .expire_time(UnixNanos::from(1_000))
         .build();
 
     risk_engine
@@ -11584,15 +11296,25 @@ fn test_submit_order_with_gtd_expire_time_already_passed(
         None,
         None, // params
         UUID4::new(),
-        clock.timestamp_ns(),
+        clock.borrow().timestamp_ns(),
         None, // correlation_id
     );
 
-    clock.set_time(UnixNanos::from(2_000)); // <-- Set time to 2,000 nanos past epoch
-
+    clock.borrow().set_time(UnixNanos::from(2_000));
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
 
-    // TODO: Change command messages to not require owned orders
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+
+    let [OrderEventAny::Denied(denied)] = events.as_slice() else {
+        panic!("Expected one order denial, found {events:?}");
+    };
+
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(
+        denied.reason.as_str(),
+        "EXPIRE_TIME_IN_PAST: 1970-01-01T00:00:00.000001+00:00",
+    );
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
 }
 
 #[rstest]
@@ -14056,6 +13778,7 @@ fn test_submit_order_list_when_reducing_denies_every_order(
     audusd_sim: CurrencyPair,
     gbpusd_sim: CurrencyPair,
     process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
     mut simple_cache: Cache,
 ) {
     let instrument_a: InstrumentAny = audusd_sim.into();
@@ -14122,7 +13845,7 @@ fn test_submit_order_list_when_reducing_denies_every_order(
     let order_b = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument_b.id())
         .client_order_id(ClientOrderId::from("O-REDUCE-002"))
-        .side(OrderSide::Buy)
+        .side(OrderSide::Sell)
         .quantity(Quantity::from_str("100").unwrap())
         .build();
 
@@ -14160,26 +13883,30 @@ fn test_submit_order_list_when_reducing_denies_every_order(
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
 
     let saved = get_process_order_event_handler_messages(&process_order_event_handler);
-    let denial_messages: Vec<String> = saved
+    let events: Vec<_> = saved
         .iter()
-        .filter(|e| e.event_type() == OrderEventType::Denied)
-        .filter_map(|e| e.message().map(|m| m.to_string()))
+        .map(|event| (event.event_type(), event.client_order_id(), event.message()))
         .collect();
-    assert_eq!(denial_messages.len(), 2);
-    assert!(
-        denial_messages
-            .iter()
-            .any(|m| m.contains(&instrument_a.id().to_string())),
-        "expected denial reason to name instrument {}, found: {denial_messages:?}",
-        instrument_a.id(),
+    assert_eq!(
+        events,
+        [
+            (
+                OrderEventType::Denied,
+                order_a.client_order_id(),
+                Some(Ustr::from(
+                    "TRADING_STATE_REDUCING: side=BUY, instrument_id=AUD/USD.SIM"
+                )),
+            ),
+            (
+                OrderEventType::Denied,
+                order_b.client_order_id(),
+                Some(Ustr::from(
+                    "TRADING_STATE_REDUCING: side=SELL, instrument_id=GBP/USD.SIM"
+                )),
+            ),
+        ],
     );
-    assert!(
-        denial_messages
-            .iter()
-            .any(|m| m.contains(&instrument_b.id().to_string())),
-        "expected denial reason to name instrument {}, found: {denial_messages:?}",
-        instrument_b.id(),
-    );
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
 }
 
 #[rstest]

@@ -175,7 +175,12 @@ pub struct Trader {
 
 impl Debug for Trader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", stringify!(TraderId)) // TODO
+        f.debug_struct(stringify!(Trader))
+            .field("trader_id", &self.trader_id)
+            .field("instance_id", &self.instance_id)
+            .field("environment", &self.environment)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
     }
 }
 
@@ -3230,7 +3235,7 @@ mod tests {
     fn test_trader_creation() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
             create_trader_components();
-        let trader_id = TraderId::test_default();
+        let trader_id = TraderId::from("TRADER-123");
         let instance_id = UUID4::new();
 
         let trader = Trader::new(
@@ -3246,6 +3251,13 @@ mod tests {
         assert_eq!(trader.instance_id(), instance_id);
         assert_eq!(trader.environment(), Environment::Backtest);
         assert_eq!(trader.state(), ComponentState::PreInitialized);
+        assert_eq!(
+            format!("{trader:?}"),
+            format!(
+                "Trader {{ trader_id: \"TRADER-123\", instance_id: {instance_id:?}, \
+                 environment: Backtest, state: PreInitialized, .. }}"
+            ),
+        );
         assert_eq!(trader.actor_count(), 0);
         assert_eq!(trader.strategy_count(), 0);
         assert_eq!(trader.exec_algorithm_count(), 0);

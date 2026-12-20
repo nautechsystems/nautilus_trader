@@ -3815,7 +3815,7 @@ fn test_update_orders_open_margin_account(
         .set_calculate_account_state(true);
 
     // Create Order
-    let mut order1 = OrderTestBuilder::new(OrderType::StopMarket)
+    let order1 = OrderTestBuilder::new(OrderType::StopMarket)
         .client_order_id(ClientOrderId::new("O-001"))
         .instrument_id(instrument_btcusdt.id())
         .side(OrderSide::Buy)
@@ -3853,7 +3853,7 @@ fn test_update_orders_open_margin_account(
         AccountId::new("BINANCE-01234"),
         uuid4(),
     );
-    order1 = portfolio
+    let order1 = portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Submitted(submitted))
@@ -3869,21 +3869,11 @@ fn test_update_orders_open_margin_account(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    order1 = portfolio
+    portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Accepted(accepted))
         .unwrap();
-
-    // TODO: Replace with Execution Engine once implemented.
-    portfolio
-        .cache()
-        .borrow_mut()
-        .add_order(order1.clone(), None, None, true)
-        .unwrap();
-
-    let fill1 = fill_order(&order1);
-    order1.apply(OrderEventAny::Filled(fill1)).unwrap();
 
     let last = get_quote_tick(&instrument_btcusdt, 25001.0, 25002.0, 15.0, 12.0);
     portfolio.update_quote_tick(&last);
@@ -3911,7 +3901,7 @@ fn test_order_accept_updates_margin_init(
         .set_calculate_account_state(true);
 
     // Create Order
-    let mut order = OrderTestBuilder::new(OrderType::Limit)
+    let order = OrderTestBuilder::new(OrderType::Limit)
         .client_order_id(ClientOrderId::new("55"))
         .instrument_id(instrument_btcusdt.id())
         .side(OrderSide::Buy)
@@ -3933,7 +3923,7 @@ fn test_order_accept_updates_margin_init(
         AccountId::new("BINANCE-01234"),
         uuid4(),
     );
-    order = portfolio
+    let order = portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Submitted(submitted))
@@ -3948,17 +3938,10 @@ fn test_order_accept_updates_margin_init(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    order = portfolio
-        .cache()
-        .borrow_mut()
-        .update_order(&OrderEventAny::Accepted(accepted))
-        .unwrap();
-
-    // TODO: Replace with Execution Engine once implemented.
     portfolio
         .cache()
         .borrow_mut()
-        .add_order(order, None, None, true)
+        .update_order(&OrderEventAny::Accepted(accepted))
         .unwrap();
 
     portfolio.initialize_orders();
