@@ -15244,22 +15244,28 @@ fn test_l1_queue_position_marketable_modify_fills_immediately(
 // reaches that price, nor while visible size is ahead of it, and it fills once
 // that size has traded. With deferred events the submit and the amend reach
 // the engine before `OrderAccepted` reaches the cache, as with
-// `use_message_queue=false`, and the result is the same.
+// `use_message_queue=false`, and the result is the same. Each case is (side,
+// (resting price, amended price), touch at the amended price, aggressor).
 #[rstest]
-#[case::buy_away(OrderSide::Buy, "99.00", "98.00", ("98.00", "99.00"), AggressorSide::Sell)]
-#[case::buy_toward(OrderSide::Buy, "98.00", "99.00", ("99.00", "100.00"), AggressorSide::Sell)]
-#[case::sell_away(OrderSide::Sell, "102.00", "103.00", ("100.00", "103.00"), AggressorSide::Buy)]
-#[case::sell_toward(OrderSide::Sell, "103.00", "102.00", ("101.00", "102.00"), AggressorSide::Buy)]
+#[case::buy_away(OrderSide::Buy, ("99.00", "98.00"), ("98.00", "99.00"), AggressorSide::Sell)]
+#[case::buy_toward(OrderSide::Buy, ("98.00", "99.00"), ("99.00", "100.00"), AggressorSide::Sell)]
+#[case::sell_away(OrderSide::Sell, ("102.00", "103.00"), ("100.00", "103.00"), AggressorSide::Buy)]
+#[case::sell_toward(
+    OrderSide::Sell,
+    ("103.00", "102.00"),
+    ("101.00", "102.00"),
+    AggressorSide::Buy
+)]
 fn test_l1_queue_position_non_marketable_modify_stays_queued(
     account_id: AccountId,
     instrument_eth_usdt: InstrumentAny,
     #[case] side: OrderSide,
-    #[case] resting_price: &str,
-    #[case] modified_price: &str,
+    #[case] prices: (&str, &str),
     #[case] bbo_at_modified_price: (&str, &str),
     #[case] aggressor_side: AggressorSide,
     #[values(false, true)] defer_events: bool,
 ) {
+    let (resting_price, modified_price) = prices;
     let (mut engine, cache, handler) = get_l1_queue_position_engine(instrument_eth_usdt.clone());
 
     let quote = QuoteTick::new(
@@ -15328,7 +15334,11 @@ fn test_l1_queue_position_non_marketable_modify_stays_queued(
     });
 
     let events = get_order_event_handler_messages(&handler);
-    assert_eq!(events.len(), 2, "expected accept and update, was {events:?}");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected accept and update, was {events:?}"
+    );
     assert!(matches!(events[0], OrderEventAny::Accepted(_)));
     assert!(matches!(events[1], OrderEventAny::Updated(_)));
 
