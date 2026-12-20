@@ -49,11 +49,11 @@ use ustr::Ustr;
 use super::{
     Actor,
     binding::DataActorBinding,
-    dispatch::{SharedPayload, SharedSlot, queued},
+    dispatch::{SharedPayload, SharedSlot, has_shared_publication, queued},
     indicators::{Indicators, SharedActorIndicator},
     registry::{
-        ActorEntry, ActorPayloadAdmission, actor_exists, advance_lifecycle, reserve_actor,
-        reserve_actor_payload, try_get_actor_unchecked,
+        ActorEntry, ActorSharedAdmission, actor_exists, advance_lifecycle, reserve_actor,
+        reserve_actor_shared, try_get_actor_unchecked,
     },
     storage::Payload,
     warmup_buffer::{BarReplay, BarWarmupBuffer},
@@ -1426,45 +1426,30 @@ pub trait DataActor {
     where
         Self: DataActorNative + Debug + Sized + 'static,
     {
-        let admission = if std::mem::needs_drop::<E>() {
-            reserve_actor_payload::<Self, Queued<Self, E>, Queued<Self, E, Rc<SharedPayload<E>>>, E>(
-                actor_id,
-                event,
-                || event.heap_bytes(),
-            )
+        let heap_bytes = if std::mem::needs_drop::<E>() && has_shared_publication() {
+            match try_queue_shared(actor_id, event, handler) {
+                Ok(exists) => return exists,
+                Err(Some(bytes)) => bytes,
+                Err(None) => event.heap_bytes(),
+            }
         } else {
-            reserve_actor::<Self, Queued<Self, E>>(actor_id, event.heap_bytes())
-                .map(ActorPayloadAdmission::Owned)
+            event.heap_bytes()
         };
 
         // A rejected admission is not a missing destination
-        let Some(admission) = admission else {
+        let Some(admission) = reserve_actor::<Self, Queued<Self, E>>(actor_id, heap_bytes) else {
             return actor_exists(&actor_id);
         };
 
-        match admission {
-            ActorPayloadAdmission::Owned(admission) => {
-                admission.commit(
-                    Queued {
-                        event: event.clone(),
-                        handler,
-                    },
-                    |actor, queued, current| {
-                        deliver_queued_event(actor, &queued.event, queued.handler, current);
-                    },
-                );
-            }
-            ActorPayloadAdmission::Shared(admission, slot) => {
-                let event = match slot {
-                    SharedSlot::Cached(shared) => shared,
-                    SharedSlot::Reserved(reservation) => reservation.commit(event.clone()),
-                };
-
-                admission.commit(Queued { event, handler }, |actor, queued, current| {
-                    deliver_queued_event(actor, queued.event.get(), queued.handler, current);
-                });
-            }
-        }
+        admission.commit(
+            Queued {
+                event: event.clone(),
+                handler,
+            },
+            |actor, queued, current| {
+                deliver_queued_event(actor, &queued.event, queued.handler, current);
+            },
+        );
 
         true
     }
@@ -7284,6 +7269,36 @@ impl<T: DataActorNative + ?Sized> Drop for StaleDelivery<'_, T> {
 struct Queued<T, E, P = E> {
     event: P,
     handler: fn(&mut T, &E),
+}
+
+#[inline(never)]
+fn try_queue_shared<T, E>(
+    actor_id: Ustr,
+    event: &E,
+    handler: fn(&mut T, &E),
+) -> Result<bool, Option<usize>>
+where
+    T: DataActor + DataActorNative + Debug + Sized + 'static,
+    E: Payload,
+{
+    match reserve_actor_shared::<T, Queued<T, E, Rc<SharedPayload<E>>>, E>(actor_id, event, || {
+        event.heap_bytes()
+    }) {
+        ActorSharedAdmission::Admitted(admission, slot) => {
+            let event = match slot {
+                SharedSlot::Cached(shared) => shared,
+                SharedSlot::Reserved(reservation) => reservation.commit(event.clone()),
+            };
+
+            admission.commit(Queued { event, handler }, |actor, queued, current| {
+                deliver_queued_event(actor, queued.event.get(), queued.handler, current);
+            });
+            Ok(true)
+        }
+        ActorSharedAdmission::FallbackOwned(heap_bytes) => Err(heap_bytes),
+        ActorSharedAdmission::Rejected => Ok(actor_exists(&actor_id)),
+        ActorSharedAdmission::Missing => Ok(false),
+    }
 }
 
 fn deliver_queued_event<T, E>(actor: &mut T, event: &E, handler: fn(&mut T, &E), current: bool)
