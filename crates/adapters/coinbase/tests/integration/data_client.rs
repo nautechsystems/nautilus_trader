@@ -84,12 +84,11 @@ fn load_json_str(filename: &str) -> String {
 
 #[derive(Clone)]
 struct TestServerState {
-    // When true, `handle_product_book` returns 503 instead of the canned JSON.
-    book_should_fail: Arc<AtomicBool>,
-    book_hit_count: Arc<AtomicUsize>,
+    book_failures: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     // Counts single-product GETs so derivatives-poll tests can assert that
     // the REST path is reached at least once per poll tick.
     product_hits: Arc<AtomicUsize>,
+    product_requests: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     // When true, `handle_product` blocks on `product_release` before replying
     // so concurrency tests can deterministically hold a REST call "in flight"
     // while they fire unsubscribe commands. Each successful `add_permits(1)`
@@ -103,9 +102,9 @@ struct TestServerState {
 impl Default for TestServerState {
     fn default() -> Self {
         Self {
-            book_should_fail: Arc::default(),
-            book_hit_count: Arc::default(),
+            book_failures: None,
             product_hits: Arc::default(),
+            product_requests: None,
             product_stall_enabled: Arc::default(),
             product_release: Arc::new(tokio::sync::Semaphore::new(0)),
             candle_requests: None,
@@ -136,6 +135,10 @@ async fn handle_product(
     axum::extract::Path(product_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     state.product_hits.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(requests) = &state.product_requests {
+        let _ = requests.send(());
+    }
 
     if state.product_stall_enabled.load(Ordering::SeqCst) {
         // Block until the test adds a permit. `forget` keeps the permit
@@ -190,9 +193,8 @@ async fn handle_product_book(
     State(state): State<TestServerState>,
     Query(query): Query<ProductBookQuery>,
 ) -> axum::response::Response {
-    state.book_hit_count.fetch_add(1, Ordering::SeqCst);
-
-    if state.book_should_fail.load(Ordering::SeqCst) {
+    if let Some(failures) = &state.book_failures {
+        let _ = failures.send(());
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "unavailable"})),
@@ -1016,9 +1018,12 @@ async fn test_data_client_subscribe_bars() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_book_snapshot_does_not_retry_on_failure() {
-    let state = TestServerState::default();
-    state.book_should_fail.store(true, Ordering::SeqCst);
-    let hit_count = state.book_hit_count.clone();
+    let (book_failures, mut failures) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        book_failures: Some(book_failures),
+        ..TestServerState::default()
+    };
 
     let addr = start_mock_server(state).await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -1039,13 +1044,13 @@ async fn test_data_client_request_book_snapshot_does_not_retry_on_failure() {
     );
     client.request_book_snapshot(request).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let attempts = hit_count.load(Ordering::SeqCst);
-    assert_eq!(
-        attempts, 1,
-        "data-client historical requests must not retry; saw {attempts}"
-    );
+    tokio::time::timeout(Duration::from_secs(5), failures.recv())
+        .await
+        .expect("timeout waiting for the first book request")
+        .expect("book request channel closed");
+    tokio::time::timeout(Duration::from_millis(500), failures.recv())
+        .await
+        .expect_err("data-client historical requests must not retry");
 
     client.disconnect().await.unwrap();
 }
@@ -1100,36 +1105,59 @@ fn unsubscribe_funding_cmd(instrument_id: InstrumentId) -> UnsubscribeFundingRat
     )
 }
 
-// Use a short poll interval for the lifecycle tests so they don't have to
-// wait 15 s (the client's default) to observe events.
+const DERIV_POLL_INTERVAL_SECS: u64 = 1;
+
 fn create_deriv_data_client_config(addr: SocketAddr) -> CoinbaseDataClientConfig {
     CoinbaseDataClientConfig {
         base_url_rest: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
-        derivatives_poll_interval_secs: 1,
+        derivatives_poll_interval_secs: DERIV_POLL_INTERVAL_SECS,
         ..CoinbaseDataClientConfig::default()
     }
 }
 
-// End-to-end happy path: subscribe index + funding, observe both event
-// kinds on the shared poll, unsubscribe both, observe the poll quiesces.
+async fn start_stalled_poll_server() -> (
+    SocketAddr,
+    Arc<tokio::sync::Semaphore>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (product_requests, requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        product_requests: Some(product_requests),
+        ..TestServerState::default()
+    };
+
+    state.product_stall_enabled.store(true, Ordering::SeqCst);
+    let release = state.product_release.clone();
+    let addr = start_mock_server(state).await;
+    (addr, release, requests)
+}
+
+async fn expect_poll_request(requests: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("timeout waiting for derivatives poll request")
+        .expect("product request channel closed");
+}
+
+async fn assert_poll_stops(requests: &mut tokio::sync::mpsc::UnboundedReceiver<()>, message: &str) {
+    let window = Duration::from_secs(DERIV_POLL_INTERVAL_SECS) + Duration::from_millis(500);
+    tokio::time::timeout(window, requests.recv())
+        .await
+        .expect_err(message);
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
-    use nautilus_model::data::{Data, FundingRateUpdate, IndexPriceUpdate};
-
-    let state = TestServerState::default();
-    let product_hits = state.product_hits.clone();
-    let addr = start_mock_server(state).await;
+    let (addr, release, mut requests) = start_stalled_poll_server().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
     let config = create_deriv_data_client_config(addr);
     let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
-
-    while rx.try_recv().is_ok() {}
-    let baseline_hits = product_hits.load(Ordering::SeqCst);
 
     let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
     client
@@ -1139,26 +1167,31 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
         .subscribe_funding_rates(subscribe_funding_cmd(instrument_id))
         .unwrap();
 
-    let mut got_index: Option<IndexPriceUpdate> = None;
-    let mut got_funding: Option<FundingRateUpdate> = None;
+    let (ip, fr) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut index = None;
+        let mut funding = None;
 
-    wait_until_async(
-        || {
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    DataEvent::Data(Data::IndexPrice(ip)) => got_index = Some(ip),
-                    DataEvent::Data(Data::FundingRate(fr)) => got_funding = Some(fr),
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    request.expect("product request channel closed");
+                    release.add_permits(1);
+                }
+                event = rx.recv() => match event.expect("data channel closed") {
+                    DataEvent::Data(Data::IndexPrice(ip)) => index = Some(ip),
+                    DataEvent::Data(Data::FundingRate(fr)) => funding = Some(fr),
                     _ => {}
                 }
             }
-            let done = got_index.is_some() && got_funding.is_some();
-            async move { done }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
 
-    let ip = got_index.expect("IndexPriceUpdate emitted from poll");
+            if let (Some(ip), Some(fr)) = (index, funding) {
+                break (ip, fr);
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for index price and funding rate");
+
     assert_eq!(ip.instrument_id, instrument_id);
     assert_eq!(
         ip.value.as_decimal().to_string(),
@@ -1166,22 +1199,16 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
         "index price preserved at full precision"
     );
 
-    let fr = got_funding.expect("FundingRateUpdate emitted from poll");
     assert_eq!(fr.instrument_id, instrument_id);
     assert_eq!(fr.rate.to_string(), "0.000004");
     assert_eq!(fr.interval, Some(60));
-    assert!(fr.next_funding_ns.is_some());
-
-    // At least one REST poll landed against the mock. The bootstrap emits
-    // a few calls before we record the baseline, so use a relative check.
-    let hits_after = product_hits.load(Ordering::SeqCst);
-    assert!(
-        hits_after > baseline_hits,
-        "poll must hit /market/products/{{id}} at least once after subscribe"
+    assert_eq!(
+        fr.next_funding_ns,
+        Some(UnixNanos::from("2026-04-22T15:00:00Z"))
     );
 
-    // Unsubscribing both flags cancels the shared task; no more events
-    // should arrive after a short drain.
+    // Park the next request so the watch starts with a known in-flight poll
+    expect_poll_request(&mut requests).await;
     client
         .unsubscribe_index_prices(&unsubscribe_index_cmd(instrument_id))
         .unwrap();
@@ -1189,17 +1216,12 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
         .unsubscribe_funding_rates(&unsubscribe_funding_cmd(instrument_id))
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-
-    while rx.try_recv().is_ok() {}
-
-    let hits_before_idle = product_hits.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(
-        product_hits.load(Ordering::SeqCst),
-        hits_before_idle,
-        "poll must stop hitting the REST endpoint after last unsubscribe"
-    );
+    release.add_permits(1);
+    assert_poll_stops(
+        &mut requests,
+        "poll must stop hitting the REST endpoint after last unsubscribe",
+    )
+    .await;
 
     client.disconnect().await.unwrap();
 }
@@ -1286,9 +1308,7 @@ async fn test_data_client_reconnect_resumes_derivatives_polls() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stop_halts_derivatives_poll() {
-    let state = TestServerState::default();
-    let product_hits = state.product_hits.clone();
-    let addr = start_mock_server(state).await;
+    let (addr, release, mut requests) = start_stalled_poll_server().await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
@@ -1301,30 +1321,12 @@ async fn test_data_client_stop_halts_derivatives_poll() {
         .subscribe_index_prices(subscribe_index_cmd(instrument_id))
         .unwrap();
 
-    wait_until_async(
-        || {
-            let done = product_hits.load(Ordering::SeqCst) > 0;
-            async move { done }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let hits_before_stop = product_hits.load(Ordering::SeqCst);
-    assert!(
-        hits_before_stop > 0,
-        "poll must hit the endpoint at least once before stop"
-    );
-
+    expect_poll_request(&mut requests).await;
     client.stop().unwrap();
-    let hits_at_stop = product_hits.load(Ordering::SeqCst);
+    release.add_permits(1);
+    assert_poll_stops(&mut requests, "stop() must halt derivatives polling").await;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(
-        product_hits.load(Ordering::SeqCst),
-        hits_at_stop,
-        "stop() must halt derivatives polling"
-    );
+    client.disconnect().await.unwrap();
 }
 
 // Concurrency fix regression: when a REST poll is in flight and the caller
@@ -1444,13 +1446,7 @@ async fn test_data_client_unsubscribe_during_inflight_poll_masks_dropped_kind() 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_unsubscribe_last_kind_during_inflight_poll_emits_nothing() {
-    use nautilus_model::data::Data;
-
-    let state = TestServerState::default();
-    let product_stall_enabled = state.product_stall_enabled.clone();
-    let product_release = state.product_release.clone();
-    let product_hits = state.product_hits.clone();
-    let addr = start_mock_server(state).await;
+    let (addr, release, mut requests) = start_stalled_poll_server().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
@@ -1458,65 +1454,48 @@ async fn test_data_client_unsubscribe_last_kind_during_inflight_poll_emits_nothi
     let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
     client
         .subscribe_index_prices(subscribe_index_cmd(instrument_id))
         .unwrap();
 
-    // Wait for one successful poll so we know the task is alive.
-    wait_until_async(
-        || {
-            let mut seen = false;
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
 
-            while let Ok(evt) = rx.try_recv() {
-                if matches!(evt, DataEvent::Data(Data::IndexPrice(_))) {
-                    seen = true;
-                }
+    let first_index_price = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::IndexPrice(ip)) =
+                rx.recv().await.expect("data channel closed")
+            {
+                break ip;
             }
-            async move { seen }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+        }
+    })
+    .await
+    .expect("timeout waiting for the first index price");
 
-    // Stall the next poll response.
-    let baseline_hits = product_hits.load(Ordering::SeqCst);
-    product_stall_enabled.store(true, Ordering::SeqCst);
-    wait_until_async(
-        || {
-            let done = product_hits.load(Ordering::SeqCst) > baseline_hits;
-            async move { done }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    assert_eq!(first_index_price.instrument_id, instrument_id);
 
-    // Drop the last active flag while the REST call is parked.
+    expect_poll_request(&mut requests).await;
     client
         .unsubscribe_index_prices(&unsubscribe_index_cmd(instrument_id))
         .unwrap();
 
-    // Release the stalled response and give the task a moment to unwind.
-    product_release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // No IndexPriceUpdate and no FundingRateUpdate must land after the
-    // unsubscribe.
-    let mut stale_event = false;
-
-    while let Ok(evt) = rx.try_recv() {
-        if let DataEvent::Data(Data::IndexPrice(_) | Data::FundingRate(_)) = evt {
-            stale_event = true;
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let event = rx.recv().await.expect("data channel closed");
+            if matches!(
+                event,
+                DataEvent::Data(Data::IndexPrice(_) | Data::FundingRate(_))
+            ) {
+                break event;
+            }
         }
-    }
-    assert!(
-        !stale_event,
-        "no event may be emitted for an instrument whose last flag was dropped mid-poll"
-    );
+    })
+    .await
+    .expect_err("no event may be emitted for an instrument whose last flag was dropped mid-poll");
 
-    product_stall_enabled.store(false, Ordering::SeqCst);
     client.disconnect().await.unwrap();
 }
 

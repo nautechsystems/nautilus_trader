@@ -378,11 +378,23 @@ async fn test_ws_user_channel_subscribe_without_credentials_fails() {
     let result = client
         .subscribe(CoinbaseWsChannel::User, &[Ustr::from("BTC-USD")])
         .await;
-    assert!(result.is_err(), "user channel must require credentials");
+    let e = result.expect_err("user channel must require credentials");
+    assert_eq!(e.to_string(), "Credentials required for user");
 
-    // The failed subscribe must not leak onto the wire.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(state.received_subscribes().await.is_empty());
+    let mut checks = tokio::time::interval(Duration::from_millis(10));
+    tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            checks.tick().await;
+            let subscribes = state.received_subscribes().await;
+            if !subscribes.is_empty() {
+                break subscribes;
+            }
+        }
+    })
+    .await
+    .expect_err("unexpected subscribe after credential rejection");
+
+    assert_eq!(state.received_subscribes().await, Vec::<Value>::new());
 
     client.disconnect().await.unwrap();
 }
