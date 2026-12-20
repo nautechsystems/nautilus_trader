@@ -40,7 +40,7 @@ Coinbase provides documentation for the Advanced Trade API:
 
 - [REST API reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/introduction)
 - [Order management guide](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/guides/orders)
-- [WebSocket channels](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-channels)
+- [WebSocket endpoints](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-endpoints)
 - [API key authentication](https://docs.cdp.coinbase.com/coinbase-app/authentication-authorization/api-key-authentication)
 - [Rate limiting](https://docs.cdp.coinbase.com/coinbase-app/api-architecture/rate-limiting)
 
@@ -351,7 +351,7 @@ sourced from REST polling instead.
 | Book deltas           | `level2` channel            | `L2_MBP` only; other book types are rejected.                               |
 | Quotes                | `ticker` channel            | Top-of-book from the venue's ticker payload.                                |
 | Trades                | `market_trades` channel     | Also available as a REST request.                                           |
-| Bars                  | `candles` channel           | Fixed five-minute buckets; the venue accepts no granularity parameter.      |
+| Bars                  | `candles` channel           | `5-MINUTE-LAST-EXTERNAL` only. See [Bars](#bars).                           |
 | Instrument status     | `status` channel            | See [Instrument status](#instrument-status).                                |
 | Index prices          | REST `/products/{id}` poll  | Derivatives only, at `derivatives_poll_interval_secs`.                      |
 | Funding rates         | REST `/products/{id}` poll  | Perpetuals only; see [Funding rates](#funding-rates).                       |
@@ -409,16 +409,14 @@ Every scenario checks bounded shutdown with a recovery running. See
 
 ### Bars
 
-Historical bar requests accept EXTERNAL aggregation at the granularities the
-adapter maps: 1m, 5m, 15m, 30m, 1h, 2h, 6h, and 1d. Any other step or
-aggregation is rejected. Coinbase's `/products/{id}/candles` endpoint also
-accepts `FOUR_HOUR`, which the adapter does not currently map.
-
-Live bar subscriptions are different: the WebSocket `candles` channel takes no granularity parameter and
-publishes five-minute buckets only. The adapter stamps each received candle with the `BarType` registered for
-that product. Thus, other subscription specifications yield five-minute bars labeled with the requested type.
-Request a `5-MINUTE-LAST-EXTERNAL` bar type for live subscriptions, and use historical requests for the other
-granularities.
+- **Live subscriptions (WebSocket).** The `candles` channel groups trades into fixed five-minute
+  buckets and takes no granularity parameter. Subscribe with a `5-MINUTE-LAST-EXTERNAL` bar type
+  such as `BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL`. The adapter rejects other bar types. See
+  [Coinbase WebSocket candles](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/candles).
+- **Historical requests (REST).** Request `EXTERNAL` bars at 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h,
+  or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects other steps
+  or aggregations. See
+  [Coinbase's public product candles endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles).
 
 ### Funding rates
 
@@ -876,6 +874,7 @@ The current Python examples show how to pair these configs with
   not supported by Coinbase.
 - Mark prices are not published on REST or WebSocket, so mark price
   subscriptions are rejected.
+- Live candles use fixed five-minute buckets. See [Bars](#bars).
 - Batch submit and batch modify are not available. Only batch cancel is.
 - Sandbox is a static-mock environment (Accounts and Orders endpoints only,
   pre-defined responses, no real market data).
@@ -909,11 +908,6 @@ The current Python examples show how to pair these configs with
   with `UNSUPPORTED_ORDER_CONFIGURATION`. `Day` and `Gtd` are rejected at submit time.
 - **Historical funding rate requests are not implemented.** Funding rates
   are available only as live updates from the derivatives REST poll.
-- **Live bar subscriptions ignore the requested granularity.** The venue's
-  `candles` channel publishes five-minute buckets and accepts no granularity
-  parameter, and `subscribe_bars` does not reject other bar specifications.
-  A subscription at any other step receives five-minute bars stamped with the
-  requested `BarType`. See [Bars](#bars).
 
 ## Diagnostic binaries
 

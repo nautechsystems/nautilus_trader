@@ -403,6 +403,7 @@ pub enum CoinbaseGranularity {
     TwoHour,
     SixHour,
     OneDay,
+    FourHour,
 }
 
 /// Coinbase WebSocket channel type.
