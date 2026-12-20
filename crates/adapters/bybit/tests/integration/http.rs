@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use axum::{
     Router,
     extract::{Query, State},
@@ -44,6 +45,7 @@ use nautilus_bybit::{
             BybitWithdrawStatus, BybitWithdrawType,
         },
         parse::parse_linear_instrument,
+        status::diff_and_emit_statuses,
         urls::bybit_http_base_url,
     },
     http::{
@@ -58,10 +60,12 @@ use nautilus_bybit::{
         },
     },
 };
-use nautilus_common::{cache::InstrumentLookupError, testing::wait_until_async};
+use nautilus_common::{
+    cache::InstrumentLookupError, messages::DataEvent, testing::wait_until_async,
+};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data, InstrumentStatus},
     enums::{
         AvgPxReconciliation, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TriggerType,
@@ -2094,6 +2098,107 @@ async fn test_instrument_statuses_preserve_market_actions(
     server.abort();
 
     assert_eq!(statuses, [(id, expected)].into_iter().collect());
+}
+
+#[rstest]
+#[case::linear(
+    BybitProductType::Linear,
+    "BTC-29DEC23",
+    "LinearFutures",
+    "BTC-29DEC23-LINEAR.BYBIT"
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "BTCUSDZ23",
+    "InverseFutures",
+    "BTCUSDZ23-INVERSE.BYBIT"
+)]
+#[tokio::test]
+async fn test_pending_open_future_emits_pre_open_then_trading(
+    #[case] product_type: BybitProductType,
+    #[case] symbol: &str,
+    #[case] contract_type: &str,
+    #[case] instrument_id: &str,
+) {
+    let mut response = load_test_data(&format!(
+        "http_get_instruments_{}.json",
+        product_type.as_str(),
+    ));
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let definition = &mut response["result"]["list"][0];
+    definition["symbol"] = json!(symbol);
+    definition["contractType"] = json!(contract_type);
+    definition["deliveryTime"] = json!("1703836800000");
+
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new().route(
+        "/v5/market/instruments-info",
+        get(move || {
+            let mut response = response.clone();
+            let request = requests.fetch_add(1, Ordering::Relaxed);
+            response["result"]["list"][0]["status"] = json!(["PendingOpen", "Trading"][request]);
+            async move { Json(response) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 60, 0, 1000, 10_000, 5_000, None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = tx.into();
+    let mut cached_statuses = AHashMap::new();
+    let id = InstrumentId::from(instrument_id);
+    let ts_event = UnixNanos::from(1);
+    let ts_init = UnixNanos::from(2);
+
+    for (action, is_trading) in [
+        (MarketStatusAction::PreOpen, false),
+        (MarketStatusAction::Trading, true),
+    ] {
+        let statuses = client
+            .request_instrument_statuses(product_type)
+            .await
+            .unwrap();
+        diff_and_emit_statuses(
+            &statuses,
+            &mut cached_statuses,
+            None,
+            &sender,
+            ts_event,
+            ts_init,
+        );
+
+        let DataEvent::Data(Data::InstrumentStatus(status)) = rx.try_recv().unwrap() else {
+            panic!("Expected instrument status event");
+        };
+
+        let expected = InstrumentStatus::new(
+            id,
+            action,
+            ts_event,
+            ts_init,
+            None,
+            None,
+            Some(is_trading),
+            None,
+            None,
+        );
+
+        assert_eq!(status, expected);
+        assert_eq!(cached_statuses, [(id, action)].into_iter().collect());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    server.abort();
 }
 
 #[rstest]
