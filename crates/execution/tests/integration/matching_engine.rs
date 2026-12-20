@@ -15291,46 +15291,14 @@ fn test_l1_queue_position_non_marketable_modify_stays_queued(
             .build();
         engine.process_order(&mut order, account_id);
 
-        let cached = cache.borrow().order(&client_order_id).unwrap().clone();
-        let expected_status = if defer_events {
-            OrderStatus::Submitted
-        } else {
-            OrderStatus::Accepted
-        };
-        assert_eq!(cached.status(), expected_status);
-
-        // The strategy marks the order pending update before sending the command
-        let command_id = UUID4::new();
-        let mut pending_update = OrderPendingUpdateSpec::builder()
-            .trader_id(cached.trader_id())
-            .strategy_id(cached.strategy_id())
-            .instrument_id(cached.instrument_id())
-            .client_order_id(client_order_id)
-            .maybe_account_id(cached.account_id())
-            .maybe_venue_order_id(cached.venue_order_id())
-            .build();
-        pending_update.causation_id = Some(command_id);
-        cache
-            .borrow_mut()
-            .update_order(&OrderEventAny::PendingUpdate(pending_update))
-            .unwrap();
-
-        let modify_command = ModifyOrder::new(
-            cached.trader_id(),
-            Some(ClientId::from("CLIENT-001")),
-            cached.strategy_id(),
-            instrument_eth_usdt.id(),
+        modify_price_as_strategy(
+            engine,
+            &cache,
             client_order_id,
-            None,
-            None,
-            Some(Price::from(modified_price)),
-            None,
-            command_id,
-            UnixNanos::from(1_u64),
-            None,
-            None, // correlation_id
+            modified_price,
+            defer_events,
+            account_id,
         );
-        engine.process_modify(&modify_command, account_id);
     });
 
     let events = get_order_event_handler_messages(&handler);
@@ -15416,6 +15384,166 @@ fn test_l1_queue_position_non_marketable_modify_stays_queued(
     assert_eq!(fill.last_px, Price::from(modified_price));
     assert_eq!(fill.last_qty, Quantity::from("5.000"));
     assert!(!engine.order_exists(client_order_id));
+}
+
+// An untriggered stop-limit or limit-if-touched order amended to a limit at the touch does not
+// rest in the book, so it takes no queue position there, and the trade that triggers it fills
+// it. With deferred events the submit and the amend reach the engine before `OrderAccepted`
+// reaches the cache. Each case is (kind, side, (limit, touch on the order's side), aggressor):
+// the order triggers at the touch, and the amend moves its limit there.
+#[rstest]
+#[case::buy_stop_limit(
+    OrderType::StopLimit,
+    OrderSide::Buy,
+    ("99.00", "100.00"),
+    AggressorSide::Sell
+)]
+#[case::buy_limit_if_touched(
+    OrderType::LimitIfTouched,
+    OrderSide::Buy,
+    ("101.00", "100.00"),
+    AggressorSide::Sell
+)]
+#[case::sell_stop_limit(
+    OrderType::StopLimit,
+    OrderSide::Sell,
+    ("102.00", "101.00"),
+    AggressorSide::Buy
+)]
+#[case::sell_limit_if_touched(
+    OrderType::LimitIfTouched,
+    OrderSide::Sell,
+    ("100.00", "101.00"),
+    AggressorSide::Buy
+)]
+fn test_l1_queue_position_untriggered_modify_fills_on_trigger(
+    account_id: AccountId,
+    instrument_eth_usdt: InstrumentAny,
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] prices: (&str, &str),
+    #[case] aggressor_side: AggressorSide,
+    #[values(false, true)] defer_events: bool,
+) {
+    let (limit_price, touch_price) = prices;
+    let instrument_id = instrument_eth_usdt.id();
+    let (mut engine, cache, handler) = get_l1_queue_position_engine(instrument_eth_usdt);
+
+    let quote = QuoteTick::new(
+        instrument_id,
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+    engine.process_quote_tick(&quote);
+
+    let mut order = build_triggered_order(
+        order_type,
+        side,
+        instrument_id,
+        touch_price,
+        limit_price,
+        TimeInForce::Gtc,
+    );
+    let client_order_id = order.client_order_id();
+    run_with_dispatch(&mut engine, defer_events, |engine| {
+        engine.process_order(&mut order, account_id);
+        modify_price_as_strategy(
+            engine,
+            &cache,
+            client_order_id,
+            touch_price,
+            defer_events,
+            account_id,
+        );
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        events.len(),
+        2,
+        "expected accept and update, was {events:?}"
+    );
+    assert!(matches!(events[0], OrderEventAny::Accepted(_)));
+    assert!(matches!(events[1], OrderEventAny::Updated(_)));
+
+    // A trade at the touch for less than the 10 displayed there triggers the order
+    let trade = TradeTick::new(
+        instrument_id,
+        Price::from(touch_price),
+        Quantity::from("5.000"),
+        aggressor_side,
+        TradeId::new("1"),
+        UnixNanos::from(2_u64),
+        UnixNanos::from(2_u64),
+    );
+    run_with_dispatch(&mut engine, defer_events, |engine| {
+        engine.process_trade_tick(&trade);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(events.len(), 4, "expected a fill, was {events:?}");
+    assert!(matches!(events[2], OrderEventAny::Triggered(_)));
+    let OrderEventAny::Filled(fill) = &events[3] else {
+        panic!("expected fill, was {:?}", events[3]);
+    };
+    assert_eq!(fill.last_px, Price::from(touch_price));
+    assert_eq!(fill.last_qty, Quantity::from("1.000"));
+    assert!(!engine.order_exists(client_order_id));
+}
+
+// Amends the order's price as a strategy does, marking it pending update in the cache first.
+// The cache shows the order accepted unless the engine's events are deferred.
+fn modify_price_as_strategy(
+    engine: &mut CachingEngine,
+    cache: &Rc<RefCell<Cache>>,
+    client_order_id: ClientOrderId,
+    price: &str,
+    defer_events: bool,
+    account_id: AccountId,
+) {
+    let cached = cache.borrow().order(&client_order_id).unwrap().clone();
+    let expected_status = if defer_events {
+        OrderStatus::Submitted
+    } else {
+        OrderStatus::Accepted
+    };
+    assert_eq!(cached.status(), expected_status);
+
+    let command_id = UUID4::new();
+    let mut pending_update = OrderPendingUpdateSpec::builder()
+        .trader_id(cached.trader_id())
+        .strategy_id(cached.strategy_id())
+        .instrument_id(cached.instrument_id())
+        .client_order_id(client_order_id)
+        .maybe_account_id(cached.account_id())
+        .maybe_venue_order_id(cached.venue_order_id())
+        .build();
+    pending_update.causation_id = Some(command_id);
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending_update))
+        .unwrap();
+
+    let modify_command = ModifyOrder::new(
+        cached.trader_id(),
+        Some(ClientId::from("CLIENT-001")),
+        cached.strategy_id(),
+        cached.instrument_id(),
+        client_order_id,
+        None,
+        None,
+        Some(Price::from(price)),
+        None,
+        command_id,
+        UnixNanos::from(1_u64),
+        None,
+        None, // correlation_id
+    );
+    engine.process_modify(&modify_command, account_id);
 }
 
 fn get_l3_queue_position_engine(
