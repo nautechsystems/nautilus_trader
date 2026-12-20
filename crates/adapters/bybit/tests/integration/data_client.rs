@@ -60,7 +60,7 @@ use nautilus_common::{
             RequestInstruments, RequestOptionChainReferencePrice, RequestTrades, SubscribeBars,
             SubscribeBookDeltas, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeQuotes,
+            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -549,6 +549,7 @@ fn create_test_router(state: TestServerState) -> Router {
         .route("/v5/account/fee-rate", get(handle_get_fee_rate))
         .route("/v3/public/time", get(handle_get_server_time))
         .route("/v5/public/linear", get(handle_websocket))
+        .route("/v5/public/inverse", get(handle_websocket))
         .route("/v5/public/spot", get(handle_websocket))
         .route("/v5/public/option", get(handle_websocket))
         .with_state(state)
@@ -1505,6 +1506,50 @@ async fn test_data_client_subscribe_trades() {
         matches!(event, DataEvent::Data(Data::Trade(_))),
         "Expected Trade event, was: {event:?}"
     );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_routes_uncached_inverse_trades() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.instruments_empty.store(true, Ordering::Relaxed);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let mut config = create_test_config(addr);
+    config.product_types = vec![BybitProductType::Inverse];
+    config.base_url_ws_public = Some(format!("ws://{addr}/v5/public/inverse"));
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTCUSD-INVERSE.BYBIT");
+
+    let subscribe = SubscribeTrades::new(
+        instrument_id,
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsubscribe = UnsubscribeTrades::new(
+        instrument_id,
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_trades(subscribe).unwrap();
+    wait_for_server_topics(&state, &["publicTrade.BTCUSD"]).await;
+    client.unsubscribe_trades(&unsubscribe).unwrap();
+    wait_for_server_topics(&state, &[]).await;
 
     client.disconnect().await.unwrap();
 }
@@ -2822,7 +2867,7 @@ async fn test_data_client_subscribe_liquidations_routes_inverse_to_inverse_clien
 )]
 #[case::inverse_without_client(
     Some("BTCUSD-INVERSE.BYBIT"),
-    "no WebSocket client for product type"
+    "No Bybit WebSocket client configured for Inverse"
 )]
 #[tokio::test]
 async fn test_data_client_subscribe_liquidations_rejects(

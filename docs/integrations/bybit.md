@@ -87,6 +87,10 @@ contracts (e.g. `BTC-27MAR26-70000-P-USDT`) but omit it for USDC-settled
 contracts (e.g. `ETH-28FEB25-2800-C`). The adapter appends `-OPTION` to
 whatever symbol the API returns.
 
+For public WebSocket subscriptions and unsubscriptions, the data client selects the product socket
+from the suffix in the instrument's symbol. Routing works even when the cache lacks the instrument
+definition. The client rejects subscriptions for unconfigured products locally.
+
 ## Instrument loading
 
 The data and execution clients load all instruments for their configured `product_types` when they
