@@ -92,7 +92,7 @@ pub struct KalshiDataClient {
     config: KalshiDataClientConfig,
     provider: Arc<KalshiInstrumentProvider>,
     ws_client: Option<KalshiWebSocketClient>,
-    connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     disposed: bool,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -153,7 +153,7 @@ impl KalshiDataClient {
             config,
             provider: Arc::new(provider),
             ws_client: None,
-            connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             disposed: false,
             session_tasks: TaskGroup::new(),
             command_tasks: TaskGroup::new(),
@@ -287,7 +287,7 @@ impl KalshiDataClient {
     }
 
     fn begin_session_shutdown(&mut self) {
-        self.connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         self.books.stop(false);
         self.session_tasks.begin_shutdown();
         self.ws_client = None;
@@ -361,7 +361,7 @@ impl DataClient for KalshiDataClient {
                 .ws_client
                 .as_ref()
                 .is_some_and(KalshiWebSocketClient::is_active)
-            && self.connected.load(Ordering::Acquire)
+            && self.session_established.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -388,9 +388,9 @@ impl DataClient for KalshiDataClient {
             self.command_tasks.start_generation()?;
         }
 
-        let connected = Arc::clone(&self.connected);
+        let session_established = Arc::clone(&self.session_established);
         let guard = TaskGroupGuard::new(&[&self.session_tasks], move || {
-            connected.store(false, Ordering::Release);
+            session_established.store(false, Ordering::Release);
         });
 
         self.context
@@ -431,7 +431,7 @@ impl DataClient for KalshiDataClient {
             books: self.books.clone(),
             tasks: self.session_tasks.spawner()?,
             sender: self.sender.clone(),
-            connected: Arc::clone(&self.connected),
+            session_established: Arc::clone(&self.session_established),
             ws_client: ws_client.clone(),
             clock: self.clock,
             refresh_interval: Duration::from_secs(
@@ -902,7 +902,7 @@ struct Session {
     books: BookSyncTracker,
     tasks: TaskSpawner,
     sender: EventSender<DataEvent>,
-    connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     ws_client: KalshiWebSocketClient,
     clock: &'static AtomicTime,
     refresh_interval: Duration,
@@ -920,7 +920,7 @@ impl Session {
             .receive(&mut receiver, &cancellation, &mut startup)
             .await;
 
-        self.connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         self.books.stop(false);
 
         if let Some(startup) = startup {
@@ -1017,7 +1017,7 @@ impl Session {
             if matches!(&event, KalshiWsEvent::Ready { .. })
                 && let Some(startup) = startup.take()
             {
-                self.connected.store(true, Ordering::Release);
+                self.session_established.store(true, Ordering::Release);
                 let _ = startup.send(Ok(()));
             }
 
@@ -1834,7 +1834,7 @@ mod tests {
             let (ws_client, _receiver) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
             ws_client.connect().await.unwrap();
             client.ws_client = Some(ws_client.clone());
-            client.connected.store(true, Ordering::Release);
+            client.session_established.store(true, Ordering::Release);
             assert!(client.is_connected());
 
             // Keep the transport ready while the session generation closes admission
@@ -2175,7 +2175,7 @@ mod tests {
                 },
             )]))),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval,
@@ -2348,7 +2348,7 @@ mod tests {
                 },
             )]))),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -2722,7 +2722,7 @@ mod tests {
             ]))),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -2914,7 +2914,7 @@ mod tests {
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -3021,7 +3021,7 @@ mod tests {
             context: Arc::new(Mutex::new(HashMap::new())),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -3180,7 +3180,7 @@ mod tests {
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -3352,7 +3352,7 @@ mod tests {
                 },
             )]))),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -3627,7 +3627,7 @@ mod tests {
             ]))),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
@@ -3766,7 +3766,7 @@ mod tests {
             ]))),
             demand: Arc::new(Mutex::new(HashMap::new())),
             sender,
-            connected: Arc::new(AtomicBool::new(true)),
+            session_established: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),

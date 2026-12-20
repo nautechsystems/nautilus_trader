@@ -994,7 +994,7 @@ impl BlockchainExecutionClient {
 
     async fn payload_operation_database(&self) -> anyhow::Result<BlockchainCacheDatabase> {
         anyhow::ensure!(
-            !self.core.is_connected(),
+            !self.core.session_established(),
             "Disconnect the execution client before payload storage operations"
         );
 
@@ -1587,7 +1587,7 @@ impl BlockchainExecutionClient {
     }
 
     fn ensure_transaction_ready(&self, purpose: TransactionPurpose) -> anyhow::Result<()> {
-        if !self.core.is_connected() {
+        if !self.core.session_established() {
             anyhow::bail!("Blockchain execution client is not connected");
         }
 
@@ -5714,7 +5714,7 @@ impl BlockchainExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BlockchainExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -5778,7 +5778,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.signer = None;
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Stopped: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -5969,7 +5969,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         reason = "keeps transaction verification futures inline without additional boxing"
     )]
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() {
+        if self.core.session_established() {
             log::warn!("Blockchain execution client already connected");
             return Ok(());
         }
@@ -6351,7 +6351,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         }
 
         self.register_migration_check();
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!(
             "Blockchain execution client connected on chain {}",
@@ -6367,7 +6367,7 @@ impl ExecutionClient for BlockchainExecutionClient {
             .finish_shutdown(Duration::from_secs(5), Duration::from_secs(2))
             .await;
         self.signer = None;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         tasks_result
             .map_err(|e| anyhow::anyhow!("Failed to terminate blockchain submissions: {e}"))?;
         Ok(())
@@ -7289,7 +7289,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         Some((admin_pool, schema, client, state, cache))
     }
@@ -9200,7 +9200,7 @@ mod tests {
             "was: {}",
             denied.reason
         );
-        assert!(!client.core.is_connected());
+        assert!(!client.core.session_established());
         assert!(!client.cache.has_database());
         assert!(client.signer.is_none());
         assert!(client.pending_tasks.is_empty());
@@ -9531,7 +9531,7 @@ mod tests {
     #[tokio::test]
     async fn submit_order_denies_without_durable_store() {
         let (mut client, _) = swap_client_with_cache(test_config("http://127.0.0.1:1".to_string()));
-        client.core.set_connected();
+        client.core.set_session_established();
         let order = test_market_sell_order(test_pool().instrument_id);
         let mut receiver = start_with_events(&mut client);
 
@@ -9552,7 +9552,7 @@ mod tests {
     #[tokio::test]
     async fn submit_order_denies_when_transaction_in_flight() {
         let (mut client, _) = swap_client_with_cache(test_config("http://127.0.0.1:1".to_string()));
-        client.core.set_connected();
+        client.core.set_session_established();
         *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
             intent_id: 1,
             nonce: 7,
@@ -13249,7 +13249,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
         let mut receiver = start_with_events(&mut client);
 
         let profiler = test_profiler_with_state(
@@ -13914,7 +13914,7 @@ mod tests {
     #[tokio::test]
     async fn wrap_refuses_without_durable_store() {
         let (mut client, _) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
 
         let error = client.wrap(U256::from(1_000_u64)).await.unwrap_err();
 
@@ -13968,7 +13968,7 @@ mod tests {
     #[tokio::test]
     async fn in_flight_guard_rejects_second_transaction() {
         let (mut client, _) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
         *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
             intent_id: 1,
             nonce: 7,
@@ -14970,7 +14970,7 @@ mod tests {
     #[tokio::test]
     async fn disconnect_revokes_signer_and_blocks_execution() {
         let (mut client, state) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
@@ -15129,7 +15129,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         let advisory_lock = i64::from(std::process::id());
 
@@ -19222,7 +19222,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         Some((admin_pool, schema, client, state))
     }

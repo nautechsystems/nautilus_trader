@@ -1100,7 +1100,7 @@ impl BinanceSpotExecutionClient {
             client.begin_shutdown();
         }
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.abort_session_tasks();
         self.abort_pending_tasks();
     }
@@ -1313,7 +1313,7 @@ impl BinanceSpotExecutionClient {
 
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -1426,7 +1426,7 @@ impl BinanceSpotExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BinanceSpotExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1466,7 +1466,9 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         self.subscribe_instruments();
         self.subscribe_order_events();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -1748,7 +1750,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         }
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }

@@ -1220,7 +1220,7 @@ impl OKXExecutionClient {
         self.session_tasks.begin_shutdown();
         self.ws_private.begin_shutdown();
         self.ws_business.begin_shutdown();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.unregister_stream_instruments();
     }
 
@@ -1716,7 +1716,7 @@ impl OKXExecutionClient {
             .await
             .context("failed to close business websocket");
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         let mut errors = Vec::new();
         if let Some(failure) = self.stream_state.take_failure() {
@@ -1770,7 +1770,7 @@ fn derive_trade_mode_for_instrument(
 #[async_trait(?Send)]
 impl ExecutionClient for OKXExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected() && self.stream_state.is_healthy()
+        self.core.session_established() && self.stream_state.is_healthy()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1863,14 +1863,14 @@ impl ExecutionClient for OKXExecutionClient {
             });
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_disconnected()
+        if !self.core.session_established()
             && self.pending_tasks.is_empty()
             && self.session_tasks.is_empty()
             && !self.ws_private.has_task()

@@ -194,7 +194,7 @@ impl KalshiExecutionClient {
             emitter.set_sender(sender);
         }
 
-        core.set_disconnected();
+        core.clear_session_established();
         Ok(Self {
             core,
             clock,
@@ -707,7 +707,7 @@ impl KalshiExecutionClient {
 
     fn stop_session(&mut self) {
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.ready.store(false, Ordering::Release);
 
         {
@@ -747,7 +747,7 @@ impl ExecutionClient for KalshiExecutionClient {
             return false;
         }
 
-        if !self.core.is_connected()
+        if !self.core.session_established()
             || !self
                 .ws_client
                 .as_ref()
@@ -891,7 +891,7 @@ impl ExecutionClient for KalshiExecutionClient {
         );
         self.subscribe_instruments();
 
-        if self.core.is_connected()
+        if self.core.session_established()
             && self
                 .ws_client
                 .as_ref()
@@ -998,7 +998,7 @@ impl ExecutionClient for KalshiExecutionClient {
                             {
                                 state.startup_cash = None;
                                 self.core.set_started();
-                                self.core.set_connected();
+                                self.core.set_session_established();
                                 break;
                             }
                         }
@@ -2035,7 +2035,7 @@ impl KalshiExecutionClient {
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            self.core.session_established() && ws_client.is_active(),
             "Kalshi submission requires an active execution connection"
         );
 
@@ -2259,7 +2259,7 @@ impl KalshiExecutionClient {
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            self.core.session_established() && ws_client.is_active(),
             "Kalshi change requires an active execution connection"
         );
 
@@ -3124,7 +3124,7 @@ mod tests {
             let epoch = ws_client.connection_epoch().unwrap();
             client.ws_client = Some(ws_client.clone());
             client.ready.store(true, Ordering::Release);
-            client.core.set_connected();
+            client.core.set_session_established();
 
             let session = {
                 let mut state = client.private.lock().unwrap();

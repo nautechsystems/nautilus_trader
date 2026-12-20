@@ -102,7 +102,7 @@ pub struct DydxDataClient {
     config: DydxDataClientConfig,
     http_client: DydxHttpClient,
     ws_client: DydxWebSocketClient,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
     shutdown_errors: Vec<String>,
@@ -157,7 +157,7 @@ impl DydxDataClient {
             config,
             http_client,
             ws_client,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             session_tasks,
             command_tasks,
             shutdown_errors: Vec::new(),
@@ -196,7 +196,7 @@ impl DydxDataClient {
     /// Returns `true` when the client is connected.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn spawn_ws<F>(&self, fut: F, context: &'static str)
@@ -365,7 +365,7 @@ impl DydxDataClient {
         self.command_tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
         let shutdown_result = self.finish_shutdown().await;
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         shutdown_result
     }
 
@@ -429,7 +429,7 @@ impl DataClient for DydxDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -444,7 +444,7 @@ impl DataClient for DydxDataClient {
 
         self.ws_client.begin_shutdown();
         self.last_quotes.clear();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -532,7 +532,7 @@ impl DataClient for DydxDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
         setup_guard.disarm();
         log::info!("Connected");
 
@@ -546,14 +546,14 @@ impl DataClient for DydxDataClient {
 
         self.last_quotes.clear();
         self.last_instrument_statuses.clear();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         log::info!("Disconnected dYdX data client");
 
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

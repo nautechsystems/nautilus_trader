@@ -123,7 +123,7 @@ pub struct PolymarketDataClient {
     clob_public_client: PolymarketClobPublicClient,
     data_api_client: PolymarketDataApiHttpClient,
     ws_client: PolymarketMarketConnectionPool,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -246,7 +246,7 @@ impl PolymarketDataClient {
             clob_public_client,
             data_api_client,
             ws_client,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token,
             tasks,
             data_sender,
@@ -309,7 +309,7 @@ impl PolymarketDataClient {
     /// Returns `true` when the client is connected.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn resolve_token_id(&self, instrument_id: InstrumentId) -> anyhow::Result<String> {
@@ -534,7 +534,7 @@ impl DataClient for PolymarketDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

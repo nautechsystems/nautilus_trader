@@ -263,7 +263,7 @@ impl BetfairExecutionClient {
     }
 
     fn submissions_halted(&self) -> bool {
-        !self.core.is_connected()
+        !self.core.session_established()
             || self.reconciliation_gate.is_halted()
             || self
                 .stream_client
@@ -521,7 +521,7 @@ impl BetfairExecutionClient {
     /// buffered while waiting (cache is `!Send` so this must run on the
     /// engine thread).
     fn process_pending_resync(&self) {
-        if !self.core.is_connected() || self.reconciliation_gate.is_halted() {
+        if !self.core.session_established() || self.reconciliation_gate.is_halted() {
             return;
         }
 
@@ -623,7 +623,7 @@ impl BetfairExecutionClient {
         self.http_client.disconnect().await;
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.clear_resync_state();
 
         if let Err(e) = session_result {
@@ -1437,7 +1437,7 @@ impl BetfairExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BetfairExecutionClient {
     fn is_connected(&self) -> bool {
-        let connected = self.core.is_connected()
+        let connected = self.core.session_established()
             && !self.reconciliation_gate.is_halted()
             && self
                 .stream_client
@@ -1513,7 +1513,7 @@ impl ExecutionClient for BetfairExecutionClient {
         }
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.abort_session_tasks();
         self.abort_pending_tasks();
 
@@ -1531,7 +1531,9 @@ impl ExecutionClient for BetfairExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -1902,7 +1904,7 @@ impl ExecutionClient for BetfairExecutionClient {
             control.register(move || reconnect_stream.request_reconnect_outcome());
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         stream_guard.disarm();
 
         log::info!("Connected: client_id={}", self.core.client_id);

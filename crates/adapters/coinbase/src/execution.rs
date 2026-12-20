@@ -343,7 +343,7 @@ impl CoinbaseExecutionClient {
         }
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -501,7 +501,7 @@ impl CoinbaseExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for CoinbaseExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -557,7 +557,9 @@ impl ExecutionClient for CoinbaseExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -704,7 +706,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
@@ -750,7 +752,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
         }
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         self.abort_session_tasks();
         self.abort_pending_tasks();

@@ -98,10 +98,17 @@ pub trait DataClient {
     /// Returns an error if the operation fails.
     fn dispose(&mut self) -> anyhow::Result<()>;
 
-    /// Returns `true` if the client is currently connected.
+    /// Reports connection status for the configured data client.
+    ///
+    /// Live clients report `true` only after establishing a session and `false` after a
+    /// successful disconnect. When the client tracks transport readiness, it reports `false`
+    /// while a required transport is down or recovering.
     fn is_connected(&self) -> bool;
 
-    /// Returns `true` if the client is currently disconnected.
+    /// Returns the inverse of [`Self::is_connected`].
+    ///
+    /// This can return `true` during a reconnect while the client still owns resources. Await a
+    /// successful [`Self::disconnect`] to confirm teardown.
     fn is_disconnected(&self) -> bool;
 
     /// Connects the client to the data provider.
@@ -118,7 +125,8 @@ pub trait DataClient {
 
     /// Disconnects the client from the data provider.
     ///
-    /// For live clients, this closes connections to external APIs.
+    /// Live clients close owned transports, release shared handles, and finish session tasks
+    /// before returning success.
     /// For backtest clients, this is a no-op.
     ///
     /// # Errors

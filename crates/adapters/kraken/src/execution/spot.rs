@@ -365,7 +365,7 @@ impl KrakenSpotExecutionClient {
         let ws_result = self.ws.close().await;
         self.session_tasks.begin_shutdown();
         let tasks_result = self.finish_tasks().await;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         tasks_result?;
         Ok(ws_result?)
     }
@@ -1277,7 +1277,7 @@ impl KrakenSpotExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KrakenSpotExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1359,7 +1359,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.ws.begin_shutdown();
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Stopped: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -1367,7 +1367,9 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -1475,7 +1477,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }

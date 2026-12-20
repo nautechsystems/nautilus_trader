@@ -751,7 +751,7 @@ impl BybitExecutionClient {
             );
         }
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if self.shutdown_errors.is_empty() {
             Ok(())
@@ -1208,7 +1208,7 @@ impl BybitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BybitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1254,7 +1254,9 @@ impl ExecutionClient for BybitExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -1352,7 +1354,7 @@ impl ExecutionClient for BybitExecutionClient {
         }
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -1509,10 +1511,10 @@ impl ExecutionClient for BybitExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
 
-        let was_active = self.core.is_started() || self.core.is_connected();
+        let was_active = self.core.is_started() || self.core.session_established();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         self.abort_session_tasks();
         self.abort_pending_tasks();

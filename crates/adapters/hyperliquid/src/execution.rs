@@ -862,7 +862,8 @@ impl HyperliquidExecutionClient {
         if let Err(e) = self.await_pending_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.core.set_disconnected();
+
+        self.core.clear_session_established();
 
         if !self.shutdown_errors.is_empty() {
             anyhow::bail!(std::mem::take(&mut self.shutdown_errors).join("; "));
@@ -958,7 +959,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1046,7 +1047,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .get_or_insert_default();
         }
 
-        if self.core.is_stopped() && self.core.is_disconnected() {
+        if self.core.is_stopped() && !self.core.session_established() {
             return Ok(());
         }
 
@@ -1057,7 +1058,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         log::info!("Hyperliquid execution client stopped");
         Ok(())
@@ -2222,7 +2223,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -2301,7 +2304,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         self.start_instrument_refresh()?;
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
 
         log::info!("Connected: client_id={}", self.core.client_id);
@@ -5613,7 +5616,7 @@ mod tests {
         assert!(!client.ws_client.is_active());
 
         client.core.set_started();
-        client.core.set_connected();
+        client.core.set_session_established();
         let cancellation = client.session_tasks.cancellation_token();
         let ws_client = client.ws_client.clone();
         let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();

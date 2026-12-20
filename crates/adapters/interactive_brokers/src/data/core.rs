@@ -109,7 +109,7 @@ pub struct InteractiveBrokersDataClient {
     client_id: ClientId,
     config: InteractiveBrokersDataClientConfig,
     instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -261,7 +261,7 @@ impl InteractiveBrokersDataClient {
             client_id,
             config,
             instrument_provider,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -544,7 +544,10 @@ impl Debug for InteractiveBrokersDataClient {
         f.debug_struct(stringify!(InteractiveBrokersDataClient))
             .field("client_id", &self.client_id)
             .field("config", &self.config)
-            .field("is_connected", &self.is_connected.load(Ordering::Relaxed))
+            .field(
+                "session_established",
+                &self.session_established.load(Ordering::Relaxed),
+            )
             .field("has_ib_client", &self.ib_client.is_some())
             .finish_non_exhaustive()
     }
@@ -581,7 +584,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.cancel_active_subscriptions()?;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.clear_bar_tracking_state();
 
@@ -596,7 +599,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.cancel_active_subscriptions()?;
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         self.clear_bar_tracking_state();
         self.quote_cache = Arc::new(tokio::sync::Mutex::new(QuoteCache::new()));
         self.option_greeks_cache = Arc::new(tokio::sync::Mutex::new(OptionGreeksCache::new()));
@@ -665,7 +668,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.ib_client = Some(handle);
 
         let data_farm_state = Arc::clone(&self.data_farm_state);
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let cancellation_token = self.cancellation_token.child_token();
 
         if let Err(e) = self.session_tasks.spawn(async move {
@@ -674,7 +677,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 data_farm_state,
                 ib_data_type,
                 cancellation_token,
-                is_connected,
+                session_established,
             )
             .await
             {
@@ -693,7 +696,7 @@ impl DataClient for InteractiveBrokersDataClient {
             return Err(anyhow::Error::new(e).context("failed to register IB data farm monitor"));
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
 
         let instrument_count = self.instrument_provider.count();
         if instrument_count > 0 {
@@ -722,13 +725,13 @@ impl DataClient for InteractiveBrokersDataClient {
         self.cancel_active_subscriptions()?;
         self.ib_client = None;
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         tracing::info!("Disconnected Interactive Brokers data client");
         tasks_result
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

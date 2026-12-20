@@ -15,7 +15,7 @@
 
 //! Live execution client implementation for the Derive adapter.
 //!
-//! An [`ExecutionClientCore`] holds identity and connection state, an
+//! An [`ExecutionClientCore`] holds identity and session state, an
 //! [`ExecutionEventEmitter`] publishes order/account events back to the live
 //! engine, and the venue clients ([`DeriveHttpClient`], [`DeriveWebSocketClient`])
 //! handle the wire. All state-changing requests are EIP-712 typed-data signed
@@ -177,7 +177,7 @@ pub struct DeriveExecutionClient {
     instruments: Arc<AtomicMap<InstrumentId, Arc<DeriveInstrument>>>,
     nonce_manager: Arc<NonceManager>,
     signing: SigningContext,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -285,7 +285,7 @@ impl DeriveExecutionClient {
             instruments: Arc::new(AtomicMap::new()),
             nonce_manager: Arc::new(NonceManager::new()),
             signing,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: CancellationToken::new(),
             session_tasks,
             pending_tasks,
@@ -1121,8 +1121,8 @@ impl DeriveExecutionClient {
 
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
-        self.core.set_disconnected();
-        self.is_connected.store(false, Ordering::Release);
+        self.core.clear_session_established();
+        self.session_established.store(false, Ordering::Release);
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -1237,8 +1237,8 @@ impl DeriveExecutionClient {
             "Derive execution WebSocket session unavailable at startup"
         );
 
-        self.core.set_connected();
-        self.is_connected.store(true, Ordering::Release);
+        self.core.set_session_established();
+        self.session_established.store(true, Ordering::Release);
         self.start_ws_dispatch(rx)
             .context("failed to register Derive execution WebSocket dispatch task")
     }
@@ -1268,7 +1268,7 @@ impl DeriveExecutionClient {
         );
 
         *self.reconciliation_request.lock() = request.clone();
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let reconnect = Arc::new(tokio::sync::Notify::new());
         let socket = self
             .ws_client
@@ -1361,7 +1361,7 @@ impl DeriveExecutionClient {
                 cancellation.cancel();
             }
 
-            is_connected.store(false, Ordering::Release);
+            session_established.store(false, Ordering::Release);
         })?;
 
         Ok(())
@@ -1443,7 +1443,7 @@ impl DeriveExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeriveExecutionClient {
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn client_id(&self) -> ClientId {
@@ -1605,8 +1605,8 @@ impl ExecutionClient for DeriveExecutionClient {
         self.abort_pending_tasks();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
-        self.is_connected.store(false, Ordering::Release);
+        self.core.clear_session_established();
+        self.session_established.store(false, Ordering::Release);
 
         log::info!("Derive execution client stopped");
         Ok(())
@@ -8197,7 +8197,7 @@ mod tests {
         nautilus_common::live::runner::replace_exec_event_sender(sender);
         let client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.start_ws_dispatch(rx).unwrap();
         tx.send(DeriveWsMessage::SessionRecoveryFailed(
             "SYN-secret-provider-reason".to_string(),
@@ -8239,7 +8239,7 @@ mod tests {
         nautilus_common::live::runner::replace_exec_event_sender(sender);
         let client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.start_ws_dispatch(rx).unwrap();
         assert!(client.is_connected());
         drop(tx);
@@ -9500,8 +9500,8 @@ mod tests {
     #[tokio::test]
     async fn test_lifecycle_shutdown_closes_owned_generations(#[case] operation: u8) {
         let mut client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
-        client.core.set_connected();
-        client.is_connected.store(true, Ordering::Release);
+        client.core.set_session_established();
+        client.session_established.store(true, Ordering::Release);
         let session_spawner = client.session_tasks.spawner().unwrap();
         let pending_spawner = client.pending_tasks.spawner().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9537,7 +9537,7 @@ mod tests {
             !client.session_tasks.is_open(),
             !client.pending_tasks.is_open(),
             client.cancellation_token.is_cancelled(),
-            client.core.is_disconnected(),
+            !client.core.session_established(),
             !client.is_connected(),
         );
 

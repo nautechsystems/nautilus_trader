@@ -1112,7 +1112,7 @@ impl BinanceFuturesExecutionClient {
         self.recovery_tx.take();
 
         self.abort_pending_tasks();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
     }
 
     fn abort_pending_tasks(&self) {
@@ -1795,7 +1795,7 @@ impl BinanceFuturesExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BinanceFuturesExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1830,7 +1830,9 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -2239,7 +2241,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         }
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -2331,7 +2333,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             self.shutdown_errors.push(error);
         }
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if !self.shutdown_errors.is_empty() {
             let shutdown_errors = std::mem::take(&mut self.shutdown_errors);

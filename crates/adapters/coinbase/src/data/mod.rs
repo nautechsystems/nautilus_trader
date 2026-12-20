@@ -102,7 +102,7 @@ pub struct CoinbaseDataClient {
     http_client: CoinbaseHttpClient,
     ws_client: CoinbaseWebSocketClient,
     provider: CoinbaseInstrumentProvider,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -187,7 +187,7 @@ impl CoinbaseDataClient {
             http_client,
             ws_client,
             provider,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -398,7 +398,8 @@ impl CoinbaseDataClient {
         if let Err(e) = self.ws_client.disconnect().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Relaxed);
+
+        self.session_established.store(false, Ordering::Relaxed);
 
         if !self.shutdown_errors.is_empty() {
             anyhow::bail!(std::mem::take(&mut self.shutdown_errors).join("; "));
@@ -678,7 +679,7 @@ impl DataClient for CoinbaseDataClient {
         self.command_tasks.begin_shutdown();
         self.deriv_polls.shutdown();
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -689,7 +690,7 @@ impl DataClient for CoinbaseDataClient {
         self.command_tasks.begin_shutdown();
         self.deriv_polls.shutdown();
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         self.instrument_status_subs.lock().clear();
         self.book_sync.clear();
         Ok(())
@@ -701,7 +702,7 @@ impl DataClient for CoinbaseDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -766,7 +767,7 @@ impl DataClient for CoinbaseDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);
 

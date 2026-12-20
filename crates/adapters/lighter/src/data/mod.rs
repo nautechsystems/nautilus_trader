@@ -153,7 +153,7 @@ pub struct LighterDataClient {
     ws_client: LighterWebSocketClient,
     registry: Arc<MarketRegistry>,
     socket_factory: SocketControlFactory,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     tasks: TaskGroup,
     ws_disconnect_handle: TaskSlot<Result<(), LighterWsError>>,
@@ -222,7 +222,7 @@ impl LighterDataClient {
             ws_client,
             registry,
             socket_factory,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: tasks.cancellation_token(),
             tasks,
             ws_disconnect_handle: TaskSlot::new(),
@@ -886,7 +886,7 @@ impl LighterDataClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         self.binary_option_refresh_tx = None;
         self.binary_option_stats_tx = None;
 
@@ -2341,7 +2341,7 @@ impl DataClient for LighterDataClient {
         log::info!("Stopping Lighter data client {}", self.client_id);
         self.abort_tasks();
         self.spawn_ws_disconnect();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         self.binary_option_refresh_tx = None;
         self.binary_option_stats_tx = None;
         self.clear_instrument_status_subscriptions();
@@ -2353,7 +2353,7 @@ impl DataClient for LighterDataClient {
         log::debug!("Resetting Lighter data client {}", self.client_id);
         self.abort_tasks();
         self.spawn_ws_disconnect();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         self.binary_option_refresh_tx = None;
         self.binary_option_stats_tx = None;
         self.clear_instrument_status_subscriptions();
@@ -2367,7 +2367,7 @@ impl DataClient for LighterDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -2437,7 +2437,7 @@ impl DataClient for LighterDataClient {
         }
 
         setup_guard.disarm();
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
         log::info!("Connected: client_id={}", self.client_id);
 
         Ok(())
@@ -2482,7 +2482,7 @@ impl DataClient for LighterDataClient {
         self.binary_option_stats_tx = None;
         self.registry.clear();
 
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         log::info!("Disconnected: client_id={}", self.client_id);
 
         self.take_shutdown_result("Failed to disconnect Lighter data client")
@@ -4608,7 +4608,7 @@ mod tests {
     #[tokio::test]
     async fn test_connect_is_idempotent_when_already_connected() {
         let (mut client, _receiver) = create_data_client_with_receiver_for_test();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
 
         client
             .connect()
@@ -4630,7 +4630,7 @@ mod tests {
             .instruments
             .get_cloned(&instrument_id)
             .expect("cached instrument");
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
 
         // In-flight task (never-released barrier) that would emit; disconnect must drop it first
         let sender = client.data_sender.clone();
@@ -4661,7 +4661,7 @@ mod tests {
     #[tokio::test]
     async fn test_disconnect_aborts_task_that_ignores_cancellation() {
         let (mut client, _receiver) = create_data_client_with_receiver_for_test();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();

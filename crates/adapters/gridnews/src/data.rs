@@ -62,7 +62,7 @@ pub struct GridNewsDataClient {
     command_tasks: TaskGroup,
     pending: Arc<Mutex<Vec<UUID4>>>,
     desired: Option<tokio::sync::watch::Sender<FilterIntent>>,
-    connected: bool,
+    session_established: bool,
 }
 
 impl GridNewsDataClient {
@@ -94,7 +94,7 @@ impl GridNewsDataClient {
             command_tasks: TaskGroup::new(),
             pending: Arc::default(),
             desired: None,
-            connected: false,
+            session_established: false,
         })
     }
 
@@ -103,7 +103,7 @@ impl GridNewsDataClient {
         client_id: Option<ClientId>,
         data_type: &DataType,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.connected, CLIENT_DISCONNECTED);
+        anyhow::ensure!(self.session_established, CLIENT_DISCONNECTED);
         anyhow::ensure!(
             client_id == Some(self.client_id),
             "Invalid GridNews subscription client ID"
@@ -143,7 +143,7 @@ impl DataClient for GridNewsDataClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.connected = false;
+        self.session_established = false;
 
         if let Some(desired) = self.desired.take() {
             desired.send_modify(|intent| intent.set(None));
@@ -170,11 +170,11 @@ impl DataClient for GridNewsDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.session_established
     }
 
     fn is_disconnected(&self) -> bool {
-        !self.connected
+        !self.session_established
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
@@ -185,7 +185,7 @@ impl DataClient for GridNewsDataClient {
             }
         }
 
-        self.connected = true;
+        self.session_established = true;
         Ok(())
     }
 
@@ -251,7 +251,7 @@ impl DataClient for GridNewsDataClient {
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
-        anyhow::ensure!(self.connected, CLIENT_DISCONNECTED);
+        anyhow::ensure!(self.session_established, CLIENT_DISCONNECTED);
         anyhow::ensure!(
             request.client_id == self.client_id,
             "Invalid GridNews request client ID",

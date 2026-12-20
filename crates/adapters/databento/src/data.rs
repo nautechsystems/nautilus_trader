@@ -191,7 +191,7 @@ impl DatabentoDataClientConfig {
 pub struct DatabentoDataClient {
     client_id: ClientId,
     config: DatabentoDataClientConfig,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     historical: DatabentoHistoricalClient,
     loader: DatabentoDataLoader,
     cmd_channels: Arc<Mutex<AHashMap<String, tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>>,
@@ -259,7 +259,7 @@ impl DatabentoDataClient {
         Ok(Self {
             client_id,
             config,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             historical,
             loader,
             cmd_channels: Arc::new(Mutex::new(AHashMap::new())),
@@ -566,7 +566,7 @@ impl DataClient for DatabentoDataClient {
         self.clear_feed_channels();
         self.cancellation_token.cancel();
         self.abort_active_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         Ok(())
     }
@@ -576,7 +576,7 @@ impl DataClient for DatabentoDataClient {
         self.send_close_to_active_feeds();
         self.clear_feed_channels();
         self.abort_active_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -599,7 +599,7 @@ impl DataClient for DatabentoDataClient {
             self.cancellation_token = self.task_handles.cancellation_token();
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
 
         log::info!("Connected");
         Ok(())
@@ -618,7 +618,7 @@ impl DataClient for DatabentoDataClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to terminate Databento tasks: {e}"));
 
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected");
         tasks_result
@@ -626,7 +626,7 @@ impl DataClient for DatabentoDataClient {
 
     /// Returns whether the client is currently connected.
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -2245,7 +2245,7 @@ mod tests {
             .task_handles
             .spawn(async { std::future::pending::<()>().await })
             .unwrap();
-        client.is_connected.store(true, Ordering::Relaxed);
+        client.session_established.store(true, Ordering::Relaxed);
 
         client.stop().unwrap();
 

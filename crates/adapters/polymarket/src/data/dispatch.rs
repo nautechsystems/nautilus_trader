@@ -17430,7 +17430,7 @@ mod tests {
         client.tasks = ctx.task_group.take().unwrap();
         client.cancellation_token = ctx.cancellation_token.clone();
         client
-            .is_connected
+            .session_established
             .store(true, std::sync::atomic::Ordering::Release);
         client.disconnect().await.unwrap();
         assert!(ctx.subscriptions.book_integrity.lock().is_empty());

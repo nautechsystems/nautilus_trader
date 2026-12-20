@@ -1011,7 +1011,7 @@ impl DydxExecutionClient {
         self.session_tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
         let shutdown_result = self.finish_shutdown().await;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         shutdown_result
     }
 
@@ -1273,7 +1273,7 @@ impl DydxExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DydxExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1341,7 +1341,7 @@ impl ExecutionClient for DydxExecutionClient {
         self.begin_pending_shutdown();
         self.ws_client.begin_shutdown();
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         Ok(())
     }
 
@@ -2430,7 +2430,9 @@ impl ExecutionClient for DydxExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             log::warn!("dYdX execution client already connected");
             return Ok(());
@@ -2557,7 +2559,7 @@ impl ExecutionClient for DydxExecutionClient {
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
@@ -3283,7 +3285,8 @@ mod tests {
             None,
             cache.clone(),
         );
-        core.set_connected();
+
+        core.set_session_established();
 
         let config = DydxAdapterConfig {
             base_url: "http://127.0.0.1:1".to_string(),

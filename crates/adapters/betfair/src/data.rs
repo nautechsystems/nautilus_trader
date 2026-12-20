@@ -118,7 +118,7 @@ pub struct BetfairDataClient {
     stream_config: BetfairStreamConfig,
     config: BetfairDataClientConfig,
     currency: Currency,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     data_sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     subscribed_market_ids: AHashSet<String>,
@@ -216,7 +216,7 @@ impl BetfairDataClient {
             stream_config,
             config,
             currency,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             data_sender,
             instruments: Arc::new(AtomicMap::new()),
             subscribed_market_ids: AHashSet::new(),
@@ -265,7 +265,7 @@ impl BetfairDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.begin_stream_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         if let Some(client) = self.cricket_stream_client.as_ref() {
             client.close().await;
@@ -291,7 +291,8 @@ impl BetfairDataClient {
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
         self.deregister_socket_controls();
 
         if self.stream_client.is_none()
@@ -727,7 +728,7 @@ impl DataClient for BetfairDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.begin_stream_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         Ok(())
     }
@@ -753,7 +754,7 @@ impl DataClient for BetfairDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
             && self.stream_client.as_ref().is_some_and(|client| {
                 client.is_authenticated()
                     && (self.subscribed_market_ids.is_empty() || client.is_market_ready())
@@ -765,7 +766,7 @@ impl DataClient for BetfairDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected.load(Ordering::Acquire)
+        if self.session_established.load(Ordering::Acquire)
             && self.session_tasks.is_open()
             && self.command_tasks.is_open()
         {
@@ -1151,7 +1152,7 @@ impl DataClient for BetfairDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
 
         log::info!("Betfair data client connected: {}", self.client_id);

@@ -353,7 +353,7 @@ impl PolymarketExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for PolymarketExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
             && !self.settlement.client_faulted()
             && (!self.config.heartbeat_enabled
                 || self

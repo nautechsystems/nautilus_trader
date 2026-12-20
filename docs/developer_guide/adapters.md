@@ -791,30 +791,61 @@ Treat each lifecycle method as a contract:
 | ------------ | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | `start`      | Install local event plumbing and start client-owned background work.                                         | Local event paths exist before any task can publish.                               |
 | `connect`    | Establish transports, authenticate, load required definitions or account state, and start stream processing. | Public commands can use the transport, and required bootstrap state is observable. |
-| `disconnect` | Stop new network work and close transports.                                                                  | The client no longer sends or receives venue traffic.                              |
+| `disconnect` | Stop network work, close owned transports, release shared handles, and finish session tasks.                 | The client has ended its session and released its resources.                       |
 | `stop`       | End client-owned work using an idempotent path.                                                              | Repeated teardown is safe.                                                         |
 | `reset`      | Clear reconnectable caches, counters, cancellation state, and stale in-flight state.                         | A later start or connection does not inherit invalid session state.                |
 | `dispose`    | Release background tasks, threads, and external handles.                                                     | No client-owned resource remains active.                                           |
 
-Do not report connected until public commands can use the transport and required engine-side state
-is observable. Reconciliation and strategy startup treat **connected as a readiness signal**:
+#### Session ownership and readiness
+
+Name the client-owned session flag `session_established`. Execution clients that use
+`ExecutionClientCore` read it with `session_established()` and update it with
+`set_session_established()` and `clear_session_established()`. The flag records successful session
+startup and stays set while the client retains the session, including during a transient reconnect.
+Name a flag that tracks current stream activity after the stream, such as `stream_active`.
+
+Reconciliation and strategy startup use `DataClient::is_connected()` and
+`ExecutionClient::is_connected()` as readiness signals. Live clients may report `true` only after
+establishing a session and must report `false` after a successful `disconnect()`.
+
+Adapters should base readiness on the transports the configured client needs. A transport-aware
+check reports `false` while a required transport is down, reconnecting, or awaiting authentication.
+A required transport pool must be nonempty, and every required member must be active.
+
+Before `connect()` returns successfully, make the required bootstrap state observable:
 
 - An execution client that emits initial account state asynchronously waits until the engine cache
-  contains the account before calling `set_connected`.
+  contains the account.
 - Apply the same readiness rule to required instrument or stream bootstrap state.
 - When transport connection completes before the socket becomes active, use a bounded
   `wait_until_active` step before subscribing or reporting readiness.
 
-If a background task clears a readiness flag when it stops, order startup so a later write cannot
-restore that flag for a stopped session. A startup acknowledgment describes the session at the time
-it was sent. Before returning success, check that the same session still owns live resources and
-that its transport and required bootstrap state are ready.
+If a background task clears `session_established` or a stream activity flag on exit, order startup
+so a later write cannot restore the flag for a stopped session. A startup acknowledgment describes
+the session at the time it was sent. Before returning success, check that the same session still
+owns live resources and that its transport and required bootstrap state are ready.
 
-Apply the same readiness checks to repeated `connect()` calls. If the current session is recovering,
-wait for it within the connection deadline or return an error.
+Guard repeated `connect()` calls with session ownership and task-group state where applicable.
+Reuse an established session. If it is recovering, wait for readiness within the connection deadline
+or return an error. A client can report `false` from `is_connected()` while it still owns resources.
+Await a successful `disconnect()` to confirm teardown. Shared connections can stay open for other
+clients. Return an error if teardown fails.
 
 If connection fails after some resources start, clean up those resources. Leave the state consistent for retry
 or disposal.
+
+Check repeated `connect()`, transient reconnect, and completed teardown when updating an adapter's
+readiness checks.
+
+#### Current adapter behavior
+
+Many adapters still report session ownership through `is_connected()`. Binance Spot execution can
+return `true` while its private stream resubscribes and order submissions fail. The Python client
+bridge reports completion of the connection hook. Databento reports the client session state.
+For Databento to report per-feed readiness, it needs to track the required datasets.
+
+During recovery, Bybit data can return successfully from a repeated `connect()` while
+`is_connected()` still reports `false` for the reused session.
 
 #### Execution event sender setup
 

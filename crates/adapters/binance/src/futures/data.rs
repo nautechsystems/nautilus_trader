@@ -140,7 +140,7 @@ pub struct BinanceFuturesDataClient {
     ws_client: BinanceFuturesWebSocketClient,
     ws_public_client: BinanceFuturesWebSocketClient,
     data_sender: EventSender<DataEvent>,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -287,7 +287,7 @@ impl BinanceFuturesDataClient {
             ws_client,
             ws_public_client,
             data_sender,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -433,7 +433,8 @@ impl BinanceFuturesDataClient {
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             let errors = std::mem::take(&mut self.shutdown_errors);
@@ -1366,7 +1367,7 @@ impl DataClient for BinanceFuturesDataClient {
 
         self.ws_client.begin_shutdown();
         self.ws_public_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1381,7 +1382,7 @@ impl DataClient for BinanceFuturesDataClient {
 
         self.ws_client.begin_shutdown();
         self.ws_public_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         // Clear subscription state so resubscribes issue fresh WS subscribes
         self.mark_price_refs.store(AHashMap::new());
@@ -1603,7 +1604,7 @@ impl DataClient for BinanceFuturesDataClient {
         }
 
         setup_guard.disarm();
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
     }
@@ -1626,13 +1627,13 @@ impl DataClient for BinanceFuturesDataClient {
         self.quote_refs.store(AHashMap::new());
         self.book_sync.clear();
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

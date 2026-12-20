@@ -69,7 +69,7 @@ struct RuntimeState {
     worker: Option<Py<PyAny>>,
     client_active: Option<Py<PyAny>>,
     accepting: bool,
-    connected: bool,
+    session_established: bool,
     disposed: bool,
 }
 
@@ -120,7 +120,7 @@ impl ClientRuntime {
 
     #[getter]
     fn connected(&self) -> bool {
-        self.state.lock().connected
+        self.state.lock().session_established
     }
 
     #[getter]
@@ -806,7 +806,7 @@ impl RuntimeOperation {
                     )));
                 }
 
-                state.connected = true;
+                state.session_established = true;
                 self.phase = Phase::Done;
                 Ok((true, py.None()))
             }
@@ -851,7 +851,7 @@ impl RuntimeOperation {
                     return Err(e);
                 }
 
-                runtime.state.lock().connected = false;
+                runtime.state.lock().session_established = false;
                 self.phase = Phase::Done;
                 Ok((true, py.None()))
             }

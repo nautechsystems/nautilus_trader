@@ -582,7 +582,7 @@ impl AxExecutionClient {
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
         cleanup_deferred_order_tracking(self.ws_orders.caches());
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -670,7 +670,9 @@ impl AxExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for AxExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected() && self.ws_orders.is_active() && self.ws_orders.is_authenticated()
+        self.core.session_established()
+            && self.ws_orders.is_active()
+            && self.ws_orders.is_authenticated()
     }
 
     fn client_id(&self) -> ClientId {
@@ -704,7 +706,7 @@ impl ExecutionClient for AxExecutionClient {
             return Ok(());
         }
 
-        if self.core.is_connected()
+        if self.core.session_established()
             || !self.pending_tasks.is_open()
             || !self.session_tasks.is_open()
         {
@@ -873,7 +875,7 @@ impl ExecutionClient for AxExecutionClient {
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
@@ -899,7 +901,7 @@ impl ExecutionClient for AxExecutionClient {
 
         unresolved.sort_unstable();
         cleanup_deferred_order_tracking(caches);
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         ws_result?;
         session_result?;
         pending_result?;
@@ -1035,7 +1037,7 @@ impl ExecutionClient for AxExecutionClient {
         }
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         self.abort_session_tasks();
         self.abort_pending_tasks();
@@ -1053,7 +1055,7 @@ impl ExecutionClient for AxExecutionClient {
         let caches = self.ws_orders.caches();
         cleanup_deferred_order_tracking(caches);
         *caches.cancel_tracking.lock() = CancelTracking::default();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         Ok(())
     }
 
@@ -1064,7 +1066,7 @@ impl ExecutionClient for AxExecutionClient {
         self.abort_session_tasks();
         self.abort_pending_tasks();
         cleanup_deferred_order_tracking(self.ws_orders.caches());
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         Ok(())
     }
 
@@ -1182,7 +1184,7 @@ impl ExecutionClient for AxExecutionClient {
             None => None,
         };
 
-        if !self.core.is_connected() {
+        if !self.core.session_established() {
             emit_ax_modify_denied(
                 &self.emitter,
                 self.clock,

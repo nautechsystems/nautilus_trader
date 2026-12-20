@@ -128,7 +128,10 @@ impl Debug for SandboxExecutionClient {
         f.debug_struct(stringify!(SandboxExecutionClient))
             .field("venue", &self.config.venue)
             .field("account_id", &self.core.borrow().account_id)
-            .field("connected", &self.core.borrow().is_connected())
+            .field(
+                "session_established",
+                &self.core.borrow().session_established(),
+            )
             .field(
                 "matching_engines",
                 &self.inner.borrow().matching_engines.len(),
@@ -627,7 +630,7 @@ impl SandboxExecutionClient {
         inner.clear_inbound_queue();
         self.cancel_inbound_alert();
         self.reset_pending.set(true);
-        self.core.borrow().set_disconnected();
+        self.core.borrow().clear_session_established();
 
         log::info!(
             "Sandbox execution client reset: venue={}",
@@ -785,7 +788,7 @@ impl SandboxExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for SandboxExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.borrow().is_connected()
+        self.core.borrow().session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -905,7 +908,7 @@ impl ExecutionClient for SandboxExecutionClient {
         }
 
         self.core.borrow().set_stopped();
-        self.core.borrow().set_disconnected();
+        self.core.borrow().clear_session_established();
         log::info!(
             "Sandbox execution client stopped: venue={}",
             self.config.venue
@@ -916,7 +919,7 @@ impl ExecutionClient for SandboxExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.borrow().is_connected() {
+        if self.core.borrow().session_established() {
             return Ok(());
         }
 
@@ -929,7 +932,8 @@ impl ExecutionClient for SandboxExecutionClient {
             let (balances, margins) = self.get_current_account_state();
             self.generate_account_state(balances, margins, false, ts_event, None)?;
         }
-        self.core.borrow().set_connected();
+
+        self.core.borrow().set_session_established();
         log::info!(
             "Sandbox execution client connected: venue={}",
             self.config.venue
@@ -938,11 +942,11 @@ impl ExecutionClient for SandboxExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.borrow().is_disconnected() {
+        if !self.core.borrow().session_established() {
             return Ok(());
         }
 
-        self.core.borrow().set_disconnected();
+        self.core.borrow().clear_session_established();
         log::info!(
             "Sandbox execution client disconnected: venue={}",
             self.config.venue

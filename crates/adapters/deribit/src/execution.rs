@@ -277,7 +277,8 @@ impl DeribitExecutionClient {
         if let Err(e) = pending_result {
             errors.push(e.to_string());
         }
-        self.core.set_disconnected();
+
+        self.core.clear_session_established();
 
         if errors.is_empty() {
             Ok(())
@@ -289,7 +290,7 @@ impl DeribitExecutionClient {
     // An open session keeps its socket. A dropped subscription reloads on that
     // socket instead of opening another.
     async fn await_repeated_connect(&mut self) -> anyhow::Result<bool> {
-        if !(self.core.is_connected()
+        if !(self.core.session_established()
             && self.pending_tasks.is_open()
             && self.session_tasks.is_open())
         {
@@ -871,7 +872,7 @@ impl DeribitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeribitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -944,7 +945,7 @@ impl ExecutionClient for DeribitExecutionClient {
         self.stop_delivery_timer();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.abort_session_tasks();
         self.abort_pending_tasks();
         log::info!("Stopped: client_id={}", self.core.client_id);
@@ -953,7 +954,7 @@ impl ExecutionClient for DeribitExecutionClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         // A live private stream still needs definitions to decode order and fill updates
-        if self.core.is_disconnected() {
+        if !self.core.session_established() {
             self.clear_execution_instruments();
         }
 
@@ -1085,7 +1086,7 @@ impl ExecutionClient for DeribitExecutionClient {
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())

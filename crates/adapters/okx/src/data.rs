@@ -121,7 +121,7 @@ pub struct OKXDataClient {
     http_client: OKXHttpClient,
     ws_public: Option<OKXWebSocketClient>,
     ws_business: Option<OKXWebSocketClient>,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     transports_started: bool,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -265,7 +265,7 @@ impl OKXDataClient {
             http_client,
             ws_public: Some(ws_public),
             ws_business,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             transports_started: false,
             tasks: TaskGroup::new(),
             data_sender,
@@ -565,7 +565,7 @@ impl OKXDataClient {
             self.tasks.begin_shutdown();
         }
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         if let Some(ws) = self.ws_public.as_ref() {
             ws.begin_shutdown();
@@ -1621,7 +1621,7 @@ impl OKXDataClient {
         self.option_greeks_subs
             .store(AHashMap::<InstrumentId, AHashSet<OKXGreeksType>>::new());
         self.option_summary_family_subs.lock().clear();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         let mut errors = Vec::new();
         if let Err(e) = task_result {
@@ -2090,7 +2090,7 @@ impl DataClient for OKXDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
@@ -2130,7 +2130,7 @@ impl DataClient for OKXDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

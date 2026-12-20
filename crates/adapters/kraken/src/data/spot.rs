@@ -100,7 +100,7 @@ pub struct KrakenSpotDataClient {
     socket_factory: SocketControlFactory,
     l3_handler_task: Option<TaskRef>,
     l3_admissions: L3Admissions,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -169,7 +169,7 @@ impl KrakenSpotDataClient {
             socket_factory,
             l3_handler_task: None,
             l3_admissions: L3Admissions::default(),
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token,
             session_tasks,
             command_tasks,
@@ -327,7 +327,7 @@ impl KrakenSpotDataClient {
             self.l3_handler_task = None;
         }
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         tasks_result?;
         ws_result?;
         Ok(ws_l3_result?)
@@ -962,7 +962,7 @@ impl DataClient for KrakenSpotDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -972,7 +972,7 @@ impl DataClient for KrakenSpotDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.instruments.store(ahash::AHashMap::new());
         Ok(())
@@ -984,7 +984,7 @@ impl DataClient for KrakenSpotDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1041,14 +1041,14 @@ impl DataClient for KrakenSpotDataClient {
             );
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!("Connected: client_id={}, product_type=Spot", self.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.teardown_partial_connect().await?;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())

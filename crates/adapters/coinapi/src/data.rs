@@ -121,7 +121,7 @@ pub struct CoinApiDataClient {
     http: Arc<CoinApiHttpClient>,
     ws: Option<Arc<CoinApiWebSocketClient>>,
     subscription_tx: Option<SubscriptionSender>,
-    is_connected: bool,
+    session_established: bool,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -160,7 +160,7 @@ impl CoinApiDataClient {
             http: Arc::new(http),
             ws: None,
             subscription_tx: None,
-            is_connected: false,
+            session_established: false,
             session_tasks: TaskGroup::new(),
             command_tasks: TaskGroup::new(),
             data_sender: get_data_event_sender(),
@@ -453,7 +453,7 @@ impl CoinApiDataClient {
     fn begin_shutdown(&mut self) {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
-        self.is_connected = false;
+        self.session_established = false;
     }
 
     async fn finish_shutdown(&self) -> anyhow::Result<()> {
@@ -513,15 +513,15 @@ impl DataClient for CoinApiDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected
+        self.session_established
     }
 
     fn is_disconnected(&self) -> bool {
-        !self.is_connected
+        !self.session_established
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected {
+        if self.session_established {
             return Ok(());
         }
 
@@ -596,7 +596,7 @@ impl DataClient for CoinApiDataClient {
 
         self.ws = Some(ws);
         self.subscription_tx = Some(subscription_tx);
-        self.is_connected = true;
+        self.session_established = true;
         log::info!("Connected {}", self.client_id);
         Ok(())
     }
@@ -1881,7 +1881,7 @@ mod tests {
         let retained = update(1, "84523.69");
         let key = (retained.symbol_id, retained.period_id);
         client.ohlcv.lock().insert(key, retained.clone());
-        client.is_connected = true;
+        client.session_established = true;
         let (ws, _messages) =
             CoinApiWebSocketClient::new(client.api_key.clone(), client.config.websocket_config())
                 .unwrap();

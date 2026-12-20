@@ -105,6 +105,14 @@ impl<T: 'static> ExecutionReportTask<T> {
 /// allows implementations to hold non-Send state for any Python interop.
 #[async_trait(?Send)]
 pub trait ExecutionClient {
+    /// Reports connection status for the configured execution client.
+    ///
+    /// Live clients report `true` only after establishing a session and `false` after a
+    /// successful disconnect. When the client tracks transport readiness, it reports `false`
+    /// while a required transport is down or recovering.
+    ///
+    /// The client can report `false` while it still owns session resources. Await a successful
+    /// [`Self::disconnect`] to confirm teardown.
     fn is_connected(&self) -> bool;
 
     fn client_id(&self) -> ClientId;
@@ -272,6 +280,9 @@ pub trait ExecutionClient {
     }
 
     /// Disconnects the client from the execution venue.
+    ///
+    /// Live clients close owned transports, release shared handles, and finish session tasks
+    /// before returning success.
     ///
     /// # Errors
     ///

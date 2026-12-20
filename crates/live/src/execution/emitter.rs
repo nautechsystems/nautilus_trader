@@ -23,7 +23,7 @@
 //!
 //! ```text
 //! Adapter
-//! |-- core: ExecutionClientCore    (identity + connection state)
+//! |-- core: ExecutionClientCore    (identity + session state)
 //! `-- emitter: ExecutionEventEmitter   (event generation + async dispatch)
 //!     |-- factory: OrderEventFactory
 //!     `-- sender: ArcSwapOption<Sender>   (shared slot, installed at create() and start())

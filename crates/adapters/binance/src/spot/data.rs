@@ -138,7 +138,7 @@ pub struct BinanceSpotDataClient {
     http_client: BinanceSpotHttpClient,
     ws_client: SpotWsClient,
     spot_market_data_mode: BinanceSpotMarketDataMode,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -259,7 +259,7 @@ impl BinanceSpotDataClient {
             http_client,
             ws_client,
             spot_market_data_mode,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -390,7 +390,8 @@ impl BinanceSpotDataClient {
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             let errors = std::mem::take(&mut self.shutdown_errors);
@@ -1088,7 +1089,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1102,7 +1103,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.book_subscriptions.store(AHashMap::new());
         self.book_deltas.clear();
@@ -1308,7 +1309,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         setup_guard.disarm();
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
     }
@@ -1324,13 +1325,13 @@ impl DataClient for BinanceSpotDataClient {
         self.ticker_refs.store(AHashMap::new());
         self.book_sync.clear();
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {

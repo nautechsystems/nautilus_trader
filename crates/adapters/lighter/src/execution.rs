@@ -689,7 +689,7 @@ impl LighterExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.cancellation_token.cancel();
         self.ws_client.begin_shutdown();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if self.ws_disconnect_handle.is_none()
             && (self.ws_client.is_active() || self.ws_stream_handle.is_some())
@@ -8328,7 +8328,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -8402,7 +8402,10 @@ impl ExecutionClient for LighterExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
 
-        if self.core.is_stopped() && self.core.is_disconnected() && self.session_tasks_finished() {
+        if self.core.is_stopped()
+            && !self.core.session_established()
+            && self.session_tasks_finished()
+        {
             return Ok(());
         }
 
@@ -8433,7 +8436,7 @@ impl ExecutionClient for LighterExecutionClient {
         self.subscribe_instruments();
         self.ensure_binary_option_close_barrier_registered();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() {
+        if self.core.session_established() && self.pending_tasks.is_open() {
             return Ok(());
         }
 
@@ -8576,14 +8579,14 @@ impl ExecutionClient for LighterExecutionClient {
         spawn_binary_option_periodic_refresh(self);
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
 
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_disconnected() && self.session_tasks_finished() {
+        if !self.core.session_established() && self.session_tasks_finished() {
             return Ok(());
         }
 
@@ -8595,7 +8598,7 @@ impl ExecutionClient for LighterExecutionClient {
         self.begin_session_shutdown();
         let tasks_result = self.finish_session_shutdown().await;
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         log::info!("Disconnected: client_id={}", self.core.client_id);
         tasks_result
@@ -11074,7 +11077,9 @@ impl LighterExecutionClient {
         let unverified = self
             .credential
             .as_ref()
-            .filter(|credential| self.core.is_disconnected() && credential.ecdsa_key().is_some())
+            .filter(|credential| {
+                !self.core.session_established() && credential.ecdsa_key().is_some()
+            })
             .map(|credential| (self.http_client.clone(), credential.clone()));
 
         async move {

@@ -111,7 +111,7 @@ pub struct AxDataClient {
     config: AxDataClientConfig,
     http_client: AxHttpClient,
     ws_client: AxMdWebSocketClient,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -175,7 +175,7 @@ impl AxDataClient {
             config,
             http_client,
             ws_client,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: CancellationToken::new(),
             session_tasks,
             pending_tasks,
@@ -215,7 +215,7 @@ impl AxDataClient {
         let stream = self.ws_client.stream();
         let data_sender = self.data_sender.clone();
         let cancellation_token = self.cancellation_token.clone();
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let instruments = Arc::clone(&self.instruments);
         let symbol_data_types = self.ws_client.symbol_data_types();
         let status_invalidations = self.ws_client.status_invalidations();
@@ -265,7 +265,7 @@ impl AxDataClient {
                             }
                             None => {
                                 log::debug!("WebSocket stream ended");
-                                is_connected.store(false, Ordering::Release);
+                                session_established.store(false, Ordering::Release);
                                 break;
                             }
                         }
@@ -470,7 +470,8 @@ impl AxDataClient {
         if let Err(e) = self.finish_all_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             anyhow::bail!(std::mem::take(&mut self.shutdown_errors).join("; "));
@@ -538,7 +539,7 @@ impl DataClient for AxDataClient {
         log::debug!("Stopping {}", self.client_id);
 
         self.abort_all_tasks();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -546,7 +547,7 @@ impl DataClient for AxDataClient {
         log::debug!("Resetting {}", self.client_id);
 
         self.abort_all_tasks();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -554,12 +555,12 @@ impl DataClient for AxDataClient {
         log::debug!("Disposing {}", self.client_id);
 
         self.abort_all_tasks();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -677,7 +678,7 @@ impl DataClient for AxDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!("Connected {}", self.client_id);
 
@@ -691,7 +692,7 @@ impl DataClient for AxDataClient {
         let ws_result = self.ws_client.close().await;
         let tasks_result = self.finish_all_tasks().await;
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         log::info!("Disconnected {}", self.client_id);
 
         ws_result?;

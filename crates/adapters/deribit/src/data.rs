@@ -99,7 +99,7 @@ pub struct DeribitDataClient {
     config: DeribitDataClientConfig,
     http_client: DeribitHttpClient,
     ws_client: Option<DeribitWebSocketClient>,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -191,7 +191,7 @@ impl DeribitDataClient {
             config,
             http_client,
             ws_client: Some(ws_client),
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -268,7 +268,8 @@ impl DeribitDataClient {
         if let Err(e) = self.finish_tasks().await {
             errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
 
         if errors.is_empty() {
             Ok(())
@@ -837,7 +838,8 @@ impl DataClient for DeribitDataClient {
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
-        self.is_connected.store(false, Ordering::Relaxed);
+
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -848,7 +850,8 @@ impl DataClient for DeribitDataClient {
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
-        self.is_connected.store(false, Ordering::Relaxed);
+
+        self.session_established.store(false, Ordering::Relaxed);
 
         {
             let _guard = self.instruments_lock.lock();
@@ -864,7 +867,7 @@ impl DataClient for DeribitDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -974,7 +977,7 @@ impl DataClient for DeribitDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log_info!("Connected ({})", self.config.environment);
         Ok(())
