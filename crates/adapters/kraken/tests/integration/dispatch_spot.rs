@@ -39,7 +39,7 @@ use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::OrderEventAny,
-    identifiers::{ClientOrderId, InstrumentId, Symbol, TradeId},
+    identifiers::{ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny, currency_pair::CurrencyPair},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money, Price, Quantity},
@@ -797,6 +797,7 @@ fn test_spot_execution_stale_after_terminal_is_skipped() {
     for frame in [&placement, &canceled] {
         run_spot_execution(frame, &state, &emitter, &empty_decimal_map());
     }
+
     drain_events(&mut rx);
 
     let exec = make_spot_execution(
@@ -1199,16 +1200,12 @@ fn test_spot_tracked_delta_new_without_cl_ord_id_emits_order_accepted() {
 }
 
 #[rstest]
-fn test_spot_terminal_eviction_runs_on_missing_instrument_early_return() {
-    // Terminal cleanup must run regardless of which early return the inner
-    // dispatch hits. Here `lookup_instrument` bails because no instruments
-    // are registered, but the outer eviction still clears both venue-id
-    // caches for the terminal exec type.
+fn test_spot_terminal_replay_recovers_after_missing_instrument() {
     let state = Arc::new(WsDispatchState::new());
-    let (emitter, _rx) = test_emitter();
+    let (emitter, mut rx) = test_emitter();
     let cid = ClientOrderId::new("uuid-spot-orphan");
 
-    state.cache_order_symbol("v-spot-orphan", "FOO/BAR");
+    state.cache_order_symbol("v-spot-orphan", SPOT_SYMBOL);
     state.cache_order_client_id("v-spot-orphan", cid);
 
     let empty_instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>> = Arc::new(AtomicMap::new());
@@ -1228,8 +1225,32 @@ fn test_spot_terminal_eviction_runs_on_missing_instrument_early_return() {
         UnixNanos::default(),
     );
 
-    assert!(state.lookup_order_symbol("v-spot-orphan").is_none());
-    assert!(state.lookup_order_client_id("v-spot-orphan").is_none());
+    assert!(drain_events(&mut rx).is_empty());
+    assert_eq!(
+        state.lookup_order_symbol("v-spot-orphan").as_deref(),
+        Some(SPOT_SYMBOL)
+    );
+    assert_eq!(state.lookup_order_client_id("v-spot-orphan"), Some(cid));
+
+    run_spot_execution(&canceled, &state, &emitter, &empty_decimal_map());
+
+    let events = drain_events(&mut rx);
+    let (report, fills) = single_report(&events);
+    assert_eq!(
+        (
+            report.client_order_id,
+            report.venue_order_id,
+            report.order_status
+        ),
+        (
+            Some(cid),
+            VenueOrderId::new("v-spot-orphan"),
+            OrderStatus::Canceled
+        ),
+    );
+    assert!(fills.is_empty());
+    assert_eq!(state.lookup_order_symbol("v-spot-orphan"), None);
+    assert_eq!(state.lookup_order_client_id("v-spot-orphan"), None);
 }
 
 #[rstest]
@@ -1721,12 +1742,12 @@ fn test_spot_external_amended_to_unbuildable_reports_trade_with_its_fill(
     assert_eq!(fills[0].trade_id, TradeId::from("T-ext-amended"));
 }
 
-/// A terminal frame forgets the order's shape, so a later frame reports only what it states.
+/// A delivered close suppresses later status frames for its external venue order.
 #[rstest]
 #[case::filled(KrakenExecType::Filled, KrakenWsOrderStatus::Filled)]
 #[case::canceled(KrakenExecType::Canceled, KrakenWsOrderStatus::Canceled)]
 #[case::expired(KrakenExecType::Expired, KrakenWsOrderStatus::Expired)]
-fn test_spot_external_terminal_frame_forgets_order_shape(
+fn test_spot_external_terminal_frame_suppresses_late_status(
     #[case] exec_type: KrakenExecType,
     #[case] order_status: KrakenWsOrderStatus,
 ) {
@@ -1736,19 +1757,57 @@ fn test_spot_external_terminal_frame_forgets_order_shape(
         KrakenWsOrderStatus::New,
     );
     late.symbol = Some(SPOT_SYMBOL.to_string());
-    let frames = [
-        external_pending_new("v-ext-forget"),
-        make_spot_execution_delta(exec_type, "v-ext-forget", order_status),
-        late,
-    ];
+    let mut frames = vec![external_pending_new("v-ext-forget")];
+    let mut close = make_spot_execution_delta(exec_type, "v-ext-forget", order_status);
+
+    if exec_type == KrakenExecType::Filled {
+        let mut fill = external_trade("v-ext-forget", "T-ext-forget", dec!(0.0002));
+        fill.last_qty = Some(dec!(0.0002));
+        frames.push(fill);
+        close.cum_qty = Some(dec!(0.0002));
+    }
+
+    frames.extend([close, late]);
 
     let events = dispatch_spot_frames(&frames, &WsDispatchState::new(), &make_spot_pair());
 
-    let (report, _) = single_report(&events[2]);
+    let (terminal, fills) = single_report(&events[frames.len() - 2]);
     assert_eq!(
-        (report.order_side, report.quantity),
-        (None, Quantity::from("0.00000000"))
+        (terminal.venue_order_id, terminal.order_status),
+        (VenueOrderId::new("v-ext-forget"), order_status.into()),
     );
+    assert!(fills.is_empty());
+    assert!(events.last().unwrap().is_empty());
+}
+
+#[rstest]
+fn test_spot_external_filled_replay_reports_missed_quantity() {
+    let venue_id = "v-ext-missed-fill";
+    let mut filled = make_spot_execution_delta(
+        KrakenExecType::Filled,
+        venue_id,
+        KrakenWsOrderStatus::Filled,
+    );
+    filled.cum_qty = Some(dec!(0.0002));
+
+    let frames = [external_pending_new(venue_id), filled.clone(), filled];
+    let events = dispatch_spot_frames(&frames, &WsDispatchState::new(), &make_spot_pair());
+    let (first, _) = single_report(&events[1]);
+    let (replay, fills) = single_report(&events[2]);
+    assert_eq!(first.order_status, OrderStatus::PartiallyFilled);
+    assert_eq!(
+        (
+            replay.venue_order_id,
+            replay.order_status,
+            replay.filled_qty
+        ),
+        (
+            VenueOrderId::new(venue_id),
+            OrderStatus::Filled,
+            Quantity::from("0.00020000")
+        ),
+    );
+    assert!(fills.is_empty());
 }
 
 /// A tracked order's frames keep no shape, so once its tracking ends a later frame reports only

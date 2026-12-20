@@ -2792,6 +2792,7 @@ fn test_futures_edit_updates_an_order_past_acceptance_capacity(
     for i in 0..DEDUP_CAPACITY {
         state.insert_accepted(ClientOrderId::new(format!("uuid-{i}")));
     }
+
     let edit = make_open_orders_delta(
         false,
         Some("edited_by_user"),
@@ -2803,9 +2804,11 @@ fn test_futures_edit_updates_an_order_past_acceptance_capacity(
     dispatch_delta(&edit, &state, &emitter, &instruments, &venue_client_map);
 
     let events = drain_events(&mut rx);
+
     let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events.as_slice() else {
         panic!("expected the update, was {events:?}");
     };
+
     assert_eq!(
         (updated.client_order_id, updated.quantity),
         (cid, Quantity::from("0.0002")),

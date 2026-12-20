@@ -65,12 +65,20 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
 
-use crate::{common::enums::KrakenOrderType, websocket::spot_v2::messages::KrakenWsExecutionData};
+use crate::{
+    common::{enums::KrakenOrderType, parse::truncate_cl_ord_id},
+    websocket::spot_v2::messages::KrakenWsExecutionData,
+};
 
 const DEDUP_CAPACITY: usize = 10_000;
 
-/// Terminal spot frames whose symbol is unknown, keyed by venue `order_id`.
-type UnlinkedCloses = FifoCacheMap<String, Box<KrakenWsExecutionData>, DEDUP_CAPACITY>;
+#[derive(Debug)]
+enum DeferredSpotExecution {
+    Close(Box<KrakenWsExecutionData>),
+    Ambiguous(VecDeque<KrakenWsExecutionData>),
+}
+
+type DeferredSpotExecutions = FifoCacheMap<String, DeferredSpotExecution, DEDUP_CAPACITY>;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
@@ -206,6 +214,24 @@ impl StartupReadState {
     }
 }
 
+/// Ownership of an order observed on the Spot executions stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotOrderOwner {
+    /// An order submitted by this client.
+    Local(ClientOrderId),
+    /// An order managed by another client.
+    External,
+}
+
+impl SpotOrderOwner {
+    fn client_order_id(self) -> Option<ClientOrderId> {
+        match self {
+            Self::Local(id) => Some(id),
+            Self::External => None,
+        }
+    }
+}
+
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
@@ -276,17 +302,15 @@ pub struct WsDispatchState {
     /// Moved to the record of closed orders when the stream reports the order
     /// closed or the startup read reports a restored order closed. Not bounded,
     /// since an open order's frames that omit `cl_ord_id` resolve only through
-    /// it.
-    pub order_client_id_cache: DashMap<String, ClientOrderId>,
+    /// it. An external order has an entry with no local client order ID.
+    pub order_client_id_cache: DashMap<String, SpotOrderOwner>,
     /// Client order IDs of the orders this client submitted or restored whose venue order ID is not
     /// yet known, the only orders a Spot frame's `cl_ord_id` can name. Removed when a venue order is
     /// bound to the ID or the order reaches a terminal state, and otherwise kept, since a submission
     /// whose outcome is unknown can still be acknowledged.
     pending_submissions: DashSet<ClientOrderId>,
-    /// Client order IDs of the latest `DEDUP_CAPACITY` Spot orders that closed, keyed by venue
-    /// `order_id`, so a late frame of a closed order resolves to it and not to a newer order
-    /// under its `cl_ord_id`.
-    closed_orders: Mutex<FifoCacheMap<String, ClientOrderId, DEDUP_CAPACITY>>,
+    /// Venue IDs of the latest `DEDUP_CAPACITY` closed Spot orders, including external orders.
+    closed_orders: Mutex<FifoCacheMap<String, SpotOrderOwner, DEDUP_CAPACITY>>,
     /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
     /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
@@ -328,13 +352,13 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
-    /// Terminal spot frames whose symbol dispatch could not resolve, kept for the REST reply that
-    /// links their order.
+    /// Spot close frames without a symbol and executions of orders with ambiguous echoes, kept
+    /// until an acknowledgment binds the venue order ID.
     ///
     /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order
     /// and dispatches the order's close, so such a frame either resolves through the link or is
     /// kept for it.
-    unlinked_closes: Mutex<UnlinkedCloses>,
+    deferred_spot_executions: Mutex<DeferredSpotExecutions>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
     /// reconciliation, ends it. The node holds the stream's events back while it reconciles, so a
@@ -390,7 +414,7 @@ impl Default for WsDispatchState {
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
-            unlinked_closes: Mutex::new(FifoCacheMap::new()),
+            deferred_spot_executions: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
             venue_order_types: DashMap::new(),
@@ -463,6 +487,11 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
+
+        self.mark_restored_order(client_order_id);
+    }
+
+    pub(crate) fn mark_restored_order(&self, client_order_id: ClientOrderId) {
         self.evict_if_full(&self.restored_orders);
         self.restored_orders.insert(client_order_id);
     }
@@ -490,6 +519,48 @@ impl WsDispatchState {
             self.forget_order_symbol(report.venue_order_id.as_str());
             self.record_closed_order(report.venue_order_id.as_str());
         }
+    }
+
+    pub(crate) fn retire_spot_order_owners(
+        &self,
+        closed_orders: impl Iterator<Item = (VenueOrderId, ClientOrderId)>,
+    ) {
+        let _executions = self.deferred_spot_executions.lock();
+
+        for (venue_order_id, client_order_id) in closed_orders {
+            let venue_id = venue_order_id.as_str();
+            if self.lookup_order_client_id(venue_id) == Some(client_order_id)
+                && !self.is_pending_submission(&client_order_id)
+            {
+                self.cleanup_terminal(&client_order_id);
+            }
+
+            self.record_closed_order(venue_id);
+        }
+    }
+
+    pub(crate) fn replace_spot_order(
+        &self,
+        client_order_id: ClientOrderId,
+        register: impl FnOnce(),
+    ) {
+        let _executions = self.deferred_spot_executions.lock();
+        let previous_venues: Vec<_> = self
+            .order_client_id_cache
+            .iter()
+            .filter(|entry| *entry.value() == SpotOrderOwner::Local(client_order_id))
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        if !previous_venues.is_empty() {
+            self.cleanup_terminal(&client_order_id);
+
+            for order_id in previous_venues {
+                self.record_closed_order(&order_id);
+            }
+        }
+
+        register();
     }
 
     /// Returns a clone of the identity for the given client order id, if any.
@@ -533,21 +604,67 @@ impl WsDispatchState {
         self.pending_submissions.insert(client_order_id);
     }
 
+    pub(crate) fn has_pending_submissions(&self) -> bool {
+        !self.pending_submissions.is_empty()
+    }
+
     /// Returns whether a frame's `cl_ord_id` can name the order, since its venue order ID is not
     /// known.
     pub(crate) fn is_pending_submission(&self, client_order_id: &ClientOrderId) -> bool {
         self.pending_submissions.contains(client_order_id)
     }
 
-    /// Binds a venue order to a pending submission, returning whether the submission was pending.
+    pub(crate) fn pending_submissions_for_echo<'a>(
+        &'a self,
+        echo: &'a str,
+    ) -> impl Iterator<Item = ClientOrderId> + 'a {
+        self.pending_submissions
+            .iter()
+            .map(|id| *id)
+            .filter(move |id| truncate_cl_ord_id(id) == echo)
+    }
+
+    pub(crate) fn is_current_submit_ack(
+        &self,
+        order_id: &str,
+        client_order_id: ClientOrderId,
+    ) -> bool {
+        let pending = self.is_pending_submission(&client_order_id);
+        if let Some(SpotOrderOwner::Local(owner)) = self.lookup_open_order(order_id) {
+            return !pending && owner == client_order_id;
+        }
+
+        if !pending {
+            return false;
+        }
+
+        match self.lookup_closed_order(order_id) {
+            None => true,
+            Some(SpotOrderOwner::External) => self
+                .deferred_spot_executions
+                .lock()
+                .get(&order_id.to_string())
+                .is_some(),
+            Some(SpotOrderOwner::Local(_)) => false,
+        }
+    }
+
+    /// Binds a pending submission if its venue order has no recorded close.
     pub(crate) fn bind_pending_submission(
         &self,
         order_id: &str,
         client_order_id: ClientOrderId,
     ) -> bool {
-        if self.pending_submissions.remove(&client_order_id).is_none() {
+        if self.lookup_closed_order(order_id).is_some()
+            || matches!(
+                self.lookup_open_order(order_id),
+                Some(SpotOrderOwner::Local(_))
+            )
+            || self.pending_submissions.remove(&client_order_id).is_none()
+        {
             return false;
         }
+
         self.cache_order_client_id(order_id, client_order_id);
         true
     }
@@ -583,46 +700,60 @@ impl WsDispatchState {
         self.order_symbol_cache.remove(order_id);
     }
 
-    /// Caches the resolved `ClientOrderId` for a venue `order_id` if not
-    /// already present.
-    ///
-    /// Atomic via [`DashMap::entry`] so concurrent callers cannot overwrite an
-    /// existing cached value - first writer wins. The cheap `contains_key`
-    /// fast path skips the key allocation when the entry already exists.
+    /// Binds a venue order to a local client order ID, retaining any existing local binding.
     pub fn cache_order_client_id(&self, order_id: &str, client_order_id: ClientOrderId) {
-        if self.order_client_id_cache.contains_key(order_id) {
-            return;
+        let mut owner = self
+            .order_client_id_cache
+            .entry(order_id.to_string())
+            .or_insert(SpotOrderOwner::External);
+
+        if *owner == SpotOrderOwner::External {
+            *owner = SpotOrderOwner::Local(client_order_id);
         }
+    }
+
+    pub(crate) fn cache_external_order(&self, order_id: &str) {
         self.order_client_id_cache
             .entry(order_id.to_string())
-            .or_insert(client_order_id);
+            .or_insert(SpotOrderOwner::External);
     }
 
-    /// Returns the `ClientOrderId` previously cached for a venue `order_id`,
-    /// if any.
+    /// Returns the local client order ID bound to a venue order, if any.
     #[must_use]
     pub fn lookup_order_client_id(&self, order_id: &str) -> Option<ClientOrderId> {
-        self.order_client_id_cache.get(order_id).map(|r| *r)
+        self.lookup_open_order(order_id)
+            .and_then(SpotOrderOwner::client_order_id)
     }
 
-    /// Moves the link of a venue order that closed to the record of closed orders.
+    pub(crate) fn lookup_open_order(&self, order_id: &str) -> Option<SpotOrderOwner> {
+        self.order_client_id_cache.get(order_id).map(|entry| *entry)
+    }
+
+    /// Moves a venue order from active dispatch into the close history.
     pub(crate) fn record_closed_order(&self, order_id: &str) {
-        // Recorded closed before the link goes, so a frame dispatched concurrently with the
-        // startup read finds the order in one of the two
-        if let Some(client_order_id) = self.lookup_order_client_id(order_id) {
+        // Publish the close before removing the active entry. The startup read can run concurrently
+        // with stream dispatch.
+        if let Some(owner) = self.lookup_open_order(order_id) {
             self.closed_orders
                 .lock()
-                .insert(order_id.to_string(), client_order_id);
+                .insert(order_id.to_string(), owner);
             self.order_client_id_cache.remove(order_id);
         }
     }
 
-    /// Returns the client order ID a venue order closed under, if it is among the latest closes.
-    pub(crate) fn closed_order_client_id(&self, order_id: &str) -> Option<ClientOrderId> {
+    pub(crate) fn lookup_closed_order(&self, order_id: &str) -> Option<SpotOrderOwner> {
         self.closed_orders
             .lock()
             .get(&order_id.to_string())
             .copied()
+    }
+
+    pub(crate) fn forget_external_close(&self, order_id: &str) {
+        let mut closed_orders = self.closed_orders.lock();
+        let order_id = order_id.to_string();
+        if closed_orders.get(&order_id) == Some(&SpotOrderOwner::External) {
+            closed_orders.remove(&order_id);
+        }
     }
 
     /// Records the Kraken order type of a venue `order_id` if not already present.
@@ -1212,24 +1343,29 @@ mod tests {
             state.cache_order_client_id(order_id, ClientOrderId::new(cid));
             state.record_closed_order(order_id);
         };
+
         close("V-0", "O-0");
 
         for i in 1..DEDUP_CAPACITY {
             close(&format!("V-{i}"), &format!("O-{i}"));
         }
+
         state.record_closed_order("V-0");
-        let before = state.closed_order_client_id("V-0");
+        let before = state.lookup_closed_order("V-0");
         close("V-LATEST", "O-LATEST");
 
-        assert_eq!(before, Some(ClientOrderId::new("O-0")));
-        assert_eq!(state.closed_order_client_id("V-0"), None);
         assert_eq!(
-            state.closed_order_client_id("V-1"),
-            Some(ClientOrderId::new("O-1"))
+            before,
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-0")))
+        );
+        assert_eq!(state.lookup_closed_order("V-0"), None);
+        assert_eq!(
+            state.lookup_closed_order("V-1"),
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-1")))
         );
         assert_eq!(
-            state.closed_order_client_id("V-LATEST"),
-            Some(ClientOrderId::new("O-LATEST"))
+            state.lookup_closed_order("V-LATEST"),
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-LATEST")))
         );
         assert!(state.order_client_id_cache.is_empty());
     }

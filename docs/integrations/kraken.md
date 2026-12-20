@@ -782,19 +782,22 @@ resolves those orders. When the response reports a batch failure without a resul
 array or any per-order results, each order is rejected with Kraken's error.
 
 Kraken's later executions frames for an order can omit its symbol and `cl_ord_id`. The adapter
-resolves them through the order's venue order ID, which the order's REST reply, or a frame echoing
-its `cl_ord_id` while the venue order ID is unknown, binds to the order. Once bound, the venue order
-ID decides which order a frame belongs to, whatever `cl_ord_id` the frame echoes, until the stream
-reports the order closed, however many orders the account places meanwhile.
+binds the venue order ID from the REST or WebSocket acknowledgment, or from a frame that echoes
+the `cl_ord_id` of a pending submission. Once the adapter identifies an order by its venue order
+ID, later frames use that ID through close, regardless of their `cl_ord_id` or account order volume.
 
-Kraken requires a `cl_ord_id` to be unique only among open orders, so another venue order can reuse
-the ID of an order that has closed or was rejected, shortened or not. Such an order's frames report
-without the client order ID, as those of any order the client did not submit do, so its fills apply
-to the order holding its own venue order ID and leave the earlier order alone. The client keeps the
-venue order IDs of the latest 10,000 orders that closed: a late frame of one, such as a replayed
-cancel, dispatches nothing, and a late trade reaches the engine as a fill report under the closed
-order's client order ID. A late frame of an order that closed before those reports by its venue
-order ID alone.
+An echo shared by multiple pending submissions defers those executions until an acknowledgment
+identifies the venue order. If the first open-orders snapshot cannot distinguish restored
+submissions, later executions report by venue order ID for reconciliation. Kraken requires a
+`cl_ord_id` to be unique only among open orders, so another venue order can reuse the ID of an order
+that has closed or was rejected. Frames from orders submitted elsewhere report under their own venue
+order IDs so they leave earlier orders alone.
+
+The client keeps the venue order IDs of the latest 10,000 orders closed through the WebSocket
+stream or confirmed closed in the engine cache after reconciliation. A late status frame, such as
+a replayed cancel, dispatches nothing, and a late trade
+reaches the engine as a fill report identified by its venue order ID. Once a close leaves that
+history, a late frame that echoes the `cl_ord_id` of a pending submission can match that submission.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
