@@ -3314,8 +3314,13 @@ impl OrderMatchingEngine {
 
         self.sync_core_entry(&refreshed, reset_priority);
 
-        // Gate on not closed: the cache may still hold an accepted order in `Submitted`
-        let reset_queue = !refreshed.is_closed()
+        // Gate on the core's entry, not the cached status, which may still be `Submitted`: only an
+        // order resting in the limit book has a queue position, not a closed or untriggered one.
+        let rests_as_limit = self
+            .core
+            .get_order(refreshed.client_order_id())
+            .is_some_and(RestingOrder::is_limit);
+        let reset_queue = rests_as_limit
             && match self.config.order_priority_reset_policy {
                 OrderPriorityResetPolicy::PriceChange => price_changed,
                 _ => reset_priority,
