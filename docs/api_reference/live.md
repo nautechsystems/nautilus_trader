@@ -10,12 +10,12 @@
 
 ## Python adapter clients
 
-Override hooks are documented in the [adapter interface](../developer_guide/python_adapters.md).
-This API listing shows public methods; see the guide for ownership and migration rules.
+For override hooks, ownership, and migration rules, see the
+[Python adapter interface](https://nautilustrader.io/docs/nightly/developer_guide/python_adapters/).
 
 ```{eval-rst}
 .. automodule:: nautilus_trader.live.clients
-   :members: DataClientFactory, DataClient, MarketDataClient, ExecutionClientFactory, ExecutionClient
+   :members:
    :show-inheritance:
    :inherited-members:
    :member-order: bysource
@@ -25,7 +25,7 @@ This API listing shows public methods; see the guide for ownership and migration
 
 ```{eval-rst}
 .. automodule:: nautilus_trader.live.providers
-   :members: InstrumentProvider
+   :members:
    :member-order: bysource
 ```
 

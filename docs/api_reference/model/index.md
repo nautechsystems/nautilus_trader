@@ -2,6 +2,20 @@
 
 ```{eval-rst}
 .. automodule:: nautilus_trader.model
+   :members:
+   :exclude-members: +deserialize_custom_from_json, fold_net_position, update_book_with_quote_tick, update_book_with_trade_tick
+```
+
+## Constants
+
+```{eval-rst}
+.. autodata:: nautilus_trader.model.FIXED_PRECISION
+
+.. autodata:: nautilus_trader.model.FIXED_SCALAR
+
+.. autodata:: nautilus_trader.model.HIGH_PRECISION
+
+.. autodata:: nautilus_trader.model.PRECISION_BYTES
 ```
 
 ```{eval-rst}
