@@ -466,6 +466,8 @@ class CacheConfig:
     def persist_account_events(self) -> bool: ...
     @property
     def save_market_data(self) -> bool: ...
+    @property
+    def market_data_types(self) -> list[model.NautilusDataType] | None: ...
     def __new__(
         cls,
         encoding: SerializationEncoding | None = None,
@@ -480,6 +482,8 @@ class CacheConfig:
         bar_capacity: int | None = None,
         save_market_data: bool | None = None,
         persist_account_events: bool | None = None,
+        *,
+        market_data_types: typing.Sequence[model.NautilusDataType] | None = None,
     ) -> CacheConfig: ...
 
 @typing.final

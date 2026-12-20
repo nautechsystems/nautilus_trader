@@ -208,7 +208,7 @@ Renko bars keep their initial brick size. If you change the synthetic's price pr
 all consumers from that bar type, then resubscribe to use the new price increment.
 
 PostgreSQL cannot store synthetic bars because the bar table requires a native instrument record.
-With `save_market_data=True`, writes fail, but Nautilus still publishes and caches the bars in memory.
+If you select bars for persistence, writes fail. Nautilus still publishes and caches the bars in memory.
 
 ## Trigger instrument IDs
 

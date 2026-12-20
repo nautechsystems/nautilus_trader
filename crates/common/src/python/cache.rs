@@ -37,6 +37,7 @@ use nautilus_model::{
     position::Position,
     python::{
         account::account_any_to_pyobject,
+        data::PyNautilusDataType,
         instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
         orders::{order_any_to_pyobject, pyobject_to_order_any},
     },
@@ -1782,6 +1783,8 @@ impl CacheConfig {
         bar_capacity=None,
         save_market_data=None,
         persist_account_events=None,
+        *,
+        market_data_types=None,
     ))]
     fn py_new(
         encoding: Option<SerializationEncoding>,
@@ -1796,6 +1799,7 @@ impl CacheConfig {
         bar_capacity: Option<usize>,
         save_market_data: Option<bool>,
         persist_account_events: Option<bool>,
+        market_data_types: Option<Vec<PyRef<'_, PyNautilusDataType>>>,
     ) -> PyResult<Self> {
         let config = Self {
             encoding: encoding.unwrap_or_default(),
@@ -1810,6 +1814,8 @@ impl CacheConfig {
             bar_capacity: bar_capacity.unwrap_or(10_000),
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
+            market_data_types: market_data_types
+                .map(|types| types.iter().map(|data_type| data_type.inner()).collect()),
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -1882,6 +1888,13 @@ impl CacheConfig {
     #[getter]
     fn save_market_data(&self) -> bool {
         self.save_market_data
+    }
+
+    #[getter]
+    fn market_data_types(&self) -> Option<Vec<PyNautilusDataType>> {
+        self.market_data_types
+            .clone()
+            .map(|types| types.into_iter().map(PyNautilusDataType::new).collect())
     }
 }
 

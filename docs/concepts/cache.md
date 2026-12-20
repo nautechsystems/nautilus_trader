@@ -118,6 +118,7 @@ let config = CacheConfig {
     bar_capacity: 10_000,
     persist_account_events: true,
     save_market_data: false,
+    market_data_types: None,
 };
 ```
 
@@ -137,6 +138,34 @@ connection settings. Python passes a concrete backend config or registered nativ
 
 Custom backend factories must be integrated into NautilusTrader's native extension and use unique
 Python class names. Python does not expose a factory registration API for separately installed packages.
+
+#### Market data persistence
+
+Set `save_market_data=True` to enable market data writes. Use `NautilusDataType` values in
+`market_data_types` to select the types the cache writes to its backing. An omitted filter enables all
+write paths, and an empty filter selects none. In-memory histories follow their usual capacity limits.
+
+This configuration persists bars to PostgreSQL and keeps quote and trade ticks in memory.
+
+```python
+from nautilus_trader.config import CacheConfig
+from nautilus_trader.model import NautilusDataType
+
+cache_config = CacheConfig(
+    save_market_data=True,
+    market_data_types=[NautilusDataType.Bar],
+)
+```
+
+The cache recognizes these selectors. The backend still needs to support the corresponding write.
+
+- `NautilusDataType.QuoteTick`, `NautilusDataType.TradeTick`, and `NautilusDataType.Bar`.
+- `NautilusDataType.FundingRateUpdate` for bulk funding-rate additions.
+- `NautilusDataType.Custom("GreeksData")` and `NautilusDataType.Custom("YieldCurve")`.
+
+The filter ignores other selectors. Generic custom data histories stay in memory. Instrument definitions
+and closes persist whenever a backing is configured. The full order-book write path runs only when you
+omit the filter.
 
 #### Persistence failure policy
 
@@ -168,7 +197,8 @@ the best-effort persistence policy, so their persistence failures are logged wit
 #### Recovery
 
 - Startup restores supported, successfully persisted general data, currencies, instruments,
-  instrument closes, synthetics, accounts, orders, and positions. Postgres also restores Greeks and yield curves.
+  instrument closes, synthetics, accounts, orders, and positions. Postgres also restores previously
+  stored Greeks and yield curves regardless of the write filter.
 - `Cache::add` rejects keys starting with `position_oms:`. The prefix is reserved for position OMS metadata.
 - Loading replaces Greeks and yield curves already in memory; Redis loads empty maps.
 - Instrument closes persist whenever a backing is configured, regardless of `save_market_data`:
@@ -203,13 +233,14 @@ Deletions and heartbeats follow the [persistence failure policy](#persistence-fa
 
 #### Postgres
 
-- With `save_market_data = true`, Postgres queues `GreeksData` per instrument and `YieldCurve` per name.
+- When selected for persistence, Postgres queues `GreeksData` per instrument and `YieldCurve` per name.
   Later writes replace earlier values, regardless of timestamp.
 - Cache validation rejects invalid yield curves. Postgres rejects non-finite Greeks for persistence;
   the cache logs the error and retains the Greeks in memory. Queueing failures also follow the
   [persistence failure policy](#persistence-failure-policy); the adapter logs later database write failures.
-- Order-book and funding-rate persistence are unsupported. With `save_market_data = true`, order-book
-  and bulk funding-rate additions log an `ERROR` and update memory only.
+- Postgres rejects order-book writes when `save_market_data = true` and the filter is omitted.
+  It also rejects bulk funding-rate writes when enabled. Each attempt logs an `ERROR` and updates
+  memory only.
 - Orders, positions, their database snapshots, position OMS metadata, and accounts belong to a
   trader. Two traders can reuse client order IDs and hold the same position ID with different OMS types.
 - User entries added with `Cache::add` belong to the trader. Old shared user entries remain in
@@ -269,11 +300,12 @@ cascades to its betting metadata, orders, positions, order and position events, 
 #### Redis
 
 - Does not persist quotes, trades, bars, order books, funding rates, Greeks, or yield curves.
-- With `save_market_data = true`, each unsupported persistence attempt logs an `ERROR` and updates memory
-  only. For funding rates, only bulk additions attempt persistence; single additions stay in memory.
+- Each unsupported persistence attempt logs an `ERROR` and updates memory only. For funding rates,
+  only bulk additions attempt persistence; single additions stay in memory.
 - Direct `load_greeks` and `load_yield_curves` calls return errors; `load_all` returns empty maps for them.
-- Disable `save_market_data` with Redis to avoid unsupported writes. Postgres supports quotes, trades,
-  bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
+- Disable `save_market_data` or use an empty `market_data_types` to avoid unsupported writes with Redis.
+  Postgres supports quotes, trades, bars, Greeks, and yield curves. Neither built-in backing persists
+  order books or funding rates.
 
 Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
 The writer skips events that match the last stored ID, and stores each event in one transaction with

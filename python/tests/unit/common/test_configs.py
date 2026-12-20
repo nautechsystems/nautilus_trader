@@ -20,14 +20,15 @@ from pathlib import Path
 
 import pytest
 
-from nautilus_trader.common import CacheConfig
 from nautilus_trader.common import DataActorConfig
 from nautilus_trader.common import FileWriterConfig
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.common import LoggerConfig
 from nautilus_trader.common import LogLevel
 from nautilus_trader.common import MessageBusConfig
+from nautilus_trader.config import CacheConfig
 from nautilus_trader.model import ActorId
+from nautilus_trader.model import NautilusDataType
 
 
 def test_cache_config_defaults() -> None:
@@ -61,6 +62,7 @@ def test_cache_config_defaults() -> None:
     assert config.bar_capacity == 10000
     assert config.save_market_data is True
     assert config.persist_account_events is True
+    assert config.market_data_types is None
 
 
 def test_cache_config_accepts_explicit_values() -> None:
@@ -128,6 +130,38 @@ def test_cache_config_rejects_embedded_database_config() -> None:
     """
     with pytest.raises(TypeError, match="database"):
         CacheConfig(database=None)
+
+
+@pytest.mark.parametrize(
+    "market_data_types",
+    [[NautilusDataType.Bar, NautilusDataType.Custom("GreeksData")], []],
+)
+def test_cache_config_accepts_market_data_types(
+    market_data_types: list[NautilusDataType],
+) -> None:
+    """
+    Test that the cache config exposes the selected market data kinds.
+    """
+    config = CacheConfig(save_market_data=True, market_data_types=market_data_types)
+
+    assert config.save_market_data is True
+    assert config.market_data_types == market_data_types
+
+
+def test_cache_config_rejects_positional_market_data_types() -> None:
+    """
+    Test that the market data type selection requires a keyword argument.
+    """
+    with pytest.raises(TypeError, match="positional arguments"):
+        CacheConfig(*([None] * 12), [NautilusDataType.Bar])
+
+
+def test_cache_config_rejects_string_market_data_types_item() -> None:
+    """
+    Test that the market data type selection requires typed entries.
+    """
+    with pytest.raises(TypeError, match="NautilusDataType"):
+        CacheConfig(market_data_types=["Bar"])
 
 
 def test_data_actor_config_accepts_explicit_kwargs() -> None:

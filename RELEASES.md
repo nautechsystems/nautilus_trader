@@ -8,6 +8,7 @@ Released on TBD (UTC).
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
+- Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
@@ -31,6 +32,7 @@ Released on TBD (UTC).
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
 - Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
+- Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions

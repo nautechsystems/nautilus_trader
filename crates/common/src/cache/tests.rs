@@ -32,7 +32,7 @@ use nautilus_model::{
     accounts::AccountAny,
     data::{
         Bar, BarSpecification, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate,
-        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
         greeks::{GreeksData, OptionGreekValues, YieldCurve},
         option_chain::OptionGreeks,
         stubs::stub_custom_data,
@@ -7093,6 +7093,139 @@ fn test_market_data_persistence_failure_keeps_cache_current(#[values(false, true
             "add_bar"
         ]
     );
+}
+
+#[rstest]
+#[case::all(
+    true,
+    None,
+    &[
+        "add_order_book",
+        "add_quote",
+        "add_quote",
+        "add_trade",
+        "add_trade",
+        "add_bar",
+        "add_bar",
+        "add_bar",
+        "add_funding_rate",
+        "add_funding_rate",
+    ],
+)]
+#[case::quotes(true, Some(vec![NautilusDataType::QuoteTick]), &["add_quote", "add_quote"])]
+#[case::trades(true, Some(vec![NautilusDataType::TradeTick]), &["add_trade", "add_trade"])]
+#[case::bars(true, Some(vec![NautilusDataType::Bar]), &["add_bar", "add_bar", "add_bar"])]
+#[case::funding_rates(
+    true,
+    Some(vec![NautilusDataType::FundingRateUpdate]),
+    &["add_funding_rate", "add_funding_rate"],
+)]
+#[case::mixed(
+    true,
+    Some(vec![NautilusDataType::QuoteTick, NautilusDataType::OptionGreeks, NautilusDataType::Bar]),
+    &["add_quote", "add_quote", "add_bar", "add_bar", "add_bar"],
+)]
+#[case::ignored(true, Some(vec![NautilusDataType::OptionGreeks]), &[])]
+#[case::empty(true, Some(Vec::new()), &[])]
+#[case::disabled(false, Some(vec![NautilusDataType::Bar]), &[])]
+fn test_market_data_persistence_filter(
+    #[case] save_market_data: bool,
+    #[case] market_data_types: Option<Vec<NautilusDataType>>,
+    #[case] expected_writes: &[&str],
+) {
+    let (database, calls) = SnapshotBlobTestDatabase::database_recorder();
+
+    let config = CacheConfig {
+        save_market_data,
+        market_data_types,
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(Some(config), Some(Box::new(database)));
+    let quotes = [quote_tick_with_ts(11), quote_tick_with_ts(22)];
+    let trades = [trade_tick_with_ts(33), trade_tick_with_ts(44)];
+    let bars = [bar_with_ts(55), bar_with_ts(66), bar_with_ts(77)];
+    let instrument_id = quotes[0].instrument_id;
+    let book = OrderBook::new(instrument_id, BookType::L2_MBP);
+
+    let funding_rates = [
+        funding_rate_with_ts(instrument_id, 88),
+        funding_rate_with_ts(instrument_id, 99),
+    ];
+
+    cache.add_order_book(book).unwrap();
+    cache.add_quote(quotes[0]).unwrap();
+    cache.add_quotes(&quotes[1..]).unwrap();
+    cache.add_trade(trades[0]).unwrap();
+    cache.add_trades(&trades[1..]).unwrap();
+    cache.add_bar(bars[1]).unwrap();
+    cache.add_bars(&bars[2..]).unwrap();
+    cache.add_bar_historical(bars[0]).unwrap();
+    cache.add_funding_rates(&funding_rates).unwrap();
+
+    assert_eq!(calls.lock().market_data_writes.as_slice(), expected_writes);
+    assert_eq!(
+        cache
+            .order_book(&instrument_id)
+            .map(|book| book.instrument_id),
+        Some(instrument_id)
+    );
+    assert_eq!(
+        cache.quotes(&quotes[0].instrument_id),
+        Some(vec![quotes[1], quotes[0]])
+    );
+    assert_eq!(
+        cache.trades(&trades[0].instrument_id),
+        Some(vec![trades[1], trades[0]])
+    );
+    assert_eq!(
+        cache.bars(&bars[0].bar_type),
+        Some(vec![bars[2], bars[1], bars[0]])
+    );
+    assert_eq!(cache.funding_rate(&instrument_id), Some(&funding_rates[1]));
+    assert_eq!(
+        cache.funding_rate_at_index(&instrument_id, 1),
+        Some(&funding_rates[0])
+    );
+}
+
+#[rstest]
+#[case("GreeksData", true, false)]
+#[case("YieldCurve", false, true)]
+fn test_market_data_persistence_filter_selects_custom_type(
+    #[case] type_name: &str,
+    #[case] persists_greeks: bool,
+    #[case] persists_curve: bool,
+) {
+    let database = SnapshotBlobTestDatabase::default();
+    let stored_greeks = database.greeks.clone();
+    let stored_curves = database.yield_curves.clone();
+
+    let config = CacheConfig {
+        save_market_data: true,
+        market_data_types: Some(vec![NautilusDataType::Custom {
+            type_name: type_name.to_owned(),
+        }]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(Some(config), Some(Box::new(database)));
+    let greeks = GreeksData::default();
+    let curve = YieldCurve::default();
+
+    cache.add_greeks(greeks.clone()).unwrap();
+    cache.add_yield_curve(curve.clone()).unwrap();
+
+    assert_eq!(
+        stored_greeks.lock().get(&greeks.instrument_id),
+        persists_greeks.then_some(&greeks),
+    );
+    assert_eq!(
+        stored_curves.lock().get(&curve.curve_name),
+        persists_curve.then_some(&curve),
+    );
+    assert_eq!(cache.greeks(&greeks.instrument_id), Some(greeks));
+    assert_eq!(cache.yield_curve_ref(&curve.curve_name), Some(&curve));
 }
 
 #[rstest]
