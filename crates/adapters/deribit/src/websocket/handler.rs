@@ -3937,10 +3937,11 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_live::book::BookSyncSignalKind;
     use nautilus_model::{
-        enums::{BookAction, BookType, LiquiditySide},
+        enums::{BookAction, BookType, LiquiditySide, OrderStatus},
         events::OrderEventAny,
         instruments::Instrument,
         orderbook::OrderBook,
+        orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Money, Price, Quantity},
     };
     use nautilus_network::{
@@ -4102,6 +4103,62 @@ mod tests {
             "params": { "channel": channel, "data": data }
         })
         .to_string()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn raw_ticker_emits_latest_prices_when_best_bid_changes() {
+        let mut handler = routing_test_handler();
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        handler.mark_price_subs.insert(instrument_id);
+        handler.index_price_subs.insert(instrument_id);
+
+        let json = load_test_json("ws_ticker.json");
+        let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut first = payload["params"]["data"].clone();
+        first["mark_price"] = serde_json::json!(92281.7);
+        first["index_price"] = serde_json::json!(92263.5);
+        let mut next = first.clone();
+        next["timestamp"] = serde_json::json!(1_765_541_474_116_u64);
+        next["best_bid_price"] = serde_json::json!(92283.0);
+        next["mark_price"] = serde_json::json!(92282.3);
+        next["index_price"] = serde_json::json!(92263.8);
+
+        let mut prices = Vec::new();
+
+        for ticker in [first, next] {
+            let message = subscription("ticker.BTC-PERPETUAL.raw", &ticker);
+
+            let Some(NautilusWsMessage::Data(data)) = handler.process_raw_message(&message).await
+            else {
+                panic!("expected ticker data");
+            };
+
+            let [Data::MarkPrice(mark), Data::IndexPrice(index)] = data.as_slice() else {
+                panic!("expected mark and index prices, was {data:?}");
+            };
+
+            prices.push((
+                (mark.instrument_id, mark.value, mark.ts_event),
+                (index.instrument_id, index.value, index.ts_event),
+            ));
+        }
+
+        let first_ts = UnixNanos::from(1_765_541_474_086_000_000);
+        let next_ts = UnixNanos::from(1_765_541_474_116_000_000);
+        assert_eq!(
+            prices,
+            [
+                (
+                    (instrument_id, Price::from("92281.7"), first_ts),
+                    (instrument_id, Price::from("92263.5"), first_ts),
+                ),
+                (
+                    (instrument_id, Price::from("92282.3"), next_ts),
+                    (instrument_id, Price::from("92263.8"), next_ts),
+                ),
+            ],
+        );
     }
 
     #[rstest]
@@ -5220,6 +5277,133 @@ mod tests {
                     && event.trade_id == TradeId::from("ETH-2696068")
         ));
         assert!(handler.pending_outgoing.is_empty());
+        assert!(!handler.order_contexts.contains_key(&venue_order_id));
+        assert!(
+            handler
+                .terminal_order_contexts
+                .get(&venue_order_id)
+                .unwrap()
+                .late_fills_as_reports
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn venue_filled_status_before_first_trade_preserves_submitted_order() {
+        let mut handler = routing_test_handler();
+        let account_id = AccountId::from("DERIBIT-001");
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("S-001");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        let venue_order_id = VenueOrderId::from("ETH-584830574");
+        let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
+        let qty = Quantity::from(2);
+        let mut order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(qty)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        handler.submitted_order_contexts.insert(
+            client_order_id,
+            OrderContext {
+                client_order_id,
+                trader_id,
+                strategy_id,
+                instrument_id,
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Market,
+                accepted: false,
+                last_order_signature: None,
+            },
+        );
+
+        let status_message = handler
+            .process_raw_message(&subscription(
+                "user.orders.any.any.raw",
+                &serde_json::json!([order_data("filled", false)]),
+            ))
+            .await;
+
+        assert!(
+            status_message.is_none(),
+            "unexpected direct order message: {status_message:?}"
+        );
+        assert!(handler.pending_outgoing.is_empty());
+        assert!(
+            !handler
+                .terminal_order_contexts
+                .get(&venue_order_id)
+                .unwrap()
+                .late_fills_as_reports
+        );
+
+        let trade_message = handler
+            .process_raw_message(&subscription(
+                "user.trades.any.any.raw",
+                &serde_json::json!([trade_data()]),
+            ))
+            .await;
+
+        assert!(
+            trade_message.is_none(),
+            "unexpected direct trade message: {trade_message:?}"
+        );
+
+        let Some(NautilusWsMessage::OrderAccepted(accepted)) = handler.pending_outgoing.pop_front()
+        else {
+            panic!("expected the definitive fill to establish acceptance");
+        };
+
+        let Some(NautilusWsMessage::OrderFilled(fill)) = handler.pending_outgoing.pop_front()
+        else {
+            panic!("expected tracked fill after acceptance");
+        };
+
+        let ts_event = UnixNanos::from(1_590_480_712_800_000_000);
+
+        for event in [
+            OrderEventAny::Accepted(accepted),
+            OrderEventAny::Filled(fill.clone()),
+        ] {
+            assert_eq!(event.trader_id(), trader_id);
+            assert_eq!(event.strategy_id(), strategy_id);
+            assert_eq!(event.instrument_id(), instrument_id);
+            assert_eq!(event.client_order_id(), client_order_id);
+            assert_eq!(event.venue_order_id(), Some(venue_order_id));
+            assert_eq!(event.account_id(), Some(account_id));
+            assert_eq!(event.ts_event(), ts_event);
+            order.apply(event).unwrap();
+        }
+
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+        assert_eq!(order.account_id(), Some(account_id));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), qty);
+        assert_eq!(order.leaves_qty(), Quantity::from(0));
+        assert!(!accepted.reconciliation);
+        assert!(!fill.reconciliation);
+        assert_eq!(accepted.ts_init, fill.ts_init);
+        assert_eq!(fill.trade_id, TradeId::from("ETH-2696068"));
+        assert_eq!(fill.order_side, OrderSide::Buy);
+        assert_eq!(fill.order_type, OrderType::Market);
+        assert_eq!(fill.last_qty, qty);
+        assert_eq!(fill.last_px, Price::from("203.8"));
+        assert_eq!(fill.currency, Currency::USD());
+        assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+        assert_eq!(fill.commission, Some(Money::from("0.00073602 USDT")));
+        assert!(handler.pending_outgoing.is_empty());
+        assert!(
+            !handler
+                .submitted_order_contexts
+                .contains_key(&client_order_id)
+        );
         assert!(!handler.order_contexts.contains_key(&venue_order_id));
         assert!(
             handler

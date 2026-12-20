@@ -352,6 +352,23 @@ Order book data remains available.
 | Option-chain reference price | `public/ticker`                                 | Used internally to bootstrap dynamic strike ranges. |
 | `DeribitBookSummary`         | `public/get_book_summary_by_currency`           | Custom data; see [Book summaries](#book-summaries). |
 
+### Notification coalescing
+
+Deribit documents a minimum 10 ms send interval for the channels below, with an immediate send
+for the first change after a quiet period. See the [Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+- Raw book notifications can combine multiple price-level changes.
+- Public raw trade notifications can carry multiple distinct trades.
+- Quote notifications carry the latest top of book.
+- Raw order notifications retain the latest state per order, so intermediate states can be skipped.
+
+The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
+outside the announced 10 ms rule.
+
+Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
+best ask, or instrument state can prompt an immediate send.
+See the [Deribit ticker channel](https://docs.deribit.com/subscriptions/market-data/tickerinstrument_nameinterval).
+
 ### Bars
 
 Deribit chart resolutions are `1`, `3`, `5`, `10`, `15`, `30`, `60`, `120`, `180`, `360`, and
@@ -379,32 +396,30 @@ Deribit publishes L2 (market-by-price) book data only, so `subscribe_book_deltas
 `subscribe_book_depth` reject any book type other than `BookType.L2_MBP`. Two feed families
 are available, each suited to different use cases.
 
-### Raw feeds (tick-by-tick)
+### Raw feeds
 
-Raw channels deliver every single update as an individual message. Subscribing to a raw order book
-gives you a notification for every order insertion, update, or deletion in the book.
+Raw order book channels require authentication to limit abuse. They send an initial full snapshot
+followed by incremental changes. See [Notification coalescing](#notification-coalescing) for send
+timing and batching.
 
-- Requires authenticated connection (safeguard against abuse).
-- Use when you need every price level change for HFT or market making.
-- Higher message volume.
-- Delivers one initial snapshot of the full book, then incremental deltas.
+### Aggregated feeds
 
-### Aggregated feeds (batched)
-
-Aggregated channels deliver updates in batches at a fixed interval (e.g., every 100ms).
-This groups multiple order book changes into single messages.
+Grouped channels deliver complete depth-limited snapshots at the selected interval, such as
+100 ms. Each snapshot replaces the subscribed book.
 
 - Available without authentication.
 - Recommended for most use cases.
 - Lower message volume, easier to process.
-- Default unauthenticated interval: 100ms.
-- Every message is a complete depth-limited snapshot, so each update replaces the book
-  rather than patching it.
+- The data client defaults to grouped 100 ms snapshots without authentication.
 
 `subscribe_book_depth` emits `OrderBookDepth` snapshots with up to 10 levels per side and zero order counts
 because Deribit does not supply counts. These snapshots do not replace a raw-delta book or change its
 sequence tracking. Grouped `subscribe_book_deltas` subscriptions emit deltas that replace the subscribed
 book, including when they share a channel with a depth subscription.
+
+The lower-level `DeribitWebSocketClient::subscribe_book` defaults to the non-grouped
+`book.{instrument}.100ms` channel. That channel sends an initial snapshot followed by incremental
+updates linked by `prev_change_id`.
 
 ### Subscription parameters
 
@@ -451,17 +466,12 @@ Raw order book feeds require an authenticated WebSocket connection. Ensure API c
 configured before subscribing to raw feeds.
 :::
 
-:::tip
-For most strategies, the 100ms aggregated feed provides sufficient granularity with lower message
-overhead. Set `params={"interval": "100ms"}` when you provide credentials but do not need raw
-tick-by-tick book updates.
-:::
-
 ### Sequence gap recovery
 
 The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
 update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
-snapshot. Grouped channels stream standalone snapshots that need no chain validation.
+snapshot. The numeric `change_id` can jump while this chain remains intact. Grouped channels stream
+standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
 or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
