@@ -1779,6 +1779,11 @@ cached quantity. Missing fills and dependent status transitions remain unresolve
 are unavailable or incomplete.
 See [Fill reconciliation](../concepts/execution/reconciliation.md#fill-reconciliation).
 
+At startup, the execution client can synthesize a flat report for a `SWAP`, `FUTURES`, or `OPTION`
+position omitted from the position snapshot when all position queries complete and the client
+queried that instrument type. The instrument must appear in the account's cached open positions or
+in startup order or fill reports. A missing hedge leg must also have a venue position ID.
+
 Periodic position checks treat an absent report as flat only for configured derivative instrument types.
 Spot, margin, and spread instruments do not have complete bulk position coverage, so an absent report
 does not close their cached positions. This includes pairs with [spot position reports](#spot-position-reports).

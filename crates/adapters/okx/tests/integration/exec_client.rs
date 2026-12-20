@@ -91,7 +91,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
-    reports::{FillReport, OrderStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
@@ -3095,6 +3095,7 @@ struct ReportRouteState {
     regular_pending_response: Option<serde_json::Value>,
     balance_response: Option<serde_json::Value>,
     position_response: Option<serde_json::Value>,
+    position_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_detail_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_pending_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_history_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -3365,9 +3366,10 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
         )
         .route(
             "/api/v5/account/positions",
-            get(move || {
+            get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&position_state);
                 async move {
+                    state.position_queries.lock().await.push(params);
                     Json(
                         state
                             .position_response
@@ -7466,45 +7468,161 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
 }
 
 #[rstest]
+#[case::spot_unqueried_swap(OKXInstrumentType::Spot, "swap", false, None, OmsType::Netting)]
+#[case::swap_flat(
+    OKXInstrumentType::Swap,
+    "swap",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::swap_open(
+    OKXInstrumentType::Swap,
+    "swap",
+    true,
+    Some(PositionSide::Short),
+    OmsType::Netting
+)]
+#[case::futures_flat(
+    OKXInstrumentType::Futures,
+    "futures",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::option_flat(
+    OKXInstrumentType::Option,
+    "option",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::cached_hedge(OKXInstrumentType::Swap, "swap", false, None, OmsType::Hedging)]
 #[tokio::test]
-async fn test_generate_mass_status_does_not_invent_net_flat_for_cached_hedge_position() {
-    let state = Arc::new(ReportRouteState::default());
-    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
-    let base_url = format!("http://{addr}");
-    let (mut client, _rx, cache) = create_test_execution_client_configured(&base_url, |config| {
-        config.instrument_types = vec![OKXInstrumentType::Swap];
+async fn test_generate_mass_status_position_coverage(
+    #[case] configured_type: OKXInstrumentType,
+    #[case] fixture_type: &str,
+    #[case] venue_reports_position: bool,
+    #[case] expected_side: Option<PositionSide>,
+    #[case] cached_oms_type: OmsType,
+) {
+    let definitions = load_test_data(&format!("http_get_instruments_{fixture_type}.json"));
+    let definition: OKXInstrument = serde_json::from_value(definitions["data"][0].clone()).unwrap();
+    let instrument = parse_instrument_any(&definition, None, None, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    let instrument_id = instrument.id();
+    let account_id = AccountId::from("OKX-001");
+
+    let state = Arc::new(ReportRouteState {
+        position_response: venue_reports_position.then(|| {
+            let mut response = load_test_data("http_get_positions.json");
+            let row = &mut response["data"][0];
+            row["instId"] = json!(instrument_id.symbol.as_str());
+            row["posSide"] = json!("net");
+            row["pos"] = json!("-7");
+            response
+        }),
+        ..Default::default()
     });
 
-    let instrument = swap_instrument("ETH-USDT-SWAP");
+    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![configured_type];
+            config.oms_type = Some(cached_oms_type);
+            if configured_type == OKXInstrumentType::Option {
+                config.instrument_families = Some(vec!["BTC-USD".to_string()]);
+            }
+        });
+
     client.on_instrument(instrument.clone());
 
     let order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument.id())
+        .instrument_id(instrument_id)
         .side(OrderSide::Buy)
-        .quantity(Quantity::from("1"))
+        .quantity(instrument.size_increment())
         .build();
     let fill = TestOrderEventStubs::filled(
         &order,
         &instrument,
-        Some(TradeId::from("T-HEDGE-001")),
-        Some(PositionId::from("P-HEDGE-001")),
-        Some(Price::from("2000")),
-        Some(Quantity::from("1")),
+        Some(TradeId::from("T-POSITION-001")),
+        Some(PositionId::from("P-POSITION-001")),
+        Some(instrument.price_increment()),
+        Some(instrument.size_increment()),
         Some(LiquiditySide::Taker),
-        Some(Money::from("0.01 USDT")),
         None,
-        Some(AccountId::from("OKX-001")),
+        None,
+        Some(account_id),
     );
     let position = Position::new(&instrument, fill.into());
     cache
         .borrow_mut()
-        .add_position(&position, OmsType::Hedging)
+        .add_position(&position, cached_oms_type)
         .unwrap();
 
     let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
 
     assert!(mass_status.reports_complete());
-    assert!(mass_status.position_reports().is_empty());
+    let position_queries = state.position_queries.lock().await;
+
+    if configured_type == OKXInstrumentType::Spot {
+        assert!(position_queries.is_empty());
+    } else {
+        assert_eq!(
+            position_queries.as_slice(),
+            [HashMap::from([(
+                "instType".to_string(),
+                configured_type.to_string().to_uppercase()
+            )])],
+        );
+    }
+
+    let reports = mass_status.position_reports();
+
+    let Some(expected_side) = expected_side else {
+        assert!(reports.is_empty());
+        return;
+    };
+
+    assert_eq!(reports.len(), 1);
+
+    let [report] = reports[&instrument_id].as_slice() else {
+        panic!("expected one position report");
+    };
+
+    let (quantity, ts_last, ts_init, avg_px_open) = if venue_reports_position {
+        (
+            Quantity::from_decimal_dp(dec!(7), instrument.size_precision()).unwrap(),
+            UnixNanos::from(1_622_559_930_237_000_000),
+            report.ts_init,
+            Some(dec!(10000)),
+        )
+    } else {
+        (
+            Quantity::zero(0),
+            mass_status.ts_init,
+            mass_status.ts_init,
+            None,
+        )
+    };
+
+    assert_eq!(report.quantity.precision, quantity.precision);
+    assert_eq!(
+        *report,
+        PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            expected_side,
+            quantity,
+            ts_last,
+            ts_init,
+            Some(report.report_id),
+            None,
+            avg_px_open,
+        ),
+    );
 }
 
 #[rstest]

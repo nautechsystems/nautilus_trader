@@ -3177,7 +3177,6 @@ impl OKXExecutionClient {
             .map(|report| report.instrument_id)
             .chain(fill_reports.iter().map(|report| report.instrument_id))
             .collect();
-        let instrument_types = self.instrument_types();
         let mut hedging_instrument_ids = AHashSet::new();
         let mut hedging_positions = AHashMap::new();
 
@@ -3199,7 +3198,9 @@ impl OKXExecutionClient {
                     )
                 }))
             {
-                if let Some(position_id) = position_id {
+                if let Some(position_id) =
+                    position_id.filter(|_| self.provides_bulk_position_coverage(instrument_id))
+                {
                     hedging_positions.insert((instrument_id, position_id), precision);
                 }
             }
@@ -3220,9 +3221,7 @@ impl OKXExecutionClient {
                 }
 
                 if self.position_mode == OKXPositionMode::LongShortMode
-                    && instrument_types.contains(&okx_instrument_type_from_symbol(
-                        position.instrument_id.symbol.as_str(),
-                    ))
+                    && self.provides_bulk_position_coverage(position.instrument_id)
                     && [OKXPositionSide::Long, OKXPositionSide::Short]
                         .iter()
                         .any(|side| {
@@ -3257,7 +3256,7 @@ impl OKXExecutionClient {
         }
 
         instrument_ids.retain(|instrument_id| {
-            if self.http_client.is_spread(*instrument_id)
+            if !self.provides_bulk_position_coverage(*instrument_id)
                 || hedging_instrument_ids.contains(instrument_id)
                 || position_reports
                     .iter()
@@ -9929,17 +9928,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OKXPositionSide::Long, OrderSide::Sell)]
-    #[case(OKXPositionSide::Short, OrderSide::Buy)]
+    #[case::covered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Swap)]
+    #[case::covered_short(OKXPositionSide::Short, OrderSide::Buy, OKXInstrumentType::Swap)]
+    #[case::uncovered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Futures)]
     fn test_missing_hedge_history_leg_reports_flat(
         #[case] leg: OKXPositionSide,
         #[case] closing_side: OrderSide,
+        #[case] configured_type: OKXInstrumentType,
         #[values("order", "fill", "both")] source: &str,
         #[values(false, true)] other_leg_present: bool,
     ) {
         let mut client = build_test_exec_client();
         client.position_mode = OKXPositionMode::LongShortMode;
-        client.config.instrument_types = vec![OKXInstrumentType::Swap];
+        client.config.instrument_types = vec![configured_type];
         let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
         let position_id = venue_position_id(instrument_id, leg).unwrap();
         let ts_init = UnixNanos::from(98765);
@@ -10002,7 +10003,13 @@ mod tests {
             vec![]
         };
 
+        let original_reports = reports.clone();
         client.add_flat_derivative_position_reports(&orders, &fills, &mut reports, ts_init);
+
+        if configured_type != OKXInstrumentType::Swap {
+            assert_eq!(reports, original_reports);
+            return;
+        }
 
         assert_eq!(reports.len(), 1 + usize::from(other_leg_present));
         let report = reports.last().unwrap();
