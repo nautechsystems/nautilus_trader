@@ -6043,6 +6043,466 @@ fn test_bar_gap_stop_fills_at_open() {
 }
 
 #[rstest]
+#[case::buy_lit_equal_last(
+    OrderSide::Buy,
+    "95.00",
+    "95.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL",
+    ("100.00", "102.00", "90.00", "98.00")
+)]
+#[case::buy_lit_marketable_last(
+    OrderSide::Buy,
+    "95.00",
+    "96.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL",
+    ("100.00", "102.00", "90.00", "98.00")
+)]
+#[case::sell_lit_equal_last(
+    OrderSide::Sell,
+    "105.00",
+    "105.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL",
+    ("100.00", "110.00", "98.00", "102.00")
+)]
+#[case::sell_lit_marketable_last(
+    OrderSide::Sell,
+    "105.00",
+    "104.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL",
+    ("100.00", "110.00", "98.00", "102.00")
+)]
+#[case::buy_lit_marketable_mid(
+    OrderSide::Buy,
+    "95.00",
+    "96.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-MID-EXTERNAL",
+    ("100.00", "102.00", "90.00", "98.00")
+)]
+#[case::sell_lit_marketable_mid(
+    OrderSide::Sell,
+    "105.00",
+    "104.00",
+    "ETHUSDT-PERP.BINANCE-1-MINUTE-MID-EXTERNAL",
+    ("100.00", "110.00", "98.00", "102.00")
+)]
+fn test_bar_triggered_lit_fills_at_trigger_price_on_hlc(
+    #[case] side: OrderSide,
+    #[case] trigger_px: &str,
+    #[case] limit_px: &str,
+    #[case] bar_type_str: &str,
+    #[case] ohlc: (&str, &str, &str, &str),
+) {
+    let (open, high, low, close) = ohlc;
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let bar_type = BarType::from(bar_type_str);
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    let id = ClientOrderId::from("BAR-LIT-HLC");
+    let mut order = OrderTestBuilder::new(OrderType::LimitIfTouched)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .trigger_price(Price::from(trigger_px))
+        .price(Price::from(limit_px))
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(open),
+        Price::from(high),
+        Price::from(low),
+        Price::from(close),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    ));
+
+    let saved = events.borrow();
+    let fill = saved
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Expected LIT fill");
+    assert_eq!(fill.last_px, Price::from(trigger_px));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Filled
+    );
+}
+
+#[rstest]
+#[case::buy_stop_limit(
+    OrderType::StopLimit,
+    OrderSide::Buy,
+    "105.00",
+    "112.00",
+    ("100.00", "110.00", "98.00", "102.00")
+)]
+#[case::sell_stop_limit(
+    OrderType::StopLimit,
+    OrderSide::Sell,
+    "95.00",
+    "88.00",
+    ("100.00", "102.00", "90.00", "98.00")
+)]
+#[case::buy_trailing_stop_limit(
+    OrderType::TrailingStopLimit,
+    OrderSide::Buy,
+    "105.00",
+    "112.00",
+    ("100.00", "110.00", "98.00", "102.00")
+)]
+#[case::sell_trailing_stop_limit(
+    OrderType::TrailingStopLimit,
+    OrderSide::Sell,
+    "95.00",
+    "88.00",
+    ("100.00", "100.00", "90.00", "98.00")
+)]
+fn test_bar_triggered_stop_limit_fills_at_trigger_price_on_hlc(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger_px: &str,
+    #[case] limit_px: &str,
+    #[case] ohlc: (&str, &str, &str, &str),
+) {
+    let (open, high, low, close) = ohlc;
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    let id = ClientOrderId::from("BAR-SL-HLC");
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .trigger_price(Price::from(trigger_px))
+        .price(Price::from(limit_px))
+        .quantity(Quantity::from("2.000"))
+        .submit(true);
+    if order_type == OrderType::TrailingStopLimit {
+        builder
+            .trailing_offset(Decimal::from(5))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .limit_offset(Decimal::from(12));
+    }
+    let mut order = builder.build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(open),
+        Price::from(high),
+        Price::from(low),
+        Price::from(close),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    ));
+
+    let saved = events.borrow();
+    let fill = saved
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Expected stop-limit fill");
+    assert_eq!(fill.last_px, Price::from(trigger_px));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Filled
+    );
+}
+
+#[rstest]
+#[case::buy_marketable(
+    OrderSide::Buy,
+    "105.00",
+    "108.00",
+    ("110.00", "112.00", "109.00", "111.00"),
+    ("109.00", "110.00", "98.00", "100.00")
+)]
+#[case::buy_equal(
+    OrderSide::Buy,
+    "105.00",
+    "105.00",
+    ("110.00", "112.00", "109.00", "111.00"),
+    ("109.00", "110.00", "98.00", "100.00")
+)]
+#[case::sell_marketable(
+    OrderSide::Sell,
+    "95.00",
+    "92.00",
+    ("90.00", "91.00", "88.00", "89.00"),
+    ("91.00", "102.00", "90.00", "100.00")
+)]
+#[case::sell_equal(
+    OrderSide::Sell,
+    "95.00",
+    "95.00",
+    ("90.00", "91.00", "88.00", "89.00"),
+    ("91.00", "102.00", "90.00", "100.00")
+)]
+fn test_bar_resting_triggered_stop_limit_fills_at_limit_price_on_subsequent_bar(
+    #[case] side: OrderSide,
+    #[case] trigger_px: &str,
+    #[case] limit_px: &str,
+    #[case] bar1_ohlc: (&str, &str, &str, &str),
+    #[case] bar2_ohlc: (&str, &str, &str, &str),
+) {
+    let (bar1_o, bar1_h, bar1_l, bar1_c) = bar1_ohlc;
+    let (bar2_o, bar2_h, bar2_l, bar2_c) = bar2_ohlc;
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    let id = ClientOrderId::from("BAR-SL-REST");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .trigger_price(Price::from(trigger_px))
+        .price(Price::from(limit_px))
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    // Bar 1 gaps past both trigger and limit so the order triggers and rests
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(bar1_o),
+        Price::from(bar1_h),
+        Price::from(bar1_l),
+        Price::from(bar1_c),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    ));
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Triggered
+    );
+    events.borrow_mut().clear();
+
+    // Bar 2 retraces through limit on H/L/C -> fills at limit_px, not bar2 H/L
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(bar2_o),
+        Price::from(bar2_h),
+        Price::from(bar2_l),
+        Price::from(bar2_c),
+        Quantity::from("100.000"),
+        4.into(),
+        4.into(),
+    ));
+
+    let saved = events.borrow();
+    let fill = saved
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Expected resting stop-limit fill");
+    assert_eq!(fill.last_px, Price::from(limit_px));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Filled
+    );
+}
+
+#[rstest]
+#[case::buy_lit_gap(
+    OrderType::LimitIfTouched,
+    OrderSide::Buy,
+    "95.00",
+    "96.00",
+    ("90.00", "92.00", "89.00", "91.00")
+)]
+#[case::sell_lit_gap(
+    OrderType::LimitIfTouched,
+    OrderSide::Sell,
+    "105.00",
+    "104.00",
+    ("110.00", "112.00", "109.00", "111.00")
+)]
+#[case::buy_stop_limit_gap(
+    OrderType::StopLimit,
+    OrderSide::Buy,
+    "105.00",
+    "112.00",
+    ("110.00", "112.00", "109.00", "111.00")
+)]
+#[case::sell_stop_limit_gap(
+    OrderType::StopLimit,
+    OrderSide::Sell,
+    "95.00",
+    "88.00",
+    ("90.00", "92.00", "89.00", "91.00")
+)]
+fn test_bar_gap_open_lit_and_stop_limit_fill_at_open(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger_px: &str,
+    #[case] limit_px: &str,
+    #[case] ohlc: (&str, &str, &str, &str),
+) {
+    let (open, high, low, close) = ohlc;
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    let id = ClientOrderId::from("BAR-GAP-OPEN");
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .trigger_price(Price::from(trigger_px))
+        .price(Price::from(limit_px))
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(open),
+        Price::from(high),
+        Price::from(low),
+        Price::from(close),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    ));
+
+    let saved = events.borrow();
+    let fill = saved
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Expected gap open fill");
+    assert_eq!(fill.last_px, Price::from(open));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+}
+
+#[rstest]
+#[case::buy_passive(OrderSide::Buy, "105.00", "103.00", ("100.00", "110.00", "98.00", "102.00"))]
+#[case::sell_passive(OrderSide::Sell, "95.00", "97.00", ("100.00", "102.00", "90.00", "98.00"))]
+fn test_bar_passive_stop_limit_still_fills_at_limit_as_maker(
+    #[case] side: OrderSide,
+    #[case] trigger_px: &str,
+    #[case] limit_px: &str,
+    #[case] ohlc: (&str, &str, &str, &str),
+) {
+    let (open, high, low, close) = ohlc;
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Price::from("100.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    ));
+
+    let id = ClientOrderId::from("BAR-SL-PASSIVE");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .trigger_price(Price::from(trigger_px))
+        .price(Price::from(limit_px))
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    engine.process_bar(&Bar::new(
+        bar_type,
+        Price::from(open),
+        Price::from(high),
+        Price::from(low),
+        Price::from(close),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    ));
+
+    let saved = events.borrow();
+    let fill = saved
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Expected passive stop-limit fill");
+    assert_eq!(fill.last_px, Price::from(limit_px));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+}
+
+#[rstest]
 #[case::zero("0.000", None)]
 #[case::one("0.001", Some("006"))]
 #[case::two("0.002", Some("011"))]

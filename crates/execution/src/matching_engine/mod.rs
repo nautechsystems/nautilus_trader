@@ -3680,7 +3680,7 @@ impl OrderMatchingEngine {
         if self.core.is_limit_matched(order.order_side(), limit_px) {
             let mut snapshot = order.clone();
             snapshot.set_liquidity_side(LiquiditySide::Taker);
-            self.fill_limit_order_with_snapshot(snapshot);
+            self.fill_limit_order_with_snapshot(snapshot, false);
 
             // A remainder from the initial taker attempt rests as maker
             if self.core.order_exists(order.client_order_id())
@@ -4325,6 +4325,7 @@ impl OrderMatchingEngine {
         order: &OrderAny,
         leaves_qty: Quantity,
         journal: Option<&mut ConsumptionJournal>,
+        is_trigger_fill: bool,
     ) -> Vec<(Price, Quantity)> {
         match order.price() {
             Some(order_price) => {
@@ -4470,6 +4471,52 @@ impl OrderMatchingEngine {
                             }
                         }
                     }
+                } else if !self.fill_at_market
+                    && self.book_type == BookType::L1_MBP
+                    && order.trigger_type() != Some(TriggerType::MarkPrice)
+                    && matches!(
+                        order.order_type(),
+                        OrderType::StopLimit
+                            | OrderType::LimitIfTouched
+                            | OrderType::TrailingStopLimit
+                    )
+                    && order
+                        .liquidity_side()
+                        .is_some_and(|liquidity_side| liquidity_side == LiquiditySide::Taker)
+                {
+                    let target_price =
+                        if is_trigger_fill && let Some(trigger_price) = order.trigger_price() {
+                            match order.order_side() {
+                                OrderSide::Buy => trigger_price.min(order_price),
+                                OrderSide::Sell => trigger_price.max(order_price),
+                            }
+                        } else {
+                            order_price
+                        };
+
+                    for fill in &mut fills {
+                        let last_px = fill.0;
+                        let should_clamp = if is_trigger_fill {
+                            last_px != target_price
+                        } else {
+                            match order.order_side() {
+                                OrderSide::Buy => last_px < target_price,
+                                OrderSide::Sell => last_px > target_price,
+                            }
+                        };
+
+                        if should_clamp {
+                            self.target_bid = self.target_bid.or(self.core.bid);
+                            self.target_ask = self.target_ask.or(self.core.ask);
+                            self.target_last = self.target_last.or(self.core.last);
+                            match order.order_side() {
+                                OrderSide::Buy => self.core.set_ask_raw(target_price),
+                                OrderSide::Sell => self.core.set_bid_raw(target_price),
+                            }
+                            self.core.set_last_raw(target_price);
+                            fill.0 = target_price;
+                        }
+                    }
                 }
 
                 self.apply_liquidity_consumption(
@@ -4568,6 +4615,7 @@ impl OrderMatchingEngine {
         order: &OrderAny,
         leaves_qty: Quantity,
         journal: Option<&mut ConsumptionJournal>,
+        is_trigger_fill: bool,
     ) -> anyhow::Result<Vec<(Price, Quantity)>> {
         if let Some(book) = self.fill_model.get_orderbook_for_fill_simulation(
             &self.instrument,
@@ -4580,7 +4628,7 @@ impl OrderMatchingEngine {
             return Ok(book.simulate_fills(&book_order));
         }
 
-        Ok(self.determine_limit_price_and_volume(order, leaves_qty, journal))
+        Ok(self.determine_limit_price_and_volume(order, leaves_qty, journal, is_trigger_fill))
     }
 
     /// Fills a market order against the current order book.
@@ -4774,6 +4822,10 @@ impl OrderMatchingEngine {
     ///
     /// Panics if the order has no price (design error).
     pub fn fill_limit_order(&mut self, client_order_id: ClientOrderId) {
+        self.fill_limit_order_internal(client_order_id, false);
+    }
+
+    fn fill_limit_order_internal(&mut self, client_order_id: ClientOrderId, is_trigger_fill: bool) {
         let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {
@@ -4786,10 +4838,10 @@ impl OrderMatchingEngine {
             order.set_liquidity_side(liquidity_side);
         }
 
-        self.fill_limit_order_with_snapshot(order);
+        self.fill_limit_order_with_snapshot(order, is_trigger_fill);
     }
 
-    fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
+    fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny, is_trigger_fill: bool) {
         if !self.prepare_order_fill(&mut order) {
             return;
         }
@@ -4920,6 +4972,7 @@ impl OrderMatchingEngine {
             &order,
             leaves_qty,
             journal.as_mut(),
+            is_trigger_fill,
         ) {
             Ok(fills) => fills,
             Err(e) => {
@@ -7303,7 +7356,7 @@ impl OrderMatchingEngine {
             }
 
             self.resync_core_entry(client_order_id);
-            self.fill_limit_order(client_order_id);
+            self.fill_limit_order_internal(client_order_id, true);
             return;
         }
 
