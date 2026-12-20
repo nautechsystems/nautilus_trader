@@ -28,9 +28,9 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
-    enums::{AccountType, OmsType, OrderStatus, PositionSide},
+    enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, PositionSide},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
-    types::Quantity,
+    types::{Money, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rstest::rstest;
@@ -45,7 +45,8 @@ use crate::{
     },
     http::{
         error::Error as CoinbaseHttpError,
-        parse::{CoinbaseFillCommissionError, parse_instrument},
+        parse::{CoinbaseFillCommissionError, parse_instrument, parse_rfc3339_timestamp},
+        query::FillListQuery,
     },
 };
 
@@ -216,7 +217,18 @@ async fn test_targeted_order_report_distinguishes_absence_from_failure(
 #[rstest]
 #[tokio::test]
 async fn test_report_requests_preserve_venue_error_details() {
-    let venue = ReportsVenue::new(AccountType::Cash, []).await;
+    let path = "/orders/historical/fills?order_ids=venue-order-1&product_types=SPOT";
+    let fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fills["fills"][0].clone();
+    fill["order_id"] = json!(ORDER_ID);
+
+    let mut venue = ReportsVenue::new(
+        AccountType::Cash,
+        [(path, json!({"fills": [fill], "cursor": "next"}))],
+    )
+    .await;
+
+    venue.load_spot();
     let single_order = venue
         .client
         .http_client
@@ -236,9 +248,16 @@ async fn test_report_requests_preserve_venue_error_details() {
         .ts_init(UnixNanos::default())
         .build()
         .unwrap();
+    let targeted_fills = GenerateFillReportsBuilder::default()
+        .instrument_id(Some(instrument_id(CASH_PRODUCT)))
+        .venue_order_id(Some(VenueOrderId::from(ORDER_ID)))
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
 
     let orders = venue.client.generate_order_status_reports(&orders).await;
     let fills = venue.client.generate_fill_reports(fills).await;
+    let targeted_fills = venue.client.generate_fill_reports(targeted_fills).await;
 
     assert_eq!(
         single_order.to_string(),
@@ -257,11 +276,17 @@ async fn test_report_requests_preserve_venue_error_details() {
         "Failed to fetch fills: HTTP error 404: null"
     );
     assert_eq!(
+        targeted_fills.unwrap_err().to_string(),
+        "Failed to fetch fills: HTTP error 404: null"
+    );
+    assert_eq!(
         *venue.requests.lock(),
         [
             "/orders/historical/venue-order-1",
             "/orders/historical/batch?order_status=OPEN",
             "/orders/historical/fills?product_types=SPOT",
+            path,
+            "/orders/historical/fills?order_ids=venue-order-1&product_types=SPOT&cursor=next",
         ]
     );
 }
@@ -699,6 +724,114 @@ async fn test_targeted_fill_reports_distinguish_incomplete_from_empty(
     }
 
     assert_eq!(*venue.requests.lock(), [path]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_reports_by_order_and_product(#[values(false, true)] matching_fill: bool) {
+    let fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut matched = fills["fills"][0].clone();
+    matched["order_id"] = json!(ORDER_ID);
+    let mut other_product = fills["fills"][1].clone();
+    other_product["order_id"] = json!(ORDER_ID);
+    let other_order = &fills["fills"][0];
+    let next_fills: Vec<_> = matching_fill.then_some(matched).into_iter().collect();
+    let path = concat!(
+        "/orders/historical/fills?order_ids=venue-order-1&product_types=SPOT",
+        "&start_sequence_timestamp=2024-01-15T10%3A20%3A00%2B00%3A00",
+        "&end_sequence_timestamp=2024-01-15T10%3A40%3A00%2B00%3A00",
+    );
+    let next = format!("{path}&cursor=next%2Bpage");
+
+    let mut venue = ReportsVenue::new(
+        AccountType::Cash,
+        [
+            (
+                path,
+                json!({"fills": [other_order, other_product], "cursor": "next+page"}),
+            ),
+            (next.as_str(), json!({"fills": next_fills})),
+        ],
+    )
+    .await;
+
+    venue.load_spot();
+    let start = parse_rfc3339_timestamp("2024-01-15T10:20:00Z").unwrap();
+    let end = parse_rfc3339_timestamp("2024-01-15T10:40:00Z").unwrap();
+    let command = GenerateFillReportsBuilder::default()
+        .instrument_id(Some(instrument_id(CASH_PRODUCT)))
+        .venue_order_id(Some(VenueOrderId::from(ORDER_ID)))
+        .start(Some(start))
+        .end(Some(end))
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let reports = venue.client.generate_fill_reports(command).await;
+
+    assert_eq!(*venue.requests.lock(), [path, next.as_str()]);
+    let reports = reports.unwrap();
+    assert_eq!(reports.len(), usize::from(matching_fill));
+
+    if let Some(report) = reports.first() {
+        assert_eq!(report.account_id, venue.client.account_id());
+        assert_eq!(report.instrument_id, instrument_id(CASH_PRODUCT));
+        assert_eq!(report.venue_order_id, VenueOrderId::from(ORDER_ID));
+        assert_eq!(report.trade_id.as_str(), "1111-11111-111111");
+        assert_eq!(report.order_side, OrderSide::Buy);
+        assert_eq!(report.last_qty, Quantity::from("0.005"));
+        assert_eq!(report.last_px, Price::from("45123.45"));
+        assert_eq!(report.commission, Money::from("1.14 USD"));
+        assert_eq!(report.liquidity_side, LiquiditySide::Maker);
+        assert_eq!(
+            report.ts_event,
+            parse_rfc3339_timestamp("2024-01-15T10:30:00Z").unwrap()
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_limit_counts_only_matching_rows() {
+    let fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut matched = fills["fills"][0].clone();
+    matched["order_id"] = json!(ORDER_ID);
+    let path = "/orders/historical/fills?order_ids=venue-order-1&limit=1";
+    let next = format!("{path}&cursor=next");
+
+    let venue = ReportsVenue::new(
+        AccountType::Cash,
+        [
+            (
+                path,
+                json!({"fills": [&fills["fills"][1]], "cursor": "next"}),
+            ),
+            (
+                next.as_str(),
+                json!({"fills": [matched], "cursor": "unused"}),
+            ),
+        ],
+    )
+    .await;
+
+    let query = FillListQuery {
+        product_id: Some(CASH_PRODUCT.to_owned()),
+        venue_order_id: Some(ORDER_ID.to_owned()),
+        limit: Some(1),
+        ..Default::default()
+    };
+
+    let fills = venue
+        .client
+        .http_client
+        .inner
+        .fetch_all_fills(&query)
+        .await
+        .unwrap();
+
+    assert_eq!(*venue.requests.lock(), [path, next.as_str()]);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].trade_id, "1111-11111-111111");
 }
 
 #[rstest]

@@ -684,6 +684,8 @@ impl CoinbaseRawHttpClient {
         product_type: Option<CoinbaseProductType>,
     ) -> Result<Vec<Fill>> {
         let product_type = product_type.map(|kind| kind.to_string());
+        let product_id = query.product_id.as_deref();
+        let order_id = query.venue_order_id.as_deref();
         let mut collected: Vec<Fill> = Vec::new();
         let mut cursor: Option<String> = None;
 
@@ -698,15 +700,12 @@ impl CoinbaseRawHttpClient {
 
             let mut pairs: Vec<(&str, &str)> = Vec::new();
 
-            // `/orders/historical/fills` takes repeated array filters for
-            // product and order IDs. Singular keys are accepted by the server
-            // but silently ignored, which would scan the full fill history.
-            if let Some(pid) = query.product_id.as_deref() {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, pid));
-            }
-
-            if let Some(vid) = query.venue_order_id.as_deref() {
-                pairs.push((QUERY_KEY_ORDER_IDS, vid));
+            // List Fills rejects combined order and product selectors, so use `order_ids`
+            // to bound the request and apply the product filter locally.
+            if let Some(order_id) = order_id {
+                pairs.push((QUERY_KEY_ORDER_IDS, order_id));
+            } else if let Some(product_id) = product_id {
+                pairs.push((QUERY_KEY_PRODUCT_IDS, product_id));
             }
 
             if let Some(product_type) = product_type.as_deref() {
@@ -731,7 +730,12 @@ impl CoinbaseRawHttpClient {
 
             let query_str = encode_query(&pairs);
             let json = self.get_fills(&query_str).await?;
-            let response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            let mut response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            if let (Some(order_id), Some(product_id)) = (order_id, product_id) {
+                response.fills.retain(|fill| {
+                    fill.order_id == order_id && fill.product_id.as_str() == product_id
+                });
+            }
 
             collected.extend(response.fills);
 

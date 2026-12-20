@@ -828,8 +828,15 @@ async fn test_exec_client_request_order_status_report_by_client_order_id_fallbac
 }
 
 #[rstest]
+#[case::order_and_product(true, true, "order_ids=venue-1")]
+#[case::order_only(false, true, "order_ids=venue-1")]
+#[case::product_only(true, false, "product_ids=BTC-USD")]
 #[tokio::test]
-async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates() {
+async fn test_exec_client_request_fill_reports_paginates_selector(
+    #[case] by_product: bool,
+    #[case] by_order: bool,
+    #[case] expected_query: &str,
+) {
     let state = TestState::default();
     state.enqueue(
         "/orders/historical/fills",
@@ -853,8 +860,8 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
     let reports = client
         .request_fill_reports(
             account_id(),
-            Some(btc_usd_instrument_id()),
-            Some(VenueOrderId::new("venue-1")),
+            by_product.then(btc_usd_instrument_id),
+            by_order.then(|| VenueOrderId::new("venue-1")),
             None,
             None,
             None,
@@ -868,37 +875,10 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
 
     let fill_requests = state.requests_for("/orders/historical/fills");
     assert_eq!(fill_requests.len(), 2);
-
-    let first_pairs = query_pairs(&fill_requests[0].raw_query);
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "product_ids" && v == "BTC-USD"),
-        "expected product_ids=BTC-USD, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "order_ids" && v == "venue-1"),
-        "expected order_ids=venue-1, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        !first_pairs
-            .iter()
-            .any(|(k, _)| k == "product_id" || k == "order_id"),
-        "must not send singular filter keys, query={}",
-        fill_requests[0].raw_query
-    );
-
-    let second_pairs = query_pairs(&fill_requests[1].raw_query);
-    assert!(
-        second_pairs
-            .iter()
-            .any(|(k, v)| k == "cursor" && v == "fillpage2"),
-        "second request must carry cursor=fillpage2, query={}",
-        fill_requests[1].raw_query
+    assert_eq!(fill_requests[0].raw_query, expected_query);
+    assert_eq!(
+        fill_requests[1].raw_query,
+        format!("{expected_query}&cursor=fillpage2")
     );
 }
 
