@@ -95,6 +95,7 @@ Released on TBD (UTC).
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
+- Fixed Databento failing to log Python callback errors mistaken for `asyncio.CancelledError`
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed duplicate fills and lost venue trade IDs and fees for Lighter orders filled during mass-status collection
 - Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
