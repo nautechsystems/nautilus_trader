@@ -3400,181 +3400,20 @@ impl HyperliquidExecutionClient {
                 match event {
                     Some((msg, reconnect_epoch)) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
-                            for mut report in reports {
-                                let instrument_id = match &report {
-                                    ExecutionReport::Fill(report) => report.instrument_id,
-                                    ExecutionReport::Order(report) => report.instrument_id,
-                                };
-
-                                if !http_client.allows_instrument(instrument_id) {
-                                    continue;
-                                }
-
-                                ts_last_report = ts_last_report.max(ts_venue(&report));
-
-                                let staged_parent_fill = match &mut report {
-                                    ExecutionReport::Fill(report) => {
-                                        report.client_order_id = report.client_order_id.or_else(|| {
-                                            dispatch_state.pending_cancel_client_order_id(
-                                                report.venue_order_id,
-                                            )
-                                        });
-                                        report.client_order_id
-                                    }
-                                    ExecutionReport::Order(_) => None,
-                                };
-
-                                let staged_parent_terminal =
-                                    staged_parent_terminal(&report, &dispatch_state);
-
-                                let active_child_terminal = match &report {
-                                    ExecutionReport::Order(report)
-                                        if matches!(
-                                            report.order_status,
-                                            OrderStatus::Filled
-                                                | OrderStatus::Canceled
-                                                | OrderStatus::Rejected
-                                                | OrderStatus::Expired
-                                        ) =>
-                                    {
-                                        report.client_order_id
-                                    }
-                                    ExecutionReport::Fill(report) => {
-                                        report.client_order_id.filter(|client_order_id| {
-                                            let Some(context) =
-                                                dispatch_state.lookup_context(client_order_id)
-                                            else {
-                                                return false;
-                                            };
-                                            let previous = dispatch_state
-                                                .previous_filled_qty(client_order_id)
-                                                .unwrap_or_else(|| {
-                                                    Quantity::zero(report.last_qty.precision)
-                                                });
-                                            previous + report.last_qty >= context.quantity
-                                        })
-                                    }
-                                    _ => None,
-                                };
-
-                                let active_child_fill = match &report {
-                                    ExecutionReport::Fill(report) => {
-                                        report.client_order_id.and_then(|client_order_id| {
-                                            dispatch_state.lookup_context(&client_order_id).map(
-                                                |context| {
-                                                    (
-                                                        client_order_id,
-                                                        dispatch_state
-                                                            .previous_filled_qty(&client_order_id)
-                                                            .unwrap_or_else(|| {
-                                                                Quantity::zero(
-                                                                    report.last_qty.precision,
-                                                                )
-                                                            }),
-                                                        context.quantity,
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    }
-                                    ExecutionReport::Order(_) => None,
-                                };
-
-                                let (terminal_skipped, corrective) = handle_execution_report(
+                            for report in reports {
+                                process_stream_execution_report(
                                     report,
                                     &dispatch_state,
                                     &emitter,
                                     &ws_client,
                                     &http_client,
+                                    &staged_brackets,
+                                    &builder,
+                                    clock,
+                                    &session_spawner,
                                     &mut pending_filled_cloids,
-                                    clock.get_time_ns(),
+                                    &mut ts_last_report,
                                 );
-
-                                if let Some((cid, corrective)) = corrective {
-                                    spawn_corrective_reduce(
-                                        &ws_client,
-                                        &http_client,
-                                        &dispatch_state,
-                                        cid,
-                                        corrective,
-                                        &session_spawner,
-                                    );
-                                }
-
-                                let staged_parent_terminal =
-                                    staged_parent_terminal.filter(|_| !terminal_skipped);
-                                let staged_parent_fill =
-                                    staged_parent_fill.or(staged_parent_terminal.and_then(
-                                        |(parent_id, _, has_fill)| has_fill.then_some(parent_id),
-                                    ));
-
-                                if let Some(parent_id) = staged_parent_fill
-                                    && let Some(children) =
-                                        staged_brackets.lock().activate(&parent_id)
-                                {
-                                    spawn_staged_children(
-                                        children,
-                                        &emitter,
-                                        &ws_client,
-                                        &http_client,
-                                        dispatch_state.clone(),
-                                        staged_brackets.clone(),
-                                        builder.clone(),
-                                        clock,
-                                        &session_spawner,
-                                    );
-                                }
-
-                                if let Some((parent_id, ts_event, false)) = staged_parent_terminal {
-                                    let children =
-                                        staged_brackets.lock().cancel_for_parent(&parent_id);
-
-                                    for child in children {
-                                        emitter.emit_order_canceled(&child, None, ts_event);
-                                    }
-                                }
-
-                                if let Some((client_order_id, previous, quantity)) =
-                                    active_child_fill
-                                    && let Some(cumulative) =
-                                        dispatch_state.previous_filled_qty(&client_order_id)
-                                    && cumulative > previous
-                                    && cumulative < quantity
-                                {
-                                    let sibling =
-                                        staged_brackets.lock().active_sibling(&client_order_id);
-
-                                    if let Some(sibling) = sibling {
-                                        spawn_active_sibling_resize(
-                                            sibling,
-                                            quantity - cumulative,
-                                            &emitter,
-                                            &ws_client,
-                                            &http_client,
-                                            &dispatch_state,
-                                            &session_spawner,
-                                        );
-                                    }
-                                }
-
-                                if let Some(client_order_id) =
-                                    active_child_terminal.filter(|_| !terminal_skipped)
-                                {
-                                    let sibling = staged_brackets
-                                        .lock()
-                                        .take_active_sibling(&client_order_id);
-
-                                    if let Some(sibling) = sibling {
-                                        spawn_active_sibling_cancel(
-                                            sibling,
-                                            &emitter,
-                                            &ws_client,
-                                            &http_client,
-                                            &dispatch_state,
-                                            &session_spawner,
-                                        );
-                                    }
-                                }
                             }
                         }
                         NautilusWsMessage::ClearinghouseState(state) => {
@@ -3669,6 +3508,237 @@ impl HyperliquidExecutionClient {
 
         log::debug!("Hyperliquid WebSocket execution stream started");
         Ok(())
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn process_stream_execution_report(
+    mut report: ExecutionReport,
+    dispatch_state: &Arc<WsDispatchState>,
+    emitter: &ExecutionEventEmitter,
+    ws_client: &HyperliquidWebSocketClient,
+    http_client: &HyperliquidHttpClient,
+    staged_brackets: &Arc<Mutex<StagedBracketState>>,
+    builder: &Option<crate::http::models::HyperliquidExchangeBuilderFee>,
+    clock: &'static AtomicTime,
+    session_spawner: &TaskSpawner,
+    pending_filled_cloids: &mut FifoCache<ClientOrderId, 10_000>,
+    ts_last_report: &mut UnixNanos,
+) {
+    let instrument_id = match &report {
+        ExecutionReport::Fill(report) => report.instrument_id,
+        ExecutionReport::Order(report) => report.instrument_id,
+    };
+
+    if !http_client.allows_instrument(instrument_id) {
+        return;
+    }
+
+    *ts_last_report = (*ts_last_report).max(ts_venue(&report));
+
+    let staged_parent_fill = resolve_fill_client_order_id(&mut report, dispatch_state);
+    let staged_parent_terminal = staged_parent_terminal(&report, dispatch_state);
+    let active_child_terminal = active_child_terminal(&report, dispatch_state);
+    let active_child_fill = active_child_fill(&report, dispatch_state);
+
+    let (terminal_skipped, corrective) = handle_execution_report(
+        report,
+        dispatch_state,
+        emitter,
+        ws_client,
+        http_client,
+        pending_filled_cloids,
+        clock.get_time_ns(),
+    );
+
+    if let Some((cid, corrective)) = corrective {
+        spawn_corrective_reduce(
+            ws_client,
+            http_client,
+            dispatch_state,
+            cid,
+            corrective,
+            session_spawner,
+        );
+    }
+
+    handle_staged_parent_report(
+        staged_parent_fill,
+        staged_parent_terminal.filter(|_| !terminal_skipped),
+        emitter,
+        ws_client,
+        http_client,
+        dispatch_state,
+        staged_brackets,
+        builder,
+        clock,
+        session_spawner,
+    );
+
+    handle_active_child_report(
+        active_child_fill,
+        active_child_terminal,
+        terminal_skipped,
+        emitter,
+        ws_client,
+        http_client,
+        dispatch_state,
+        staged_brackets,
+        session_spawner,
+    );
+}
+
+fn resolve_fill_client_order_id(
+    report: &mut ExecutionReport,
+    dispatch_state: &WsDispatchState,
+) -> Option<ClientOrderId> {
+    match report {
+        ExecutionReport::Fill(report) => {
+            report.client_order_id = report
+                .client_order_id
+                .or_else(|| dispatch_state.pending_cancel_client_order_id(report.venue_order_id));
+            report.client_order_id
+        }
+        ExecutionReport::Order(_) => None,
+    }
+}
+
+fn active_child_terminal(
+    report: &ExecutionReport,
+    dispatch_state: &WsDispatchState,
+) -> Option<ClientOrderId> {
+    match report {
+        ExecutionReport::Order(report)
+            if matches!(
+                report.order_status,
+                OrderStatus::Filled
+                    | OrderStatus::Canceled
+                    | OrderStatus::Rejected
+                    | OrderStatus::Expired
+            ) =>
+        {
+            report.client_order_id
+        }
+        ExecutionReport::Fill(report) => report.client_order_id.filter(|client_order_id| {
+            let Some(context) = dispatch_state.lookup_context(client_order_id) else {
+                return false;
+            };
+
+            let previous = dispatch_state
+                .previous_filled_qty(client_order_id)
+                .unwrap_or_else(|| Quantity::zero(report.last_qty.precision));
+            previous + report.last_qty >= context.quantity
+        }),
+        _ => None,
+    }
+}
+
+fn active_child_fill(
+    report: &ExecutionReport,
+    dispatch_state: &WsDispatchState,
+) -> Option<(ClientOrderId, Quantity, Quantity)> {
+    match report {
+        ExecutionReport::Fill(report) => report.client_order_id.and_then(|client_order_id| {
+            dispatch_state
+                .lookup_context(&client_order_id)
+                .map(|context| {
+                    (
+                        client_order_id,
+                        dispatch_state
+                            .previous_filled_qty(&client_order_id)
+                            .unwrap_or_else(|| Quantity::zero(report.last_qty.precision)),
+                        context.quantity,
+                    )
+                })
+        }),
+        ExecutionReport::Order(_) => None,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn handle_staged_parent_report(
+    staged_parent_fill: Option<ClientOrderId>,
+    staged_parent_terminal: Option<(ClientOrderId, UnixNanos, bool)>,
+    emitter: &ExecutionEventEmitter,
+    ws_client: &HyperliquidWebSocketClient,
+    http_client: &HyperliquidHttpClient,
+    dispatch_state: &Arc<WsDispatchState>,
+    staged_brackets: &Arc<Mutex<StagedBracketState>>,
+    builder: &Option<crate::http::models::HyperliquidExchangeBuilderFee>,
+    clock: &'static AtomicTime,
+    session_spawner: &TaskSpawner,
+) {
+    let staged_parent_fill = staged_parent_fill
+        .or(staged_parent_terminal
+            .and_then(|(parent_id, _, has_fill)| has_fill.then_some(parent_id)));
+
+    if let Some(parent_id) = staged_parent_fill
+        && let Some(children) = staged_brackets.lock().activate(&parent_id)
+    {
+        spawn_staged_children(
+            children,
+            emitter,
+            ws_client,
+            http_client,
+            dispatch_state.clone(),
+            staged_brackets.clone(),
+            builder.clone(),
+            clock,
+            session_spawner,
+        );
+    }
+
+    if let Some((parent_id, ts_event, false)) = staged_parent_terminal {
+        let children = staged_brackets.lock().cancel_for_parent(&parent_id);
+        for child in children {
+            emitter.emit_order_canceled(&child, None, ts_event);
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn handle_active_child_report(
+    active_child_fill: Option<(ClientOrderId, Quantity, Quantity)>,
+    active_child_terminal: Option<ClientOrderId>,
+    terminal_skipped: bool,
+    emitter: &ExecutionEventEmitter,
+    ws_client: &HyperliquidWebSocketClient,
+    http_client: &HyperliquidHttpClient,
+    dispatch_state: &Arc<WsDispatchState>,
+    staged_brackets: &Mutex<StagedBracketState>,
+    session_spawner: &TaskSpawner,
+) {
+    if let Some((client_order_id, previous, quantity)) = active_child_fill
+        && let Some(cumulative) = dispatch_state.previous_filled_qty(&client_order_id)
+        && cumulative > previous
+        && cumulative < quantity
+    {
+        let sibling = staged_brackets.lock().active_sibling(&client_order_id);
+        if let Some(sibling) = sibling {
+            spawn_active_sibling_resize(
+                sibling,
+                quantity - cumulative,
+                emitter,
+                ws_client,
+                http_client,
+                dispatch_state,
+                session_spawner,
+            );
+        }
+    }
+
+    if let Some(client_order_id) = active_child_terminal.filter(|_| !terminal_skipped) {
+        let sibling = staged_brackets.lock().take_active_sibling(&client_order_id);
+        if let Some(sibling) = sibling {
+            spawn_active_sibling_cancel(
+                sibling,
+                emitter,
+                ws_client,
+                http_client,
+                dispatch_state,
+                session_spawner,
+            );
+        }
     }
 }
 
