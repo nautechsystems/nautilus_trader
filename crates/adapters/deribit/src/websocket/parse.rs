@@ -1480,6 +1480,36 @@ mod tests {
         assert_eq!(tick.trade_id.to_string(), "403691825");
     }
 
+    #[rstest]
+    fn test_parse_trade_msg_with_extra_fields() {
+        let instrument = test_perpetual_instrument();
+        let data = notification_data("ws_trades_extra_fields.json");
+        let wire: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let [trade]: [DeribitTradeMsg; 1] = serde_json::from_str(&data).unwrap();
+        let ts_init = UnixNanos::new(1_790_000_123_600_000_000);
+
+        let tick = parse_trade_msg(&trade, &instrument, ts_init).unwrap();
+
+        assert_eq!(
+            wire[0]["extra_match_id"].as_u64(),
+            Some(227_795_841_011_416_281)
+        );
+        assert_eq!(
+            wire[0]["extra_timestamp_ns"].as_u64(),
+            Some(1_790_000_123_518_453_072)
+        );
+        assert_eq!(
+            tick.instrument_id,
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+        );
+        assert_eq!(tick.trade_id, TradeId::new("307512684"));
+        assert_eq!(tick.price, Price::from("46482.5"));
+        assert_eq!(tick.size, Quantity::from("130"));
+        assert_eq!(tick.aggressor_side, AggressorSide::Buy);
+        assert_eq!(tick.ts_event, UnixNanos::new(1_790_000_123_518_000_000));
+        assert_eq!(tick.ts_init, ts_init);
+    }
+
     fn make_trade_msg(
         instrument_name: &str,
         trade_id: &str,
@@ -2592,6 +2622,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_user_order_msg_with_extra_fields() {
+        let json = load_test_json("http_get_order_state_extra_fields.json");
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let response: DeribitJsonRpcResponse<DeribitOrderMsg> =
+            serde_json::from_str(&json).unwrap();
+        let order = response.result.unwrap();
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::new("DERIBIT-001");
+        let ts_init = UnixNanos::new(1_790_000_543_010_000_000);
+
+        let report = parse_user_order_msg(&order, &instrument, account_id, ts_init).unwrap();
+
+        let wire_order = &wire["result"];
+        assert_eq!(wire_order["extra_order_id"].as_u64(), Some(104_817_392_334));
+        assert_eq!(
+            wire_order["extra_client_order_id"].as_str(),
+            Some("720018201")
+        );
+        assert_eq!(
+            wire_order["extra_last_update_timestamp_ns"].as_u64(),
+            Some(1_790_000_542_307_281_779)
+        );
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(
+            report.instrument_id,
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+        );
+        assert_eq!(report.venue_order_id, VenueOrderId::new("BTC-104817402615"));
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.order_side, Some(OrderSide::Buy));
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.time_in_force, TimeInForce::Ioc);
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.quantity, Quantity::from("250"));
+        assert_eq!(report.filled_qty, Quantity::from("250"));
+        assert_eq!(report.price, Some(Price::from("46513.0")));
+        assert_eq!(report.avg_px, Some(dec!(46512.5)));
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::new(1_790_000_542_306_000_000)
+        );
+        assert_eq!(report.ts_last, UnixNanos::new(1_790_000_542_307_000_000));
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
     fn test_determine_order_event_type() {
         // New order -> Accepted
         assert_eq!(
@@ -2652,6 +2728,53 @@ mod tests {
         };
 
         notification.params.data.get().to_string()
+    }
+
+    #[rstest]
+    fn test_parse_user_trade_msg_with_extra_fields() {
+        let data = notification_data("ws_user_trades_extra_fields.json");
+        let wire: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let [trade]: [DeribitUserTradeMsg; 1] = serde_json::from_str(&data).unwrap();
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::new("DERIBIT-001");
+        let ts_init = UnixNanos::new(1_790_000_542_308_000_000);
+
+        let fill = parse_user_trade_msg(&trade, &instrument, account_id, ts_init).unwrap();
+
+        let wire_trade = &wire[0];
+        assert_eq!(wire_trade["combo_id"].as_str(), Some("BTC-FS-25DEC26_PERP"));
+        assert_eq!(wire_trade["combo_trade_id"].as_str(), Some("307519204"));
+        assert_eq!(
+            wire_trade["extra_match_id"].as_u64(),
+            Some(227_797_597_531_114_513)
+        );
+        assert_eq!(wire_trade["extra_order_id"].as_u64(), Some(104_817_392_334));
+        assert_eq!(
+            wire_trade["extra_client_order_id"].as_str(),
+            Some("720018201")
+        );
+        assert_eq!(
+            wire_trade["extra_timestamp_ns"].as_u64(),
+            Some(1_790_000_542_307_281_742)
+        );
+        assert_eq!(fill.account_id, account_id);
+        assert_eq!(
+            fill.instrument_id,
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+        );
+        assert_eq!(fill.venue_order_id, VenueOrderId::new("BTC-104817402615"));
+        assert_eq!(fill.trade_id, TradeId::new("307519206"));
+        assert_eq!(fill.client_order_id, None);
+        assert_eq!(fill.order_side, OrderSide::Buy);
+        assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+        assert_eq!(fill.last_px, Price::from("46512.5"));
+        assert_eq!(fill.last_qty, Quantity::from("250"));
+        assert_eq!(
+            fill.commission,
+            Money::from_decimal(dec!(0.00000269), Currency::BTC()).unwrap()
+        );
+        assert_eq!(fill.ts_event, UnixNanos::new(1_790_000_542_307_000_000));
+        assert_eq!(fill.ts_init, ts_init);
     }
 
     #[rstest]

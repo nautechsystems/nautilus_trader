@@ -1,0 +1,31 @@
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "label": "",
+    "price": 46513.0,
+    "amount": 250.0,
+    "direction": "buy",
+    "time_in_force": "immediate_or_cancel",
+    "instrument_name": "BTC-PERPETUAL",
+    "api": true,
+    "order_id": "BTC-104817402615",
+    "creation_timestamp": 1790000542306,
+    "last_update_timestamp": 1790000542307,
+    "filled_amount": 250.0,
+    "average_price": 46512.5,
+    "post_only": false,
+    "reduce_only": false,
+    "contracts": 25.0,
+    "order_state": "filled",
+    "order_type": "limit",
+    "combo_order_id": "BTC-104817402601",
+    "extra_order_id": 104817392334,
+    "extra_client_order_id": "720018201",
+    "extra_last_update_timestamp_ns": 1790000542307281779
+  },
+  "usIn": 1790000542999912,
+  "usOut": 1790000543000138,
+  "usDiff": 226,
+  "testnet": true
+}

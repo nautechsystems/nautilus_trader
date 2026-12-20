@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "trades.BTC-PERPETUAL.100ms",
+    "data": [
+      {
+        "timestamp": 1790000123518,
+        "price": 46482.5,
+        "amount": 130.0,
+        "direction": "buy",
+        "index_price": 46479.23,
+        "instrument_name": "BTC-PERPETUAL",
+        "trade_seq": 102348012,
+        "mark_price": 46480.17,
+        "tick_direction": 0,
+        "contracts": 13.0,
+        "trade_id": "307512684",
+        "extra_match_id": 227795841011416281,
+        "extra_timestamp_ns": 1790000123518453072
+      }
+    ]
+  }
+}

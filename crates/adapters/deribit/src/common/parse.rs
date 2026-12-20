@@ -1967,15 +1967,53 @@ mod tests {
     #[rstest]
     fn test_deserialize_future_combo_trade_with_legs() {
         let json_data = load_test_json("http_get_last_trades_future_combo.json");
+        let wire: serde_json::Value = serde_json::from_str(&json_data).unwrap();
         let response: DeribitJsonRpcResponse<DeribitTradesResponse> =
             serde_json::from_str(&json_data).unwrap();
         let result = response.result.expect("Test data must have result");
 
         let combo_trade = &result.trades[0];
+        let instrument_id = InstrumentId::from("BTC-FS-25DEC26_PERP.DERIBIT");
+        let ts_init = UnixNanos::new(1_790_070_000_000_000_000);
+        let tick = parse_trade_tick(combo_trade, instrument_id, 1, 0, ts_init).unwrap();
+        let wire_trade = &wire["result"]["trades"][0];
+        let wire_legs = &wire_trade["legs"];
+
+        assert_eq!(
+            [
+                wire_trade["extra_match_id"].as_u64(),
+                wire_legs[0]["extra_match_id"].as_u64(),
+                wire_legs[1]["extra_match_id"].as_u64(),
+            ],
+            [
+                Some(227_795_840_751_369_301),
+                Some(227_795_840_751_369_302),
+                Some(227_795_840_751_369_303),
+            ]
+        );
+        assert_eq!(
+            [
+                wire_trade["extra_timestamp_ns"].as_u64(),
+                wire_legs[0]["extra_timestamp_ns"].as_u64(),
+                wire_legs[1]["extra_timestamp_ns"].as_u64(),
+            ],
+            [
+                Some(1_790_000_123_456_478_200),
+                Some(1_790_000_123_456_478_321),
+                Some(1_790_000_123_456_478_407),
+            ]
+        );
         assert_eq!(combo_trade.trade_id, "244343053");
         assert_eq!(combo_trade.instrument_name, "BTC-FS-25DEC26_PERP");
         assert_eq!(combo_trade.price, dec!(1320.0));
         assert_eq!(combo_trade.amount, dec!(10.0));
+        assert_eq!(tick.instrument_id, instrument_id);
+        assert_eq!(tick.trade_id, TradeId::new("244343053"));
+        assert_eq!(tick.price, Price::from("1320.0"));
+        assert_eq!(tick.size, Quantity::from("10"));
+        assert_eq!(tick.aggressor_side, AggressorSide::Sell);
+        assert_eq!(tick.ts_event, UnixNanos::new(1_790_000_123_456_000_000));
+        assert_eq!(tick.ts_init, ts_init);
 
         let legs = combo_trade
             .legs
@@ -1989,6 +2027,7 @@ mod tests {
         assert_eq!(leg_25dec.trade_id, "244343055");
         assert_eq!(leg_25dec.combo_id, "BTC-FS-25DEC26_PERP");
         assert_eq!(leg_25dec.combo_trade_id, "244343053");
+        assert_eq!(leg_25dec.timestamp, 1_790_000_123_456);
         assert_eq!(leg_25dec.direction, "sell");
         assert_eq!(leg_25dec.price, dec!(78624.0));
         assert_eq!(leg_25dec.amount, dec!(10.0));
@@ -2001,8 +2040,11 @@ mod tests {
         assert_eq!(leg_perp.trade_id, "244343054");
         assert_eq!(leg_perp.combo_id, "BTC-FS-25DEC26_PERP");
         assert_eq!(leg_perp.combo_trade_id, "244343053");
+        assert_eq!(leg_perp.timestamp, 1_790_000_123_456);
         assert_eq!(leg_perp.direction, "buy");
         assert_eq!(leg_perp.price, dec!(77304.0));
+        assert_eq!(leg_perp.amount, dec!(10.0));
+        assert_eq!(leg_perp.contracts, Some(dec!(1.0)));
         assert!(leg_perp.iv.is_none(), "future leg must not carry iv");
     }
 
