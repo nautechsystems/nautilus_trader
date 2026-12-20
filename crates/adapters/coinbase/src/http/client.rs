@@ -1760,6 +1760,64 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    #[case::unknown_asset("FUTURES_ASSET_TYPE_INDICES", false)]
+    #[case::non_crypto_asset("FUTURES_ASSET_TYPE_ENERGY", false)]
+    #[case::non_crypto_flag("FUTURES_ASSET_TYPE_CRYPTO", true)]
+    #[tokio::test]
+    async fn test_instrument_requests_skip_unsupported_futures_asset(
+        #[case] futures_asset_type: &str,
+        #[case] non_crypto: bool,
+    ) {
+        let fixture = include_str!("../../test_data/http_products_future.json");
+        let mut response: Value = serde_json::from_str(fixture).unwrap();
+        let products = response["products"].as_array_mut().unwrap();
+        let mut unsupported = products[1].clone();
+        unsupported["product_id"] = serde_json::json!("UNSUPPORTED-CDE");
+        unsupported["fcm_trading_session_details"]["session_state"] =
+            serde_json::json!("FCM_TRADING_SESSION_STATE_CLOSE");
+        unsupported["future_product_details"]["futures_asset_type"] =
+            serde_json::json!(futures_asset_type);
+        unsupported["future_product_details"]["non_crypto"] = serde_json::json!(non_crypto);
+        products[1]["future_product_details"]
+            .as_object_mut()
+            .unwrap()
+            .remove("futures_asset_type");
+        products.push(unsupported.clone());
+        response["num_products"] = serde_json::json!(3);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/v3/brokerage/market/products",
+                axum::routing::get(move || async { axum::Json(response) }),
+            )
+            .route(
+                "/api/v3/brokerage/market/products/UNSUPPORTED-CDE",
+                axum::routing::get(move || async { axum::Json(unsupported) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = CoinbaseHttpClient::new(CoinbaseEnvironment::Live, 5, None, None).unwrap();
+        client.set_base_url(format!("http://{addr}"));
+
+        let instruments = client
+            .request_instruments(Some(CoinbaseProductType::Future))
+            .await
+            .unwrap();
+        let result = client.request_instrument("UNSUPPORTED-CDE").await;
+        server.abort();
+
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].raw_symbol().as_str(), "BIP-20DEC30-CDE");
+        assert_eq!(instruments[1].raw_symbol().as_str(), "BIT-24APR26-CDE");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Unsupported futures asset for 'UNSUPPORTED-CDE'"
+        );
+        assert_eq!(client.instruments().len(), 2);
+    }
+
     #[tokio::test]
     async fn test_report_lookup_uses_definition_accepted_while_fetch_was_in_flight() {
         let fixture = include_str!("../../test_data/http_product.json");

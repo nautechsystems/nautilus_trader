@@ -225,6 +225,8 @@ pub enum CoinbaseProductVenue {
     Cbe,
     /// Futures Commission Merchant (futures/perpetuals).
     Fcm,
+    #[serde(other)]
+    Other,
 }
 
 /// Coinbase FCM trading session state.
@@ -236,6 +238,8 @@ pub enum CoinbaseFcmTradingSessionState {
     #[serde(rename = "FCM_TRADING_SESSION_STATE_OPEN")]
     #[strum(serialize = "FCM_TRADING_SESSION_STATE_OPEN")]
     Open,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Coinbase FCM trading session closed reason.
@@ -247,6 +251,8 @@ pub enum CoinbaseFcmTradingSessionClosedReason {
     #[serde(rename = "FCM_TRADING_SESSION_CLOSED_REASON_EXCHANGE_MAINTENANCE")]
     #[strum(serialize = "FCM_TRADING_SESSION_CLOSED_REASON_EXCHANGE_MAINTENANCE")]
     ExchangeMaintenance,
+    #[serde(other)]
+    Other,
 }
 
 /// Coinbase risk management owner.
@@ -357,6 +363,8 @@ pub enum CoinbaseFuturesAssetType {
     #[serde(rename = "FUTURES_ASSET_TYPE_STOCKS")]
     #[strum(serialize = "FUTURES_ASSET_TYPE_STOCKS")]
     Stocks,
+    #[serde(other)]
+    Other,
 }
 
 /// Coinbase fill liquidity indicator.

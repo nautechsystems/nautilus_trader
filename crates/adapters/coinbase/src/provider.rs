@@ -21,11 +21,11 @@ use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny};
 
 use crate::{
-    common::enums::{CoinbaseFuturesAssetType, CoinbaseProductType},
+    common::enums::CoinbaseProductType,
     http::{
         client::CoinbaseHttpClient,
         models::{Product, ProductsResponse},
-        parse::{is_perpetual_product, parse_instrument},
+        parse::{is_perpetual_product, is_supported_futures_asset, parse_instrument},
     },
 };
 
@@ -237,16 +237,7 @@ fn is_supported_product(product: &Product) -> bool {
         CoinbaseProductType::Unknown => false,
         CoinbaseProductType::Future => {
             match &product.future_product_details {
-                Some(details) => {
-                    if details.non_crypto {
-                        return false;
-                    }
-
-                    match details.futures_asset_type {
-                        Some(CoinbaseFuturesAssetType::Crypto) | None => true,
-                        Some(_) => false,
-                    }
-                }
+                Some(details) => is_supported_futures_asset(details),
                 // Dated futures need contract_expiry from details; perpetuals
                 // can still be parsed via the display_name heuristic
                 None => is_perpetual_product(product),
@@ -605,5 +596,29 @@ mod tests {
         assert_eq!(instruments.len(), 1);
         assert_eq!(instruments[0].id().symbol.as_str(), "BTC-USD");
         assert_eq!(provider.count(), 1);
+    }
+
+    #[rstest]
+    fn test_bulk_load_with_unknown_product_metadata() {
+        let provider = provider();
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut response: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+        let products = response["products"].as_array_mut().unwrap();
+        products[0]["product_venue"] = json!("NEW_VENUE");
+        let mut unknown_asset = products[1].clone();
+        unknown_asset["product_id"] = json!("NEW-ASSET-CDE");
+        unknown_asset["future_product_details"]["futures_asset_type"] =
+            json!("FUTURES_ASSET_TYPE_INDICES");
+        products.push(unknown_asset);
+        response["num_products"] = json!(3);
+
+        let instruments = provider.load_from_products_response(&response).unwrap();
+
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].raw_symbol().as_str(), "BIP-20DEC30-CDE");
+        assert!(matches!(instruments[0], InstrumentAny::CryptoPerpetual(_)));
+        assert_eq!(instruments[1].raw_symbol().as_str(), "BIT-24APR26-CDE");
+        assert!(matches!(instruments[1], InstrumentAny::CryptoFuture(_)));
+        assert_eq!(provider.count(), 2);
     }
 }

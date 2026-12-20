@@ -41,14 +41,14 @@ use crate::{
             ORDER_CONFIG_LIMIT_PRICE, ORDER_CONFIG_POST_ONLY, ORDER_CONFIG_STOP_PRICE,
         },
         enums::{
-            CoinbaseContractExpiryType, CoinbaseFcmPositionSide, CoinbaseLiquidityIndicator,
-            CoinbaseOrderSide, CoinbaseOrderStatus, CoinbaseOrderType, CoinbaseProductType,
-            CoinbaseTimeInForce,
+            CoinbaseContractExpiryType, CoinbaseFcmPositionSide, CoinbaseFuturesAssetType,
+            CoinbaseLiquidityIndicator, CoinbaseOrderSide, CoinbaseOrderStatus, CoinbaseOrderType,
+            CoinbaseProductType, CoinbaseTimeInForce,
         },
     },
     http::models::{
-        Account, BookLevel, Candle, CfmBalanceSummary, CfmPosition, Fill, Order, PriceBook,
-        Product, Trade,
+        Account, BookLevel, Candle, CfmBalanceSummary, CfmPosition, Fill, FutureProductDetails,
+        Order, PriceBook, Product, Trade,
     },
     websocket::messages::WsFcmBalanceSummary,
 };
@@ -197,13 +197,21 @@ pub fn parse_spot_instrument(
 
 /// Parses a Coinbase perpetual futures product into a `CryptoPerpetual`.
 ///
+/// # Errors
+///
+/// Returns an error if:
+/// - `non_crypto` is true or a supplied `futures_asset_type` differs from `Crypto`.
+/// - Conversion of `price_increment` to `Price` or `base_increment` to `Quantity` fails.
+///
 /// # Panics
 ///
-/// Panics if the constructed instrument fails validation.
+/// Panics if the constructed instrument fails validation, such as when either increment is zero.
 pub fn parse_perpetual_instrument(
     product: &Product,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    validate_futures_asset(product)?;
+
     let instrument_id = InstrumentId::new(Symbol::new(product.product_id), *COINBASE_VENUE);
     let raw_symbol = Symbol::new(product.product_id);
 
@@ -246,13 +254,23 @@ pub fn parse_perpetual_instrument(
 
 /// Parses a Coinbase dated future into a `CryptoFuture`.
 ///
+/// # Errors
+///
+/// Returns an error if:
+/// - `non_crypto` is true or a supplied `futures_asset_type` differs from `Crypto`.
+/// - Conversion of `price_increment` to `Price` or `base_increment` to `Quantity` fails.
+/// - `contract_expiry` is missing or empty, fails to parse as RFC 3339, or falls outside the
+///   `UnixNanos` range.
+///
 /// # Panics
 ///
-/// Panics if the constructed instrument fails validation.
+/// Panics if the constructed instrument fails validation, such as when either increment is zero.
 pub fn parse_future_instrument(
     product: &Product,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    validate_futures_asset(product)?;
+
     let instrument_id = InstrumentId::new(Symbol::new(product.product_id), *COINBASE_VENUE);
     let raw_symbol = Symbol::new(product.product_id);
 
@@ -326,6 +344,26 @@ pub fn parse_instrument(product: &Product, ts_init: UnixNanos) -> anyhow::Result
             anyhow::bail!("Unknown product type for '{}'", product.product_id)
         }
     }
+}
+
+fn validate_futures_asset(product: &Product) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        product
+            .future_product_details
+            .as_ref()
+            .is_none_or(is_supported_futures_asset),
+        "Unsupported futures asset for '{}'",
+        product.product_id
+    );
+    Ok(())
+}
+
+pub(crate) fn is_supported_futures_asset(details: &FutureProductDetails) -> bool {
+    !details.non_crypto
+        && matches!(
+            details.futures_asset_type,
+            Some(CoinbaseFuturesAssetType::Crypto) | None
+        )
 }
 
 /// Determines whether a futures product is a perpetual contract.
@@ -1384,6 +1422,29 @@ mod tests {
             matches!(&instruments[1], InstrumentAny::CryptoFuture(_)),
             "Expected CryptoFuture for dated future, was{:?}",
             instruments[1]
+        );
+    }
+
+    #[rstest]
+    #[case::perpetual(0, "BIP-20DEC30-CDE", parse_perpetual_instrument)]
+    #[case::dated(1, "BIT-24APR26-CDE", parse_future_instrument)]
+    fn test_parse_futures_instrument_rejects_unknown_asset(
+        #[case] index: usize,
+        #[case] product_id: &str,
+        #[case] parse: fn(&Product, UnixNanos) -> anyhow::Result<InstrumentAny>,
+    ) {
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut response: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+        let mut product = response["products"][index].take();
+        product["future_product_details"]["futures_asset_type"] =
+            serde_json::json!("FUTURES_ASSET_TYPE_INDICES");
+        let product = serde_json::from_value(product).unwrap();
+
+        let error = parse(&product, UnixNanos::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Unsupported futures asset for '{product_id}'")
         );
     }
 
