@@ -30,6 +30,7 @@ Released on TBD (UTC).
 - Changed shutdown to return an error for unfinished TWAP schedules or managed stops that miss the deadline
 - Changed `LiveNode` shutdown to report an error if trading commands remain queued when the grace period ends
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
+- Changed internal `RIGHT_OPEN` bars to close labels by default. Disable `time_bars_timestamp_on_close` for open labels
 - Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
 - Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
@@ -69,6 +70,8 @@ Released on TBD (UTC).
 - Fixed synthetic bid and ask prices for formulas such as spreads and ratios
 - Fixed active synthetic quote and trade feeds ignoring formula and component updates
 - Fixed internal bar aggregation failing to start for synthetic instruments
+- Fixed `RIGHT_OPEN` backtest time bars including ticks at the close (#4681)
+- Fixed live time bars mixing ticks across intervals when timer and data dispatch are out of order
 - Fixed synthetic formulas treating numeric component IDs as constants
 - Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
 - Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values

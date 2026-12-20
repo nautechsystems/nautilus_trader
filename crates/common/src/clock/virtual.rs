@@ -144,6 +144,13 @@ impl VirtualClock {
         self.timer_queue.peek().map(|entry| entry.0.ts_event)
     }
 
+    /// Returns the callback used to dispatch a timer on this clock.
+    #[must_use]
+    pub fn timer_callback(&self, name: &str) -> Option<TimeEventCallback> {
+        let name = Ustr::from(name);
+        self.callbacks.get_callback(&name)
+    }
+
     /// Matches time events with their registered callbacks, preserving input order.
     ///
     /// A named callback takes precedence over the default callback for each event.

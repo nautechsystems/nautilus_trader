@@ -48,7 +48,7 @@ use nautilus_common::{
     timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, datetime::get_timezone};
-use nautilus_data::engine::DataEngine;
+use nautilus_data::engine::{DataEngine, config::DataEngineConfig};
 use nautilus_execution::{
     engine::{ExecutionEngine, stubs::StubExecutionClient},
     models::{
@@ -71,10 +71,11 @@ use nautilus_model::{
         stubs::{StubCustomData, stub_custom_data},
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BookAction,
-        BookType, ContingencyType, ExerciseStyle, InstrumentCloseType, LiquiditySide, OmsType,
-        OptionKind, OptionPremiumStyle, OrderSide, OrderStatus, OrderType, PositionAdjustmentType,
-        PriceType, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
+        AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BarIntervalType,
+        BookAction, BookType, ContingencyType, ExerciseStyle, InstrumentCloseType, LiquiditySide,
+        OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderStatus, OrderType,
+        PositionAdjustmentType, PriceType, SettlementType, TimeInForce, TrailingOffsetType,
+        TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
@@ -1583,6 +1584,14 @@ fn create_engine_with_config(
     config: BacktestEngineConfig,
     fee_model: FeeModelHandle,
 ) -> BacktestEngine {
+    create_engine_with_modules(config, fee_model, Vec::new())
+}
+
+fn create_engine_with_modules(
+    config: BacktestEngineConfig,
+    fee_model: FeeModelHandle,
+    modules: Vec<SimulationModuleHandle>,
+) -> BacktestEngine {
     let mut engine = BacktestEngine::new(config).unwrap();
     let venue_config = SimulatedVenueConfig::builder()
         .venue(Venue::from("BINANCE"))
@@ -1591,6 +1600,7 @@ fn create_engine_with_config(
         .book_type(BookType::L1_MBP)
         .starting_balances(vec![Money::from("1_000_000 USDT")])
         .fee_model(fee_model)
+        .modules(modules)
         .build()
         .unwrap();
     engine.add_venue(venue_config).unwrap();
@@ -7393,10 +7403,56 @@ fn test_same_timestamp_timer_fires_after_data_batch(crypto_perpetual_ethusdt: Cr
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BarReplayEvent {
+    ExchangeQuote(UnixNanos, Price),
+    Quote(UnixNanos, Price),
+    Bar(Box<Bar>, Option<UnixNanos>),
+    Timer(UnixNanos),
+}
+
+struct ReplayQuoteRecorder(Rc<RefCell<Vec<BarReplayEvent>>>);
+
+impl SimulationModule for ReplayQuoteRecorder {
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        if let Data::Quote(quote) = data {
+            self.0.borrow_mut().push(BarReplayEvent::ExchangeQuote(
+                quote.ts_init,
+                quote.bid_price,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        _ts_now: UnixNanos,
+        _ctx: &ExchangeContext,
+    ) -> anyhow::Result<SimulationModuleResult> {
+        Ok(SimulationModuleResult::Completed(Vec::new()))
+    }
+
+    fn acknowledge(&self, _outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 struct BarSubscriberStrategy {
     core: StrategyCore,
     instrument_id: InstrumentId,
     bar_type: BarType,
+    boundary_alert: Option<UnixNanos>,
+    startup_quantity: Option<Quantity>,
+    received: Rc<RefCell<Vec<BarReplayEvent>>>,
 }
 
 impl BarSubscriberStrategy {
@@ -7410,6 +7466,9 @@ impl BarSubscriberStrategy {
             core: StrategyCore::new(config),
             instrument_id,
             bar_type,
+            boundary_alert: None,
+            startup_quantity: None,
+            received: Rc::default(),
         }
     }
 }
@@ -7426,8 +7485,468 @@ impl DataActor for BarSubscriberStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_quotes(self.instrument_id, None, None);
         self.subscribe_bars(self.bar_type, None, None);
+
+        if self.bar_type.is_composite() && self.bar_type.composite().is_internally_aggregated() {
+            self.subscribe_bars(self.bar_type.composite(), None, None);
+        }
+
+        if let Some(boundary) = self.boundary_alert {
+            let name = format!("TIME_BAR_{}", self.bar_type);
+            self.clock()
+                .set_time_alert_ns(&name, boundary, None, None)?;
+        }
+
+        if let Some(quantity) = self.startup_quantity {
+            let instrument_id = self.instrument_id;
+            let order = self.order().market(
+                instrument_id,
+                OrderSide::Buy,
+                quantity,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            self.submit_order(order, None, None, None)?;
+        }
+
         Ok(())
     }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.received
+            .borrow_mut()
+            .push(BarReplayEvent::Quote(quote.ts_init, quote.bid_price));
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        let latest = self
+            .cache()
+            .quote(&self.instrument_id)
+            .map(|quote| quote.ts_init);
+        self.received
+            .borrow_mut()
+            .push(BarReplayEvent::Bar(Box::new(*bar), latest));
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        self.received
+            .borrow_mut()
+            .push(BarReplayEvent::Timer(event.ts_event));
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_replay_time_bar_boundary(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(BarIntervalType::LeftOpen, BarIntervalType::RightOpen)] interval: BarIntervalType,
+    #[values(false, true)] timestamp_on_close: bool,
+) {
+    let config = BacktestEngineConfig {
+        data_engine: Some(DataEngineConfig {
+            time_bars_interval_type: interval,
+            time_bars_timestamp_on_close: timestamp_on_close,
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        }),
+        ..BacktestEngineConfig::default()
+    };
+
+    let fee_model = FeeModelAny::MakerTaker(MakerTakerFeeModel::zero());
+    let received = Rc::default();
+    let recorder = ReplayQuoteRecorder(Rc::clone(&received));
+    let modules = vec![SimulationModuleHandle::new(recorder)];
+    let mut engine = create_engine_with_modules(config, fee_model.into(), modules);
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+    let bar_type = BarType::new(instrument_id, spec, AggregationSource::Internal);
+    let second = 1_000_000_000;
+    let open = 3_600 * second;
+    let close = open + 60 * second;
+    let next_close = close + 60 * second;
+    let mut strategy = BarSubscriberStrategy::new(instrument_id, bar_type);
+    strategy.boundary_alert = Some(close.into());
+    strategy.received = Rc::clone(&received);
+    engine.add_strategy(strategy).unwrap();
+
+    let quotes = vec![
+        quote(instrument_id, "1003.00", "1007.00", open + 30 * second),
+        quote(instrument_id, "1001.00", "1007.00", open + 59 * second),
+        quote(instrument_id, "1002.00", "1007.00", close),
+        quote(instrument_id, "1004.00", "1007.00", close),
+        quote(instrument_id, "1005.00", "1007.00", close + 1),
+        quote(instrument_id, "1006.00", "1007.00", next_close + 1),
+    ];
+
+    let mut expected: Vec<_> = quotes
+        .iter()
+        .flat_map(|data| {
+            let Data::Quote(quote) = data else {
+                unreachable!()
+            };
+
+            [
+                BarReplayEvent::ExchangeQuote(quote.ts_init, quote.bid_price),
+                BarReplayEvent::Quote(quote.ts_init, quote.bid_price),
+            ]
+        })
+        .collect();
+
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let bar = |prices: [&str; 4], volume: &str, close_ns: u64, latest: u64| {
+        let ts_event = if timestamp_on_close {
+            close_ns
+        } else {
+            close_ns - 60 * second
+        };
+
+        let [open, high, low, last] = prices.map(Price::from);
+
+        let bar = Bar::new(
+            bar_type,
+            open,
+            high,
+            low,
+            last,
+            Quantity::from(volume),
+            ts_event.into(),
+            close_ns.into(),
+        );
+
+        BarReplayEvent::Bar(Box::new(bar), Some(latest.into()))
+    };
+
+    let (first, next, bar_index) = match interval {
+        BarIntervalType::LeftOpen => (
+            bar(
+                ["1003.00", "1004.00", "1001.00", "1004.00"],
+                "4.000",
+                close,
+                close,
+            ),
+            bar(["1005.00"; 4], "1.000", next_close, close + 1),
+            8,
+        ),
+        BarIntervalType::RightOpen => (
+            bar(
+                ["1003.00", "1003.00", "1001.00", "1001.00"],
+                "2.000",
+                close,
+                open + 59 * second,
+            ),
+            bar(
+                ["1002.00", "1005.00", "1002.00", "1005.00"],
+                "3.000",
+                next_close,
+                close + 1,
+            ),
+            4,
+        ),
+    };
+
+    expected.insert(10, next);
+    expected.insert(8, BarReplayEvent::Timer(close.into()));
+    expected.insert(bar_index, first);
+    assert_eq!(*received.borrow(), expected);
+}
+
+#[rstest]
+fn test_replay_first_boundary_preserves_startup_order(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+
+    let config = BacktestEngineConfig {
+        data_engine: Some(DataEngineConfig {
+            time_bars_interval_type: BarIntervalType::RightOpen,
+            ..DataEngineConfig::default()
+        }),
+        ..BacktestEngineConfig::default()
+    };
+
+    let mut engine = BacktestEngine::new(config).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USDT")])
+                .use_message_queue(false)
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let bar_type = BarType::new(
+        instrument_id,
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid),
+        AggregationSource::Internal,
+    );
+
+    let quantity = Quantity::from("1.000");
+    let mut strategy = BarSubscriberStrategy::new(instrument_id, bar_type);
+    strategy.startup_quantity = Some(quantity);
+    engine.add_strategy(strategy).unwrap();
+    engine
+        .add_data(
+            vec![quote(
+                instrument_id,
+                "1001.00",
+                "1007.00",
+                3_600_000_000_000,
+            )],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+
+    let [order] = orders.as_slice() else {
+        panic!("expected one startup order, found {}", orders.len());
+    };
+
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), quantity);
+    assert_eq!(order.avg_px(), Some(dec!(1007)));
+}
+
+#[rstest]
+#[case::internal("INTERNAL", true, false)]
+#[case::external("EXTERNAL", false, false)]
+#[case::stored_internal("INTERNAL", false, true)]
+fn test_replay_composite_time_bar_includes_boundary_source_bar(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] source: &str,
+    #[case] before_data: bool,
+    #[case] stored_only: bool,
+) {
+    let config = BacktestEngineConfig {
+        data_engine: Some(DataEngineConfig {
+            time_bars_interval_type: BarIntervalType::RightOpen,
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        }),
+        ..BacktestEngineConfig::default()
+    };
+
+    let fee_model = FeeModelAny::MakerTaker(MakerTakerFeeModel::zero());
+    let mut engine = create_engine_with_config(config, fee_model.into());
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let bar_type =
+        BarType::from(format!("{instrument_id}-10-SECOND-BID-INTERNAL@5-SECOND-{source}").as_str());
+    let strategy = BarSubscriberStrategy::new(instrument_id, bar_type);
+    let received = Rc::clone(&strategy.received);
+    engine.add_strategy(strategy).unwrap();
+
+    let second = 1_000_000_000;
+    let open = 3_600 * second;
+    let first_quote_ns = open + second;
+    let last_quote_ns = open + 6 * second;
+    let close = open + 10 * second;
+
+    let mut data = if stored_only {
+        Vec::new()
+    } else {
+        vec![
+            quote(instrument_id, "1003.00", "1007.00", first_quote_ns),
+            quote(instrument_id, "1001.00", "1007.00", last_quote_ns),
+            quote(instrument_id, "1004.00", "1007.00", close),
+        ]
+    };
+
+    let first_px = Price::from("1003.00");
+    let last_px = Price::from("1001.00");
+    let source = bar_type.composite();
+
+    let source_bar = |price, ts: u64| {
+        Bar::new(
+            source,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("1.000"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+
+    let first_source = source_bar(first_px, open + 5 * second);
+    let last_source = source_bar(last_px, close);
+    if !before_data {
+        data.extend([Data::Bar(first_source), Data::Bar(last_source)]);
+    }
+
+    if stored_only {
+        engine
+            .add_data(
+                vec![quote(instrument_id, "1004.00", "1007.00", close)],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+    }
+
+    engine.add_data(data, None, !stored_only, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let bar = Bar::new(
+        bar_type.standard(),
+        first_px,
+        first_px,
+        last_px,
+        last_px,
+        Quantity::from("2.000"),
+        close.into(),
+        close.into(),
+    );
+
+    let boundary_quote = BarReplayEvent::Quote(close.into(), Price::from("1004.00"));
+    let mut expected = vec![
+        BarReplayEvent::Quote(first_quote_ns.into(), first_px),
+        BarReplayEvent::Quote(last_quote_ns.into(), last_px),
+    ];
+
+    if before_data {
+        expected.insert(
+            1,
+            BarReplayEvent::Bar(Box::new(first_source), Some(first_quote_ns.into())),
+        );
+        expected.extend([
+            BarReplayEvent::Bar(Box::new(last_source), Some(last_quote_ns.into())),
+            BarReplayEvent::Bar(Box::new(bar), Some(last_quote_ns.into())),
+            boundary_quote,
+        ]);
+    } else if stored_only {
+        expected = vec![
+            BarReplayEvent::Bar(Box::new(first_source), None),
+            boundary_quote,
+            BarReplayEvent::Bar(Box::new(last_source), Some(close.into())),
+            BarReplayEvent::Bar(Box::new(bar), Some(close.into())),
+        ];
+    } else {
+        expected.extend([
+            boundary_quote,
+            BarReplayEvent::Bar(Box::new(bar), Some(close.into())),
+        ]);
+    }
+
+    assert_eq!(*received.borrow(), expected);
+}
+
+#[rstest]
+fn test_replay_stored_bar_does_not_delay_later_tick_bar(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] streaming: bool,
+) {
+    let config = BacktestEngineConfig {
+        data_engine: Some(DataEngineConfig {
+            time_bars_interval_type: BarIntervalType::RightOpen,
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        }),
+        ..BacktestEngineConfig::default()
+    };
+
+    let mut engine = create_engine_with_config(
+        config,
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+    );
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+
+    let bar_type = BarType::new(
+        instrument_id,
+        BarSpecification::new(1, BarAggregation::Second, PriceType::Bid),
+        AggregationSource::Internal,
+    );
+
+    let strategy = BarSubscriberStrategy::new(instrument_id, bar_type);
+    let received = Rc::clone(&strategy.received);
+    engine.add_strategy(strategy).unwrap();
+
+    let stored_time = UnixNanos::from(2_500_000_000);
+    let first_tick = UnixNanos::from(3_500_000_000);
+    let close = UnixNanos::from(4_000_000_000);
+    let stored_price = Price::from("1000.00");
+    let first_price = Price::from("1001.00");
+    let boundary_price = Price::from("1002.00");
+    let size = Quantity::from("1.000");
+
+    let stored = Bar::new(
+        bar_type,
+        stored_price,
+        stored_price,
+        stored_price,
+        stored_price,
+        size,
+        stored_time,
+        stored_time,
+    );
+
+    engine
+        .add_data(vec![Data::Bar(stored)], None, false, true)
+        .unwrap();
+
+    if streaming {
+        engine.run(None, None, None, true).unwrap();
+        engine.clear_data();
+    }
+
+    engine
+        .add_data(
+            vec![
+                quote(instrument_id, "1001.00", "1007.00", first_tick.as_u64()),
+                quote(instrument_id, "1002.00", "1007.00", close.as_u64()),
+            ],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let tick_bar = Bar::new(
+        bar_type,
+        first_price,
+        first_price,
+        first_price,
+        first_price,
+        size,
+        close,
+        close,
+    );
+
+    assert_eq!(
+        *received.borrow(),
+        [
+            BarReplayEvent::Bar(Box::new(stored), None),
+            BarReplayEvent::Quote(first_tick, first_price),
+            BarReplayEvent::Bar(Box::new(tick_bar), Some(first_tick)),
+            BarReplayEvent::Quote(close, boundary_price),
+        ],
+    );
 }
 
 #[rstest]

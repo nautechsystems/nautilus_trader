@@ -3239,7 +3239,7 @@ const LIVE_TRADES_AT_CLOSE: &[(u64, u64, &str)] = &[
 )]
 #[case::live_copy_at_right_open_close(
     ("1-SECOND", RightOpen), TIME_BAR_TRADE_HISTORY, LIVE_TRADES_AT_CLOSE,
-    &[(0, 2_000), (1_500_000_000, 2_000)],
+    &[(1_500_000_000, 2_000), (2_500_000_000, 2_000)],
 )]
 fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_history(
     #[case] aggregation: (&str, BarIntervalType),
@@ -3899,4 +3899,148 @@ fn test_update_subscriptions_request_composite_holds_live_trades_of_plain_subscr
         .collect();
     bar_times.reverse();
     assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE, 6 * MINUTE]);
+}
+
+#[rstest]
+fn test_time_bar_close_order_uses_subscription_source_after_warmup(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[values(false, true)] subscribe_to_ticks: bool,
+) {
+    let _ = stub_msgbus;
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    let venue = instrument_id.venue;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let now = UnixNanos::from(3_500_000_000);
+    let close = UnixNanos::from(4_000_000_000);
+    clock.borrow_mut().set_time(now);
+
+    let config = DataEngineConfig {
+        time_bars_interval_type: RightOpen,
+        ..Default::default()
+    };
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let source = BarType::from("AAPL.XNAS-1-SECOND-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-2-SECOND-LAST-INTERNAL@1-SECOND-EXTERNAL");
+    let standard = composite.standard();
+    let (requested, subscribed) = if subscribe_to_ticks {
+        (composite, standard)
+    } else {
+        (standard, composite)
+    };
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [requested.to_string()],
+        "update_subscriptions": true,
+    }));
+    let history_time = UnixNanos::from(3_000_000_000);
+
+    let (request, response) = if subscribe_to_ticks {
+        (
+            RequestCommand::Bars(RequestBars::new(
+                source,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                now,
+                Some(params.clone()),
+            )),
+            DataResponse::Bars(BarsResponse::new(
+                request_id,
+                client_id,
+                source,
+                vec![Bar::new(
+                    source,
+                    Price::from("100.00"),
+                    Price::from("101.00"),
+                    Price::from("99.00"),
+                    Price::from("100.50"),
+                    Quantity::from(2),
+                    history_time,
+                    history_time,
+                )],
+                None,
+                None,
+                now,
+                Some(params),
+            )),
+        )
+    } else {
+        (
+            RequestCommand::Trades(RequestTrades::new(
+                instrument_id,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                now,
+                Some(params.clone()),
+            )),
+            DataResponse::Trades(TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                vec![make_trade(
+                    instrument_id,
+                    "100.50",
+                    2,
+                    "history",
+                    history_time.as_u64(),
+                )],
+                None,
+                None,
+                now,
+                Some(params),
+            )),
+        )
+    };
+
+    engine.execute_request(request).unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            subscribed,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        )))
+        .unwrap();
+    engine.response(response);
+
+    let events = clock.borrow_mut().advance_time(close, true);
+    let [handler]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
+    assert_eq!(handler.event.ts_event, close);
+    assert_eq!(
+        engine.is_time_bar_close_before_data(&handler, |_| false),
+        subscribe_to_ticks,
+    );
 }

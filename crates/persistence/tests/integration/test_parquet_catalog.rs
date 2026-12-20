@@ -2672,11 +2672,17 @@ fn test_generic_query_quotes() {
 }
 
 #[rstest]
-fn test_generic_query_bars() {
+fn test_generic_query_bars(
+    #[values(AggregationSource::External, AggregationSource::Internal)] source: AggregationSource,
+) {
     let (_temp_dir, mut catalog) = create_temp_catalog();
 
-    // Create test data
-    let bars = vec![create_bar(1000), create_bar(2000)];
+    let mut bars = [create_bar(1000), create_bar(2000)];
+    for bar in &mut bars {
+        bar.bar_type = BarType::new(bar.bar_type.instrument_id(), bar.bar_type.spec(), source);
+        bar.ts_event = UnixNanos::from(bar.ts_init.as_u64() - 100);
+    }
+
     catalog.write_to_parquet(&bars, None, None, None).unwrap();
 
     // query using generic typed data function
@@ -2688,12 +2694,7 @@ fn test_generic_query_bars() {
         .optimize_file_loading(true)
         .execute()
         .unwrap();
-    assert_eq!(result.len(), 2);
-
-    // Verify the data is correct
-    let b = &result[0];
-    assert_eq!(b.bar_type.instrument_id().to_string(), "AUD/USD.SIM");
-    assert_eq!(b.ts_init, UnixNanos::from(1000));
+    assert_eq!(result, bars);
 }
 
 #[rstest]

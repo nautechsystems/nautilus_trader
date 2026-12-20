@@ -24,7 +24,7 @@
 use std::time::{Duration, Instant};
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt::{Debug, Display},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
@@ -65,7 +65,7 @@ use nautilus_execution::models::fill::FillModelHandle;
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
-    enums::{AccountType, AggregationSource, BookType},
+    enums::{AccountType, AggregationSource, BarIntervalType, BookType},
     identifiers::{AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     position::Position,
@@ -1077,16 +1077,7 @@ impl BacktestEngine {
             return Err(e);
         }
 
-        // Drain on_start data subscriptions so aggregators subscribe before the first data
-        // point, else internal aggregation drops the first tick. Trading/exec stay queued
-        loop {
-            self.drain_data_commands()?;
-            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
-            if data_cmd_queue_is_empty() && !callbacks_pending {
-                break;
-            }
-        }
-
+        self.drain_startup_data_commands()?;
         self.log_pre_run();
         Ok(())
     }
@@ -1114,6 +1105,8 @@ impl BacktestEngine {
             self.last_ns = start_ns;
         }
 
+        let mut ran_pre_data_timers = false;
+
         while let Some(ts_init) = self.next_replay_timestamp(streaming)? {
             if ts_init > end_ns {
                 break;
@@ -1121,6 +1114,7 @@ impl BacktestEngine {
 
             if ts_init > self.last_ns {
                 self.advance_time_impl(ts_init)?;
+                ran_pre_data_timers = self.run_pre_data_bar_timers(ts_init)?;
             }
 
             // A timer fired during clock advance may have requested shutdown,
@@ -1130,7 +1124,7 @@ impl BacktestEngine {
                 break;
             }
 
-            if !self.replay_data_row(ts_init)? {
+            if !self.replay_data_row(ts_init, ran_pre_data_timers)? {
                 continue;
             }
 
@@ -1175,7 +1169,11 @@ impl BacktestEngine {
         }
     }
 
-    fn replay_data_row(&mut self, ts_init: UnixNanos) -> anyhow::Result<bool> {
+    fn replay_data_row(
+        &mut self,
+        ts_init: UnixNanos,
+        ran_pre_data_timers: bool,
+    ) -> anyhow::Result<bool> {
         let settlement_scope = {
             let Some(mut data) = self.data_iterator.peek() else {
                 return Ok(false);
@@ -1217,7 +1215,18 @@ impl BacktestEngine {
             .peek()
             .is_none_or(|next| next.ts_init() > prev_last_ns)
         {
-            self.flush_accumulator_events(prev_last_ns)?;
+            let timer_scope = if ran_pre_data_timers {
+                SettlementScope::All
+            } else {
+                SettlementScope::Data(None)
+            };
+
+            self.flush_accumulator_events(prev_last_ns, timer_scope)?;
+            let settlement_scope = match timer_scope {
+                SettlementScope::All => timer_scope,
+                SettlementScope::Data(_) => settlement_scope,
+            };
+
             self.finalize_timestamp(prev_last_ns, settlement_scope)?;
         }
 
@@ -1278,7 +1287,7 @@ impl BacktestEngine {
             end_ns
         };
 
-        self.flush_accumulator_events(flush_ts)?;
+        self.flush_accumulator_events(flush_ts, SettlementScope::Data(None))?;
 
         Ok(())
     }
@@ -1555,7 +1564,7 @@ impl BacktestEngine {
                 self.end_ns
             };
 
-            if let Err(e) = self.flush_accumulator_events(flush_ts) {
+            if let Err(e) = self.flush_accumulator_events(flush_ts, SettlementScope::Data(None)) {
                 if self.funding_error.is_some()
                     || self
                         .venues
@@ -2425,7 +2434,8 @@ impl BacktestEngine {
             .peek_next_time()
             .filter(|ts_event| *ts_event <= ts_before)
         {
-            let settlement_scope = self.run_timer_handlers_at(ts_event)?;
+            let settlement_scope =
+                self.run_timer_handlers_at(ts_event, SettlementScope::Data(None))?;
 
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
@@ -2457,7 +2467,11 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn flush_accumulator_events(&mut self, ts_now: UnixNanos) -> anyhow::Result<()> {
+    fn flush_accumulator_events(
+        &mut self,
+        ts_now: UnixNanos,
+        scope_at_limit: SettlementScope,
+    ) -> anyhow::Result<()> {
         // Bail after shutdown so handler-scheduled alerts do not fire post-stop
         if self.kernel.is_shutdown_requested() {
             self.accumulator.clear();
@@ -2467,13 +2481,18 @@ impl BacktestEngine {
         let last_ns = self.last_ns;
 
         self.accumulate_time_events(ts_now);
-
         while let Some(ts_event) = self
             .accumulator
             .peek_next_time()
             .filter(|ts_event| *ts_event <= ts_now)
         {
-            let settlement_scope = self.run_timer_handlers_at(ts_event)?;
+            let prior_scope = if ts_event == ts_now {
+                scope_at_limit
+            } else {
+                SettlementScope::Data(None)
+            };
+
+            let settlement_scope = self.run_timer_handlers_at(ts_event, prior_scope)?;
 
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
@@ -2497,8 +2516,50 @@ impl BacktestEngine {
         Ok(())
     }
 
+    fn run_pre_data_bar_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
+        if self.kernel.is_shutdown_requested() || self.accumulator.peek_next_time() != Some(ts_now)
+        {
+            return Ok(false);
+        }
+
+        let handlers = {
+            let data_engine = self.kernel.data_engine.borrow();
+            if data_engine.config().time_bars_interval_type != BarIntervalType::RightOpen {
+                return Ok(false);
+            }
+
+            let replayed = OnceCell::new();
+            self.accumulator.take_at(ts_now, |handler| {
+                data_engine.is_time_bar_close_before_data(handler, |bar_type| {
+                    replayed
+                        .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
+                        .contains(&bar_type)
+                })
+            })
+        };
+
+        let ran = !handlers.is_empty();
+
+        for handler in handlers {
+            handler.run();
+
+            if self.iteration == 0 {
+                self.drain_startup_data_commands()?;
+            } else {
+                self.drain_command_queues()?;
+            }
+
+            if self.kernel.is_shutdown_requested() {
+                self.accumulator.clear();
+                break;
+            }
+        }
+
+        Ok(ran)
+    }
+
     fn process_next_timer(&mut self) -> anyhow::Result<bool> {
-        self.flush_accumulator_events(self.last_ns)?;
+        self.flush_accumulator_events(self.last_ns, SettlementScope::Data(None))?;
 
         if self.kernel.is_shutdown_requested() {
             return Ok(true);
@@ -2512,15 +2573,18 @@ impl BacktestEngine {
             Some(t) if t > self.end_ns => Ok(true),
             Some(t) => {
                 self.last_ns = t;
-                self.flush_accumulator_events(t)?;
+                self.flush_accumulator_events(t, SettlementScope::Data(None))?;
                 Ok(false)
             }
         }
     }
 
-    fn run_timer_handlers_at(&mut self, ts_event: UnixNanos) -> anyhow::Result<SettlementScope> {
+    fn run_timer_handlers_at(
+        &mut self,
+        ts_event: UnixNanos,
+        mut settlement_scope: SettlementScope,
+    ) -> anyhow::Result<SettlementScope> {
         self.last_ns = ts_event;
-        let mut settlement_scope = SettlementScope::Data(None);
 
         while self.accumulator.peek_next_time() == Some(ts_event) {
             let handler = self
@@ -2561,12 +2625,8 @@ impl BacktestEngine {
             }
 
             self.accumulate_time_events(ts_now);
-
             if self.accumulator.peek_next_time() == Some(ts_now) {
-                if matches!(self.run_timer_handlers_at(ts_now)?, SettlementScope::All) {
-                    settlement_scope = SettlementScope::All;
-                }
-
+                settlement_scope = self.run_timer_handlers_at(ts_now, settlement_scope)?;
                 continue;
             }
 
@@ -2961,6 +3021,17 @@ impl BacktestEngine {
             }
         }
         Ok(())
+    }
+
+    fn drain_startup_data_commands(&self) -> anyhow::Result<()> {
+        // Activate subscriptions before the first row and leave startup orders queued
+        loop {
+            self.drain_data_commands()?;
+            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
+            if data_cmd_queue_is_empty() && !callbacks_pending {
+                return Ok(());
+            }
+        }
     }
 
     #[cfg_attr(
@@ -5968,12 +6039,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::strategy(&["ROLL"], true)]
-    #[case::snapshots(&["portfolio_equity_curve.SIM-001", "portfolio_snapshot.SIM-001"], false)]
-    #[case::strategy_first(&["a_strategy", "portfolio_equity_curve.SIM-001"], true)]
-    #[case::strategy_last(&["portfolio_equity_curve.SIM-001", "z_strategy"], true)]
+    #[case::strategy(&["ROLL"], SettlementScope::Data(None), true)]
+    #[case::snapshots(
+        &["portfolio_equity_curve.SIM-001", "portfolio_snapshot.SIM-001"],
+        SettlementScope::Data(None),
+        false
+    )]
+    #[case::strategy_first(
+        &["a_strategy", "portfolio_equity_curve.SIM-001"],
+        SettlementScope::Data(None),
+        true
+    )]
+    #[case::strategy_last(
+        &["portfolio_equity_curve.SIM-001", "z_strategy"],
+        SettlementScope::Data(None),
+        true
+    )]
+    #[case::snapshots_after_bar(&["portfolio_snapshot.SIM-001"], SettlementScope::All, true)]
     fn test_timer_handler_sets_last_ns_to_fire_time(
         #[case] timer_names: &[&str],
+        #[case] prior_scope: SettlementScope,
         #[case] settle_all: bool,
     ) {
         let mut engine = create_engine();
@@ -6011,7 +6096,9 @@ mod tests {
             );
         }
 
-        let settlement_scope = engine.run_timer_handlers_at(UnixNanos::from(20)).unwrap();
+        let settlement_scope = engine
+            .run_timer_handlers_at(UnixNanos::from(20), prior_scope)
+            .unwrap();
 
         assert_eq!(fired.get(), timer_names.len());
         assert_eq!(engine.last_ns, UnixNanos::from(20));
@@ -6067,7 +6154,9 @@ mod tests {
             engine.end_ns = UnixNanos::from(200);
             assert!(engine.process_next_timer().unwrap());
         } else {
-            engine.flush_accumulator_events(ts_now).unwrap();
+            engine
+                .flush_accumulator_events(ts_now, SettlementScope::Data(None))
+                .unwrap();
         }
 
         assert!(fired.get());

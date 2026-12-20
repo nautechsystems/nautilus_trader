@@ -118,6 +118,139 @@ fn test_synthetic_composite_rejects_external_source(stub_msgbus: Rc<RefCell<Mess
 }
 
 #[rstest]
+#[case::left_timer_first(BarIntervalType::LeftOpen, true, [("100.00000", 1), ("105.00000", 1)])]
+#[case::left_tick_first(BarIntervalType::LeftOpen, false, [("104.00000", 2), ("105.00000", 1)])]
+#[case::right_timer_first(BarIntervalType::RightOpen, true, [("100.00000", 1), ("104.00000", 2)])]
+#[case::right_tick_first(BarIntervalType::RightOpen, false, [("100.00000", 1), ("104.00000", 2)])]
+fn test_time_bar_subscription_routes_boundary_ticks(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] interval: BarIntervalType,
+    #[case] timer_first: bool,
+    #[case] bar_fields: [(&str, u64); 2],
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let start_ns = 10 * NANOSECONDS_IN_SECOND;
+    let close_ns = start_ns + NANOSECONDS_IN_SECOND;
+    let next_close_ns = close_ns + NANOSECONDS_IN_SECOND;
+    let clock = clock();
+    clock.borrow_mut().set_time((start_ns + 1).into());
+    let cache = cache();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let config = DataEngineConfig {
+        time_bars_interval_type: interval,
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let bar_type = BarType::from(format!("{instrument_id}-1-SECOND-LAST-INTERNAL").as_str());
+
+    let command = SubscribeBars::new(
+        bar_type,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        (start_ns + 1).into(),
+        None,
+        None,
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(command))
+        .unwrap();
+
+    let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+    let (handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
+    let topic = switchboard::get_trades_topic(instrument_id);
+    msgbus::subscribe_trades(topic.into(), handler, None);
+
+    let first = make_trade(instrument_id, "100.00000", 1, "first", start_ns + 1);
+    let late = make_trade(instrument_id, "999.00000", 1, "late", close_ns - 1);
+    let boundary = make_trade(instrument_id, "104.00000", 1, "boundary", close_ns);
+    let next = make_trade(instrument_id, "105.00000", 1, "next", close_ns + 1);
+    engine.process_data(Data::Trade(first));
+    let events = clock.borrow_mut().advance_time(close_ns.into(), true);
+    let [timer]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
+    if timer_first {
+        timer.clone().run();
+        engine.process_data(Data::Trade(late));
+    }
+
+    engine.process_data(Data::Trade(boundary));
+    clock.borrow_mut().set_time((close_ns + 1).into());
+    engine.process_data(Data::Trade(next));
+
+    if !timer_first {
+        timer.run();
+    }
+
+    advance_clock_and_dispatch(&clock, NANOSECONDS_IN_SECOND - 1);
+
+    let [(first_close_px, first_volume), (next_open_px, next_volume)] = bar_fields;
+    let first_px = Price::from("100.00000");
+    let first_close_px = Price::from(first_close_px);
+    let next_open_px = Price::from(next_open_px);
+    let next_px = Price::from("105.00000");
+
+    let expected = [
+        Bar::new(
+            bar_type,
+            first_px,
+            first_close_px,
+            first_px,
+            first_close_px,
+            Quantity::from(first_volume),
+            close_ns.into(),
+            close_ns.into(),
+        ),
+        Bar::new(
+            bar_type,
+            next_open_px,
+            next_px,
+            next_open_px,
+            next_px,
+            Quantity::from(next_volume),
+            next_close_ns.into(),
+            next_close_ns.into(),
+        ),
+    ];
+
+    let expected_trades = if timer_first {
+        vec![first, late, boundary, next]
+    } else {
+        vec![first, boundary, next]
+    };
+
+    assert_eq!(bars.get_messages(), expected);
+    assert_eq!(trades.get_messages(), expected_trades);
+}
+
+#[rstest]
 #[case::five_to_fifteen(&["5-MINUTE-LAST-INTERNAL", "15-MINUTE-LAST-INTERNAL@5-MINUTE-INTERNAL"], 300, 3)]
 #[case::minute_to_hour(&["1-MINUTE-LAST-INTERNAL", "1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL"], 60, 60)]
 #[case::minute_to_five(&["1-MINUTE-LAST-INTERNAL", "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"], 60, 5)]
@@ -247,7 +380,7 @@ fn test_composite_time_bars_include_closing_source_bar(
 
             let open_ns = start_ns + i * count * source_seconds * NANOSECONDS_IN_SECOND;
             let close_ns = start_ns + (i + 1) * count * source_seconds * NANOSECONDS_IN_SECOND;
-            let ts_event = if interval == BarIntervalType::LeftOpen && timestamp_on_close {
+            let ts_event = if timestamp_on_close {
                 close_ns
             } else {
                 open_ns
@@ -1159,15 +1292,16 @@ fn test_skipped_bar_release_preserves_other_owner(
 fn test_request_time_bar_boundary_assignment(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
-    venue: Venue,
     #[case] price_type: PriceType,
     #[values(BarIntervalType::RightOpen, BarIntervalType::LeftOpen)] interval: BarIntervalType,
+    #[values(false, true)] timestamp_on_close: bool,
     #[values(0, 2, 3)] split_at: usize,
     #[values(false, true)] advance: bool,
 ) {
     let _ = stub_msgbus;
     let client_id = client_id();
     let instrument_id = audusd_sim.id;
+    let venue = instrument_id.venue;
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
     cache
@@ -1177,6 +1311,7 @@ fn test_request_time_bar_boundary_assignment(
 
     let config = DataEngineConfig {
         time_bars_interval_type: interval,
+        time_bars_timestamp_on_close: timestamp_on_close,
         ..DataEngineConfig::default()
     };
 
@@ -1310,10 +1445,15 @@ fn test_request_time_bar_boundary_assignment(
         }
     }
 
-    let (close, volume, ts_event) = if interval == BarIntervalType::LeftOpen {
-        ("102.00000", 3, 11_000_000_000)
+    let (close, volume) = match interval {
+        BarIntervalType::LeftOpen => ("102.00000", 3),
+        BarIntervalType::RightOpen => ("100.00000", 1),
+    };
+
+    let ts_event = if timestamp_on_close {
+        11_000_000_000
     } else {
-        ("100.00000", 1, 10_000_000_000)
+        10_000_000_000
     };
 
     let expected = Bar::new(
@@ -1331,7 +1471,7 @@ fn test_request_time_bar_boundary_assignment(
 }
 
 #[rstest]
-#[case::right_open(BarIntervalType::RightOpen, ("102.00000", 3, 10_000_000_000))]
+#[case::right_open(BarIntervalType::RightOpen, ("102.00000", 3, 12_000_000_000))]
 #[case::left_open(BarIntervalType::LeftOpen, ("103.00000", 4, 12_000_000_000))]
 fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
     audusd_sim: CurrencyPair,
@@ -1445,7 +1585,7 @@ fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
 }
 
 #[rstest]
-#[case::right_open(BarIntervalType::RightOpen, ("100.00000", 1, 10_000_000_000), ("101.00000", 3, 11_000_000_000))]
+#[case::right_open(BarIntervalType::RightOpen, ("100.00000", 1, 11_000_000_000), ("101.00000", 3, 12_000_000_000))]
 #[case::left_open(BarIntervalType::LeftOpen, ("102.00000", 3, 11_000_000_000), ("103.00000", 1, 12_000_000_000))]
 fn test_request_time_bar_boundary_replays_warmup_before_final_close(
     audusd_sim: CurrencyPair,

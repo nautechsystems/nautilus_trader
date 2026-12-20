@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use indexmap::IndexMap;
+use nautilus_model::enums::BarIntervalType;
 
 use super::*;
 
@@ -1507,6 +1508,86 @@ fn test_subscribe_continuous_future_bars_external_uses_bar_source(
     assert_eq!(
         child.single_bar_type().unwrap(),
         BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL")
+    );
+}
+
+#[rstest]
+fn test_continuous_future_time_bar_close_order_matches_actual_source(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let start = UnixNanos::from(3_500_000_000);
+    let close = UnixNanos::from(4_000_000_000);
+    clock.borrow_mut().set_time(start);
+
+    let config = DataEngineConfig {
+        time_bars_interval_type: BarIntervalType::RightOpen,
+        ..DataEngineConfig::default()
+    };
+
+    let engine = Rc::new(RefCell::new(DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    )));
+
+    DataEngine::register_msgbus_handlers(&engine);
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        Venue::from("GLBX"),
+        None,
+        &recorder,
+        &mut engine.borrow_mut(),
+    );
+    let bar_fed = BarType::from("ES.GLBX-1-SECOND-LAST-INTERNAL@1-SECOND-EXTERNAL");
+    let tick_fed = BarType::from("ES.GLBX-2-SECOND-LAST-INTERNAL@1-SECOND-INTERNAL");
+    let params = continuous_future_transitions_params(5_000_000_000, pre_id, post_id);
+
+    for bar_type in [bar_fed, tick_fed] {
+        engine
+            .borrow_mut()
+            .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+                SubscribeBars::new(
+                    bar_type,
+                    Some(client_id),
+                    Some(Venue::from("GLBX")),
+                    UUID4::new(),
+                    start,
+                    None,
+                    Some(params.clone()),
+                ),
+            )));
+    }
+
+    let events = clock.borrow_mut().advance_time(close, true);
+    let [bar_timer, tick_timer]: [_; 2] = clock.borrow().match_handlers(events).try_into().unwrap();
+
+    let closes_before_data = |handler| {
+        engine
+            .borrow()
+            .is_time_bar_close_before_data(handler, |_| false)
+    };
+
+    assert!(!closes_before_data(&bar_timer));
+    assert!(closes_before_data(&tick_timer));
+
+    tick_timer.run();
+    assert_eq!(
+        engine
+            .borrow()
+            .bar_aggregation_snapshots(bar_fed.instrument_id())
+            .find(|snapshot| snapshot.bar_type == bar_fed.standard())
+            .unwrap()
+            .next_close,
+        Some(close),
     );
 }
 

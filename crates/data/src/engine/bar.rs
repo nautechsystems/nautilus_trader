@@ -20,6 +20,7 @@ use jiff::tz::TimeZone;
 use nautilus_common::{
     messages::data::{SubscribeBars, SubscribeCommand},
     msgbus::{self, MStr, Topic, TypedHandler},
+    timer::TimeEventHandler,
 };
 use nautilus_core::{UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
@@ -42,6 +43,7 @@ use super::{
     switchboard,
     synthetic::synthetic_size,
 };
+use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
 impl DataEngine {
     /// Returns snapshots of the active internal bar aggregations for `instrument_id`.
@@ -78,6 +80,40 @@ impl DataEngine {
                     next_close,
                 })
             })
+    }
+
+    /// Returns whether a registered tick-sourced bar closes before replay data at the same time.
+    ///
+    /// `is_replayed` identifies bar types supplied by the replay input.
+    #[must_use]
+    pub fn is_time_bar_close_before_data(
+        &self,
+        handler: &TimeEventHandler,
+        is_replayed: impl Fn(BarType) -> bool,
+    ) -> bool {
+        let Some(bar_type) = handler
+            .event
+            .name
+            .strip_prefix(TIME_BAR_TIMER_PREFIX)
+            .and_then(|name| name.parse::<BarType>().ok())
+        else {
+            return false;
+        };
+
+        let key = bar_aggregator_key(bar_type, None);
+        if self.bar_aggregators_pending_stop.contains(&key) {
+            return false;
+        }
+
+        self.bar_aggregators.get(&key).is_some_and(|aggregator| {
+            aggregator
+                .borrow()
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .is_some_and(|bar| {
+                    bar.closes_before_data(handler.event.ts_event, &handler.callback, &is_replayed)
+                })
+        })
     }
 
     pub(super) fn prepare_request_bar_aggregators_from_state(
@@ -227,8 +263,18 @@ impl DataEngine {
 
             self.finish_historical_bar_aggregator(&key, has_live_handlers);
 
+            let live_bar_type =
+                self.subscriptions_bar_aggregation
+                    .get(&key.0)
+                    .map_or(bar_type, |subscription| {
+                        subscription
+                            .command
+                            .single_bar_type()
+                            .expect("retained aggregation has one bar type")
+                    });
+
             let keep_running = has_live_handlers
-                && match self.setup_bar_aggregator(bar_type, false, aggregator_request_id) {
+                && match self.setup_bar_aggregator(live_bar_type, false, aggregator_request_id) {
                     Ok(()) => true,
                     Err(e) => {
                         log::error!(
@@ -852,7 +898,8 @@ impl DataEngine {
             }
         });
 
-        if bar_type.is_composite() {
+        let aggregates_ticks = !bar_type.is_composite();
+        if !aggregates_ticks {
             let topic = switchboard::get_bars_topic(bar_type.composite());
             let buffer = warmup.and_then(Bar::warmup_buffer).cloned();
 
@@ -898,6 +945,14 @@ impl DataEngine {
 
             msgbus::subscribe_quotes(topic.into(), handler.clone(), Some(BAR_AGGREGATOR_PRIORITY));
             subscriptions.push(BarAggregatorSubscription::Quote { topic, handler });
+        }
+
+        if let Some(aggregator) = aggregator
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+        {
+            aggregator.set_subscription_source(aggregates_ticks);
         }
 
         self.bar_aggregator_handlers.insert(key, subscriptions);

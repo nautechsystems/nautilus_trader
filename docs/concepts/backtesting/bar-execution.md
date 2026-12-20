@@ -154,21 +154,10 @@ latency normally causes settlement against a later book state, not the next open
 
 ## Internal bar aggregation timing
 
-When the data engine aggregates time bars from ticks, a timer closes each bar at the interval
-boundary. Data with the exact same timestamp may otherwise be processed after that close timer.
+Backtests assign ticks to time bars by `ts_init`. At the scheduled close, `LEFT_OPEN` includes
+the tick in the closing bar. `RIGHT_OPEN` assigns it to the next bar. Eligible tick-fed
+`RIGHT_OPEN` bars close before replay delivers data at the scheduled close.
 
-Set `time_bars_build_delay` in `DataEngineConfig` to delay the timer:
-
-```python
-from nautilus_trader.config import BacktestEngineConfig
-from nautilus_trader.config import DataEngineConfig
-
-config = BacktestEngineConfig(
-    data_engine=DataEngineConfig(
-        time_bars_build_delay=1,
-    ),
-)
-```
-
-The value is in microseconds. A small delay, such as one microsecond, lets boundary data arrive
-before the bar closes. It affects **only internally aggregated bars**.
+In `DataEngineConfig`, `time_bars_build_delay` shifts the scheduled boundaries of internally
+aggregated time bars by the specified number of microseconds. For composite bars and streaming
+batches, see [boundary ticks and callback order](../data/index.md#boundary-ticks-and-callback-order).

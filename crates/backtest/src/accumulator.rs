@@ -33,7 +33,7 @@ pub struct TimeEventAccumulator {
     next_sequence: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct AccumulatedTimeEventHandler {
     handler: TimeEventHandler,
     // Replaces the handler's random event ID as the final heap tie-break.
@@ -130,6 +130,25 @@ impl TimeEventAccumulator {
         } else {
             None
         }
+    }
+
+    pub(crate) fn take_at(
+        &mut self,
+        ts_event: UnixNanos,
+        mut predicate: impl FnMut(&TimeEventHandler) -> bool,
+    ) -> Vec<TimeEventHandler> {
+        let mut selected = Vec::new();
+        self.heap.retain(|Reverse(entry)| {
+            if entry.handler.event.ts_event == ts_event && predicate(&entry.handler) {
+                selected.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        selected.sort_unstable();
+        selected.into_iter().map(|entry| entry.handler).collect()
     }
 
     /// Check if the heap is empty.

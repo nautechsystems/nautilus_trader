@@ -21,11 +21,11 @@ use super::{
     ContinuousFutureRequestState, ContinuousFutureSegment, ContinuousFutureSource, DataCommand,
     DataEngine, DataResponse, DataResponseEnvelope, Debug, FromStr, InstrumentAny, InstrumentId,
     Params, Rc, RefCell, RequestBars, RequestCommand, RequestQuotes, RequestTrades, SubscribeBars,
-    SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeEvent, TimeEventCallback, TypedHandler,
-    UUID4, UnixNanos, UnsubscribeBars, UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades,
-    Venue, WeakCell, bar_aggregator_key, continuous_future_request_from_bars,
-    continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus, response_params,
-    switchboard,
+    SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeBarAggregator, TimeEvent,
+    TimeEventCallback, TypedHandler, UUID4, UnixNanos, UnsubscribeBars, UnsubscribeCommand,
+    UnsubscribeQuotes, UnsubscribeTrades, Venue, WeakCell, bar_aggregator_key,
+    continuous_future_request_from_bars, continuous_future_subscription_from_bars,
+    log_error_on_cache_insert, msgbus, response_params, switchboard,
 };
 
 impl DataEngine {
@@ -763,6 +763,17 @@ impl DataEngine {
                 BarAggregatorSubscription::Quote { topic, handler }
             }
         };
+
+        if let Some(aggregator) = aggregator
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+        {
+            aggregator.set_subscription_source(matches!(
+                subscription,
+                BarAggregatorSubscription::Trade { .. } | BarAggregatorSubscription::Quote { .. }
+            ));
+        }
 
         self.bar_aggregator_handlers
             .entry(key)
