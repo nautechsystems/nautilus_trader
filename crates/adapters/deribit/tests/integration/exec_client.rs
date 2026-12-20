@@ -43,9 +43,11 @@ use axum::{
     routing::{get, post},
 };
 use nautilus_common::{
+    actor::DataActor,
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
+    enums::Environment,
     live::runner::{
         replace_data_event_sender, replace_exec_event_sender, replace_system_event_sender,
         set_exec_event_sender, try_get_exec_event_sender,
@@ -57,9 +59,10 @@ use nautilus_common::{
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
             ModifyOrder, SubmitOrder, SubmitOrderList,
         },
-        system::SocketState,
+        system::{SocketState, SocketStateChanged},
     },
     msgbus::{publish_instrument, switchboard::get_instrument_topic},
+    runner::{TimeEventMessage, TimeEventSender, get_time_event_sender, replace_time_event_sender},
     testing::wait_until_async,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -71,6 +74,7 @@ use nautilus_deribit::{
     },
     config::DeribitExecutionClientConfig,
     execution::DeribitExecutionClient,
+    factories::DeribitExecutionClientFactory,
     http::{
         client::DeribitHttpClient,
         models::{DeribitCurrency, DeribitProductType},
@@ -79,7 +83,10 @@ use nautilus_deribit::{
 };
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveRiskEngineConfig},
     execution::manager::{ExecutionManager, ExecutionManagerConfig},
+    node::{LiveNodeHandle, NodeRunMode},
 };
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
@@ -88,7 +95,7 @@ use nautilus_model::{
         AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
         TimeInForce, TriggerType,
     },
-    events::{AccountState, OrderEventAny, order::spec::OrderPendingUpdateSpec},
+    events::{AccountState, OrderEventAny, OrderFilled, order::spec::OrderPendingUpdateSpec},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TradeId, TraderId,
         VenueOrderId,
@@ -99,6 +106,10 @@ use nautilus_model::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{Strategy, StrategyConfig, StrategyCore},
+};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde::Deserialize;
@@ -160,11 +171,13 @@ struct TestServerState {
     authenticated: Arc<AtomicBool>,
     auth_request_count: Arc<AtomicUsize>,
     auth_response_gate: ResponseGate,
+    authentication_rejections: Arc<AtomicUsize>,
     disconnect_trigger: Arc<AtomicBool>,
     command_responses: Arc<tokio::sync::Mutex<CommandResponses>>,
     command_request_count: Arc<AtomicUsize>,
     command_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     command_request_texts: Arc<tokio::sync::Mutex<Vec<String>>>,
+    fill_market_orders: Arc<AtomicBool>,
     order_lookup_responses: Arc<tokio::sync::Mutex<HashMap<String, (StatusCode, Value)>>>,
     order_lookup_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     open_orders_response_gate: ResponseGate,
@@ -453,6 +466,32 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     Some(DeribitWsMethod::PublicAuth) => {
                         state.auth_request_count.fetch_add(1, Ordering::Relaxed);
                         await_response_gate(&state.auth_response_gate).await;
+
+                        if state
+                            .authentication_rejections
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                                remaining.checked_sub(1)
+                            })
+                            .is_ok()
+                        {
+                            let response = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": 13004, "message": "invalid_credentials"},
+                                "testnet": true,
+                            });
+
+                            if socket
+                                .send(Message::Text(response.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+
+                            continue;
+                        }
+
                         state.authenticated.store(true, Ordering::Relaxed);
 
                         let scope = payload
@@ -605,7 +644,13 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                             .await
                             .push(text.to_string());
                         let response_kind = state.command_responses.lock().await.submit;
-                        let result = order_response_result(&payload);
+
+                        let result = if state.fill_market_orders.load(Ordering::Relaxed) {
+                            market_fill_response(&payload)
+                        } else {
+                            order_response_result(&payload)
+                        };
+
                         if !send_command_response(&mut socket, id, response_kind, &result).await {
                             break;
                         }
@@ -731,6 +776,53 @@ fn order_response_result(request: &Value) -> Value {
     json!({
         "order": order_message_result(request, CommandOrderState::Open),
         "trades": []
+    })
+}
+
+fn market_fill_response(request: &Value) -> Value {
+    let params = &request["params"];
+    let reduce_only = params["reduce_only"] == true;
+    let (direction, price, order_id, trade_id, trade_seq) = if reduce_only {
+        ("sell", 50_010, "BTC-SHUTDOWN-CLOSE", "SHUTDOWN-CLOSE", 2)
+    } else {
+        ("buy", 50_000, "BTC-SHUTDOWN-OPEN", "SHUTDOWN-OPEN", 1)
+    };
+
+    let timestamp = now_millis();
+    let mut order = order_message_result(request, CommandOrderState::Open);
+    order["order_id"] = json!(order_id);
+    order["order_state"] = json!("filled");
+    order["order_type"] = json!("market");
+    order["post_only"] = json!(false);
+    order["direction"] = json!(direction);
+    order["price"] = json!(price);
+    order["average_price"] = json!(price);
+    order["filled_amount"] = params["amount"].clone();
+    order["reduce_only"] = json!(reduce_only);
+    order["last_update_timestamp"] = json!(timestamp);
+
+    json!({
+        "order": order,
+        "trades": [{
+            "trade_id": trade_id,
+            "order_id": order_id,
+            "instrument_name": params["instrument_name"],
+            "direction": direction,
+            "price": price,
+            "amount": params["amount"],
+            "fee": 0,
+            "fee_currency": "BTC",
+            "timestamp": timestamp,
+            "trade_seq": trade_seq,
+            "liquidity": "T",
+            "order_type": "market",
+            "index_price": price,
+            "mark_price": price,
+            "tick_direction": 0,
+            "state": "filled",
+            "label": params["label"],
+            "reduce_only": reduce_only
+        }]
     })
 }
 
@@ -1017,6 +1109,330 @@ async fn test_exec_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*DERIBIT_CLIENT_ID, endpoint).is_none());
+}
+
+const SHUTDOWN_INSTRUMENT: &str = "BTC-PERPETUAL.DERIBIT";
+const SHUTDOWN_ENDPOINT: &str = "deribit-user-streams";
+const SHUTDOWN_OPEN: &str = "O-SHUTDOWN-OPEN";
+const SHUTDOWN_CLOSE: &str = "O-SHUTDOWN-CLOSE";
+
+#[derive(Debug)]
+struct CloseDuringReauthentication {
+    core: StrategyCore,
+    node: LiveNodeHandle,
+    auth_response_gate: ResponseGate,
+    auth_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    late_authentication: Option<LateAuthentication>,
+    reconnecting: bool,
+}
+
+#[derive(Debug)]
+struct LateAuthentication {
+    release: tokio::sync::oneshot::Sender<()>,
+    queued: std::sync::mpsc::Receiver<()>,
+    observe: Option<std::sync::mpsc::SyncSender<()>>,
+    observed: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct ReauthenticationEvents {
+    runner: Arc<dyn TimeEventSender>,
+    queued: std::sync::mpsc::SyncSender<()>,
+}
+
+impl TimeEventSender for ReauthenticationEvents {
+    fn send(&self, message: TimeEventMessage) {
+        let auth_ready = message.event().name == Ustr::from("deribit-order-authenticated");
+        self.runner.send(message);
+
+        if auth_ready {
+            self.queued.try_send(()).unwrap();
+        }
+    }
+}
+
+impl CloseDuringReauthentication {
+    fn submit_market_order(&mut self, side: OrderSide, reduce_only: bool) -> anyhow::Result<()> {
+        let label = if reduce_only {
+            SHUTDOWN_CLOSE
+        } else {
+            SHUTDOWN_OPEN
+        };
+
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(TraderId::from("TESTER-001"))
+            .strategy_id(StrategyId::from("CLOSE-001"))
+            .client_order_id(ClientOrderId::from(label))
+            .instrument_id(InstrumentId::from(SHUTDOWN_INSTRUMENT))
+            .side(side)
+            .quantity(Quantity::from("10"))
+            .reduce_only(reduce_only)
+            .build();
+        self.submit_order(order, None, Some(*DERIBIT_CLIENT_ID), None)
+    }
+}
+
+impl DataActor for CloseDuringReauthentication {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        *self.auth_response_gate.try_lock().unwrap() = self.auth_gate.take();
+
+        if let Some(queued) = self
+            .late_authentication
+            .as_mut()
+            .and_then(|late| late.observe.take())
+        {
+            replace_time_event_sender(Arc::new(ReauthenticationEvents {
+                runner: get_time_event_sender(),
+                queued,
+            }));
+        }
+
+        self.subscribe_socket_state(Some(*DERIBIT_CLIENT_ID), Some(SHUTDOWN_ENDPOINT), None);
+        self.submit_market_order(OrderSide::Buy, false)
+    }
+
+    fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
+        match event.state {
+            SocketState::Disconnected => self.reconnecting = true,
+            SocketState::Connected if self.reconnecting => self.node.stop(),
+            SocketState::Connected => {}
+        }
+
+        Ok(())
+    }
+
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        if let Some(late) = self.late_authentication.take() {
+            // A managed exit reaches this stop hook after grace expires and before disconnect
+            late.release.send(()).unwrap();
+            late.queued.recv_timeout(Duration::from_secs(3))?;
+            late.observed.store(true, Ordering::Release);
+            Ok(())
+        } else {
+            self.submit_market_order(OrderSide::Sell, true)
+        }
+    }
+}
+
+nautilus_strategy!(CloseDuringReauthentication, {
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        if event.client_order_id == ClientOrderId::from(SHUTDOWN_OPEN) {
+            self.reconnect_socket(*DERIBIT_CLIENT_ID, SHUTDOWN_ENDPOINT)
+                .unwrap();
+        }
+    }
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownAuthentication {
+    Succeeded,
+    Retried,
+    Rejected,
+    Expired,
+}
+
+#[rstest]
+#[case::auth_succeeds(ShutdownAuthentication::Succeeded, 1)]
+#[case::auth_retry_succeeds(ShutdownAuthentication::Retried, 3)]
+#[case::auth_rejected(ShutdownAuthentication::Rejected, 8)]
+#[case::grace_expires(ShutdownAuthentication::Expired, 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shutdown_close_during_reauthentication(
+    #[case] authentication: ShutdownAuthentication,
+    #[case] grace_secs: u64,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.fill_market_orders.store(true, Ordering::Relaxed);
+    let (release_auth, auth_gate) = tokio::sync::oneshot::channel();
+    let observed_late_authentication = Arc::new(AtomicBool::new(false));
+
+    let (release_auth, late_authentication) = if authentication == ShutdownAuthentication::Expired {
+        let (observe, queued) = std::sync::mpsc::sync_channel(1);
+
+        (
+            None,
+            Some(LateAuthentication {
+                release: release_auth,
+                queued,
+                observe: Some(observe),
+                observed: Arc::clone(&observed_late_authentication),
+            }),
+        )
+    } else {
+        (Some(release_auth), None)
+    };
+
+    let mut node = LiveNodeBuilder::new(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_delay_post_stop_secs(grace_secs)
+        .with_risk_engine_config(LiveRiskEngineConfig {
+            bypass: true,
+            ..Default::default()
+        })
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            reconciliation: false,
+            ..Default::default()
+        })
+        .add_exec_client(
+            None,
+            Box::new(DeribitExecutionClientFactory::new()),
+            Box::new(create_test_exec_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+    node.add_strategy(CloseDuringReauthentication {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("CLOSE-001")),
+            oms_type: Some(OmsType::Netting),
+            manage_stop: late_authentication.is_some(),
+            ..Default::default()
+        }),
+        node: node.handle(),
+        auth_response_gate: Arc::clone(&state.auth_response_gate),
+        auth_gate: Some(auth_gate),
+        late_authentication,
+        reconnecting: false,
+    })
+    .unwrap();
+
+    let cache = node.kernel().cache.clone();
+    let instrument_id = InstrumentId::from(SHUTDOWN_INSTRUMENT);
+
+    let auth_response = async {
+        wait_until_async(
+            || async {
+                state.auth_request_count.load(Ordering::Relaxed) == 2
+                    && cache
+                        .borrow()
+                        .orders_refs(
+                            None,
+                            Some(&instrument_id),
+                            None,
+                            None,
+                            Some(OrderSide::Sell),
+                        )
+                        .iter()
+                        .any(|order| order.status() != OrderStatus::Initialized)
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(state.command_request_count.load(Ordering::Relaxed), 1);
+        let cache = cache.borrow();
+        let positions = cache.positions_open_refs(None, Some(&instrument_id), None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("10"));
+
+        let rejections = match authentication {
+            ShutdownAuthentication::Retried => 1,
+            ShutdownAuthentication::Rejected => 3,
+            _ => 0,
+        };
+
+        state
+            .authentication_rejections
+            .store(rejections, Ordering::Relaxed);
+
+        if let Some(release) = release_auth {
+            release.send(()).unwrap();
+        }
+    };
+
+    let (shutdown, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), auth_response);
+
+    let requests = state.command_requests.lock().await;
+    let cache = cache.borrow();
+    let closes = cache.orders_refs(
+        None,
+        Some(&instrument_id),
+        None,
+        None,
+        Some(OrderSide::Sell),
+    );
+    assert_eq!(closes.len(), 1);
+    let order = &closes[0];
+    let close_id = order.client_order_id();
+    let positions_open = cache.positions_open_refs(None, Some(&instrument_id), None, None, None);
+
+    let expected_auth_requests = match authentication {
+        ShutdownAuthentication::Succeeded | ShutdownAuthentication::Expired => 2,
+        ShutdownAuthentication::Retried => 3,
+        ShutdownAuthentication::Rejected => 4,
+    };
+
+    assert_eq!(
+        observed_late_authentication.load(Ordering::Acquire),
+        authentication == ShutdownAuthentication::Expired
+    );
+    assert_eq!(
+        state.auth_request_count.load(Ordering::Relaxed),
+        expected_auth_requests
+    );
+
+    match authentication {
+        ShutdownAuthentication::Succeeded | ShutdownAuthentication::Retried => {
+            shutdown.unwrap();
+
+            let OrderEventAny::Filled(fill) = order.last_event() else {
+                panic!("expected fill, was {:?}", order.last_event());
+            };
+
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.filled_qty(), Quantity::from("10"));
+            assert_eq!(
+                fill.venue_order_id,
+                VenueOrderId::from("BTC-SHUTDOWN-CLOSE")
+            );
+            assert_eq!(fill.trade_id, TradeId::from("SHUTDOWN-CLOSE"));
+            assert_eq!(fill.last_qty, Quantity::from("10"));
+            assert_eq!(fill.last_px, Price::from("50010.0"));
+            assert_eq!(positions_open.len(), 0);
+            let positions_closed =
+                cache.positions_closed_refs(None, Some(&instrument_id), None, None, None);
+            assert_eq!(positions_closed.len(), 1);
+            assert_eq!(positions_closed[0].closing_order_id, Some(close_id));
+            assert_eq!(positions_closed[0].quantity, Quantity::zero(0));
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["method"], "private/sell");
+            assert_eq!(requests[1]["params"]["label"], SHUTDOWN_CLOSE);
+            assert_eq!(requests[1]["params"]["reduce_only"], true);
+            assert_eq!(requests[1]["params"]["amount"], 10);
+            assert_eq!(requests[1]["params"]["instrument_name"], "BTC-PERPETUAL");
+        }
+        ShutdownAuthentication::Rejected | ShutdownAuthentication::Expired => {
+            let OrderEventAny::Rejected(rejection) = order.last_event() else {
+                panic!("expected rejection, was {:?}", order.last_event());
+            };
+
+            let reason = if authentication == ShutdownAuthentication::Expired {
+                let e = shutdown.unwrap_err();
+                assert!(
+                    e.to_string()
+                        .contains("Submission recovery incomplete at shutdown")
+                );
+                assert!(e.to_string().contains(close_id.as_str()));
+                assert!(
+                    e.to_string()
+                        .contains("strategy CLOSE-001 did not stop before the shutdown deadline")
+                );
+                "canceled before transmission"
+            } else {
+                shutdown.unwrap();
+                "not authenticated"
+            };
+
+            assert_eq!(rejection.reason.as_str(), reason);
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert_eq!(order.filled_qty(), Quantity::zero(0));
+            assert_eq!(positions_open.len(), 1);
+            assert_eq!(positions_open[0].side, PositionSide::Long);
+            assert_eq!(positions_open[0].quantity, Quantity::from("10"));
+            assert_eq!(requests.len(), 1);
+        }
+    }
 }
 
 #[rstest]

@@ -45,6 +45,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     ConnectionUrl,
+    error::SendError,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     ratelimiter::quota::Quota,
@@ -58,10 +59,13 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
-    auth::{AuthState, refresh_token_after_delay, send_auth_request},
+    auth::{AuthState, enqueue_auth_request, enqueue_refresh_after_delay},
     enums::{DeribitUpdateInterval, DeribitWsChannel},
     error::{DeribitWsError, DeribitWsResult},
-    handler::{DeribitWsFeedHandler, HandlerCommand, SocketMessages},
+    handler::{
+        CommandSender, DeribitWsFeedHandler, HandlerCommand, PrivateAuthentication, SocketCommands,
+        SocketMessages,
+    },
     messages::{
         DeribitCancelAllByInstrumentParams, DeribitCancelParams, DeribitEditParams,
         DeribitOrderParams, NautilusWsMessage,
@@ -89,12 +93,16 @@ const USER_ORDERS_CHANNEL: &str = "user.orders.any.any.raw";
 const USER_TRADES_CHANNEL: &str = "user.trades.any.any.raw";
 const USER_PORTFOLIO_CHANNEL: &str = "user.portfolio.any";
 
-type CommandSender = tokio::sync::mpsc::UnboundedSender<HandlerCommand>;
-
 #[derive(Clone)]
 struct PrivateSession {
     transport_epoch: Arc<AtomicU64>,
-    authenticated_epoch: Arc<AtomicU64>,
+    authentication: tokio::sync::watch::Receiver<PrivateAuthentication>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivateSubmitEpoch {
+    Authenticated(u64),
+    Pending(u64),
 }
 
 /// WebSocket client for connecting to Deribit.
@@ -226,7 +234,7 @@ impl DeribitWebSocketClient {
             auth_tracker: AuthTracker::new(),
             cmd_tx: {
                 let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-                Arc::new(RwLock::new(tx))
+                Arc::new(RwLock::new(CommandSender::Unscoped(tx)))
             },
             out_rx: None,
             handler_tasks: Arc::new(TaskGroup::new()),
@@ -446,7 +454,7 @@ impl DeribitWebSocketClient {
 
     fn private_session_ready(&self, session: &PrivateSession) -> bool {
         let epoch = session.transport_epoch.load(Ordering::Acquire);
-        if session.authenticated_epoch.load(Ordering::Acquire) != epoch
+        if *session.authentication.borrow() != PrivateAuthentication::Authenticated(epoch)
             || !self.is_active()
             || !self.is_authenticated()
         {
@@ -690,6 +698,7 @@ impl DeribitWebSocketClient {
 
         // Create message channels
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cmd_tx = CommandSender::Scoped(cmd_tx);
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
 
         self.out_rx = Some(Arc::new(out_rx));
@@ -699,7 +708,7 @@ impl DeribitWebSocketClient {
         // Create handler
         let mut handler = DeribitWsFeedHandler::new_with_messages(
             self.signal.clone(),
-            cmd_rx,
+            SocketCommands::Scoped(cmd_rx),
             raw_rx,
             out_tx,
             self.auth_tracker.clone(),
@@ -712,12 +721,9 @@ impl DeribitWebSocketClient {
             self.subscribe_errors.clone(),
         )
         .with_cancellation_token(self.handler_tasks.cancellation_token())
-        .with_instruments_cache(Arc::clone(&self.instruments_cache))
-        .with_authenticated_epoch(
-            self.private_session
-                .as_ref()
-                .map(|session| Arc::clone(&session.authenticated_epoch)),
-        );
+        .with_instruments_cache(Arc::clone(&self.instruments_cache));
+
+        handler = self.attach_private_session(&ws_client, handler);
 
         handler.set_book_depth_subs(self.book_depth_subs.clone());
         handler.set_book_sync(
@@ -811,7 +817,9 @@ impl DeribitWebSocketClient {
                                 let previous_scope =
                                     auth_state.read().await.as_ref().map(|s| s.scope.clone());
 
-                                send_auth_request(cred, previous_scope, &cmd_tx);
+                                enqueue_auth_request(cred, previous_scope, |command| {
+                                    cmd_tx.send(command)
+                                });
                             }
                         }
                         NautilusWsMessage::Authenticated(result) => {
@@ -825,11 +833,12 @@ impl DeribitWebSocketClient {
                             retry_cancel.cancel();
                             retry_cancel = CancellationToken::new();
 
+                            let refresh_sender = cmd_tx.clone();
                             lifecycle_futures.push(
-                                refresh_token_after_delay(
+                                enqueue_refresh_after_delay(
                                     result.expires_in,
                                     result.refresh_token.clone(),
-                                    cmd_tx.clone(),
+                                    move |command| refresh_sender.send(command),
                                     refresh_cancel.clone(),
                                 )
                                 .boxed(),
@@ -887,7 +896,7 @@ impl DeribitWebSocketClient {
                                                 .await
                                                 .as_ref()
                                                 .map(|s| s.scope.clone());
-                                            send_auth_request(&cred, previous_scope, &cmd_tx);
+                                            enqueue_auth_request(&cred, previous_scope, |command| cmd_tx.send(command));
                                         }
                                         .boxed(),
                                     );
@@ -895,6 +904,7 @@ impl DeribitWebSocketClient {
                             } else if pending_reauth {
                                 pending_reauth = false;
                                 reauth_attempts = 0;
+                                handler.fail_private_authentication();
                                 log::error!(
                                     "Re-authentication failed after {MAX_REAUTH_ATTEMPTS} \
                                     attempts: {reason} \
@@ -950,8 +960,27 @@ impl DeribitWebSocketClient {
         Ok(())
     }
 
-    async fn connect_transport(
+    fn attach_private_session(
         &mut self,
+        transport: &WebSocketClient,
+        handler: DeribitWsFeedHandler,
+    ) -> DeribitWsFeedHandler {
+        if self.account_id.is_none() || self.credential.is_none() {
+            self.private_session = None;
+            return handler;
+        }
+
+        let (authentication, status) = tokio::sync::watch::channel(PrivateAuthentication::Initial);
+        self.private_session = Some(PrivateSession {
+            transport_epoch: transport.connection_epoch_atomic(),
+            authentication: status,
+        });
+
+        handler.with_private_authentication(authentication)
+    }
+
+    async fn connect_transport(
+        &self,
         config: WebSocketConfig,
         keyed_quotas: Vec<(String, Quota)>,
     ) -> anyhow::Result<(WebSocketClient, SocketMessages)> {
@@ -968,11 +997,6 @@ impl DeribitWebSocketClient {
                 .connect()
                 .await?;
             transport.set_auth_tracker(self.auth_tracker.clone(), false);
-            self.private_session = Some(PrivateSession {
-                transport_epoch: transport.connection_epoch_atomic(),
-                authenticated_epoch: Arc::new(AtomicU64::new(u64::MAX)),
-            });
-
             return Ok((transport, SocketMessages::Scoped(rx)));
         }
 
@@ -1093,7 +1117,7 @@ impl DeribitWebSocketClient {
 
         // Send authentication request
         let cmd_tx = self.command_sender().clone();
-        send_auth_request(credential, scope, &cmd_tx);
+        enqueue_auth_request(credential, scope, |command| cmd_tx.send(command));
 
         // Wait for authentication result with timeout
         match self
@@ -1773,6 +1797,128 @@ impl DeribitWebSocketClient {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
     ) -> DeribitWsResult<()> {
+        let command = order_command(
+            order_side,
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+        );
+        self.send_order_command(command, None)
+    }
+
+    pub(crate) fn private_submit_epoch(
+        &self,
+        expected_epoch: Option<u64>,
+    ) -> DeribitWsResult<PrivateSubmitEpoch> {
+        let session = self
+            .private_session
+            .as_ref()
+            .ok_or(DeribitWsError::NotConnected)?;
+
+        if self.cancellation_token.is_cancelled() {
+            return Err(DeribitWsError::CanceledBeforeSend);
+        }
+
+        let epoch = session.transport_epoch.load(Ordering::Acquire);
+
+        if expected_epoch.is_some_and(|expected| expected != epoch) {
+            return Err(DeribitWsError::TransportSend(SendError::ConnectionChanged));
+        }
+
+        if !self.is_active() {
+            return Err(DeribitWsError::NotConnected);
+        }
+
+        match *session.authentication.borrow() {
+            PrivateAuthentication::Authenticated(authenticated) if authenticated == epoch => {
+                if !self.is_authenticated() {
+                    return Err(DeribitWsError::Authentication(
+                        "Private WebSocket session is not authenticated".to_string(),
+                    ));
+                }
+
+                Ok(PrivateSubmitEpoch::Authenticated(epoch))
+            }
+            PrivateAuthentication::Initial => Err(DeribitWsError::Authentication(
+                "Private WebSocket session has not authenticated".to_string(),
+            )),
+            PrivateAuthentication::Failed(failed) if failed == epoch => {
+                Err(DeribitWsError::Authentication(
+                    "Private WebSocket re-authentication failed".to_string(),
+                ))
+            }
+            _ => Ok(PrivateSubmitEpoch::Pending(epoch)),
+        }
+    }
+
+    pub(crate) async fn await_reauthentication(&self, epoch: u64) -> DeribitWsResult<()> {
+        let session = self
+            .private_session
+            .as_ref()
+            .ok_or(DeribitWsError::NotConnected)?;
+        let mut authentication = session.authentication.clone();
+        let timeout = tokio::time::sleep(Duration::from_secs(self.auth_timeout_secs));
+        let deadline = timeout.deadline();
+
+        let timed_out = || {
+            DeribitWsError::Authentication(
+                "Timed out waiting for private WebSocket re-authentication".to_string(),
+            )
+        };
+
+        let wait = async {
+            loop {
+                authentication.borrow_and_update();
+
+                if matches!(
+                    self.private_submit_epoch(Some(epoch))?,
+                    PrivateSubmitEpoch::Authenticated(_)
+                ) {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(timed_out());
+                    }
+
+                    return Ok(());
+                }
+
+                authentication
+                    .changed()
+                    .await
+                    .map_err(|_| DeribitWsError::NotConnected)?;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = self.cancellation_token.cancelled() => Err(DeribitWsError::CanceledBeforeSend),
+            () = timeout => Err(timed_out()),
+            result = wait => result,
+        }
+    }
+
+    pub(crate) fn send_order_command(
+        &self,
+        command: HandlerCommand,
+        authenticated_epoch: Option<u64>,
+    ) -> DeribitWsResult<()> {
+        if let Some(epoch) = authenticated_epoch {
+            if !matches!(
+                self.private_submit_epoch(Some(epoch))?,
+                PrivateSubmitEpoch::Authenticated(_)
+            ) {
+                return Err(DeribitWsError::Authentication(
+                    "Private WebSocket authentication changed before submission".to_string(),
+                ));
+            }
+
+            return self
+                .command_sender()
+                .send_on_connection(command, Some(epoch))
+                .map_err(|_| DeribitWsError::AdmissionClosed);
+        }
+
         if !self.is_authenticated() {
             return Err(DeribitWsError::Authentication(
                 "Submit order requires authentication. Call authenticate_session() first."
@@ -1780,34 +1926,8 @@ impl DeribitWebSocketClient {
             ));
         }
 
-        log::debug!(
-            "Sending {} order: instrument={}, amount={}, price={:?}, client_order_id={}",
-            order_side,
-            params.instrument_name,
-            params.amount,
-            params.price,
-            client_order_id
-        );
-
-        let cmd = match order_side {
-            OrderSide::Buy => HandlerCommand::Buy {
-                params,
-                client_order_id,
-                trader_id,
-                strategy_id,
-                instrument_id,
-            },
-            OrderSide::Sell => HandlerCommand::Sell {
-                params,
-                client_order_id,
-                trader_id,
-                strategy_id,
-                instrument_id,
-            },
-        };
-
         self.command_sender()
-            .send(cmd)
+            .send(command)
             .map_err(|_| DeribitWsError::AdmissionClosed)?;
 
         Ok(())
@@ -2029,6 +2149,41 @@ impl DeribitWebSocketClient {
     }
 }
 
+pub(crate) fn order_command(
+    order_side: OrderSide,
+    params: DeribitOrderParams,
+    client_order_id: ClientOrderId,
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+) -> HandlerCommand {
+    log::debug!(
+        "Preparing {} order: instrument={}, amount={}, price={:?}, client_order_id={}",
+        order_side,
+        params.instrument_name,
+        params.amount,
+        params.price,
+        client_order_id
+    );
+
+    match order_side {
+        OrderSide::Buy => HandlerCommand::Buy {
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+        },
+        OrderSide::Sell => HandlerCommand::Sell {
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+        },
+    }
+}
+
 fn non_grouped_book_instrument(channel: &str) -> Option<&str> {
     let (instrument, interval) = channel.strip_prefix("book.")?.split_once('.')?;
     (!instrument.is_empty() && !interval.is_empty() && !interval.contains('.'))
@@ -2093,7 +2248,7 @@ mod tests {
         let ws_client =
             DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *ws_client.cmd_tx.write() = tx;
+        *ws_client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let instrument = routed_spot_instrument();
         let instrument_id = instrument.id();
         ws_client.cache_instruments(std::slice::from_ref(&instrument));
@@ -2134,7 +2289,7 @@ mod tests {
         let ws_client =
             DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *ws_client.cmd_tx.write() = tx;
+        *ws_client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let clone = ws_client.clone();
         let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let first = "book.BTC-PERPETUAL.100ms";
@@ -2305,7 +2460,7 @@ mod tests {
     async fn test_book_depth_shared_subscription_lifetime(#[case] depth_last: bool) {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *client.cmd_tx.write() = tx;
+        *client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let channel = "book.BTC-PERPETUAL.none.10.100ms";
         client
@@ -2409,7 +2564,7 @@ mod tests {
     async fn test_book_depth_unsubscribe_without_reference_preserves_grouped_subscription() {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *client.cmd_tx.write() = tx;
+        *client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let channel = "book.BTC-PERPETUAL.none.10.100ms";
         client
@@ -2537,7 +2692,7 @@ mod tests {
     fn test_cache_instruments_updates_shared_snapshot(#[case] mode: ConnectionMode) {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *client.cmd_tx.write() = tx;
+        *client.cmd_tx.write() = CommandSender::Unscoped(tx);
         client
             .connection_mode
             .store(Arc::new(AtomicU8::new(mode.as_u8())));
@@ -2564,9 +2719,12 @@ mod tests {
     fn test_private_session_rejects_previous_socket_acknowledgments() {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
 
+        let (authentication, status) =
+            tokio::sync::watch::channel(PrivateAuthentication::Authenticated(0));
+
         let session = PrivateSession {
             transport_epoch: Arc::new(AtomicU64::new(1)),
-            authenticated_epoch: Arc::new(AtomicU64::new(0)),
+            authentication: status,
         };
 
         client
@@ -2585,7 +2743,7 @@ mod tests {
 
         assert!(!client.private_session_ready(&session));
 
-        session.authenticated_epoch.store(1, Ordering::Release);
+        authentication.send_replace(PrivateAuthentication::Authenticated(1));
 
         assert!(client.private_session_ready(&session));
     }
@@ -2631,7 +2789,7 @@ mod tests {
     async fn unauthenticated_submit_sends_no_command() {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *client.cmd_tx.write() = tx;
+        *client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let client_order_id = ClientOrderId::new("auth-closed-001");
 
         let error = client
@@ -2656,7 +2814,7 @@ mod tests {
         client.auth_tracker.succeed();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
-        *client.cmd_tx.write() = tx;
+        *client.cmd_tx.write() = CommandSender::Unscoped(tx);
         let client_order_id = ClientOrderId::new("admission-closed-001");
 
         let error = client
@@ -2672,5 +2830,163 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, DeribitWsError::AdmissionClosed));
+    }
+
+    fn pending_private_session() -> (
+        DeribitWebSocketClient,
+        tokio::sync::watch::Sender<PrivateAuthentication>,
+        Arc<AtomicU64>,
+    ) {
+        let mut client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (authentication, status) =
+            tokio::sync::watch::channel(PrivateAuthentication::Authenticated(0));
+        let transport_epoch = Arc::new(AtomicU64::new(1));
+        client.private_session = Some(PrivateSession {
+            transport_epoch: Arc::clone(&transport_epoch),
+            authentication: status,
+        });
+
+        client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Active.as_u8(), Ordering::Release);
+        (client, authentication, transport_epoch)
+    }
+
+    #[rstest]
+    fn reduce_only_admission_rejects_disconnected_transport() {
+        let (client, _authentication, _transport_epoch) = pending_private_session();
+        client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Reconnect.as_u8(), Ordering::Release);
+
+        assert!(matches!(
+            client.private_submit_epoch(None),
+            Err(DeribitWsError::NotConnected)
+        ));
+    }
+
+    #[rstest]
+    #[case::before_authentication(PrivateAuthentication::Pending)]
+    #[case::after_authentication(PrivateAuthentication::Authenticated(2))]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_order_rejects_replacement_epoch(#[case] replacement: PrivateAuthentication) {
+        let (client, authentication, transport_epoch) = pending_private_session();
+        assert_eq!(
+            client.private_submit_epoch(None).unwrap(),
+            PrivateSubmitEpoch::Pending(1)
+        );
+        let mut pending = std::pin::pin!(client.await_reauthentication(1));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+
+        transport_epoch.store(2, Ordering::Release);
+
+        if replacement == PrivateAuthentication::Authenticated(2) {
+            client.auth_tracker.succeed();
+        }
+
+        authentication.send_replace(replacement);
+
+        assert!(matches!(
+            pending.await,
+            Err(DeribitWsError::TransportSend(SendError::ConnectionChanged))
+        ));
+    }
+
+    #[rstest]
+    #[case::pending(false)]
+    #[case::late_success(true)]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_order_authentication_times_out(#[case] late_success: bool) {
+        let (client, authentication, _transport_epoch) = pending_private_session();
+        let mut pending = std::pin::pin!(client.await_reauthentication(1));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        tokio::time::advance(Duration::from_secs(client.auth_timeout_secs)).await;
+        if late_success {
+            client.auth_tracker.succeed();
+            authentication.send_replace(PrivateAuthentication::Authenticated(1));
+        }
+
+        assert!(matches!(
+            pending.await,
+            Err(DeribitWsError::Authentication(reason))
+                if reason == "Timed out waiting for private WebSocket re-authentication"
+        ));
+    }
+
+    #[rstest]
+    fn authenticated_order_stays_bound_to_the_authorized_socket() {
+        let mut client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (_authentication, status) =
+            tokio::sync::watch::channel(PrivateAuthentication::Authenticated(2));
+        let (orders, mut received) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write() = CommandSender::Scoped(orders);
+        let transport_epoch = Arc::new(AtomicU64::new(2));
+        client.private_session = Some(PrivateSession {
+            transport_epoch: Arc::clone(&transport_epoch),
+            authentication: status,
+        });
+
+        client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Active.as_u8(), Ordering::Release);
+        client.auth_tracker.succeed();
+        let client_order_id = ClientOrderId::from("scoped-close");
+
+        let command = || {
+            order_command(
+                OrderSide::Sell,
+                order_params(client_order_id.as_str()),
+                client_order_id,
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+            )
+        };
+
+        assert_eq!(
+            client.private_submit_epoch(None).unwrap(),
+            PrivateSubmitEpoch::Authenticated(2)
+        );
+        let epoch = Some(2);
+        client.send_order_command(command(), epoch).unwrap();
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        client
+            .command_sender()
+            .send(HandlerCommand::CancelAllByInstrument {
+                params: DeribitCancelAllByInstrumentParams {
+                    instrument_name: instrument_id.symbol.to_string(),
+                    order_type: None,
+                },
+                instrument_id,
+            })
+            .unwrap();
+
+        let (sent, sent_epoch) = received.try_recv().unwrap();
+        let (cancel_all, cancel_epoch) = received.try_recv().unwrap();
+        transport_epoch.store(3, Ordering::Release);
+        let error = client.send_order_command(command(), epoch).unwrap_err();
+
+        assert_eq!(sent_epoch, Some(2));
+        assert!(matches!(
+            cancel_all,
+            HandlerCommand::CancelAllByInstrument { .. }
+        ));
+        assert_eq!(cancel_epoch, None);
+        assert!(
+            matches!(sent, HandlerCommand::Sell { client_order_id: id, .. } if id == client_order_id)
+        );
+        assert!(matches!(
+            error,
+            DeribitWsError::TransportSend(SendError::ConnectionChanged)
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 }

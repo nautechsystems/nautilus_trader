@@ -277,6 +277,75 @@ pub(super) enum SocketMessages {
     Scoped(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrivateAuthentication {
+    Initial,
+    Pending,
+    Authenticated(u64),
+    Failed(u64),
+}
+
+pub(super) type ConnectionCommand = (HandlerCommand, Option<u64>);
+
+#[derive(Clone, Debug)]
+pub(crate) enum CommandSender {
+    Unscoped(tokio::sync::mpsc::UnboundedSender<HandlerCommand>),
+    Scoped(tokio::sync::mpsc::UnboundedSender<ConnectionCommand>),
+}
+
+impl CommandSender {
+    pub(crate) fn send(
+        &self,
+        command: HandlerCommand,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<()>> {
+        self.send_on_connection(command, None)
+    }
+
+    pub(super) fn send_on_connection(
+        &self,
+        command: HandlerCommand,
+        epoch: Option<u64>,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<()>> {
+        match self {
+            Self::Unscoped(sender) if epoch.is_none() => sender
+                .send(command)
+                .map_err(|_| tokio::sync::mpsc::error::SendError(())),
+            Self::Unscoped(_) => Err(tokio::sync::mpsc::error::SendError(())),
+            Self::Scoped(sender) => sender
+                .send((command, epoch))
+                .map_err(|_| tokio::sync::mpsc::error::SendError(())),
+        }
+    }
+}
+
+pub(super) enum SocketCommands {
+    Unscoped(tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>),
+    Scoped(tokio::sync::mpsc::UnboundedReceiver<ConnectionCommand>),
+}
+
+impl SocketCommands {
+    async fn recv(&mut self) -> Option<ConnectionCommand> {
+        match self {
+            Self::Unscoped(receiver) => receiver.recv().await.map(|command| (command, None)),
+            Self::Scoped(receiver) => receiver.recv().await,
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<ConnectionCommand, tokio::sync::mpsc::error::TryRecvError> {
+        match self {
+            Self::Unscoped(receiver) => receiver.try_recv().map(|command| (command, None)),
+            Self::Scoped(receiver) => receiver.try_recv(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::Unscoped(receiver) => receiver.close(),
+            Self::Scoped(receiver) => receiver.close(),
+        }
+    }
+}
+
 impl SocketMessages {
     async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
         match self {
@@ -298,15 +367,15 @@ pub struct DeribitWsFeedHandler {
     signal: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     inner: Option<Arc<WebSocketClient>>,
-    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    pending_command: Option<HandlerCommand>,
+    cmd_rx: SocketCommands,
+    pending_command: Option<ConnectionCommand>,
     subscription_requests: VecDeque<(u64, String)>,
     subscription_send: Option<SubscriptionSend>,
     raw_rx: SocketMessages,
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     auth_tracker: AuthTracker,
     session_epoch: u64,
-    authenticated_epoch: Option<Arc<AtomicU64>>,
+    private_authentication: Option<tokio::sync::watch::Sender<PrivateAuthentication>>,
     subscriptions_state: SubscriptionState,
     retry_manager: RetryManager<DeribitWsError>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
@@ -331,7 +400,7 @@ pub struct DeribitWsFeedHandler {
     last_account_states: AHashMap<String, AccountState>,
     book_depth_subs: Arc<tokio::sync::Mutex<SubscriptionState>>,
     book_sync: BookSyncTracker,
-    book_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
+    book_cmd_tx: Option<CommandSender>,
     book_snapshot_timeout: Duration,
     book_stale_threshold: Duration,
     book_monitor_last: Instant,
@@ -359,7 +428,7 @@ impl DeribitWsFeedHandler {
     ) -> Self {
         Self::new_with_messages(
             signal,
-            cmd_rx,
+            SocketCommands::Unscoped(cmd_rx),
             SocketMessages::Unscoped(raw_rx),
             out_tx,
             auth_tracker,
@@ -376,7 +445,7 @@ impl DeribitWsFeedHandler {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_with_messages(
         signal: Arc<AtomicBool>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        cmd_rx: SocketCommands,
         raw_rx: SocketMessages,
         out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
         auth_tracker: AuthTracker,
@@ -401,7 +470,7 @@ impl DeribitWsFeedHandler {
             out_tx,
             auth_tracker,
             session_epoch: 0,
-            authenticated_epoch: None,
+            private_authentication: None,
             subscriptions_state,
             retry_manager: create_websocket_retry_manager(),
             instruments_cache: Arc::new(AtomicMap::new()),
@@ -435,9 +504,18 @@ impl DeribitWsFeedHandler {
         self
     }
 
-    pub(super) fn with_authenticated_epoch(mut self, epoch: Option<Arc<AtomicU64>>) -> Self {
-        self.authenticated_epoch = epoch;
+    pub(super) fn with_private_authentication(
+        mut self,
+        authentication: tokio::sync::watch::Sender<PrivateAuthentication>,
+    ) -> Self {
+        self.private_authentication = Some(authentication);
         self
+    }
+
+    pub(super) fn fail_private_authentication(&self) {
+        if let Some(authentication) = &self.private_authentication {
+            authentication.send_replace(PrivateAuthentication::Failed(self.session_epoch));
+        }
     }
 
     pub(super) fn with_instruments_cache(
@@ -449,9 +527,9 @@ impl DeribitWsFeedHandler {
     }
 
     /// Wires book recovery to the handler command channel with the configured timers.
-    pub(crate) fn set_book_sync(
+    pub(super) fn set_book_sync(
         &mut self,
-        cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        cmd_tx: CommandSender,
         snapshot_timeout: Duration,
         stale_threshold: Duration,
     ) {
@@ -576,7 +654,11 @@ impl DeribitWsFeedHandler {
     /// The returned future does not borrow the handler. A failure before the write starts is a
     /// typed not-sent error. A write that may have started stays a transport error whose delivery
     /// is unknown.
-    fn send_order_once(&self, payload: String) -> BoxFuture<'static, Result<(), DeribitWsError>> {
+    fn send_order_once(
+        &self,
+        payload: String,
+        authenticated_epoch: Option<u64>,
+    ) -> BoxFuture<'static, Result<(), DeribitWsError>> {
         if self.signal.load(Ordering::Acquire) {
             return Box::pin(async { Err(DeribitWsError::CanceledBeforeSend) });
         }
@@ -591,7 +673,17 @@ impl DeribitWsFeedHandler {
             });
         }
 
-        let connection_epoch = client.connection_epoch();
+        let connection_epoch = authenticated_epoch.unwrap_or_else(|| client.connection_epoch());
+
+        if authenticated_epoch.is_some()
+            && (!self.auth_tracker.is_authenticated()
+                || client.connection_epoch() != connection_epoch)
+        {
+            return Box::pin(async {
+                Err(DeribitWsError::TransportSend(SendError::ConnectionChanged))
+            });
+        }
+
         let keys = *DERIBIT_RATE_LIMIT_KEY_ORDER;
         Box::pin(async move {
             client
@@ -782,11 +874,11 @@ impl DeribitWsFeedHandler {
     fn fail_unsent_order_commands(&mut self) {
         self.cmd_rx.close();
         let mut commands = Vec::new();
-        if let Some(command) = self.pending_command.take() {
+        if let Some((command, _)) = self.pending_command.take() {
             commands.push(command);
         }
 
-        while let Ok(command) = self.cmd_rx.try_recv() {
+        while let Ok((command, _)) = self.cmd_rx.try_recv() {
             commands.push(command);
         }
 
@@ -1018,7 +1110,7 @@ impl DeribitWsFeedHandler {
             .any(|ch| DeribitWsChannel::requires_auth(ch));
         let mut bytes = channels.iter().map(|ch| ch.len() + 3).sum::<usize>();
         while bytes < SUBSCRIPTION_REQUEST_MAX_BYTES {
-            let Ok(cmd) = self.cmd_rx.try_recv() else {
+            let Ok((cmd, epoch)) = self.cmd_rx.try_recv() else {
                 break;
             };
 
@@ -1033,7 +1125,7 @@ impl DeribitWsFeedHandler {
                     channels.extend(adjacent);
                 }
                 cmd => {
-                    self.pending_command = Some(cmd);
+                    self.pending_command = Some((cmd, epoch));
                     break;
                 }
             }
@@ -1087,6 +1179,10 @@ impl DeribitWsFeedHandler {
     }
 
     /// Handles an order submission command.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the wire order, event IDs, and socket epoch serve distinct roles"
+    )]
     async fn handle_submit(
         &mut self,
         order_side: OrderSide,
@@ -1095,6 +1191,7 @@ impl DeribitWsFeedHandler {
         trader_id: TraderId,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
+        authenticated_epoch: Option<u64>,
     ) -> Result<(), DeribitWsError> {
         let request_id = self.next_request_id();
         let order_type = parse_deribit_order_type(&params.order_type);
@@ -1110,7 +1207,7 @@ impl DeribitWsFeedHandler {
             serde_json::to_string(&request).map_err(|e| DeribitWsError::Encode(e.to_string()))?;
 
         log::debug!("Sending {side} order: request_id={request_id}");
-        let sent = self.send_order_once(payload).await;
+        let sent = self.send_order_once(payload, authenticated_epoch).await;
         if self.should_track_command(&sent) {
             self.track_submit(
                 request_id,
@@ -1149,7 +1246,7 @@ impl DeribitWsFeedHandler {
             serde_json::to_string(&request).map_err(|e| DeribitWsError::Encode(e.to_string()))?;
 
         log::debug!("Sending edit order: request_id={request_id}, order_id={order_id}");
-        let sent = self.send_order_once(payload).await;
+        let sent = self.send_order_once(payload, None).await;
         if self.should_track_command(&sent) {
             self.pending_requests.insert(
                 request_id,
@@ -1186,7 +1283,7 @@ impl DeribitWsFeedHandler {
             serde_json::to_string(&request).map_err(|e| DeribitWsError::Encode(e.to_string()))?;
 
         log::debug!("Sending cancel order: request_id={request_id}, order_id={order_id}");
-        let sent = self.send_order_once(payload).await;
+        let sent = self.send_order_once(payload, None).await;
         if self.should_track_command(&sent) {
             self.pending_requests.insert(
                 request_id,
@@ -1224,7 +1321,7 @@ impl DeribitWsFeedHandler {
         log::debug!(
             "Sending cancel_all_by_instrument: request_id={request_id}, instrument={instrument_name}"
         );
-        let sent = self.send_order_once(payload).await;
+        let sent = self.send_order_once(payload, None).await;
         if self.should_track_command(&sent) {
             self.pending_requests.insert(
                 request_id,
@@ -1281,6 +1378,14 @@ impl DeribitWsFeedHandler {
 
     /// Processes a command from the client.
     async fn process_command(&mut self, cmd: HandlerCommand) {
+        self.process_command_on_connection(cmd, None).await;
+    }
+
+    async fn process_command_on_connection(
+        &mut self,
+        cmd: HandlerCommand,
+        authenticated_epoch: Option<u64>,
+    ) {
         match cmd {
             HandlerCommand::SetClient(client) => {
                 log::debug!("Setting WebSocket client");
@@ -1351,6 +1456,7 @@ impl DeribitWsFeedHandler {
                         trader_id,
                         strategy_id,
                         instrument_id,
+                        authenticated_epoch,
                     )
                     .await
                     && let Some(reason) = self.terminal_command_reason(&e)
@@ -1382,6 +1488,7 @@ impl DeribitWsFeedHandler {
                         trader_id,
                         strategy_id,
                         instrument_id,
+                        authenticated_epoch,
                     )
                     .await
                     && let Some(reason) = self.terminal_command_reason(&e)
@@ -3765,7 +3872,7 @@ impl DeribitWsFeedHandler {
                     // Recovery ends once a snapshot is accepted or the episode is cancelled
                 }
                 // Keep later commands behind all queued subscription batches
-                Some(cmd) = async {
+                Some((cmd, epoch)) = async {
                     match self.pending_command.take() {
                         Some(cmd) => Some(cmd),
                         None => self.cmd_rx.recv().await,
@@ -3778,7 +3885,7 @@ impl DeribitWsFeedHandler {
                         }
                         cmd => cmd,
                     };
-                    self.process_command(cmd).await;
+                    self.process_command_on_connection(cmd, epoch).await;
                 }
                 // Process raw WebSocket messages
                 Some((epoch, msg)) = self.raw_rx.recv() => {
@@ -3854,12 +3961,15 @@ impl DeribitWsFeedHandler {
         epoch: Option<u64>,
     ) -> Option<NautilusWsMessage> {
         let message = self.process_raw_message(text).await?;
-        if let (Some(epoch), Some(authenticated_epoch)) = (epoch, &self.authenticated_epoch) {
+        if let (Some(epoch), Some(authentication)) = (epoch, &self.private_authentication) {
             match &message {
-                NautilusWsMessage::Reconnected => self.session_epoch = epoch,
+                NautilusWsMessage::Reconnected => {
+                    self.session_epoch = epoch;
+                    authentication.send_replace(PrivateAuthentication::Pending);
+                }
                 // The client resets subscriptions after the reconnect marker and before reauthenticating
                 NautilusWsMessage::Authenticated(_) if epoch == self.session_epoch => {
-                    authenticated_epoch.store(epoch, Ordering::Release);
+                    authentication.send_replace(PrivateAuthentication::Authenticated(epoch));
                 }
                 _ => {}
             }
@@ -3997,9 +4107,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_private_auth_acknowledgment_uses_socket_epoch() {
-        let authenticated_epoch = Arc::new(AtomicU64::new(u64::MAX));
-        let mut handler =
-            routing_test_handler().with_authenticated_epoch(Some(Arc::clone(&authenticated_epoch)));
+        let (authentication, status) = tokio::sync::watch::channel(PrivateAuthentication::Initial);
+        let mut handler = routing_test_handler().with_private_authentication(authentication);
 
         let auth_ack = |request_id| {
             serde_json::json!({
@@ -4024,13 +4133,14 @@ mod tests {
             let _ = handler
                 .process_socket_text(&auth_ack(request_id), Some(epoch))
                 .await;
-            assert_eq!(authenticated_epoch.load(Ordering::Acquire), 0);
+            assert_eq!(*status.borrow(), PrivateAuthentication::Authenticated(0));
         }
 
         assert!(matches!(
             handler.process_socket_text(RECONNECTED, Some(1)).await,
             Some(NautilusWsMessage::Reconnected)
         ));
+        assert_eq!(*status.borrow(), PrivateAuthentication::Pending);
 
         handler
             .pending_requests
@@ -4039,7 +4149,7 @@ mod tests {
             handler.process_socket_text(&auth_ack(3), Some(1)).await,
             Some(NautilusWsMessage::Authenticated(_))
         ));
-        assert_eq!(authenticated_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(*status.borrow(), PrivateAuthentication::Authenticated(1));
     }
 
     fn order_data(order_state: &str, replaced: bool) -> serde_json::Value {
@@ -6426,7 +6536,12 @@ mod tests {
     ) {
         let mut handler = routing_test_handler();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.set_book_sync(cmd_tx, Duration::from_secs(10), Duration::from_secs(120));
+        handler.set_book_sync(
+            CommandSender::Unscoped(cmd_tx),
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        );
+
         for channel in [
             BOOK_CHANNEL,
             "book.ETH-PERPETUAL.100ms",
@@ -7242,7 +7357,11 @@ mod tests {
     async fn recovery_retirement_preserves_unacked_initial_subscribe() {
         let mut handler = routing_test_handler();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.set_book_sync(cmd_tx, Duration::from_secs(10), Duration::from_secs(120));
+        handler.set_book_sync(
+            CommandSender::Unscoped(cmd_tx),
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        );
 
         // The initial subscribe is sent but never acknowledged
         handler.subscriptions_state.mark_subscribe(BOOK_CHANNEL);
@@ -7577,7 +7696,11 @@ mod tests {
     async fn corrupt_snapshot_before_ack_starts_no_recovery() {
         let mut handler = routing_test_handler();
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.set_book_sync(cmd_tx, Duration::from_secs(10), Duration::from_secs(120));
+        handler.set_book_sync(
+            CommandSender::Unscoped(cmd_tx),
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        );
         handler.subscriptions_state.mark_subscribe(BOOK_CHANNEL);
         handler.subscriptions_state.add_reference(BOOK_CHANNEL);
         let key = BookKey::for_channel(BOOK_CHANNEL).expect("book key");
@@ -7602,7 +7725,11 @@ mod tests {
     async fn corrupt_grouped_snapshot_before_ack_starts_no_recovery(#[case] depth: bool) {
         let mut handler = routing_test_handler();
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.set_book_sync(cmd_tx, Duration::from_secs(10), Duration::from_secs(120));
+        handler.set_book_sync(
+            CommandSender::Unscoped(cmd_tx),
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        );
         handler.subscriptions_state.mark_subscribe(GROUPED_CHANNEL);
         handler.subscriptions_state.add_reference(GROUPED_CHANNEL);
         if depth {
@@ -7878,6 +8005,7 @@ mod tests {
                         trader_id,
                         strategy_id,
                         instrument_id,
+                        None,
                     )
                     .await
             }
@@ -7890,6 +8018,7 @@ mod tests {
                         trader_id,
                         strategy_id,
                         instrument_id,
+                        None,
                     )
                     .await
             }
@@ -8546,7 +8675,7 @@ mod tests {
         }
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.cmd_rx = cmd_rx;
+        handler.cmd_rx = SocketCommands::Unscoped(cmd_rx);
         cmd_tx
             .send(HandlerCommand::Subscribe {
                 channels: vec![first.clone(), last.clone()],
@@ -8785,7 +8914,7 @@ mod tests {
     fn subscription_coalescing_preserves_barriers_and_authentication() {
         let mut handler = routing_test_handler();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.cmd_rx = cmd_rx;
+        handler.cmd_rx = SocketCommands::Unscoped(cmd_rx);
         cmd_tx
             .send(HandlerCommand::Subscribe {
                 channels: vec!["ticker.ETH-PERPETUAL.100ms".into()],
@@ -8811,11 +8940,11 @@ mod tests {
         );
         assert!(matches!(
             handler.pending_command.take(),
-            Some(HandlerCommand::Unsubscribe { .. })
+            Some((HandlerCommand::Unsubscribe { .. }, None))
         ));
         assert!(matches!(
             handler.cmd_rx.try_recv(),
-            Ok(HandlerCommand::Subscribe { .. })
+            Ok((HandlerCommand::Subscribe { .. }, None))
         ));
         cmd_tx
             .send(HandlerCommand::Subscribe {
@@ -8827,7 +8956,7 @@ mod tests {
         assert_eq!(combined, vec!["ticker.BTC-PERPETUAL.100ms"]);
         assert!(matches!(
             handler.pending_command,
-            Some(HandlerCommand::Subscribe { .. })
+            Some((HandlerCommand::Subscribe { .. }, None))
         ));
     }
 
@@ -9085,7 +9214,7 @@ mod tests {
     async fn subscription_send_wait_preserves_command_order() {
         let mut handler = routing_test_handler();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.cmd_rx = cmd_rx;
+        handler.cmd_rx = SocketCommands::Unscoped(cmd_rx);
         handler.subscription_send = Some(Box::pin(std::future::pending()));
         cmd_tx
             .send(HandlerCommand::SetHeartbeat { interval: 37 })
@@ -9097,7 +9226,12 @@ mod tests {
         }
 
         assert!(handler.pending_requests.is_empty());
-        assert_eq!(handler.cmd_rx.len(), 1);
+
+        let SocketCommands::Unscoped(receiver) = &handler.cmd_rx else {
+            panic!("expected unscoped command receiver");
+        };
+
+        assert_eq!(receiver.len(), 1);
         handler.subscription_send = None;
         {
             let next = handler.next();
@@ -9105,7 +9239,11 @@ mod tests {
             assert!(futures_util::poll!(next).is_pending());
         }
 
-        assert_eq!(handler.cmd_rx.len(), 0);
+        let SocketCommands::Unscoped(receiver) = &handler.cmd_rx else {
+            panic!("expected unscoped command receiver");
+        };
+
+        assert_eq!(receiver.len(), 0);
         assert_eq!(handler.pending_requests.len(), 1);
         assert!(matches!(
             handler.pending_requests.get(&1),

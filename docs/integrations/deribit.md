@@ -1152,6 +1152,13 @@ account to appear in the engine cache. Connect fails if the account is still mis
 WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
 confirm its order, trade, and portfolio subscriptions.
 
+Once the replacement private WebSocket connects, the execution client can defer reduce-only orders
+until that connection authenticates. It rejects an unsent order if the connection drops or
+re-authentication fails after its retries or times out.
+During [live node shutdown](../concepts/live.md#submission-recovery-at-shutdown), `delay_post_stop`
+limits when the client can dispatch deferred orders. The client rejects orders still waiting at
+disconnect, which can leave positions open.
+
 During startup the execution client spends up to five seconds trying to load missing definitions for
 in-scope open orders and non-flat positions. It publishes the definitions it loads before
 reconciliation and logs failed lookups. Report generation uses the adapter's HTTP cache and does

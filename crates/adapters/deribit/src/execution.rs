@@ -21,7 +21,10 @@ use std::{
     io,
     num::NonZeroU64,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,8 +49,8 @@ use nautilus_common::{
         },
     },
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
-    runner::try_get_time_event_sender,
-    timer::TimeEventCallback,
+    runner::{TimeEventMessage, TimeEventSender, try_get_time_event_sender},
+    timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -70,6 +73,7 @@ use nautilus_model::{
     },
     types::{AccountBalance, MarginBalance, Quantity},
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::{
@@ -85,9 +89,10 @@ use crate::{
     },
     websocket::{
         auth::DERIBIT_EXECUTION_SESSION_NAME,
-        client::DeribitWebSocketClient,
-        error::DeribitWsError,
+        client::{DeribitWebSocketClient, PrivateSubmitEpoch, order_command},
+        error::{DeribitWsError, DeribitWsResult},
         failure::{REASON_NOT_STARTED, classify_deribit_command_failure, terminal_reason},
+        handler::HandlerCommand,
         messages::{DeribitEditParams, DeribitOrderParams, NautilusWsMessage},
         parse::parse_user_order_msg,
     },
@@ -450,18 +455,49 @@ impl DeribitExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
 
-        let future = async move {
-            if let Err(e) = ws_client
-                .submit_order(
-                    order_side,
-                    params,
+        let command = order_command(
+            order_side,
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+        );
+
+        let dispatch = if order.is_reduce_only() {
+            match ws_client.private_submit_epoch(None) {
+                Ok(PrivateSubmitEpoch::Authenticated(epoch)) => {
+                    Ok(SubmitDispatch::Immediate(command, Some(epoch)))
+                }
+                Ok(PrivateSubmitEpoch::Pending(epoch)) => DeferredSubmit::new(
+                    self.core.clone(),
                     client_order_id,
-                    trader_id,
-                    strategy_id,
-                    instrument_id,
+                    ws_client.clone(),
+                    epoch,
+                    command,
+                    clock.get_time_ns(),
                 )
-                .await
-            {
+                .map(|submit| SubmitDispatch::Deferred { epoch, submit }),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(SubmitDispatch::Immediate(command, None))
+        };
+
+        let future = async move {
+            let result = async {
+                match dispatch? {
+                    SubmitDispatch::Immediate(command, epoch) => {
+                        ws_client.send_order_command(command, epoch)
+                    }
+                    SubmitDispatch::Deferred { epoch, submit } => {
+                        submit.await_dispatch(&ws_client, epoch).await
+                    }
+                }
+            }
+            .await;
+
+            if let Err(e) = result {
                 emit_if_not_sent(&e, client_order_id, "Submit order", |reason| {
                     emitter.emit_order_rejected_event(
                         strategy_id,
@@ -2299,6 +2335,127 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
     }
 }
 
+enum SubmitDispatch {
+    Immediate(HandlerCommand, Option<u64>),
+    Deferred { epoch: u64, submit: DeferredSubmit },
+}
+
+struct PendingSubmit {
+    command: HandlerCommand,
+    acknowledge: tokio::sync::oneshot::Sender<DeribitWsResult<()>>,
+}
+
+struct DeferredSubmit {
+    runner: Arc<dyn TimeEventSender>,
+    event: TimeEventMessage,
+    pending: Weak<Mutex<Option<PendingSubmit>>>,
+    result: tokio::sync::oneshot::Receiver<DeribitWsResult<()>>,
+}
+
+impl DeferredSubmit {
+    fn new(
+        core: ExecutionClientCore,
+        client_order_id: ClientOrderId,
+        ws_client: DeribitWebSocketClient,
+        epoch: u64,
+        command: HandlerCommand,
+        now: UnixNanos,
+    ) -> DeribitWsResult<Self> {
+        let runner = try_get_time_event_sender().ok_or_else(|| {
+            DeribitWsError::Authentication(
+                "Private WebSocket re-authentication requires an active runner".to_string(),
+            )
+        })?;
+
+        let (acknowledge, result) = tokio::sync::oneshot::channel();
+
+        let dispatch_pending = Arc::new(Mutex::new(Some(PendingSubmit {
+            command,
+            acknowledge,
+        })));
+
+        let pending = Arc::downgrade(&dispatch_pending);
+        let cancel = ws_client.cancellation_token().clone();
+        let dispatch_cancel = cancel.clone();
+
+        let dispatch_callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            // Cancellation and the runner compete for ownership of the unsent command.
+            let mut pending = dispatch_pending.lock();
+
+            if let Some(PendingSubmit {
+                command,
+                acknowledge,
+            }) = pending.take()
+            {
+                let result = if dispatch_cancel.is_cancelled() {
+                    Err(DeribitWsError::CanceledBeforeSend)
+                } else if core
+                    .cache()
+                    .order(&client_order_id)
+                    .is_some_and(|order| !order.is_closed())
+                {
+                    ws_client.send_order_command(command, Some(epoch))
+                } else {
+                    Ok(())
+                };
+
+                let _ = acknowledge.send(result);
+            }
+        }));
+
+        let dispatch_event = TimeEventMessage::new(
+            TimeEvent::new("deribit-order-dispatch".into(), UUID4::new(), now, now),
+            dispatch_callback,
+        );
+
+        // The deadline can pass between the runner checking the timer and receiving this event,
+        // so wait for another runner turn after authentication.
+        let dispatch_runner = Arc::clone(&runner);
+        // A local callback must not hold another local callback's lease during registry purge.
+        let dispatch_event = Mutex::new(Some(dispatch_event));
+        let callback = TimeEventCallback::from(move |_| {
+            if let Some(event) = dispatch_event.lock().take()
+                && !cancel.is_cancelled()
+            {
+                dispatch_runner.send(event);
+            }
+        });
+
+        let event = TimeEventMessage::new(
+            TimeEvent::new("deribit-order-authenticated".into(), UUID4::new(), now, now),
+            callback,
+        );
+
+        Ok(Self {
+            runner,
+            event,
+            pending,
+            result,
+        })
+    }
+
+    async fn await_dispatch(
+        mut self,
+        ws_client: &DeribitWebSocketClient,
+        epoch: u64,
+    ) -> DeribitWsResult<()> {
+        ws_client.await_reauthentication(epoch).await?;
+        self.runner.send(self.event);
+        tokio::select! {
+            biased;
+            () = ws_client.cancellation_token().cancelled() => {
+                if let Some(pending) = self.pending.upgrade()
+                    && pending.lock().take().is_some()
+                {
+                    return Err(DeribitWsError::CanceledBeforeSend);
+                }
+                self.result.await.map_err(|_| DeribitWsError::CanceledBeforeSend)?
+            }
+            result = &mut self.result => result.map_err(|_| DeribitWsError::AdmissionClosed)?,
+        }
+    }
+}
+
 fn emit_if_not_sent(
     error: &DeribitWsError,
     client_order_id: ClientOrderId,
@@ -2402,6 +2559,7 @@ mod tests {
             execution::{CancelOrder, ExecutionReport, ModifyOrder},
         },
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
+        runner::set_time_event_sender,
     };
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, TriggerType},
@@ -3589,6 +3747,137 @@ mod tests {
             assert_eq!(event.ts_event, event.ts_init);
             assert_eq!(event.causation_id, None);
         }
+    }
+
+    #[derive(Debug)]
+    struct DispatchEvents(tokio::sync::mpsc::UnboundedSender<TimeEventMessage>);
+
+    impl TimeEventSender for DispatchEvents {
+        fn send(&self, message: TimeEventMessage) {
+            self.0.send(message).unwrap();
+        }
+    }
+
+    #[rstest]
+    fn abandoned_deferred_submit_drops_cache_on_runner_thread() {
+        std::thread::spawn(|| {
+            let (client, orders, cache) = submission_test_rig(TimeInForce::Gtc);
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_time_event_sender(Arc::new(DispatchEvents(send)));
+            let cache_owners = Rc::strong_count(&cache);
+            let DeferredSubmit {
+                event,
+                pending,
+                mut result,
+                ..
+            } = deferred_test_submit(client, &orders[0], orders[0].client_order_id());
+
+            std::thread::spawn(move || drop(event)).join().unwrap();
+
+            assert_eq!(Rc::strong_count(&cache), cache_owners);
+
+            let next = TimeEventMessage::new(
+                TimeEvent::new(
+                    "reclaim-abandoned-dispatch".into(),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                ),
+                TimeEventCallback::RustLocal(Rc::new(|_| {})),
+            );
+
+            assert_eq!(Rc::strong_count(&cache), cache_owners - 1);
+            assert!(pending.upgrade().is_none());
+            assert!(matches!(
+                result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(
+                events.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+            drop(next);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::open_order(true, false, Err("Not connected"))]
+    #[case::no_cached_order(false, false, Ok(()))]
+    #[case::canceled_after_authentication(
+        true,
+        true,
+        Err("Order command canceled before transmission")
+    )]
+    fn deferred_submit_requires_a_second_runner_dispatch(
+        #[case] order_cached: bool,
+        #[case] cancel_before_dispatch: bool,
+        #[case] expected: Result<(), &'static str>,
+    ) {
+        std::thread::spawn(move || {
+            let (client, orders, _) = submission_test_rig(TimeInForce::Gtc);
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_time_event_sender(Arc::new(DispatchEvents(send)));
+            let cancel = client.ws_client.cancellation_token().clone();
+
+            let order_id = if order_cached {
+                orders[0].client_order_id()
+            } else {
+                ClientOrderId::from("unknown")
+            };
+
+            let DeferredSubmit {
+                event, mut result, ..
+            } = deferred_test_submit(client, &orders[0], order_id);
+
+            assert!(event.dispatch());
+            assert!(matches!(
+                result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+
+            if cancel_before_dispatch {
+                cancel.cancel();
+            }
+
+            assert!(events.try_recv().unwrap().dispatch());
+            assert_eq!(
+                result.try_recv().unwrap().map_err(|e| e.to_string()),
+                expected.map_err(str::to_string)
+            );
+            assert_eq!(
+                events.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn deferred_test_submit(
+        client: DeribitExecutionClient,
+        order: &OrderAny,
+        client_order_id: ClientOrderId,
+    ) -> DeferredSubmit {
+        let params = client.build_order_params(order).unwrap();
+        let command = order_command(
+            order.order_side(),
+            params,
+            client_order_id,
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+        );
+        DeferredSubmit::new(
+            client.core,
+            client_order_id,
+            client.ws_client,
+            1,
+            command,
+            UnixNanos::default(),
+        )
+        .unwrap()
     }
 
     fn submission_test_rig(
