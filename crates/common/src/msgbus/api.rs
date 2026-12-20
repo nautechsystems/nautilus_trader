@@ -1033,13 +1033,7 @@ pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
         bus.increment_pub_count();
     }
 
-    {
-        let _shared = (handlers.len() > 1).then(|| publication.share_any(message));
-
-        for handler in &handlers {
-            handler.0.handle(message);
-        }
-    }
+    dispatch_any_handlers(&mut publication, message, &handlers);
 
     handlers.clear(); // Release refs before restore
     ANY_HANDLERS.with_borrow_mut(|buf| *buf = handlers);
@@ -1073,13 +1067,7 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
     bus.increment_pub_count();
     drop(bus);
 
-    {
-        let _shared = (handlers.len() > 1).then(|| publication.share_any(message));
-
-        for handler in &handlers {
-            handler.0.handle(message);
-        }
-    }
+    dispatch_any_handlers(&mut publication, message, &handlers);
 
     handlers.clear(); // Release refs before restore
     ANY_HANDLERS.with_borrow_mut(|buf| *buf = handlers);
@@ -1372,6 +1360,25 @@ pub fn publish_defi_flash(topic: MStr<Topic>, flash: &PoolFlash) {
     );
 
     forward_to_external_egress(topic, BusPayloadType::PoolFlash, flash);
+}
+
+#[inline]
+fn dispatch_any_handlers(
+    publication: &mut PublicationScope,
+    message: &dyn Any,
+    handlers: &[ShareableMessageHandler],
+) {
+    if handlers.len() > 1 {
+        let _shared = publication.share_any(message);
+
+        for handler in handlers {
+            handler.0.handle(message);
+        }
+    } else {
+        for handler in handlers {
+            handler.0.handle(message);
+        }
+    }
 }
 
 /// Publishes a message to typed handlers using thread-local buffer reuse.

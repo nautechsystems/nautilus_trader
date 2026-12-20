@@ -146,7 +146,7 @@ impl Drop for SharedGuard<'_> {
     }
 }
 
-#[cold]
+#[inline(never)]
 fn clear_shared_slot() {
     set_shared_active(false);
     let dropped = SHARED
