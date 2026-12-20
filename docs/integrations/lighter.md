@@ -86,18 +86,18 @@ Omitted selectors default to Lighter Mainnet and select the matching credential 
 Capability matrices describe adapter support. *Not supported by Lighter* identifies a venue API limitation.
 *Not currently implemented* identifies an adapter gap.
 
-| Product type      | Data feed | Trading | Notes                                                                                                     |
-| ----------------- | --------- | ------- | --------------------------------------------------------------------------------------------------------- |
-| Spot              | ✓         | ✓       | Spot markets; new listings use 64-bit ids from 4095.                                                      |
-| Perpetual futures | ✓         | ✓       | Linear perpetuals; new listings use 64-bit ids from 4095.                                                 |
-| Dated futures     | -         | -       | *Not supported by Lighter*.                                                                               |
-| Options           | -         | -       | *Not currently implemented*; venue API available.                                                         |
-| Binary options    | ✓         | -       | Opt-in on Lighter Core; event discovery, market data, and lifecycle; trading *Not currently implemented*. |
+| Product type      | Data feed | Trading | Notes                                                                               |
+| ----------------- | --------- | ------- | ----------------------------------------------------------------------------------- |
+| Spot              | ✓         | ✓       | Spot markets; new listings use 64-bit ids from 4095.                                |
+| Perpetual futures | ✓         | ✓       | Linear perpetuals; new listings use 64-bit ids from 4095.                           |
+| Dated futures     | -         | -       | *Not supported by Lighter*.                                                         |
+| Options           | -         | -       | *Not currently implemented*; venue API available.                                   |
+| Binary options    | ✓         | ✓       | Opt-in on Lighter Core; see [Binary options](#binary-options) for scope and limits. |
 
 ### Binary options
 
 Lighter Core binary options support opt-in event discovery, `BinaryOption` instrument mapping,
-live market data, and full market lifecycle tracking:
+live market data, full market lifecycle tracking, and limit/market order execution:
 
 - **Configuration**: Set `binary_options` with `LighterBinaryOptionsConfig` on `LighterDataClientConfig`
   or `LighterExecutionClientConfig` (disabled by default; rejected on Robinhood Chain). See
@@ -127,11 +127,39 @@ live market data, and full market lifecycle tracking:
   venue event payloads, REST and WebSocket models decode binary options account positions, and
   `LighterBinaryOptionMarketStatsFrame` decodes binary options market statistics from JSON with exact
   decimals and distinct unavailable (`None`) versus zero (`Some(0)`) quote prices.
-- **Execution limits**: Binary-option-specific order validation, collateral and fee accounting, position
-  reporting, and settlement cash or position close execution are not implemented. Generic order dispatch
-  still accepts registered binary option IDs without binary-option-specific validation. Startup
-  mass-status reconciliation omits binary option orders and fills, and scoped position reports reject
-  binary option IDs, until execution reconciliation is implemented.
+- **Supported orders**: Supports `LIMIT` (`IOC`, `GTC`, `GTD`, `DAY`; `post_only` requires a
+  resting `GTC`, `GTD`, or `DAY` limit) and `MARKET` (`IOC` or `GTC`, both sent as venue
+  `ImmediateOrCancel`) orders, plus `LIMIT` order modifications, on registered binary option
+  markets when `binary_options` is configured on `LighterExecutionClientConfig`. All prices are in
+  YES terms; sells open NO exposure or reduce YES exposure. See [Order types](#order-types) for
+  binary option market-order worst-price clamping.
+- **Pre-sign validation**: Before signing or allocating a nonce, rejects `reduce_only`, trigger
+  orders, conditional or linked orders and groups (`OTO`, `OCO`, brackets), and unsupported order
+  types (such as `MARKET_TO_LIMIT`, trailing stops, and conditional types). Create and modify
+  requests (including queued batch items at signing time) validate against the latest locally known
+  market state (`bo_market_stats`, periodic 60-second and reconnect `/api/v1/events` refreshes on
+  the execution client, and incoming instrument updates), requiring an active, unfrozen market
+  within `[start_timestamp, end_timestamp)` (where `start_timestamp = 0` means open from listing),
+  valid tick and size increments, limit prices strictly inside `(0, 1)` (`[1, settlement_cap - 1]`
+  venue ticks), minimums, and any positive `order_quote_limit`.
+- **Cancellation**: Cancellations remain enabled during freezes, after the trading window ends,
+  and even if `binary_options` is unset while orders stay open.
+- **Taker delays**: Applies to binary option transactions and any higher-nonce transaction sharing
+  the same API key while a delayed predecessor is in flight (pure perpetual and spot traffic is
+  unaffected). `ActiveDelay` selects a nonnegative integer millisecond value from event
+  metadata `DelayMsOptions` (`0` is valid; missing or invalid selections default to 140 ms).
+  Optional `predicted_execution_time_ms` timestamps on single and batch acknowledgements can extend
+  the remaining wait (including for higher-nonce transactions already queued on the same API key),
+  capped at 15 seconds. Post-only order submissions and cancellations start with zero own delay but
+  inherit remaining head-of-line wait behind an earlier delayed transaction on the same API key;
+  binary option modifications use the configured taker delay. Bare-rejection attribution, outcome
+  probes, batch acknowledgement waits, and reconnect nonce holds (persisting until definitive
+  resolution or signed transaction expiry) account for this delay so delayed responses do not
+  trigger duplicate submissions or nonce regression.
+- **Execution limits**: Collateral and fee accounting, binary option position reporting, and
+  execution-side settlement or close-barrier release are not implemented. Startup mass-status
+  reconciliation omits binary option orders and fills, and scoped position reports reject binary
+  option IDs.
 
 ## Limitations
 
@@ -535,6 +563,9 @@ flags and output format.
 
 ## Order capabilities
 
+The capability tables in this section cover perpetuals and spot; see
+[Binary options](#binary-options) for binary option order support and validation.
+
 ### Order identification
 
 Lighter uses a numeric venue order index and caller-supplied `client_order_index`. The adapter derives a
@@ -570,11 +601,14 @@ the unique venue order ID as an external client order ID.
 | `TWAP`                 | -          | -    | *Not currently implemented*; no Nautilus mapping.       |
 
 Conditional orders require `trigger_price`. The adapter rejects missing triggers, triggers that
-truncate to `0` ticks at instrument price precision, and all spot conditional orders.
+truncate to `0` ticks at instrument price precision, and all spot and binary option conditional
+orders.
 
 Lighter requires a worst-acceptable `price` for market-style orders. The cap starts from:
 
 - `MARKET`: cached ask for buys, bid for sells. Without a cached `QuoteTick`, the order is denied.
+  For binary options, the reference quote must lie strictly inside `(0, 1)` in YES price units;
+  after slippage and rounding, the worst price clamps to `[1, settlement_cap - 1]` venue ticks.
 - `STOP_MARKET` and `MARKET_IF_TOUCHED`: `trigger_price`.
 
 `market_order_slippage_bps` (default 50 bps) adjusts the cap before rounding to instrument price precision:
@@ -792,6 +826,8 @@ would expire first. Use native GTD for longer lifetimes. Venue cancellation late
 | Self-trade prevention | ✓          | ✓    | Behavior and account scope set through order params.      |
 
 Use `post_only` on limit-style orders. The adapter does not synthesize maker-only market orders.
+For binary options, `post_only` requires a resting `LIMIT` time in force (`GTC`, `GTD`, or `DAY`);
+`LIMIT` `IOC` with `post_only` is denied pre-sign.
 
 The adapter maps Lighter's `canceled-post-only` status to `OrderCanceled` after acceptance or fills,
 otherwise to `OrderRejected` with `due_post_only=true`.
@@ -942,7 +978,8 @@ Concurrent nonce allocation or recovery can shrink batches.
 
 Each batch uses a separate rate-limiter token and acknowledgement. Rejection affects only its children.
 
-The adapter waits up to 10 seconds for each chunk's acknowledgements before signing the next.
+The adapter waits up to 10 seconds (plus the largest expected taker delay in the chunk, capped at
+15 seconds, up to 25 seconds total) for each chunk's acknowledgements before signing the next.
 On timeout, dispatch continues, retaining unacknowledged entries for reconciliation.
 
 `CancelAllOrders` uses this path and preserves the side filter. Splitting commands does not raise
@@ -992,8 +1029,9 @@ but its outcome waits for modification resolution.
 
 Matching `account_tx` failures emit `OrderModifyRejected`. Executed results emit `OrderUpdated` once the
 current WebSocket order shape matches. A `sendTx` or `sendTxBatch` acknowledgement alone does not confirm
-execution. Unresolved modifications use bounded REST transaction and order lookups starting two seconds
-after submission; see [outcome recovery](#outcome-recovery).
+execution. Unresolved modifications use bounded REST transaction and order lookups starting two
+seconds after submission (plus any remaining expected taker delay or `predicted_execution_time_ms`
+headroom); see [outcome recovery](#outcome-recovery).
 
 Set `order_version` in `ModifyOrder.params` to enable version checks. Omit it to submit a
 versionless modification.
@@ -1063,9 +1101,10 @@ late fills and venue updates can apply. This follows the
 [adapter policy](../developer_guide/adapters.md#submission-recovery-policy) of keeping venue-specific
 recovery in the adapter.
 
-Order updates and transaction lookups resolve creates and cancels. REST recovery makes up to three
-lookups at two-second intervals while the command, including an amend, remains current. Each lookup
-checks the transaction hash, type, account, API key, and original submission nonce.
+Order updates and transaction lookups resolve creates and cancels. REST recovery waits for any
+remaining expected taker delay (including `predicted_execution_time_ms` headroom) before making up
+to three lookups at two-second intervals while the command, including an amend, remains current.
+Each lookup checks the transaction hash, type, account, API key, and original submission nonce.
 
 [Unresolved submissions](../concepts/execution/reconciliation.md#submission-recovery) stay `SUBMITTED`
 after retries. If any remain at [shutdown](../concepts/live.md#submission-recovery-at-shutdown),
@@ -1270,7 +1309,8 @@ provide [all available account trade history](https://t.me/lighter_api_updates/1
 
 When `reconciliation_instrument_ids` names specific instruments, Lighter limits startup order
 queries to those instruments and filters account-wide trade history and position snapshots to
-match. An empty list includes all instruments.
+match. An empty list includes all perpetual and spot instruments (startup mass status omits binary
+option orders and fills; see [Binary options](#binary-options)).
 
 When an external order's WebSocket status arrives before its trades, Lighter keeps the order details
 and applies the trades before the status. A status can advance the cumulative filled quantity once
@@ -1723,11 +1763,11 @@ subscriptions start replaying.
 ### Nonce recovery
 
 Automatic WebSocket reconnect and invalid-nonce recovery fetch a baseline from `GET /api/v1/nextNonce`.
-While the venue nonce overlaps an unanswered transaction, single commands that sign transactions are
-denied and batch commands wait. Recovery resumes when the venue nonce advances, a matching receipt
-confirms a failed create or account-wide cancellation, or the signed transaction expires. Expiry
-recovery waits for a clock margin before reading the venue nonce again. Keep the execution host clock
-synchronized.
+While the venue nonce overlaps an unanswered transaction or an acknowledged delayed transaction
+whose outcome remains unresolved, single commands that sign transactions are denied and batch
+commands wait. Recovery resumes when the venue nonce advances, a matching receipt confirms a failed
+create or account-wide cancellation, or the signed transaction expires. Expiry recovery waits for a
+clock margin before reading the venue nonce again. Keep the execution host clock synchronized.
 
 Within a session:
 
@@ -1833,7 +1873,7 @@ and the data client check field presence, including environment fallback; they d
 | `transport_backend`             | Default             | WebSocket transport backend.                                                                                                                        |
 | `use_gtd`                       | `true`              | Use venue-native GTD; false requires strategy `manage_gtd_expiry`. See [GTD policy](#gtd-policy).                                                   |
 | `scheduled_cancel_timeout_secs` | `None`              | Automatic account-wide cancellation timeout in seconds; `None` leaves the venue schedule untouched. See [cancellation](#account-wide-cancellation). |
-| `binary_options`                | `None`              | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery and history recovery; rejected on Robinhood.                                         |
+| `binary_options`                | `None`              | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery, execution, and history recovery; rejected on Robinhood.                             |
 
 ### Binary options discovery options
 

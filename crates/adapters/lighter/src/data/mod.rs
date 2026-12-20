@@ -401,13 +401,19 @@ impl LighterDataClient {
 
         let binary_options = match self.binary_options_config() {
             Some(bo_config) => {
+                let requested_at = self.clock.get_time_ns();
                 let events = self
                     .http_client
                     .fetch_binary_option_events(bo_config)
                     .await
                     .context("failed to fetch binary option instruments during bootstrap")?;
                 self.http_client
-                    .parse_binary_option_events_with_lifecycle(&events, Some(bo_config), true)
+                    .parse_binary_option_events_with_lifecycle_at(
+                        &events,
+                        Some(bo_config),
+                        true,
+                        requested_at,
+                    )
                     .context("failed to parse binary option instruments during bootstrap")?
             }
             None => Vec::new(),
@@ -1230,6 +1236,7 @@ enum FetchedInstrumentPayload {
     BinaryOptionEvents {
         events: Vec<LighterEvent>,
         config: LighterBinaryOptionsConfig,
+        requested_at: UnixNanos,
     },
 }
 
@@ -1271,9 +1278,14 @@ async fn fetch_single_instrument_payload(
             LighterHttpError::Parse(format!("invalid binary option market_id {market_id}"))
         })?;
 
+    let requested_at = get_atomic_clock_realtime().get_time_ns();
     let events = http_client.fetch_binary_option_events(&config).await?;
 
-    Ok(FetchedInstrumentPayload::BinaryOptionEvents { events, config })
+    Ok(FetchedInstrumentPayload::BinaryOptionEvents {
+        events,
+        config,
+        requested_at,
+    })
 }
 
 enum ParsedSingleInstrument {
@@ -1284,7 +1296,8 @@ enum ParsedSingleInstrument {
 struct FetchedBinaryOptionEvents {
     primary: Vec<LighterEvent>,
     extra_market_ids: Vec<i64>,
-    recovery: Option<(Vec<LighterEvent>, LighterBinaryOptionsConfig)>,
+    recovery: Option<(Vec<LighterEvent>, LighterBinaryOptionsConfig, UnixNanos)>,
+    requested_at: UnixNanos,
 }
 
 struct FetchedAllInstrumentPayloads {
@@ -1326,10 +1339,19 @@ fn parse_single_instrument_payload(
     publish: bool,
 ) -> Result<ParsedSingleInstrument, LighterHttpError> {
     match fetched {
-        FetchedInstrumentPayload::BinaryOptionEvents { events, config } => {
+        FetchedInstrumentPayload::BinaryOptionEvents {
+            events,
+            config,
+            requested_at,
+        } => {
             // Parse detached first so a mismatched symbol/venue never pollutes the live registry.
             let (instrument, lifecycle) = http_client
-                .parse_binary_option_events_with_lifecycle(&events, Some(&config), false)?
+                .parse_binary_option_events_with_lifecycle_at(
+                    &events,
+                    Some(&config),
+                    false,
+                    requested_at,
+                )?
                 .into_iter()
                 .find(|(instrument, _)| instrument.id() == instrument_id)
                 .ok_or_else(|| {
@@ -1360,6 +1382,7 @@ async fn fetch_binary_option_refresh_events(
     bo_config: &LighterBinaryOptionsConfig,
     extra_market_ids: &[i64],
 ) -> Result<FetchedBinaryOptionEvents, LighterHttpError> {
+    let requested_at = get_atomic_clock_realtime().get_time_ns();
     let primary = http_client.fetch_binary_option_events(bo_config).await?;
 
     let recovery = if extra_market_ids.is_empty() {
@@ -1383,10 +1406,11 @@ async fn fetch_binary_option_refresh_events(
 
         if let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&missing)
         {
+            let recovery_requested_at = get_atomic_clock_realtime().get_time_ns();
             let recovered = http_client
                 .fetch_binary_option_events(&recovery_config)
                 .await?;
-            Some((recovered, recovery_config))
+            Some((recovered, recovery_config, recovery_requested_at))
         } else {
             None
         }
@@ -1396,6 +1420,7 @@ async fn fetch_binary_option_refresh_events(
         primary,
         extra_market_ids: extra_market_ids.to_vec(),
         recovery,
+        requested_at,
     })
 }
 
@@ -1405,10 +1430,11 @@ fn parse_binary_option_refresh_events(
     bo_config: &LighterBinaryOptionsConfig,
     apply: bool,
 ) -> Result<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>, LighterHttpError> {
-    let mut binary = http_client.parse_binary_option_events_with_lifecycle(
+    let mut binary = http_client.parse_binary_option_events_with_lifecycle_at(
         &fetched.primary,
         Some(bo_config),
         apply,
+        fetched.requested_at,
     )?;
 
     let mut seen_ids: AHashSet<InstrumentId> = binary
@@ -1433,10 +1459,11 @@ fn parse_binary_option_refresh_events(
     if let Some(primary_recovery_config) =
         LighterBinaryOptionsConfig::for_recovery_market_ids(&filtered_extra_ids)
     {
-        for item in http_client.parse_binary_option_events_with_lifecycle(
+        for item in http_client.parse_binary_option_events_with_lifecycle_at(
             &fetched.primary,
             Some(&primary_recovery_config),
             apply,
+            fetched.requested_at,
         )? {
             if seen_ids.insert(item.0.id()) {
                 seen_market_ids.insert(item.1.market_id);
@@ -1445,11 +1472,12 @@ fn parse_binary_option_refresh_events(
         }
     }
 
-    if let Some((recovered, recovery_config)) = &fetched.recovery {
-        for item in http_client.parse_binary_option_events_with_lifecycle(
+    if let Some((recovered, recovery_config, recovery_requested_at)) = &fetched.recovery {
+        for item in http_client.parse_binary_option_events_with_lifecycle_at(
             recovered,
             Some(recovery_config),
             apply,
+            *recovery_requested_at,
         )? {
             if seen_ids.insert(item.0.id()) {
                 binary.push(item);
@@ -4930,6 +4958,7 @@ mod tests {
             primary: events.events,
             extra_market_ids: vec![4331],
             recovery: None,
+            requested_at: UnixNanos::from(1),
         };
 
         let parsed =

@@ -10,6 +10,7 @@ Released on TBD (UTC).
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
 - Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
+- Added Lighter Core binary options limit and market order execution and taker-delay handling
 - Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 

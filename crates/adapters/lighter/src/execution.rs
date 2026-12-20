@@ -39,6 +39,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
+use dashmap::DashMap;
 use futures_util::{StreamExt, stream};
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
@@ -91,7 +92,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Quantity},
+    types::{AccountBalance, MarginBalance, Price, Quantity},
 };
 use nautilus_network::error::SendError;
 use parking_lot::Mutex;
@@ -111,9 +112,9 @@ use crate::{
         deployment,
         enums::{
             LighterAccountTier, LighterCancelAllTimeInForce, LighterDeployment,
-            LighterGroupingType, LighterOrderStatus, LighterPositionMarginMode, LighterProductType,
-            LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTradeType,
-            LighterTxStatus, LighterTxType,
+            LighterGroupingType, LighterMarketStatus, LighterOrderStatus,
+            LighterPositionMarginMode, LighterProductType, LighterSelfTradeBehaviorMode,
+            LighterSelfTradeEqualityMode, LighterTradeType, LighterTxStatus, LighterTxType,
         },
         parse::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
@@ -137,9 +138,10 @@ use crate::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient, LighterRawHttpClient},
         error::LighterHttpError,
         models::{
-            LighterAccountDetail, LighterBinaryOptionPositions, LighterOrder, LighterSendTxRequest,
-            LighterTrade, LighterTx,
+            LighterAccountDetail, LighterBinaryOptionMarketStats, LighterBinaryOptionPositions,
+            LighterOrder, LighterSendTxRequest, LighterTrade, LighterTx, parse_taker_delay_ms,
         },
+        parse::BinaryOptionBookLifecycle,
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
             LighterOrderMarketType, LighterSortDirection, LighterTradeMarketType,
@@ -163,16 +165,18 @@ use crate::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
             ObservedChildFill, OrderIdentity, OrderReportLookup, OrderShapeSnapshot,
             PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal,
-            TradeDedupSource, UnownedOrder, UnownedTrade, VenueOrderBinding, WsDispatchState,
-            cache_instruments_for_reports, collect_order, collect_order_while_pending,
+            TX_EXPIRY_CLOCK_MARGIN_MS, TradeDedupSource, UnownedOrder, UnownedTrade,
+            VenueOrderBinding, WsDispatchState, cache_instruments_for_reports, collect_order,
+            collect_order_while_pending, derive_binary_option_market_order_price_ticks,
             derive_market_order_price_ticks, evict_terminal_mappings, fill_signed_qty,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
             nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
             quantity_to_ticks, tx_hash_matches, validate_day_order_expiry,
         },
         messages::{
-            AccountStream, ExecutionReport as LighterExecutionReport, LighterWsChannel,
-            LighterWsTx, NautilusWsMessage, SendTxRejectionSource, TX_BATCH_ID_PREFIX,
+            AccountStream, ExecutionReport as LighterExecutionReport, LighterMarketSelection,
+            LighterWsChannel, LighterWsTx, NautilusWsMessage, SendTxRejectionSource,
+            TX_BATCH_ID_PREFIX,
         },
         parse::{
             LighterCommissionError, OpenFrameContext, ParsedOrderEvent, is_order_triggered,
@@ -187,7 +191,6 @@ use crate::{
 /// Default `expired_at` window applied to a signed tx if the order does not
 /// supply its own GTD expiry: 5 minutes from wall-clock at submission time.
 const DEFAULT_TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
-const TX_EXPIRY_CLOCK_MARGIN_MS: i64 = 5_000;
 
 /// Delay between venue lookups for an acknowledged order.
 const ACKED_ORDER_LOOKUP_DELAY: Duration = Duration::from_secs(2);
@@ -241,6 +244,11 @@ const BINARY_OPTIONS_STARTUP_HISTORY_MAX_PAGES: usize = 5;
 /// this window we attribute and emit `OrderRejected`. Outside the window
 /// the existing submit-timeout drives expiry.
 const SENDTX_BARE_ERROR_WINDOW_MS: u64 = 1_000;
+// Default Lighter Core mainnet taker delay when event metadata sets no ActiveDelay
+const BINARY_OPTION_DEFAULT_TAKER_DELAY_MS: u64 = 140;
+// Defensive ceiling on venue- or metadata-supplied taker-delay headroom (operator max is 5s)
+const MAX_TAKER_DELAY_MS: u64 = 15_000;
+const BINARY_OPTION_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const INTEGRATOR_AUTO_APPROVAL_MAX_TTL_MS: i64 = 5 * 365 * 24 * 60 * 60 * 1_000;
 const INTEGRATOR_AUTO_APPROVAL_MAX_FEE_TICK: u32 = 0;
 const NONCE_CONNECTION_EPOCH_UNAVAILABLE: u64 = u64::MAX;
@@ -276,6 +284,7 @@ pub struct LighterExecutionClient {
     dispatch: WsDispatchState,
     nonce_recovery_inflight: Arc<AtomicBool>,
     auth_refresh_notify: Arc<tokio::sync::Notify>,
+    binary_option_state: BinaryOptionExecutionState,
     binary_option_close_barrier: Arc<Mutex<BinaryOptionCloseBarrier>>,
     binary_option_close_registration: Option<CloseBarrierRegistration>,
 }
@@ -415,6 +424,7 @@ impl LighterExecutionClient {
             dispatch: WsDispatchState::new(),
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            binary_option_state: BinaryOptionExecutionState::default(),
             binary_option_close_barrier: Arc::new(Mutex::new(BinaryOptionCloseBarrier::default())),
             binary_option_close_registration: None,
         })
@@ -773,6 +783,7 @@ impl LighterExecutionClient {
         let stale = self.dispatch.take_pending_sendtx();
         warn_pending_sendtx_unknown(&stale, "session shutdown");
         self.dispatch.clear_unanswered_creates();
+        self.dispatch.clear_acked_delayed_txs();
         self.nonce_recovery_inflight.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
@@ -847,27 +858,50 @@ impl LighterExecutionClient {
             .parse_instrument_details(&response, false)?;
 
         if let Some(bo_config) = self.binary_options_config() {
+            let bo_requested_at = self.clock.get_time_ns();
+            let rest_fetch_epoch = self.binary_option_state.current_epoch();
             let events = self
                 .http_client
                 .fetch_binary_option_events(bo_config)
                 .await
                 .context("failed to request Lighter binary option events")?;
-            let binary_options =
-                self.http_client
-                    .parse_binary_option_events(&events, Some(bo_config), false)?;
-            instruments.extend(binary_options);
+            let binary_options = self
+                .http_client
+                .parse_binary_option_events_with_lifecycle_at(
+                    &events,
+                    Some(bo_config),
+                    false,
+                    bo_requested_at,
+                )?;
+
+            for (instrument, lifecycle) in binary_options {
+                let status = lifecycle.status;
+                self.binary_option_state.record_lifecycle(
+                    &instrument,
+                    lifecycle,
+                    bo_requested_at,
+                    rest_fetch_epoch,
+                );
+                instruments.push((instrument, status));
+            }
         }
 
         let count = instruments.len();
         let data_sender = try_get_data_event_sender();
 
         for (instrument, _) in instruments {
+            let is_binary_option = matches!(instrument, InstrumentAny::BinaryOption(_));
+            let min_cached_ts = if is_binary_option {
+                instrument.ts_init()
+            } else {
+                requested_at
+            };
+
             let current = LIGHTER_INSTRUMENT_CACHE
                 .get(&instrument.id())
-                .filter(|cached| cached.ts_init() > requested_at)
+                .filter(|cached| cached.ts_init() > min_cached_ts)
                 .map(|cached| cached.value().clone())
                 .unwrap_or(instrument);
-            let is_binary_option = matches!(current, InstrumentAny::BinaryOption(_));
             Self::apply_instrument(&self.registry, &self.ws_client, current.clone());
             if is_binary_option && let Some(sender) = &data_sender {
                 let data = current.into();
@@ -1447,6 +1481,17 @@ impl LighterExecutionClient {
                 }
 
                 log::debug!("Subscribed to Lighter account streams: account_index={account_index}",);
+
+                if self.binary_options_config().is_some()
+                    && let Err(e) = ws_guard
+                        .client_mut()
+                        .subscribe_binary_option_market_stats(LighterMarketSelection::All)
+                        .await
+                {
+                    log::warn!(
+                        "Failed to subscribe to Lighter bo_market_stats/all on execution stream: {e}",
+                    );
+                }
             } else {
                 log::warn!(
                     "Lighter execution client has no credentials: account streams not subscribed; \
@@ -1491,6 +1536,8 @@ impl LighterExecutionClient {
         let credential_for_loop = self.credential.clone();
         let http_client_for_loop = self.http_client.clone();
         let registry_for_loop = Arc::clone(&self.registry);
+        let binary_option_state_for_loop = self.binary_option_state.clone();
+        let bo_config_for_loop = self.binary_options_config().cloned();
         let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
         let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
         let nonce_ready_connection_epoch = Arc::clone(&self.nonce_ready_connection_epoch);
@@ -1764,7 +1811,22 @@ impl LighterExecutionClient {
                                         }
                                     }
                                     dispatch.retain_unanswered_creates(stale);
+                                    spawn_reconnected_delayed_probes(
+                                        &dispatch,
+                                        disconnected_epoch,
+                                        clock_for_loop.get_time_ns(),
+                                        context,
+                                    );
                                 }
+                                spawn_binary_option_reconnect_refresh(
+                                    bo_config_for_loop.as_ref(),
+                                    &http_client_for_loop,
+                                    &registry_for_loop,
+                                    &ws_client,
+                                    &binary_option_state_for_loop,
+                                    clock_for_loop,
+                                    &pending_tasks_for_loop,
+                                );
 
                                 if let Some(credential) = &credential_for_loop {
                                     match refresh_nonce_baseline(
@@ -1796,14 +1858,26 @@ impl LighterExecutionClient {
                             }
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
+                                let now = clock_for_loop.get_time_ns();
                                 let acked = match message {
-                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, .. } => {
-                                        handle_send_tx_ack_for_connection(&dispatch, account_index, connection_epoch, code, tx_hash.as_deref()).into_iter().collect()
+                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, metadata } => {
+                                        handle_send_tx_ack_with_delay(
+                                            &dispatch,
+                                            account_index,
+                                            connection_epoch,
+                                            code,
+                                            tx_hash.as_deref(),
+                                            metadata.predicted_execution_time_ms,
+                                            now,
+                                        )
+                                        .into_iter()
+                                        .collect::<Vec<_>>()
                                     }
-                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, .. } => {
+                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, metadata } => {
                                         let (acked, resync) = handle_send_tx_batch_result(
                                             &dispatch, &emitter, account_index, connection_epoch,
-                                            clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes,
+                                            now, &id, code, &message, &tx_hashes,
+                                            metadata.predicted_execution_time_ms,
                                         );
 
                                         if resync
@@ -1939,6 +2013,21 @@ impl LighterExecutionClient {
                                     }
                                 }
                             }
+                            Some(NautilusWsMessage::BinaryOptionMarketStats { stats, .. }) => {
+                                if let Some(instrument_id) =
+                                    registry_for_loop.instrument_id(stats.market_id)
+                                {
+                                    binary_option_state_for_loop
+                                        .apply_market_stats(instrument_id, &stats);
+                                }
+                            }
+                            Some(NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
+                                market_id,
+                            }) => {
+                                log::warn!(
+                                    "Lighter execution bo_market_stats subscription failed: market_id={market_id}",
+                                );
+                            }
                             // Public market data variants reach the execution
                             // stream only if the user shares a websocket clone
                             // with the data client (no production caller does).
@@ -1950,11 +2039,7 @@ impl LighterExecutionClient {
                                 | NautilusWsMessage::Bar(_)
                                 | NautilusWsMessage::MarkPrice(_)
                                 | NautilusWsMessage::IndexPrice(_)
-                                | NautilusWsMessage::FundingRate(_)
-                                | NautilusWsMessage::BinaryOptionMarketStats { .. }
-                                | NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
-                                    ..
-                                },
+                                | NautilusWsMessage::FundingRate(_),
                             ) => {}
                             None => {
                                 log::debug!("Lighter execution next_event returned None");
@@ -2161,6 +2246,9 @@ impl LighterExecutionClient {
         })?;
 
         let instrument = self.core.cache().try_instrument(&instrument_id)?.clone();
+        let binary_option_market = is_lighter_binary_option_order(order, Some(&instrument))
+            .then(|| self.validate_binary_option_market(&instrument))
+            .transpose()?;
 
         let order_kind = nautilus_to_lighter_order_type(order.order_type())?;
 
@@ -2210,7 +2298,17 @@ impl LighterExecutionClient {
                     quote.bid_price.as_decimal()
                 };
 
-                derive_market_order_price_ticks(base, is_buy, price_precision, slippage_bps)?
+                if let Some(state) = &binary_option_market {
+                    derive_binary_option_market_order_price_ticks(
+                        base,
+                        is_buy,
+                        price_precision,
+                        slippage_bps,
+                        state.settlement_cap,
+                    )?
+                } else {
+                    derive_market_order_price_ticks(base, is_buy, price_precision, slippage_bps)?
+                }
             }
             OrderType::StopMarket | OrderType::MarketIfTouched => {
                 let trigger = order.trigger_price().ok_or_else(|| {
@@ -2253,6 +2351,27 @@ impl LighterExecutionClient {
             );
         }
 
+        let own_delay_ms = if let Some(state) = &binary_option_market {
+            let limit_price = (order.order_type() == OrderType::Limit)
+                .then(|| order.price())
+                .flatten();
+            validate_binary_option_increments_and_price(
+                &instrument,
+                order.quantity(),
+                limit_price,
+                price_ticks,
+                state.settlement_cap,
+            )?;
+
+            if order.is_post_only() {
+                0
+            } else {
+                state.effective_taker_delay_ms()
+            }
+        } else {
+            0
+        };
+
         validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)?;
 
         Ok(CreateOrderPlan {
@@ -2260,11 +2379,15 @@ impl LighterExecutionClient {
             market_index,
             base_amount,
             price: price_ticks,
+            price_precision,
+            size_precision: instrument.size_precision(),
             order_type: order_kind as u8,
             time_in_force: tif as u8,
             trigger_price: trigger_price_ticks,
             order_expiry,
             attributes,
+            is_binary_option: binary_option_market.is_some(),
+            own_delay_ms,
         })
     }
 
@@ -2300,6 +2423,16 @@ impl LighterExecutionClient {
         orders: &[OrderAny],
         params: Option<&Params>,
     ) -> anyhow::Result<CreateGroupPlan> {
+        {
+            let cache = self.core.cache();
+            anyhow::ensure!(
+                !orders.iter().any(|order| {
+                    is_lighter_binary_option_order(order, cache.instrument(&order.instrument_id()))
+                }),
+                "Lighter binary option markets do not support conditional or linked order groups"
+            );
+        }
+
         let (grouping_type, indices) = grouped_order_indices(orders)?;
         let mut plans = Vec::with_capacity(indices.len());
         for index in indices {
@@ -2339,11 +2472,13 @@ impl LighterExecutionClient {
         Ok(FanoutDispatchContext {
             clock: self.clock,
             chain_id: self.config.chain_id(),
+            use_gtd: self.config.use_gtd,
             integrator_account_index: self.integrator_account_index(),
             emitter: self.emitter.clone(),
             credential: credential.clone(),
             http_client: self.http_client.clone(),
             registry: Arc::clone(&self.registry),
+            binary_option_state: self.binary_option_state.clone(),
             ws_client: self.ws_client.clone(),
             tx_rate_limiter: Arc::clone(&self.tx_rate_limiter),
             tx_send_sequencer: self.tx_send_sequencer.clone(),
@@ -2685,6 +2820,7 @@ impl LighterExecutionClient {
             nonce,
             api_key_index,
             tx_hash,
+            own_delay_ms,
             mut send_reservation,
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
@@ -2701,7 +2837,10 @@ impl LighterExecutionClient {
             send_reservation.wait_for_turn().await;
             await_tx_quota(&tx_rate_limiter).await;
 
-            let pending = PendingSendTx {
+            let submitted_at = clock.get_time_ns();
+            let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
+
+            let mut pending = PendingSendTx {
                 batch_id: None,
                 connection_epoch,
                 kind: PendingSendTxKind::Modify {
@@ -2711,7 +2850,8 @@ impl LighterExecutionClient {
                     client_order_id,
                     venue_order_id,
                 },
-                submitted_at: clock.get_time_ns(),
+                submitted_at,
+                expected_delay_ms: 0,
                 nonce,
                 nonce_hold_until: Some(send_reservation.expired_at),
                 nonce_allocation_id: send_reservation.allocation.id,
@@ -2719,7 +2859,12 @@ impl LighterExecutionClient {
                 tx_hash,
             };
 
-            dispatch.enqueue_pending_sendtx(pending.clone());
+            pending.expected_delay_ms = dispatch.enqueue_pending_sendtx_with_delay(
+                credential.account_index(),
+                pending.clone(),
+                now_ms,
+                own_delay_ms,
+            );
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
@@ -2813,8 +2958,9 @@ impl LighterExecutionClient {
         cmd: &ModifyOrder,
         credential: &Credential,
     ) -> anyhow::Result<PreparedModifyOrder> {
-        let plan = self.prepare_modify_order_plan(cmd)?;
+        let mut plan = self.prepare_modify_order_plan(cmd)?;
         let context = self.fanout_dispatch_context(credential)?;
+        context.revalidate_binary_option_modify_plan(&mut plan)?;
         let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
         context.sign_modify_order(&plan, reserved, signer)
@@ -2855,6 +3001,13 @@ impl LighterExecutionClient {
             .cache()
             .try_instrument(&cmd.instrument_id)?
             .clone();
+
+        let binary_option_market = if is_lighter_binary_option_order(&order, Some(&instrument)) {
+            validate_binary_option_modify_order(&order, cmd)?;
+            Some(self.validate_binary_option_market(&instrument)?)
+        } else {
+            None
+        };
 
         let new_qty = cmd.quantity.unwrap_or(order.quantity());
         anyhow::ensure!(
@@ -2902,7 +3055,7 @@ impl LighterExecutionClient {
 
         // Market-style stops carry no limit price; Lighter still needs a worst-
         // acceptable `price` cap, derived from the trigger and slippage like submit.
-        let price_ticks = match order.order_type() {
+        let (new_limit_price, price_ticks) = match order.order_type() {
             OrderType::StopMarket | OrderType::MarketIfTouched => {
                 let trigger = new_trigger.ok_or_else(|| {
                     anyhow::anyhow!("{:?} orders require a trigger_price", order.order_type())
@@ -2911,19 +3064,25 @@ impl LighterExecutionClient {
                 let is_buy = matches!(order.order_side(), OrderSide::Buy);
                 let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref())?;
 
-                derive_market_order_price_ticks(
-                    trigger.as_decimal(),
-                    is_buy,
-                    price_precision,
-                    slippage_bps,
-                )?
+                (
+                    None,
+                    derive_market_order_price_ticks(
+                        trigger.as_decimal(),
+                        is_buy,
+                        price_precision,
+                        slippage_bps,
+                    )?,
+                )
             }
             _ => {
                 let new_price = cmd.price.or(order.price()).ok_or_else(|| {
                     anyhow::anyhow!("modify_order requires a price (none on order or command)")
                 })?;
 
-                price_to_ticks(&new_price, price_precision)?
+                (
+                    Some(new_price),
+                    price_to_ticks(&new_price, price_precision)?,
+                )
             }
         };
 
@@ -2965,7 +3124,19 @@ impl LighterExecutionClient {
             );
         }
 
-        validate_order_amount(&instrument, new_qty, price_ticks, price_precision)?;
+        validate_modify_order_amount(
+            &instrument,
+            binary_option_market.as_ref(),
+            new_qty,
+            new_limit_price,
+            price_ticks,
+            price_precision,
+            base_amount,
+            reduced_amount,
+        )?;
+        let own_delay_ms = binary_option_market
+            .as_ref()
+            .map_or(0, BinaryOptionMarketState::effective_taker_delay_ms);
         self.dispatch.set_pending_modify_shape(
             cmd,
             OrderShapeSnapshot {
@@ -3002,10 +3173,42 @@ impl LighterExecutionClient {
             market_index,
             venue_index,
             base_amount,
+            reduced_amount,
+            new_qty,
+            new_limit_price,
             price: price_ticks,
+            price_precision,
+            size_precision: instrument.size_precision(),
             trigger_price: trigger_price_ticks,
             order_version,
+            is_binary_option: binary_option_market.is_some(),
+            own_delay_ms,
         })
+    }
+
+    fn validate_binary_option_market(
+        &self,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<BinaryOptionMarketState> {
+        anyhow::ensure!(
+            self.binary_options_config().is_some(),
+            "Lighter execution client requires `binary_options` configuration to submit or modify binary option orders ({})",
+            instrument.id(),
+        );
+
+        let state = self
+            .binary_option_state
+            .resolve(instrument)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Lighter binary option market state unavailable for {}",
+                    instrument.id(),
+                )
+            })?;
+
+        let now_ms = self.clock.get_time_ms() as i64;
+        validate_binary_option_tradable(instrument, &state, now_ms)?;
+        Ok(state)
     }
 
     fn order_venue_id_for_command(&self, order: &OrderAny) -> Option<VenueOrderId> {
@@ -3120,6 +3323,7 @@ impl LighterExecutionClient {
                 connection_epoch,
                 kind: PendingSendTxKind::Other,
                 submitted_at: clock.get_time_ns(),
+                expected_delay_ms: 0,
                 nonce: captured_nonce,
                 nonce_hold_until: Some(send_reservation.expired_at),
                 nonce_allocation_id: send_reservation.allocation.id,
@@ -3604,6 +3808,7 @@ struct PreparedCreateOrder {
     nonce: i64,
     api_key_index: u8,
     tx_hash: String,
+    own_delay_ms: u64,
     send_reservation: TxSendReservation,
 }
 
@@ -3612,11 +3817,15 @@ struct CreateOrderPlan {
     market_index: i64,
     base_amount: i64,
     price: u32,
+    price_precision: u8,
+    size_precision: u8,
     order_type: u8,
     time_in_force: u8,
     trigger_price: u32,
     order_expiry: i64,
     attributes: L2TxAttributes,
+    is_binary_option: bool,
+    own_delay_ms: u64,
 }
 
 impl CreateOrderPlan {
@@ -3668,11 +3877,13 @@ struct CancelOrderPlan {
 struct FanoutDispatchContext {
     clock: &'static AtomicTime,
     chain_id: u32,
+    use_gtd: bool,
     integrator_account_index: Option<u64>,
     emitter: ExecutionEventEmitter,
     credential: Credential,
     http_client: LighterHttpClient,
     registry: Arc<MarketRegistry>,
+    binary_option_state: BinaryOptionExecutionState,
     ws_client: LighterWebSocketClient,
     tx_rate_limiter: Arc<LighterTxRateLimiter>,
     tx_send_sequencer: TxSendSequencer,
@@ -3777,17 +3988,25 @@ impl FanoutDispatchContext {
                     }
                 }
 
-                dispatch.enqueue_pending_sendtx(PendingSendTx {
-                    batch_id: None,
-                    connection_epoch,
-                    kind: PendingSendTxKind::Other,
-                    submitted_at: clock.get_time_ns(),
-                    nonce: context.nonce,
-                    nonce_hold_until: Some(send_reservation.expired_at),
-                    nonce_allocation_id: send_reservation.allocation.id,
-                    api_key_index: context.api_key_index,
-                    tx_hash: dispatched_hash.clone(),
-                });
+                let submitted_at = clock.get_time_ns();
+                let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
+                dispatch.enqueue_pending_sendtx_with_delay(
+                    context.account_index,
+                    PendingSendTx {
+                        batch_id: None,
+                        connection_epoch,
+                        kind: PendingSendTxKind::Other,
+                        submitted_at,
+                        expected_delay_ms: 0,
+                        nonce: context.nonce,
+                        nonce_hold_until: Some(send_reservation.expired_at),
+                        nonce_allocation_id: send_reservation.allocation.id,
+                        api_key_index: context.api_key_index,
+                        tx_hash: dispatched_hash.clone(),
+                    },
+                    now_ms,
+                    0,
+                );
 
                 rollback_guard.disarm();
                 let response = ws_client.send_tx_on_connection(
@@ -3965,14 +4184,48 @@ impl FanoutDispatchContext {
         }
     }
 
+    fn revalidate_binary_option_modify_plan(
+        &self,
+        plan: &mut ModifyOrderPlan,
+    ) -> anyhow::Result<()> {
+        if !plan.is_binary_option {
+            return Ok(());
+        }
+
+        let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
+        let state = self
+            .binary_option_state
+            .validate_live_signing_state(plan.instrument_id, now_ms)?;
+        validate_binary_option_signing_precision(
+            &state.instrument,
+            plan.price_precision,
+            plan.size_precision,
+        )?;
+        validate_modify_order_amount(
+            &state.instrument,
+            Some(&state),
+            plan.new_qty,
+            plan.new_limit_price,
+            plan.price,
+            plan.price_precision,
+            plan.base_amount,
+            plan.reduced_amount,
+        )?;
+        plan.own_delay_ms = state.effective_taker_delay_ms();
+        Ok(())
+    }
+
     fn sign_batch_plan(&self, plan: &BatchOrderPlan) -> anyhow::Result<PreparedBatchTx> {
         match plan {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
+                let mut refreshed_plan = plan.clone();
+                self.revalidate_binary_option_modify_plan(&mut refreshed_plan)?;
+
                 let signer = self.credential.tx_signer()?;
                 let reserved = self.build_tx_context()?;
-                self.sign_modify_order(plan, reserved, signer)
+                self.sign_modify_order(&refreshed_plan, reserved, signer)
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
@@ -4119,7 +4372,44 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
-        self.validate_day_expiry(plan)?;
+        self.validate_signing_expiry(plan)?;
+
+        let own_delay_ms = if plan.is_binary_option {
+            let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
+            let state = self
+                .binary_option_state
+                .validate_live_signing_state(plan.order.instrument_id(), now_ms)?;
+            validate_binary_option_signing_precision(
+                &state.instrument,
+                plan.price_precision,
+                plan.size_precision,
+            )?;
+            let limit_price = (plan.order.order_type() == OrderType::Limit)
+                .then(|| plan.order.price())
+                .flatten();
+            validate_binary_option_increments_and_price(
+                &state.instrument,
+                plan.order.quantity(),
+                limit_price,
+                plan.price,
+                state.settlement_cap,
+            )?;
+            validate_order_amount(
+                &state.instrument,
+                plan.order.quantity(),
+                plan.price,
+                plan.price_precision,
+            )?;
+
+            if plan.order.is_post_only() {
+                0
+            } else {
+                state.effective_taker_delay_ms()
+            }
+        } else {
+            plan.own_delay_ms
+        };
+
         let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
@@ -4166,6 +4456,7 @@ impl FanoutDispatchContext {
             nonce,
             api_key_index,
             tx_hash: signed.tx_hash_hex(),
+            own_delay_ms,
             send_reservation,
         })
     }
@@ -4223,6 +4514,7 @@ impl FanoutDispatchContext {
                 connection_epoch: reserved.send_reservation.connection_epoch,
                 kind: PendingSendTxKind::CreateGroup { orders },
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: 0,
                 nonce: reserved.context.nonce,
                 nonce_hold_until: Some(reserved.send_reservation.expired_at),
                 nonce_allocation_id: reserved.send_reservation.allocation.id,
@@ -4231,6 +4523,30 @@ impl FanoutDispatchContext {
             },
             send_reservation: reserved.send_reservation,
         })
+    }
+
+    fn validate_signing_expiry(&self, plan: &CreateOrderPlan) -> anyhow::Result<()> {
+        self.validate_day_expiry(plan)?;
+
+        if plan.is_binary_option
+            && plan.order.time_in_force() == TimeInForce::Gtd
+            && let Some(expire_time) = plan.order.expire_time()
+        {
+            let now = self.clock.get_time_ns();
+            anyhow::ensure!(
+                expire_time > now,
+                "Lighter GTD expire_time has already elapsed before signing",
+            );
+            order_expiry_for(
+                plan.order.order_type(),
+                &plan.order.time_in_force(),
+                Some(expire_time),
+                now,
+                self.use_gtd,
+            )?;
+        }
+
+        Ok(())
     }
 
     fn validate_day_expiry(&self, plan: &CreateOrderPlan) -> anyhow::Result<()> {
@@ -4249,6 +4565,7 @@ impl FanoutDispatchContext {
             nonce,
             api_key_index,
             tx_hash,
+            own_delay_ms,
             mut send_reservation,
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
@@ -4258,20 +4575,28 @@ impl FanoutDispatchContext {
         log::debug!("Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
         await_tx_quota(&self.tx_rate_limiter).await;
-        self.dispatch.enqueue_pending_sendtx(PendingSendTx {
-            batch_id: None,
-            connection_epoch,
-            kind: PendingSendTxKind::Create {
-                order: Box::new(order.clone()),
-                client_order_index,
+        let submitted_at = self.clock.get_time_ns();
+        let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
+        self.dispatch.enqueue_pending_sendtx_with_delay(
+            self.credential.account_index(),
+            PendingSendTx {
+                batch_id: None,
+                connection_epoch,
+                kind: PendingSendTxKind::Create {
+                    order: Box::new(order.clone()),
+                    client_order_index,
+                },
+                submitted_at,
+                expected_delay_ms: 0,
+                nonce,
+                nonce_hold_until: Some(send_reservation.expired_at),
+                nonce_allocation_id: send_reservation.allocation.id,
+                api_key_index,
+                tx_hash: tx_hash.clone(),
             },
-            submitted_at: self.clock.get_time_ns(),
-            nonce,
-            nonce_hold_until: Some(send_reservation.expired_at),
-            nonce_allocation_id: send_reservation.allocation.id,
-            api_key_index,
-            tx_hash: tx_hash.clone(),
-        });
+            now_ms,
+            own_delay_ms,
+        );
 
         if let Err(e) = self
             .ws_client
@@ -4388,6 +4713,7 @@ impl FanoutDispatchContext {
             nonce: captured_nonce,
             api_key_index: captured_api_key_index,
             tx_hash: signed.tx_hash_hex(),
+            own_delay_ms: plan.own_delay_ms,
             send_reservation,
         })
     }
@@ -4476,6 +4802,7 @@ impl FanoutDispatchContext {
 
     async fn send_batch(&self, mut batch: Vec<PreparedBatchTx>) {
         let mut batch_ids = Vec::new();
+        let mut max_batch_delay_ms = 0_u64;
 
         while !batch.is_empty() {
             // Other commands can allocate nonces concurrently. Only consecutive
@@ -4490,28 +4817,59 @@ impl FanoutDispatchContext {
                 .map_or(batch.len(), |index| index + 1);
 
             let group: Vec<_> = batch.drain(..count).collect();
-            let id = self.send_batch_group(group).await;
+            let (id, group_delay_ms) = self.send_batch_group(group).await;
+            max_batch_delay_ms = max_batch_delay_ms.max(group_delay_ms);
             batch_ids.push(id);
         }
 
-        // Release every signed reservation before waiting so nonce refresh can proceed
-        let wait = async {
-            while self.dispatch.pending_sendtx.lock().iter().any(|pending| {
-                pending
-                    .batch_id
-                    .as_ref()
-                    .is_some_and(|id| batch_ids.contains(id))
-            }) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-
-        if tokio::time::timeout(BATCH_ACK_TIMEOUT, wait).await.is_err() {
+        if !self.await_batch_acks(&batch_ids, max_batch_delay_ms).await {
             log::warn!("Lighter batch acknowledgement timed out: ids={batch_ids:?}");
         }
     }
 
-    async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> String {
+    async fn await_batch_acks(&self, batch_ids: &[String], initial_max_delay_ms: u64) -> bool {
+        // Release every signed reservation before waiting so nonce refresh can proceed.
+        // Re-read pending delays on each poll so predecessor ACK extensions widen the wait.
+        let mut max_batch_delay_ms = initial_max_delay_ms.min(MAX_TAKER_DELAY_MS);
+        let started_at = tokio::time::Instant::now();
+
+        loop {
+            let live_max_delay_ms = {
+                let pending = self.dispatch.pending_sendtx.lock();
+                let mut any_pending = false;
+                let mut max_delay = 0_u64;
+
+                for entry in pending.iter() {
+                    if entry
+                        .batch_id
+                        .as_ref()
+                        .is_some_and(|id| batch_ids.contains(id))
+                    {
+                        any_pending = true;
+                        max_delay = max_delay.max(entry.expected_delay_ms);
+                    }
+                }
+
+                any_pending.then_some(max_delay)
+            };
+
+            let Some(live_delay_ms) = live_max_delay_ms else {
+                return true;
+            };
+
+            max_batch_delay_ms = max_batch_delay_ms.max(live_delay_ms.min(MAX_TAKER_DELAY_MS));
+            let ack_timeout = BATCH_ACK_TIMEOUT + Duration::from_millis(max_batch_delay_ms);
+            let elapsed = started_at.elapsed();
+            if elapsed >= ack_timeout {
+                return false;
+            }
+
+            let remaining = ack_timeout.saturating_sub(elapsed);
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+        }
+    }
+
+    async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> (String, u64) {
         let connection_epoch = group[0].send_reservation.connection_epoch;
         let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
         group[0].send_reservation.wait_for_turn().await;
@@ -4535,10 +4893,15 @@ impl FanoutDispatchContext {
             .expect("transaction strings serialize"),
         };
 
+        let mut max_delay_ms = 0_u64;
+
         for prepared in &mut group {
+            let submitted_at = self.clock.get_time_ns();
+            let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
             prepared.pending.batch_id = Some(id.clone());
-            prepared.pending.submitted_at = self.clock.get_time_ns();
-            self.enqueue_batch_tx(prepared);
+            prepared.pending.submitted_at = submitted_at;
+            let expected_delay_ms = self.enqueue_pending_batch_tx(&mut prepared.pending, now_ms);
+            max_delay_ms = max_delay_ms.max(expected_delay_ms);
         }
 
         let result = self
@@ -4563,19 +4926,34 @@ impl FanoutDispatchContext {
             prepared.send_reservation.release();
         }
 
-        id
+        (id, max_delay_ms)
     }
 
-    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) {
-        for (order, _) in prepared.pending.kind.creates() {
+    fn enqueue_pending_batch_tx(&self, pending: &mut PendingSendTx, now_ms: i64) -> u64 {
+        for (order, _) in pending.kind.creates() {
             self.emitter.emit_order_submitted(order);
         }
 
-        self.dispatch
-            .enqueue_pending_sendtx(prepared.pending.clone());
-        if matches!(prepared.pending.kind, PendingSendTxKind::Modify { .. }) {
-            spawn_order_probe(&prepared.pending, self.probe_context(), false);
+        let own_delay_ms = pending.expected_delay_ms;
+        let expected_delay_ms = self.dispatch.enqueue_pending_sendtx_with_delay(
+            self.credential.account_index(),
+            pending.clone(),
+            now_ms,
+            own_delay_ms,
+        );
+        pending.expected_delay_ms = expected_delay_ms;
+        if matches!(pending.kind, PendingSendTxKind::Modify { .. }) {
+            spawn_order_probe(pending, self.probe_context(), false);
         }
+
+        expected_delay_ms
+    }
+
+    #[cfg(test)]
+    fn enqueue_batch_tx(&self, prepared: &PreparedBatchTx) {
+        let mut pending = prepared.pending.clone();
+        let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
+        self.enqueue_pending_batch_tx(&mut pending, now_ms);
     }
 
     fn handle_batch_send_failure(&self, prepared: &PreparedBatchTx, error: &LighterWsError) {
@@ -4619,24 +4997,32 @@ impl FanoutDispatchContext {
     }
 
     fn enqueue_cancel_order(&self, prepared: &PreparedCancelOrder, emit_cancel_rejected: bool) {
-        self.dispatch.enqueue_pending_sendtx(PendingSendTx {
-            batch_id: None,
-            connection_epoch: prepared.send_reservation.connection_epoch,
-            kind: PendingSendTxKind::Cancel {
-                command_id: prepared.command_id,
-                emit_cancel_rejected,
-                strategy_id: prepared.strategy_id,
-                instrument_id: prepared.instrument_id,
-                client_order_id: prepared.client_order_id,
-                venue_order_id: prepared.venue_order_id,
+        let submitted_at = self.clock.get_time_ns();
+        let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
+        self.dispatch.enqueue_pending_sendtx_with_delay(
+            self.credential.account_index(),
+            PendingSendTx {
+                batch_id: None,
+                connection_epoch: prepared.send_reservation.connection_epoch,
+                kind: PendingSendTxKind::Cancel {
+                    command_id: prepared.command_id,
+                    emit_cancel_rejected,
+                    strategy_id: prepared.strategy_id,
+                    instrument_id: prepared.instrument_id,
+                    client_order_id: prepared.client_order_id,
+                    venue_order_id: prepared.venue_order_id,
+                },
+                submitted_at,
+                expected_delay_ms: 0,
+                nonce: prepared.nonce,
+                nonce_hold_until: Some(prepared.send_reservation.expired_at),
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
+                api_key_index: prepared.api_key_index,
+                tx_hash: prepared.tx_hash.clone(),
             },
-            submitted_at: self.clock.get_time_ns(),
-            nonce: prepared.nonce,
-            nonce_hold_until: Some(prepared.send_reservation.expired_at),
-            nonce_allocation_id: prepared.send_reservation.allocation.id,
-            api_key_index: prepared.api_key_index,
-            tx_hash: prepared.tx_hash.clone(),
-        });
+            now_ms,
+            0,
+        );
     }
 
     fn handle_cancel_send_failure(
@@ -4725,21 +5111,45 @@ async fn refresh_nonce_baseline(
     let api_key_index = credential.api_key_index();
     let now_ms = (now.as_u64() / 1_000_000) as i64;
     let expiry_cutoff = now_ms.saturating_sub(TX_EXPIRY_CLOCK_MARGIN_MS);
+
+    // Snapshot the highest locally held nonce before querying REST so a delayed transaction that
+    // resolves while `get_next_nonce` is in flight cannot let a stale response reset the baseline.
+    let pre_fetch_max_held_nonce = {
+        let pending = dispatch.pending_sendtx.lock();
+
+        let pending_max = pending
+            .iter()
+            .filter(|entry| {
+                entry.api_key_index == api_key_index
+                    && entry
+                        .nonce_hold_until
+                        .is_some_and(|expiry| expiry >= expiry_cutoff)
+            })
+            .map(|entry| entry.nonce)
+            .max();
+
+        let delayed_max = dispatch.max_active_delayed_nonce_hold(api_key_index, expiry_cutoff);
+        pending_max.max(delayed_max)
+    };
+
     let next_nonce = http_client
         .get_next_nonce(account_index, api_key_index)
         .await?
         .nonce;
 
-    // Sample time before the venue read so an expired frame cannot race the new baseline
+    // Hold `pending_sendtx` across both checks in the same lock order as ACK transfer so a
+    // concurrent `SendTxAck` cannot slip an unresolved delayed nonce between the two tables
     let mut pending = dispatch.pending_sendtx.lock();
     anyhow::ensure!(
-        !pending.iter().any(|pending| {
-            pending.api_key_index == api_key_index
-                && pending.nonce >= next_nonce
-                && pending
-                    .nonce_hold_until
-                    .is_some_and(|expiry| expiry >= expiry_cutoff)
-        }),
+        pre_fetch_max_held_nonce.is_none_or(|held| held < next_nonce)
+            && !pending.iter().any(|pending| {
+                pending.api_key_index == api_key_index
+                    && pending.nonce >= next_nonce
+                    && pending
+                        .nonce_hold_until
+                        .is_some_and(|expiry| expiry >= expiry_cutoff)
+            })
+            && !dispatch.has_active_delayed_nonce_hold(api_key_index, next_nonce, expiry_cutoff),
         "Lighter nonce recovery is waiting for unresolved transactions at or above {next_nonce}",
     );
     pending.retain(|pending| pending.connection_epoch >= connection_epoch);
@@ -4818,9 +5228,11 @@ struct PreparedModifyOrder {
     nonce: i64,
     api_key_index: u8,
     tx_hash: String,
+    own_delay_ms: u64,
     send_reservation: TxSendReservation,
 }
 
+#[derive(Clone)]
 struct ModifyOrderPlan {
     command_id: UUID4,
     client_order_id: ClientOrderId,
@@ -4830,9 +5242,16 @@ struct ModifyOrderPlan {
     market_index: i64,
     venue_index: i64,
     base_amount: i64,
+    reduced_amount: i64,
+    new_qty: Quantity,
+    new_limit_price: Option<Price>,
     price: u32,
+    price_precision: u8,
+    size_precision: u8,
     trigger_price: u32,
     order_version: Option<u64>,
+    is_binary_option: bool,
+    own_delay_ms: u64,
 }
 
 enum BatchOrderPlan {
@@ -4862,6 +5281,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                     client_order_index: prepared.client_order_index,
                 },
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: prepared.own_delay_ms,
                 nonce: prepared.nonce,
                 nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
@@ -4889,6 +5309,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                     venue_order_id: prepared.venue_order_id,
                 },
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: prepared.own_delay_ms,
                 nonce: prepared.nonce,
                 nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
@@ -4917,6 +5338,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                     venue_order_id: prepared.venue_order_id,
                 },
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: 0,
                 nonce: prepared.nonce,
                 nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
@@ -5029,24 +5451,29 @@ impl Drop for TxDispatchGuard {
 // attribute only when one transaction is pending. An echoed hash is
 // authoritative: on a miss the entry was already consumed or never enqueued,
 // and a fallback would attribute the ack to the wrong tx.
-fn handle_send_tx_ack_for_connection(
+fn handle_send_tx_ack_with_delay(
     dispatch: &WsDispatchState,
     account_index: Option<i64>,
     connection_epoch: u64,
     code: i64,
     tx_hash: Option<&str>,
+    predicted_execution_time_ms: Option<i64>,
+    now: UnixNanos,
 ) -> Option<PendingSendTx> {
-    let popped = match tx_hash {
-        Some(hash) => {
-            let matched = dispatch.remove_pending_sendtx_by_hash(connection_epoch, hash);
-            if matched.is_none() {
-                log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
-            }
+    let popped = dispatch.ack_pending_sendtx_with_delay(
+        account_index,
+        connection_epoch,
+        tx_hash,
+        predicted_execution_time_ms,
+        now,
+        MAX_TAKER_DELAY_MS,
+    );
 
-            matched
-        }
-        None => dispatch.pop_pending_sendtx_if_only(connection_epoch),
-    };
+    if popped.is_none()
+        && let Some(hash) = tx_hash
+    {
+        log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
+    }
 
     if let (Some(pending), Some(account_index)) = (&popped, account_index)
         && pending.nonce_hold_until.is_some()
@@ -5067,6 +5494,25 @@ fn handle_send_tx_ack_for_connection(
     );
 
     popped
+}
+
+#[cfg(test)]
+fn handle_send_tx_ack_for_connection(
+    dispatch: &WsDispatchState,
+    account_index: Option<i64>,
+    connection_epoch: u64,
+    code: i64,
+    tx_hash: Option<&str>,
+) -> Option<PendingSendTx> {
+    handle_send_tx_ack_with_delay(
+        dispatch,
+        account_index,
+        connection_epoch,
+        code,
+        tx_hash,
+        None,
+        UnixNanos::default(),
+    )
 }
 
 fn promote_cancel_submission(dispatch: &WsDispatchState, pending: &PendingSendTx) {
@@ -5101,6 +5547,7 @@ fn handle_send_tx_batch_result(
     code: i64,
     message: &str,
     tx_hashes: &[String],
+    predicted_execution_time_ms: Option<i64>,
 ) -> (Vec<PendingSendTx>, bool) {
     let mut pending: Vec<_> = dispatch
         .pending_sendtx
@@ -5122,12 +5569,14 @@ fn handle_send_tx_batch_result(
             .iter()
             .filter(|pending| tx_hashes.contains(&pending.tx_hash))
             .filter_map(|pending| {
-                handle_send_tx_ack_for_connection(
+                handle_send_tx_ack_with_delay(
                     dispatch,
                     account_index,
                     connection_epoch,
                     code,
                     Some(&pending.tx_hash),
+                    predicted_execution_time_ms,
+                    now,
                 )
             })
             .collect();
@@ -5162,6 +5611,197 @@ fn handle_send_tx_batch_result(
     }
 
     (Vec::new(), resync)
+}
+
+async fn refresh_binary_option_markets(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    binary_option_state: &BinaryOptionExecutionState,
+    bo_config: &LighterBinaryOptionsConfig,
+    clock: &'static AtomicTime,
+) -> anyhow::Result<usize> {
+    let mut seen_market_ids = AHashSet::new();
+    let mut count = apply_refreshed_binary_option_batch(
+        http_client,
+        registry,
+        ws_client,
+        binary_option_state,
+        bo_config,
+        clock,
+        &mut seen_market_ids,
+    )
+    .await?;
+
+    // Refresh any non-settled recovered markets registered outside the discovery filters
+    let missing_ids: Vec<i64> = binary_option_state
+        .markets
+        .iter()
+        .filter(|entry| {
+            entry.market_id > 0
+                && entry.status != LighterMarketStatus::Settled
+                && !seen_market_ids.contains(&entry.market_id)
+        })
+        .map(|entry| entry.market_id)
+        .collect();
+
+    if let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&missing_ids)
+    {
+        count += apply_refreshed_binary_option_batch(
+            http_client,
+            registry,
+            ws_client,
+            binary_option_state,
+            &recovery_config,
+            clock,
+            &mut seen_market_ids,
+        )
+        .await?;
+    }
+
+    Ok(count)
+}
+
+async fn apply_refreshed_binary_option_batch(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    binary_option_state: &BinaryOptionExecutionState,
+    config: &LighterBinaryOptionsConfig,
+    clock: &'static AtomicTime,
+    seen_market_ids: &mut AHashSet<i64>,
+) -> anyhow::Result<usize> {
+    let requested_at = clock.get_time_ns();
+    let rest_fetch_epoch = binary_option_state.current_epoch();
+    let events = http_client
+        .fetch_binary_option_events(config)
+        .await
+        .context("failed to refresh Lighter binary option events")?;
+    let parsed = http_client.parse_binary_option_events_with_lifecycle_at(
+        &events,
+        Some(config),
+        false,
+        requested_at,
+    )?;
+    let count = parsed.len();
+    let data_sender = try_get_data_event_sender();
+
+    for (instrument, lifecycle) in parsed {
+        seen_market_ids.insert(lifecycle.market_id);
+
+        if !binary_option_state.record_lifecycle(
+            &instrument,
+            lifecycle,
+            requested_at,
+            rest_fetch_epoch,
+        ) {
+            continue;
+        }
+
+        LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
+        if let Some(sender) = &data_sender {
+            let _ = sender.send(DataEvent::Data(instrument.into()));
+        }
+    }
+
+    Ok(count)
+}
+
+fn spawn_binary_option_reconnect_refresh(
+    bo_config: Option<&LighterBinaryOptionsConfig>,
+    http_client: &LighterHttpClient,
+    registry: &Arc<MarketRegistry>,
+    ws_client: &LighterWebSocketClient,
+    binary_option_state: &BinaryOptionExecutionState,
+    clock: &'static AtomicTime,
+    pending_tasks: &TaskSpawner,
+) {
+    let Some(bo_config) = bo_config.cloned() else {
+        return;
+    };
+
+    let http_client = http_client.clone();
+    let registry = Arc::clone(registry);
+    let ws_client = ws_client.clone();
+    let binary_option_state = binary_option_state.clone();
+
+    let _ = pending_tasks.spawn(async move {
+        if let Err(e) = refresh_binary_option_markets(
+            &http_client,
+            &registry,
+            &ws_client,
+            &binary_option_state,
+            &bo_config,
+            clock,
+        )
+        .await
+        {
+            log::warn!("Failed to refresh Lighter binary option events after reconnect: {e:#}");
+        }
+    });
+}
+
+fn spawn_binary_option_periodic_refresh(client: &LighterExecutionClient) {
+    let Some(bo_config) = client.binary_options_config().cloned() else {
+        return;
+    };
+
+    let http_client = client.http_client.clone();
+    let registry = Arc::clone(&client.registry);
+    let ws_client = client.ws_client.clone();
+    let binary_option_state = client.binary_option_state.clone();
+    let clock = client.clock;
+    let cancellation_token = client.cancellation_token.clone();
+
+    if let Err(e) = client.pending_tasks.spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancellation_token.cancelled() => return,
+                () = tokio::time::sleep(BINARY_OPTION_REFRESH_INTERVAL) => {}
+            }
+
+            if let Err(e) = refresh_binary_option_markets(
+                &http_client,
+                &registry,
+                &ws_client,
+                &binary_option_state,
+                &bo_config,
+                clock,
+            )
+            .await
+            {
+                log::warn!("Failed periodic Lighter binary option events refresh: {e:#}");
+            }
+        }
+    }) {
+        log::warn!("Skipping Lighter binary option periodic refresh task: {e}");
+    }
+}
+
+fn spawn_reconnected_delayed_probes(
+    dispatch: &WsDispatchState,
+    disconnected_epoch: u64,
+    now: UnixNanos,
+    context: &AckedOrderProbeContext,
+) {
+    let now_ms = (now.as_u64() / 1_000_000) as i64;
+    let delayed_acked = dispatch.take_acked_delayed_txs_to_probe(disconnected_epoch, now_ms);
+    for (mut pending, exec_until_ms) in delayed_acked {
+        if !matches!(
+            pending.kind,
+            PendingSendTxKind::Create { .. } | PendingSendTxKind::CreateGroup { .. }
+        ) {
+            continue;
+        }
+
+        let remaining_ms = exec_until_ms
+            .saturating_sub(now_ms)
+            .clamp(0, MAX_TAKER_DELAY_MS as i64) as u64;
+        pending.submitted_at = now;
+        pending.expected_delay_ms = remaining_ms;
+        spawn_order_probe(&pending, context.clone(), true);
+        dispatch.retain_unanswered_creates(vec![pending]);
+    }
 }
 
 fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, receipt_only: bool) {
@@ -5207,9 +5847,18 @@ async fn run_order_probe(
     probe: Option<AckedOrderProbe>,
     context: AckedOrderProbeContext,
 ) {
+    let now = context.clock.get_time_ns();
+    let initial_delay_ms = action
+        .as_ref()
+        .map(|pending| pending.remaining_delay_ms(now))
+        .or_else(|| probe.as_ref().map(|probe| probe.remaining_delay_ms(now)))
+        .unwrap_or(0)
+        .min(MAX_TAKER_DELAY_MS);
+    let lookup_delay =
+        ACKED_ORDER_LOOKUP_DELAY.saturating_add(Duration::from_millis(initial_delay_ms));
     tokio::select! {
         () = context.cancellation_token.cancelled() => return,
-        () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+        () = tokio::time::sleep(lookup_delay) => {}
     }
 
     if let Some(pending) = action {
@@ -5274,6 +5923,34 @@ struct AckedOrderProbeContext {
 fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &AckedOrderProbeContext) {
     for tx in txs {
         apply_create_supersession(tx, context);
+
+        // Release delayed holds on terminal non-create transactions only; delayed creates stay in
+        // `acked_delayed_txs` until their create identity resolves so reconnect probes can still
+        // emit terminal rejection/acceptance events.
+        if matches!(
+            tx.status,
+            LighterTxStatus::Executed | LighterTxStatus::Failed
+        ) && tx.account_index == Some(context.credential.account_index())
+            && tx.tx_type.is_some_and(|tx_type| {
+                tx_type != LighterTxType::CreateOrder as u8
+                    && tx_type != LighterTxType::CreateGroupedOrders as u8
+            })
+            && let (Some(api_key_index), Some(nonce)) = (tx.api_key_index, tx.nonce)
+        {
+            let released_pending =
+                context
+                    .dispatch
+                    .release_acked_delayed_nonce(api_key_index, nonce, &tx.hash);
+
+            if released_pending && tx.status == LighterTxStatus::Executed {
+                let _ = context.dispatch.nonce_manager.ack_success(
+                    context.credential.account_index(),
+                    api_key_index,
+                    nonce,
+                );
+            }
+        }
+
         if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
             continue;
         }
@@ -5440,6 +6117,10 @@ async fn probe_acked_action(
 ) -> anyhow::Result<()> {
     let (client_order_id, _) = acked_action_identity(pending)?;
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
+        if await_acked_delayed_execution(&pending.tx_hash, context).await {
+            return Ok(());
+        }
+
         if !acked_action_is_pending(pending, context) && !action_can_settle_create(pending, context)
         {
             return Ok(());
@@ -5478,6 +6159,41 @@ async fn probe_acked_action(
     }
 
     Ok(())
+}
+
+async fn await_acked_delayed_execution(tx_hash: &str, context: &AckedOrderProbeContext) -> bool {
+    let mut waited_until_ms: Option<i64> = None;
+
+    loop {
+        let Some(exec_until_ms) = context.dispatch.tx_delayed_exec_until_ms(tx_hash) else {
+            return false;
+        };
+
+        if waited_until_ms.is_some_and(|prev| exec_until_ms <= prev) {
+            return false;
+        }
+
+        let now_ms = context.clock.get_time_ms() as i64;
+        let baseline_ms = waited_until_ms.map_or(now_ms, |prev| prev.max(now_ms));
+        let extra_ms = exec_until_ms
+            .saturating_sub(baseline_ms)
+            .clamp(0, MAX_TAKER_DELAY_MS as i64) as u64;
+
+        if extra_ms == 0 {
+            return false;
+        }
+
+        let cancelled = tokio::select! {
+            () = context.cancellation_token.cancelled() => true,
+            () = tokio::time::sleep(Duration::from_millis(extra_ms)) => false,
+        };
+
+        if cancelled {
+            return true;
+        }
+
+        waited_until_ms = Some(exec_until_ms);
+    }
 }
 
 fn recover_modify_from_order(order: &LighterOrder, context: &AckedOrderProbeContext) -> bool {
@@ -5748,6 +6464,17 @@ async fn resolve_acked_action(
         );
     }
 
+    if matches!(
+        tx.status,
+        LighterTxStatus::Executed | LighterTxStatus::Failed
+    ) {
+        context.dispatch.release_acked_delayed_nonce(
+            pending.api_key_index,
+            pending.nonce,
+            &pending.tx_hash,
+        );
+    }
+
     let is_modify = tx_type == LighterTxType::ModifyOrder;
 
     if !acked_action_is_pending(pending, context) {
@@ -5755,6 +6482,12 @@ async fn resolve_acked_action(
     }
 
     if let Some(detail) = tx_application_error(tx.status, &tx.event_info)? {
+        context.dispatch.release_acked_delayed_nonce(
+            pending.api_key_index,
+            pending.nonce,
+            &pending.tx_hash,
+        );
+
         let action = if is_modify { "modify" } else { "cancel" };
         let reason = format!("Lighter {action} transaction failed: {detail}");
         log::warn!("{reason} for nonce={}", pending.nonce);
@@ -6353,6 +7086,10 @@ async fn probe_acked_create(
     let mut transaction_executed = false;
 
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
+        if await_acked_delayed_execution(&probe.tx_hash, context).await {
+            return Ok(());
+        }
+
         if connection_epoch
             .is_some_and(|epoch| context.connection_epoch.load(Ordering::Acquire) != epoch)
         {
@@ -6490,6 +7227,7 @@ async fn probe_acked_create_tx(
         nonce,
         api_key_index,
         tx_hash,
+        ..
     } = probe;
 
     let client_order_id = order.client_order_id();
@@ -6812,9 +7550,16 @@ struct AckedOrderProbe {
     nonce: i64,
     api_key_index: u8,
     tx_hash: String,
+    submitted_at: UnixNanos,
+    expected_delay_ms: u64,
 }
 
 impl AckedOrderProbe {
+    fn remaining_delay_ms(&self, now: UnixNanos) -> u64 {
+        let elapsed_ms = now.as_u64().saturating_sub(self.submitted_at.as_u64()) / 1_000_000;
+        self.expected_delay_ms.saturating_sub(elapsed_ms)
+    }
+
     fn for_query(cmd: &QueryOrder, dispatch: &WsDispatchState) -> Option<Self> {
         if cmd.venue_order_id.is_some()
             || dispatch
@@ -6853,6 +7598,8 @@ impl AckedOrderProbe {
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
             tx_hash: pending.tx_hash.clone(),
+            submitted_at: pending.submitted_at,
+            expected_delay_ms: pending.expected_delay_ms,
         })
     }
 }
@@ -7352,9 +8099,11 @@ impl LighterExecutionClient {
 
         let registry = Arc::clone(&self.registry);
         let ws_client = self.ws_client.clone();
+        let binary_option_state = self.binary_option_state.clone();
         self.instrument_subscription = Some(InstrumentSubscription::new(
             get_instruments_pattern(self.venue()),
             TypedHandler::from(move |instrument: &InstrumentAny| {
+                binary_option_state.record_instrument(instrument);
                 Self::apply_instrument(&registry, &ws_client, instrument.clone());
             }),
         ));
@@ -7453,6 +8202,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
+        self.binary_option_state.record_instrument(&instrument);
         Self::apply_instrument(&self.registry, &self.ws_client, instrument);
     }
 
@@ -7680,6 +8430,8 @@ impl ExecutionClient for LighterExecutionClient {
 
             return Err(e);
         }
+
+        spawn_binary_option_periodic_refresh(self);
 
         setup_guard.disarm();
         self.core.set_connected();
@@ -11189,6 +11941,8 @@ async fn recover_binary_option_instrument_if_needed(
         return;
     };
 
+    let requested_at = get_atomic_clock_realtime().get_time_ns();
+
     let events = match http_client
         .fetch_binary_option_events(&recovery_config)
         .await
@@ -11200,16 +11954,18 @@ async fn recover_binary_option_instrument_if_needed(
         }
     };
 
-    let parsed =
-        match http_client.parse_binary_option_events(&events, Some(&recovery_config), false) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                log::warn!(
-                    "Failed to parse Lighter binary option instrument {instrument_id}: {e:?}"
-                );
-                return;
-            }
-        };
+    let parsed = match http_client.parse_binary_option_events_with_lifecycle_at(
+        &events,
+        Some(&recovery_config),
+        false,
+        requested_at,
+    ) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            log::warn!("Failed to parse Lighter binary option instrument {instrument_id}: {e:?}");
+            return;
+        }
+    };
 
     if let Some((instrument, _)) = parsed
         .into_iter()
@@ -11251,10 +12007,16 @@ async fn recover_binary_option_markets(
         return Ok(());
     };
 
+    let requested_at = get_atomic_clock_realtime().get_time_ns();
     let events = http_client
         .fetch_binary_option_events(&recovery_config)
         .await?;
-    let parsed = http_client.parse_binary_option_events(&events, Some(&recovery_config), false)?;
+    let parsed = http_client.parse_binary_option_events_with_lifecycle_at(
+        &events,
+        Some(&recovery_config),
+        false,
+        requested_at,
+    )?;
     let fallback_sender;
 
     let sender = match data_sender {
@@ -12698,6 +13460,12 @@ fn local_submit_denial_reason(
         ));
     }
 
+    if is_lighter_binary_option_order(order, instrument)
+        && let Some(reason) = binary_option_submit_denial_reason(order)
+    {
+        return Some(reason);
+    }
+
     nautilus_to_lighter_tif(
         order.order_type(),
         order.time_in_force(),
@@ -12708,6 +13476,41 @@ fn local_submit_denial_reason(
         let denied = OrderDeniedReason::UnsupportedTimeInForce(order.time_in_force());
         anyhow::anyhow!("{denied}; {e}")
     })
+}
+
+fn binary_option_submit_denial_reason(order: &OrderAny) -> Option<anyhow::Error> {
+    if !matches!(order.order_type(), OrderType::Limit | OrderType::Market) {
+        return Some(unsupported_order_type_denial(
+            order.order_type(),
+            "Lighter binary option markets support only MARKET and LIMIT orders",
+        ));
+    }
+
+    let detail = if order.is_reduce_only() {
+        "Lighter binary option markets do not support reduce_only orders"
+    } else if order.trigger_price().is_some() {
+        "Lighter binary option markets do not support trigger orders"
+    } else if is_grouped_order(order) || order.linked_order_ids().is_some_and(|ids| !ids.is_empty())
+    {
+        "Lighter binary option markets do not support conditional or linked order groups"
+    } else if order.is_post_only()
+        && (order.order_type() != OrderType::Limit
+            || !matches!(
+                order.time_in_force(),
+                TimeInForce::Gtc | TimeInForce::Gtd | TimeInForce::Day
+            ))
+    {
+        "Lighter binary option post_only orders require a resting LIMIT time in force (GTC, GTD, or DAY)"
+    } else {
+        return None;
+    };
+
+    Some(anyhow::anyhow!(
+        OrderDeniedReason::ValidationFailed {
+            detail: detail.to_string(),
+        }
+        .to_string(),
+    ))
 }
 
 fn unsupported_order_type_denial(order_type: OrderType, detail: &str) -> anyhow::Error {
@@ -12924,6 +13727,401 @@ fn is_lighter_spot_order(order: &OrderAny, instrument: Option<&InstrumentAny>) -
         || product_type_from_instrument_id(&order.instrument_id()) == Some(LighterProductType::Spot)
 }
 
+fn is_lighter_binary_option_order(order: &OrderAny, instrument: Option<&InstrumentAny>) -> bool {
+    instrument.is_some_and(|instrument| matches!(instrument, InstrumentAny::BinaryOption(_)))
+        || product_type_from_instrument_id(&order.instrument_id())
+            == Some(LighterProductType::BinaryOptions)
+}
+
+#[derive(Clone, Debug)]
+struct BinaryOptionMarketState {
+    market_id: i64,
+    status: LighterMarketStatus,
+    is_frozen: bool,
+    start_ms: i64,
+    end_ms: i64,
+    price_decimals: u8,
+    settlement_cap: i32,
+    taker_delay_ms: Option<u64>,
+    last_ws_status_epoch: u64,
+    last_instrument_ts_init: UnixNanos,
+    instrument: InstrumentAny,
+}
+
+impl BinaryOptionMarketState {
+    fn from_lifecycle(
+        instrument: InstrumentAny,
+        lifecycle: BinaryOptionBookLifecycle,
+        ts_init: UnixNanos,
+    ) -> Self {
+        Self {
+            market_id: lifecycle.market_id,
+            status: lifecycle.status,
+            is_frozen: lifecycle.is_frozen,
+            start_ms: lifecycle.start_ms,
+            end_ms: lifecycle.end_ms,
+            price_decimals: lifecycle.price_decimals,
+            settlement_cap: lifecycle.settlement_cap,
+            taker_delay_ms: lifecycle.taker_delay_ms,
+            last_ws_status_epoch: 0,
+            last_instrument_ts_init: ts_init,
+            instrument,
+        }
+    }
+
+    fn from_instrument(instrument: &InstrumentAny) -> Option<Self> {
+        let InstrumentAny::BinaryOption(bo) = instrument else {
+            return None;
+        };
+
+        let info = bo.info.as_ref();
+        let market_id = info
+            .and_then(|params| params.get_i64(MARKET_ID_INFO_KEY))
+            .or_else(|| binary_option_market_id_from_instrument_id(&bo.id))?;
+        let status = info
+            .and_then(|params| params.get_str("status"))
+            .and_then(|raw| raw.parse::<LighterMarketStatus>().ok())
+            .unwrap_or(LighterMarketStatus::Unknown);
+        let is_frozen = info
+            .and_then(|params| params.get_bool("is_frozen"))
+            .unwrap_or(false);
+        let start_ms = info
+            .and_then(|params| params.get_i64("start_timestamp"))
+            .unwrap_or_else(|| (bo.activation_ns.as_u64() / 1_000_000) as i64);
+        let end_ms = info
+            .and_then(|params| params.get_i64("end_timestamp"))
+            .unwrap_or_else(|| (bo.expiration_ns.as_u64() / 1_000_000) as i64);
+
+        let settlement_cap = info
+            .and_then(|params| params.get_i64("settlement_cap"))
+            .and_then(|cap| i32::try_from(cap).ok())
+            .or_else(|| {
+                let max_price = bo.max_price?;
+                let max_ticks = price_to_ticks(&max_price, bo.price_precision).ok()?;
+                i32::try_from(max_ticks).ok()?.checked_add(1)
+            })
+            .unwrap_or(0);
+
+        let taker_delay_ms = info
+            .and_then(|params| params.get_u64("taker_delay_ms"))
+            .or_else(|| {
+                info.and_then(|params| params.get("event_metadata"))
+                    .and_then(parse_taker_delay_ms)
+            });
+
+        Some(Self {
+            market_id,
+            status,
+            is_frozen,
+            start_ms,
+            end_ms,
+            price_decimals: bo.price_precision,
+            settlement_cap,
+            taker_delay_ms,
+            last_ws_status_epoch: 0,
+            last_instrument_ts_init: bo.ts_init,
+            instrument: instrument.clone(),
+        })
+    }
+
+    fn effective_taker_delay_ms(&self) -> u64 {
+        self.taker_delay_ms
+            .unwrap_or(BINARY_OPTION_DEFAULT_TAKER_DELAY_MS)
+            .min(MAX_TAKER_DELAY_MS)
+    }
+
+    fn update_from(&mut self, incoming: &Self, rest_fetch_epoch: Option<u64>) -> bool {
+        if incoming.last_instrument_ts_init < self.last_instrument_ts_init {
+            return false;
+        }
+
+        let incoming_rank = binary_option_settlement_rank(incoming.status);
+        let current_rank = binary_option_settlement_rank(self.status);
+        let in_settlement = current_rank >= 2;
+        let strictly_newer_snapshot =
+            incoming.last_instrument_ts_init > self.last_instrument_ts_init;
+        let post_ws_rest = self.last_ws_status_epoch == 0
+            || rest_fetch_epoch.is_some_and(|epoch| epoch >= self.last_ws_status_epoch);
+
+        if incoming_rank > current_rank {
+            if incoming_rank >= 2 || post_ws_rest {
+                self.status = incoming.status;
+            }
+        } else if !in_settlement {
+            if incoming.status != LighterMarketStatus::Active {
+                if post_ws_rest || strictly_newer_snapshot {
+                    self.status = incoming.status;
+                }
+            } else if post_ws_rest {
+                self.status = incoming.status;
+            }
+        }
+
+        self.market_id = incoming.market_id;
+        self.is_frozen = incoming.is_frozen;
+        self.start_ms = incoming.start_ms;
+        self.end_ms = incoming.end_ms;
+        self.price_decimals = incoming.price_decimals;
+        self.settlement_cap = incoming.settlement_cap;
+        self.taker_delay_ms = incoming.taker_delay_ms;
+        self.last_instrument_ts_init = incoming.last_instrument_ts_init;
+        self.instrument = incoming.instrument.clone();
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct BinaryOptionExecutionState {
+    markets: Arc<DashMap<InstrumentId, BinaryOptionMarketState>>,
+    status_epoch: Arc<AtomicU64>,
+}
+
+impl BinaryOptionExecutionState {
+    fn current_epoch(&self) -> u64 {
+        self.status_epoch.load(Ordering::Acquire)
+    }
+
+    fn record_lifecycle(
+        &self,
+        instrument: &InstrumentAny,
+        lifecycle: BinaryOptionBookLifecycle,
+        ts_init: UnixNanos,
+        rest_fetch_epoch: u64,
+    ) -> bool {
+        let instrument_id = instrument.id();
+        let incoming =
+            BinaryOptionMarketState::from_lifecycle(instrument.clone(), lifecycle, ts_init);
+        let mut applied = true;
+        self.markets
+            .entry(instrument_id)
+            .and_modify(|existing| {
+                applied = existing.update_from(&incoming, Some(rest_fetch_epoch));
+            })
+            .or_insert(incoming);
+
+        applied
+    }
+
+    fn record_instrument(&self, instrument: &InstrumentAny) {
+        let Some(incoming) = BinaryOptionMarketState::from_instrument(instrument) else {
+            return;
+        };
+
+        self.markets
+            .entry(instrument.id())
+            .and_modify(|existing| {
+                existing.update_from(&incoming, None);
+            })
+            .or_insert(incoming);
+    }
+
+    fn validate_live_signing_state(
+        &self,
+        instrument_id: InstrumentId,
+        now_ms: i64,
+    ) -> anyhow::Result<BinaryOptionMarketState> {
+        let state = self
+            .markets
+            .get(&instrument_id)
+            .map(|entry| entry.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Lighter binary option market state unavailable for {instrument_id}"
+                )
+            })?;
+
+        validate_binary_option_tradable_state(instrument_id, &state, now_ms)?;
+        Ok(state)
+    }
+
+    fn apply_market_stats(
+        &self,
+        instrument_id: InstrumentId,
+        stats: &LighterBinaryOptionMarketStats,
+    ) {
+        if !self.markets.contains_key(&instrument_id)
+            && let Some(cached) = LIGHTER_INSTRUMENT_CACHE.get(&instrument_id)
+        {
+            self.record_instrument(cached.value());
+        }
+
+        if !self.markets.contains_key(&instrument_id) {
+            return;
+        }
+
+        let ws_epoch = self.status_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+
+        if let Some(mut entry) = self.markets.get_mut(&instrument_id) {
+            let incoming_rank = binary_option_settlement_rank(stats.status);
+            let current_rank = binary_option_settlement_rank(entry.status);
+            if incoming_rank >= current_rank || current_rank < 2 {
+                entry.status = stats.status;
+                entry.last_ws_status_epoch = ws_epoch;
+            }
+        }
+    }
+
+    fn resolve(&self, instrument: &InstrumentAny) -> Option<BinaryOptionMarketState> {
+        if let Some(existing) = self.markets.get(&instrument.id())
+            && instrument.ts_init() <= existing.last_instrument_ts_init
+        {
+            return Some(existing.clone());
+        }
+
+        self.record_instrument(instrument);
+        self.markets
+            .get(&instrument.id())
+            .map(|entry| entry.clone())
+    }
+}
+
+const fn binary_option_settlement_rank(status: LighterMarketStatus) -> u8 {
+    match status {
+        LighterMarketStatus::Unknown => 0,
+        LighterMarketStatus::Inactive | LighterMarketStatus::Active => 1,
+        LighterMarketStatus::WaitingForSettlement => 2,
+        LighterMarketStatus::InSettlement => 3,
+        LighterMarketStatus::Settled => 4,
+    }
+}
+
+fn validate_binary_option_modify_order(order: &OrderAny, cmd: &ModifyOrder) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        order.order_type() == OrderType::Limit,
+        "Lighter binary option markets support modifying only LIMIT orders, was {:?}",
+        order.order_type(),
+    );
+    anyhow::ensure!(
+        !order.is_reduce_only(),
+        "Lighter binary option markets do not support reduce_only orders",
+    );
+    anyhow::ensure!(
+        cmd.trigger_price.is_none() && order.trigger_price().is_none(),
+        "Lighter binary option markets do not support trigger orders",
+    );
+    anyhow::ensure!(
+        !is_grouped_order(order) && order.linked_order_ids().is_none_or(|ids| ids.is_empty()),
+        "Lighter binary option markets do not support conditional or linked order groups",
+    );
+    Ok(())
+}
+
+fn validate_binary_option_tradable(
+    instrument: &InstrumentAny,
+    state: &BinaryOptionMarketState,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    validate_binary_option_tradable_state(instrument.id(), state, now_ms)
+}
+
+fn validate_binary_option_tradable_state(
+    instrument_id: InstrumentId,
+    state: &BinaryOptionMarketState,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    match state.status {
+        LighterMarketStatus::Active => {}
+        LighterMarketStatus::Inactive => {
+            anyhow::bail!(
+                "Lighter binary option market {instrument_id} is inactive (trading has not opened)",
+            );
+        }
+        LighterMarketStatus::WaitingForSettlement => {
+            anyhow::bail!(
+                "Lighter binary option market {instrument_id} is waiting for settlement (cancel-only)",
+            );
+        }
+        LighterMarketStatus::InSettlement => {
+            anyhow::bail!(
+                "Lighter binary option market {instrument_id} is in settlement (cancel-only)",
+            );
+        }
+        LighterMarketStatus::Settled => {
+            anyhow::bail!("Lighter binary option market {instrument_id} is settled");
+        }
+        LighterMarketStatus::Unknown => {
+            anyhow::bail!("Lighter binary option market {instrument_id} status is unknown");
+        }
+    }
+
+    anyhow::ensure!(
+        !state.is_frozen,
+        "Lighter binary option market {instrument_id} is frozen (cancel-only)",
+    );
+
+    if state.start_ms > 0 {
+        anyhow::ensure!(
+            now_ms >= state.start_ms,
+            "Lighter binary option market {instrument_id} is before trading window start ({now_ms} < {})",
+            state.start_ms,
+        );
+    }
+
+    anyhow::ensure!(
+        state.end_ms > 0 && now_ms < state.end_ms,
+        "Lighter binary option market {instrument_id} trading window has ended ({now_ms} >= {})",
+        state.end_ms,
+    );
+
+    Ok(())
+}
+
+fn validate_binary_option_signing_precision(
+    instrument: &InstrumentAny,
+    planned_price_precision: u8,
+    planned_size_precision: u8,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        instrument.price_precision() == planned_price_precision
+            && instrument.size_precision() == planned_size_precision,
+        "Lighter binary option precision changed before signing for {} (planned price={planned_price_precision}, size={planned_size_precision}; live price={}, size={})",
+        instrument.id(),
+        instrument.price_precision(),
+        instrument.size_precision(),
+    );
+
+    Ok(())
+}
+
+fn validate_binary_option_increments_and_price(
+    instrument: &InstrumentAny,
+    quantity: Quantity,
+    limit_price: Option<Price>,
+    price_ticks: u32,
+    settlement_cap: i32,
+) -> anyhow::Result<()> {
+    let size_inc = instrument.size_increment().as_decimal();
+    anyhow::ensure!(
+        size_inc > Decimal::ZERO && (quantity.as_decimal() % size_inc).is_zero(),
+        "quantity `{quantity}` is not a multiple of size_increment `{size_inc}` for {}",
+        instrument.id(),
+    );
+
+    if let Some(price) = limit_price {
+        let price_inc = instrument.price_increment().as_decimal();
+        anyhow::ensure!(
+            price_inc > Decimal::ZERO && (price.as_decimal() % price_inc).is_zero(),
+            "price `{price}` is not a multiple of price_increment `{price_inc}` for {}",
+            instrument.id(),
+        );
+    }
+
+    anyhow::ensure!(
+        settlement_cap > 1,
+        "binary option settlement_cap `{settlement_cap}` must exceed 1 tick for {}",
+        instrument.id(),
+    );
+    let cap_u32 =
+        u32::try_from(settlement_cap).context("binary option settlement_cap exceeds u32 range")?;
+    anyhow::ensure!(
+        price_ticks > 0 && price_ticks < cap_u32,
+        "binary option price ticks `{price_ticks}` must be strictly inside (0, {cap_u32}) for {}",
+        instrument.id(),
+    );
+
+    Ok(())
+}
+
 const LIGHTER_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
     OrderType::Market,
     OrderType::Limit,
@@ -13050,6 +14248,39 @@ fn cancel_order_from_cancel_all(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "modify amount validation aggregates binary option bounds and STP-adjusted totals"
+)]
+fn validate_modify_order_amount(
+    instrument: &InstrumentAny,
+    binary_option_market: Option<&BinaryOptionMarketState>,
+    new_qty: Quantity,
+    new_limit_price: Option<Price>,
+    price_ticks: u32,
+    price_precision: u8,
+    base_amount: i64,
+    reduced_amount: i64,
+) -> anyhow::Result<()> {
+    if let Some(state) = binary_option_market {
+        validate_binary_option_increments_and_price(
+            instrument,
+            new_qty,
+            new_limit_price,
+            price_ticks,
+            state.settlement_cap,
+        )?;
+    }
+
+    validate_order_amount(instrument, new_qty, price_ticks, price_precision)?;
+    if binary_option_market.is_some() && reduced_amount > 0 {
+        let effective_qty = parse_quantity_from_ticks(base_amount, instrument.size_precision())?;
+        validate_order_max_notional(instrument, effective_qty, price_ticks, price_precision)?;
+    }
+
+    Ok(())
+}
+
 fn validate_order_amount(
     instrument: &InstrumentAny,
     quantity: Quantity,
@@ -13071,6 +14302,40 @@ fn validate_order_amount(
             notional >= min_notional.as_decimal(),
             "order notional `{notional}` below Lighter min_quote_amount `{}` for {}",
             min_notional.as_decimal(),
+            instrument.id(),
+        );
+    }
+
+    if matches!(instrument, InstrumentAny::BinaryOption(_)) {
+        if let Some(max_quantity) = instrument.max_quantity() {
+            anyhow::ensure!(
+                quantity <= max_quantity,
+                "quantity `{quantity}` exceeds Lighter max_quantity `{max_quantity}` for {}",
+                instrument.id(),
+            );
+        }
+
+        validate_order_max_notional(instrument, quantity, price_ticks, price_precision)?;
+    }
+
+    Ok(())
+}
+
+fn validate_order_max_notional(
+    instrument: &InstrumentAny,
+    quantity: Quantity,
+    price_ticks: u32,
+    price_precision: u8,
+) -> anyhow::Result<()> {
+    if let Some(max_notional) = instrument.max_notional()
+        && max_notional.as_decimal() > Decimal::ZERO
+    {
+        let price = decimal_from_ticks(price_ticks, price_precision);
+        let notional = quantity.as_decimal() * price;
+        anyhow::ensure!(
+            notional <= max_notional.as_decimal(),
+            "order notional `{notional}` exceeds Lighter order_quote_limit `{}` for {}",
+            max_notional.as_decimal(),
             instrument.id(),
         );
     }
@@ -15705,7 +16970,9 @@ mod tests {
     use nautilus_model::{
         accounts::MarginAccount,
         data::QuoteTick,
-        enums::{ContingencyType, LiquiditySide, OrderSide, OrderStatus, TimeInForce},
+        enums::{
+            ContingencyType, LiquiditySide, OrderSide, OrderStatus, TimeInForce, TrailingOffsetType,
+        },
         events::{
             AccountState, OrderCanceled, OrderEventAny, OrderPendingCancel, OrderSubmitted,
             OrderTriggered,
@@ -15714,13 +16981,15 @@ mod tests {
             InstrumentId, OrderListId, PositionId, StrategyId, Symbol, TradeId, TraderId,
             VenueOrderId,
         },
-        instruments::{CryptoPerpetual, stubs::currency_pair_ethusdt},
+        instruments::{CryptoPerpetual, CurrencyPair, stubs::currency_pair_ethusdt},
         orders::{LimitOrder, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
         types::{Currency, Money, Price},
     };
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
+    use rust_decimal_macros::dec;
+    use ustr::Ustr;
 
     use super::*;
     use crate::{
@@ -15733,7 +17002,10 @@ mod tests {
                 LighterDeployment, LighterEnvironment, LighterProductType, LighterTimeInForce,
             },
         },
-        http::models::{LighterNextNonce, LighterOrders, LighterTx},
+        http::{
+            models::{LighterEvents, LighterNextNonce, LighterOrders, LighterTx},
+            parse::parse_binary_option_events_with_lifecycle,
+        },
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -17461,6 +18733,7 @@ mod tests {
             connection_epoch: old_epoch,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::default(),
+            expected_delay_ms: 0,
             nonce: TEST_NEXT_NONCE,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -17475,6 +18748,7 @@ mod tests {
                 connection_epoch: old_epoch,
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: 0,
                 nonce: TEST_NEXT_NONCE + 1,
                 nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: 0,
@@ -21776,6 +23050,7 @@ mod tests {
                     venue_order_id: Some(VenueOrderId::from(format!("{}", 100 + i))),
                 },
                 submitted_at: UnixNanos::default(),
+                expected_delay_ms: 0,
                 nonce,
                 nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: id,
@@ -21796,6 +23071,7 @@ mod tests {
             code,
             "batch failure",
             &hashes,
+            None,
         );
         assert_eq!(resync, resync_expected);
         assert_eq!(acked.len(), acked_count);
@@ -24462,6 +25738,7 @@ mod tests {
                 venue_order_id: command.venue_order_id,
             },
             submitted_at: UnixNanos::from(2),
+            expected_delay_ms: 0,
             nonce: 29,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -25364,6 +26641,7 @@ mod tests {
                 venue_order_id: cached.venue_order_id(),
             },
             submitted_at: UnixNanos::from(2),
+            expected_delay_ms: 0,
             nonce: 19,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -26068,6 +27346,7 @@ mod tests {
                 venue_order_id: cached.venue_order_id(),
             },
             submitted_at: UnixNanos::from(2),
+            expected_delay_ms: 0,
             nonce: 19,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -27599,6 +28878,7 @@ mod tests {
                 client_order_index,
             },
             submitted_at: now,
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -27631,6 +28911,7 @@ mod tests {
             connection_epoch: 0,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
@@ -27708,6 +28989,7 @@ mod tests {
                 venue_order_id: Some(venue_order_id),
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
@@ -27770,6 +29052,7 @@ mod tests {
                 venue_order_id: Some(venue_order_id),
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
@@ -27822,6 +29105,7 @@ mod tests {
                 orders: orders.to_vec(),
             },
             submitted_at: UnixNanos::default(),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -29092,6 +30376,7 @@ mod tests {
                 connection_epoch,
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_000 + nonce as u64),
+                expected_delay_ms: 0,
                 nonce,
                 nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: 0,
@@ -29215,6 +30500,7 @@ mod tests {
                 client_order_index: prepared.client_order_index,
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce: prepared.nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -29308,6 +30594,7 @@ mod tests {
                 venue_order_id: Some(VenueOrderId::from("123")),
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce: 12,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -29524,6 +30811,7 @@ mod tests {
                 client_order_index,
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
@@ -29606,6 +30894,7 @@ mod tests {
                 client_order_index,
             },
             submitted_at: UnixNanos::from(1_000_000_000),
+            expected_delay_ms: 0,
             nonce: rejected_nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
@@ -30513,6 +31802,7 @@ mod tests {
                 venue_order_id: Some(VenueOrderId::from("123")),
             },
             submitted_at: UnixNanos::default(),
+            expected_delay_ms: 0,
             nonce: 41,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -30950,6 +32240,7 @@ mod tests {
                 connection_epoch: 0,
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_001),
+                expected_delay_ms: 0,
                 nonce,
                 nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: replacement.send_reservation.allocation.id,
@@ -31012,6 +32303,7 @@ mod tests {
             connection_epoch: 0,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_001),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: current.send_reservation.allocation.id,
@@ -35285,6 +36577,8 @@ mod tests {
                 nonce: TEST_SUBMISSION_NONCE,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "create-probe".to_string(),
+                submitted_at: UnixNanos::default(),
+                expected_delay_ms: 0,
             };
 
             assert!(!probe_acked_create_report(&probe, &acked_probe_context(&client), 1).await);
@@ -41688,5 +42982,3842 @@ mod tests {
         );
 
         LighterExecutionClient::new(core, test_config()).unwrap()
+    }
+
+    fn binary_option_fixture_instrument(
+        status: LighterMarketStatus,
+        is_frozen: bool,
+        start_ms: i64,
+        end_ms: i64,
+        order_quote_limit: &str,
+        taker_delay_ms: Option<u64>,
+        ts_init: UnixNanos,
+    ) -> (InstrumentAny, BinaryOptionBookLifecycle) {
+        let mut page: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/http_binary_option_events.json"))
+                .unwrap();
+        let event = &mut page["events"][1];
+        if let Some(delay_ms) = taker_delay_ms {
+            event["metadata"]["DelayMsOptions"] =
+                serde_json::json!({"normal": 140, "active_case": delay_ms});
+            event["metadata"]["ActiveDelay"] = serde_json::json!("active_case");
+        }
+
+        let book = &mut event["order_books"][0];
+        book["status"] = serde_json::json!(status.as_ref());
+        book["is_frozen"] = serde_json::json!(is_frozen);
+        book["start_timestamp"] = serde_json::json!(start_ms);
+        book["end_timestamp"] = serde_json::json!(end_ms);
+        book["order_quote_limit"] = serde_json::json!(order_quote_limit);
+        book["min_base_amount"] = serde_json::json!("5.0000");
+        book["min_quote_amount"] = serde_json::json!("1.000000");
+        book["stats"]["status"] = serde_json::json!(status.as_ref());
+
+        let events: LighterEvents = serde_json::from_value(page).unwrap();
+        let registry = MarketRegistry::new();
+        let mut parsed = parse_binary_option_events_with_lifecycle(
+            &registry,
+            &events.events[1..2],
+            None,
+            ts_init,
+        )
+        .unwrap();
+        parsed.remove(0)
+    }
+
+    fn binary_option_test_client(
+        status: LighterMarketStatus,
+        is_frozen: bool,
+        start_ms: i64,
+        end_ms: i64,
+        now_ms: u64,
+        order_quote_limit: &str,
+        taker_delay_ms: Option<u64>,
+    ) -> (
+        LighterExecutionClient,
+        InstrumentAny,
+        Rc<RefCell<Cache>>,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let (instrument, lifecycle) = binary_option_fixture_instrument(
+            status,
+            is_frozen,
+            start_ms,
+            end_ms,
+            order_quote_limit,
+            taker_delay_ms,
+            UnixNanos::from_millis(now_ms),
+        );
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        let mut client = create_execution_client_with_cache(cache.clone());
+        client.config.binary_options = Some(LighterBinaryOptionsConfig::default());
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(now_ms),
+        )));
+        client.registry.insert(
+            lifecycle.market_id,
+            instrument.raw_symbol().as_str(),
+            LighterProductType::BinaryOptions,
+        );
+        client.binary_option_state.record_lifecycle(
+            &instrument,
+            lifecycle,
+            instrument.ts_init(),
+            0,
+        );
+        cache_instruments_for_reports(std::slice::from_ref(&instrument));
+        client
+            .ws_client
+            .cache_instrument(lifecycle.market_id, instrument.clone());
+        client.dispatch.nonce_manager.refresh(
+            TEST_ACCOUNT_INDEX_I64,
+            TEST_API_KEY_INDEX,
+            TEST_NEXT_NONCE,
+        );
+        client
+            .nonce_ready_connection_epoch
+            .store(client.ws_client.connection_epoch(), Ordering::Release);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        client.emitter.set_sender(tx);
+
+        (client, instrument, cache, rx)
+    }
+
+    #[rstest]
+    #[case::buy_limit_gtc(
+        OrderSide::Buy,
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        false,
+        Some("0.51"),
+        (51, 0, 1)
+    )]
+    #[case::sell_limit_gtc(
+        OrderSide::Sell,
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        false,
+        Some("0.62"),
+        (62, 0, 1)
+    )]
+    #[case::buy_limit_ioc(
+        OrderSide::Buy,
+        OrderType::Limit,
+        TimeInForce::Ioc,
+        false,
+        Some("0.51"),
+        (51, 0, 0)
+    )]
+    #[case::sell_limit_post_only(
+        OrderSide::Sell,
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        true,
+        Some("0.49"),
+        (49, 0, 2)
+    )]
+    #[case::buy_limit_gtd(
+        OrderSide::Buy,
+        OrderType::Limit,
+        TimeInForce::Gtd,
+        false,
+        Some("0.55"),
+        (55, 0, 1)
+    )]
+    #[case::buy_market_ioc(
+        OrderSide::Buy,
+        OrderType::Market,
+        TimeInForce::Ioc,
+        false,
+        None,
+        (52, 1, 0)
+    )]
+    #[case::sell_market_gtc(
+        OrderSide::Sell,
+        OrderType::Market,
+        TimeInForce::Gtc,
+        false,
+        None,
+        (48, 1, 0)
+    )]
+    fn binary_option_create_order_signed_fields_for_buy_and_sell(
+        #[case] side: OrderSide,
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] post_only: bool,
+        #[case] price: Option<&str>,
+        #[case] expected: (u64, u64, u64),
+    ) {
+        let (expected_price_ticks, expected_order_type, expected_tif) = expected;
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(2_000),
+        );
+
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("0.49"),
+            Price::from("0.51"),
+            Quantity::from("100.0000"),
+            Quantity::from("100.0000"),
+            UnixNanos::from_millis(now_ms),
+            UnixNanos::from_millis(now_ms),
+        );
+
+        cache.borrow_mut().add_quote(quote).unwrap();
+
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument.id())
+            .side(side)
+            .quantity(Quantity::from("10.0000"))
+            .time_in_force(tif)
+            .post_only(post_only);
+
+        if let Some(px) = price {
+            builder.price(Price::from(px));
+        }
+
+        if tif == TimeInForce::Gtd {
+            builder.expire_time(UnixNanos::from_millis(now_ms + 600_000));
+        }
+
+        let order = builder.build();
+
+        assert!(local_submit_denial_reason(&order, Some(&instrument)).is_none());
+
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        assert_eq!(plan.own_delay_ms, if post_only { 0 } else { 2_000 });
+
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        let prepared = context.sign_create_order(&plan).unwrap();
+        let signed: serde_json::Value = serde_json::from_str(prepared.tx_info.get()).unwrap();
+
+        assert_eq!(signed["MarketIndex"], 17_815);
+        assert_eq!(signed["BaseAmount"], 100_000);
+        assert_eq!(signed["Price"], expected_price_ticks);
+        assert_eq!(signed["IsAsk"], u64::from(side == OrderSide::Sell));
+        assert_eq!(signed["Type"], expected_order_type);
+        assert_eq!(signed["TimeInForce"], expected_tif);
+        assert_eq!(signed["ReduceOnly"], 0);
+        assert_eq!(signed["TriggerPrice"], 0);
+        assert_eq!(signed["Nonce"], TEST_NEXT_NONCE);
+
+        if expected_tif == 0 {
+            assert_eq!(signed["OrderExpiry"], 0);
+        } else if tif == TimeInForce::Gtd {
+            assert_eq!(signed["OrderExpiry"], now_ms + 600_000);
+        } else {
+            assert!(signed["OrderExpiry"].as_i64().unwrap() > now_ms as i64);
+        }
+    }
+
+    #[rstest]
+    #[case::reduce_only_buy_limit(OrderSide::Buy, OrderType::Limit, TimeInForce::Gtc, false, true)]
+    #[case::reduce_only_sell_limit(
+        OrderSide::Sell,
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        false,
+        true
+    )]
+    #[case::reduce_only_sell_market(
+        OrderSide::Sell,
+        OrderType::Market,
+        TimeInForce::Ioc,
+        false,
+        true
+    )]
+    #[case::stop_market(OrderSide::Buy, OrderType::StopMarket, TimeInForce::Gtc, false, false)]
+    #[case::stop_limit(OrderSide::Sell, OrderType::StopLimit, TimeInForce::Gtc, false, false)]
+    #[case::market_if_touched(
+        OrderSide::Buy,
+        OrderType::MarketIfTouched,
+        TimeInForce::Gtc,
+        false,
+        false
+    )]
+    #[case::limit_if_touched(
+        OrderSide::Sell,
+        OrderType::LimitIfTouched,
+        TimeInForce::Gtc,
+        false,
+        false
+    )]
+    #[case::trailing_stop_market(
+        OrderSide::Buy,
+        OrderType::TrailingStopMarket,
+        TimeInForce::Gtc,
+        false,
+        false
+    )]
+    #[case::post_only_ioc(OrderSide::Buy, OrderType::Limit, TimeInForce::Ioc, true, false)]
+    #[case::limit_fok(OrderSide::Buy, OrderType::Limit, TimeInForce::Fok, false, false)]
+    #[case::market_fok(OrderSide::Buy, OrderType::Market, TimeInForce::Fok, false, false)]
+    fn binary_option_rejects_unsupported_orders_and_flags_without_consuming_nonce(
+        #[case] side: OrderSide,
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] post_only: bool,
+        #[case] reduce_only: bool,
+    ) {
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument.id())
+            .side(side)
+            .quantity(Quantity::from("10.0000"))
+            .time_in_force(tif)
+            .post_only(post_only)
+            .reduce_only(reduce_only);
+
+        if matches!(
+            order_type,
+            OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
+        ) {
+            builder.price(Price::from("0.51"));
+        }
+
+        if matches!(
+            order_type,
+            OrderType::StopMarket
+                | OrderType::StopLimit
+                | OrderType::MarketIfTouched
+                | OrderType::LimitIfTouched
+                | OrderType::TrailingStopMarket
+        ) {
+            let trigger_px = if order_type == OrderType::LimitIfTouched {
+                "0.55"
+            } else {
+                "0.50"
+            };
+
+            builder.trigger_price(Price::from(trigger_px));
+        }
+
+        if order_type == OrderType::TrailingStopMarket {
+            builder
+                .trailing_offset(dec!(0.05))
+                .trailing_offset_type(TrailingOffsetType::Price);
+        }
+
+        if tif == TimeInForce::Gtd {
+            builder.expire_time(UnixNanos::from_millis(now_ms + 600_000));
+        }
+
+        let order = builder.build();
+        let cloid = order.client_order_id();
+        let init_event = order.init_event().clone();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let cmd = SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            init_event,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+        );
+
+        client.submit_order(cmd).unwrap();
+
+        let event = rx.try_recv().expect("expected OrderDenied event");
+        assert!(matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Denied(_))
+        ));
+
+        let next_nonce = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap()
+            .nonce;
+        assert_eq!(next_nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    fn binary_option_submit_order_list_rejects_oco_oto_and_bracket_groups_without_consuming_nonce()
+    {
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        let parent_id = ClientOrderId::from("BO-PARENT-1");
+        let sl_id = ClientOrderId::from("BO-SL-1");
+        let tp_id = ClientOrderId::from("BO-TP-1");
+        let list_id = OrderListId::from("BO-BRACKET-1");
+
+        let parent = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(parent_id)
+            .order_list_id(list_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![sl_id, tp_id])
+            .build();
+        let sl = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(sl_id)
+            .order_list_id(list_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.40"))
+            .parent_order_id(parent_id)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![tp_id])
+            .build();
+        let tp = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(tp_id)
+            .order_list_id(list_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.70"))
+            .parent_order_id(parent_id)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![sl_id])
+            .build();
+
+        let orders = vec![parent, sl, tp];
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+        }
+
+        let cmd = submit_order_list_command(&orders, "BO-BRACKET-1");
+        client.submit_order_list(cmd).unwrap();
+
+        let mut denied_ids = Vec::new();
+
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                    assert!(denied.reason.as_str().contains("conditional or linked"));
+                    denied_ids.push(denied.client_order_id);
+                }
+                other => panic!("expected OrderDenied, was {other:?}"),
+            }
+        }
+
+        assert_eq!(denied_ids, vec![parent_id, sl_id, tp_id]);
+
+        // Reject a standalone 2-leg OCO list and a single linked order via submit_order
+        let oco_a_id = ClientOrderId::from("BO-OCO-A");
+        let oco_b_id = ClientOrderId::from("BO-OCO-B");
+        let oco_list_id = OrderListId::from("BO-OCO-LIST");
+        let oco_a = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(oco_a_id)
+            .order_list_id(oco_list_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.40"))
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![oco_b_id])
+            .build();
+        let oco_b = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(oco_b_id)
+            .order_list_id(oco_list_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.70"))
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![oco_a_id])
+            .build();
+        let oco_orders = vec![oco_a, oco_b];
+        for order in &oco_orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+        }
+
+        client
+            .submit_order_list(submit_order_list_command(&oco_orders, "BO-OCO-LIST"))
+            .unwrap();
+        let mut oco_denied = Vec::new();
+
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                    assert!(denied.reason.as_str().contains("conditional or linked"));
+                    oco_denied.push(denied.client_order_id);
+                }
+                other => panic!("expected OrderDenied, was {other:?}"),
+            }
+        }
+
+        assert_eq!(oco_denied, vec![oco_a_id, oco_b_id]);
+
+        let linked_single = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-LINKED-SINGLE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .linked_order_ids(vec![ClientOrderId::from("BO-PEER")])
+            .build();
+        let linked_id = linked_single.client_order_id();
+        let linked_init = linked_single.init_event().clone();
+        cache
+            .borrow_mut()
+            .add_order(linked_single, None, None, false)
+            .unwrap();
+        client
+            .submit_order(SubmitOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument.id(),
+                linked_id,
+                linked_init,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from_millis(now_ms),
+                None,
+            ))
+            .unwrap();
+
+        match rx
+            .try_recv()
+            .expect("expected OrderDenied for linked order")
+        {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert!(denied.reason.as_str().contains("conditional or linked"));
+            }
+            other => panic!("expected OrderDenied, was {other:?}"),
+        }
+
+        let next_nonce = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap()
+            .nonce;
+        assert_eq!(next_nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    #[case::inactive_status(
+        LighterMarketStatus::Inactive,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.51",
+        "inactive"
+    )]
+    #[case::waiting_for_settlement(
+        LighterMarketStatus::WaitingForSettlement,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.51",
+        "waiting for settlement"
+    )]
+    #[case::in_settlement(
+        LighterMarketStatus::InSettlement,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.51",
+        "in settlement"
+    )]
+    #[case::settled(
+        LighterMarketStatus::Settled,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.51",
+        "settled"
+    )]
+    #[case::frozen(
+        LighterMarketStatus::Active,
+        true,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.51",
+        "frozen"
+    )]
+    #[case::before_window(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_482_699_999,
+        "10.0000",
+        "0.51",
+        "before trading window start"
+    )]
+    #[case::at_window_end(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_490_800_000,
+        "10.0000",
+        "0.51",
+        "trading window has ended"
+    )]
+    #[case::off_tick_price(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.515",
+        "price_increment"
+    )]
+    #[case::off_step_quantity(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.00005",
+        "0.51",
+        "size_increment"
+    )]
+    #[case::price_at_zero(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "0.00",
+        "strictly inside"
+    )]
+    #[case::price_at_cap(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "10.0000",
+        "1.00",
+        "strictly inside"
+    )]
+    #[case::below_min_quantity(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "4.0000",
+        "0.51",
+        "min_base_amount"
+    )]
+    #[case::below_min_notional(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "5.0000",
+        "0.10",
+        "min_quote_amount"
+    )]
+    #[case::above_order_quote_limit(
+        LighterMarketStatus::Active,
+        false,
+        (1_797_482_700_000, 1_797_490_800_000),
+        1_797_485_000_000,
+        "200.0000",
+        "0.60",
+        "order_quote_limit"
+    )]
+    fn binary_option_pre_sign_validation_rejects_create_and_modify_without_consuming_nonce(
+        #[case] status: LighterMarketStatus,
+        #[case] is_frozen: bool,
+        #[case] window_ms: (i64, i64),
+        #[case] now_ms: u64,
+        #[case] qty: &str,
+        #[case] px: &str,
+        #[case] expected_error: &str,
+    ) {
+        let (start_ms, end_ms) = window_ms;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            status,
+            is_frozen,
+            start_ms,
+            end_ms,
+            now_ms,
+            "100.000000",
+            Some(140),
+        );
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-VAL-CREATE"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(qty))
+            .price(Price::from(px))
+            .build();
+        let cloid = order.client_order_id();
+        let init_event = order.init_event().clone();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        client
+            .submit_order(SubmitOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument.id(),
+                cloid,
+                init_event,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from_millis(now_ms),
+                None,
+            ))
+            .unwrap();
+
+        match rx.try_recv().expect("expected create OrderDenied") {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert!(
+                    denied.reason.as_str().contains(expected_error),
+                    "expected `{expected_error}`, was `{}`",
+                    denied.reason,
+                );
+            }
+            other => panic!("expected OrderDenied, was {other:?}"),
+        }
+
+        // Test modify_order against the exact same invalid condition
+        let open_id = ClientOrderId::from("BO-VAL-OPEN");
+        let venue_id = VenueOrderId::from("77001");
+        let mut open_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(open_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        open_order
+            .apply(TestOrderEventStubs::submitted(&open_order, account_id()))
+            .unwrap();
+        open_order
+            .apply(TestOrderEventStubs::accepted(
+                &open_order,
+                account_id(),
+                venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(open_order, None, None, false)
+            .unwrap();
+
+        client
+            .modify_order(ModifyOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument.id(),
+                open_id,
+                Some(venue_id),
+                Some(Quantity::from(qty)),
+                Some(Price::from(px)),
+                None,
+                UUID4::new(),
+                UnixNanos::from_millis(now_ms),
+                None,
+                None,
+            ))
+            .unwrap();
+
+        match rx.try_recv().expect("expected OrderModifyDenied") {
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) => {
+                assert!(
+                    denied.reason.as_str().contains(expected_error),
+                    "expected `{expected_error}`, was `{}`",
+                    denied.reason,
+                );
+            }
+            other => panic!("expected OrderModifyDenied, was {other:?}"),
+        }
+
+        // Neither rejected create nor rejected modify consumed a nonce
+        let next_nonce = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap()
+            .nonce;
+        assert_eq!(next_nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    fn binary_option_market_order_clamps_worst_price_inside_payout_and_accepts_edge_limits() {
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        // Edge-valid quotes (0.01 bid, 0.99 ask) with 50 bps slippage would otherwise
+        // underflow to 0 ticks on sell and overflow to 100 ticks on buy.
+        cache
+            .borrow_mut()
+            .add_quote(QuoteTick::new(
+                instrument.id(),
+                Price::from("0.01"),
+                Price::from("0.99"),
+                Quantity::from("200.0000"),
+                Quantity::from("200.0000"),
+                UnixNanos::from_millis(now_ms),
+                UnixNanos::from_millis(now_ms),
+            ))
+            .unwrap();
+
+        let buy_market = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let buy_plan = client.prepare_create_order_plan(&buy_market, None).unwrap();
+        assert_eq!(buy_plan.price, 99);
+
+        let sell_market = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("100.0000"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let sell_plan = client
+            .prepare_create_order_plan(&sell_market, None)
+            .unwrap();
+        assert_eq!(sell_plan.price, 1);
+
+        // Exact boundary limit prices 0.01 (1 tick) and 0.99 (99 ticks) are accepted
+        let min_limit = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.01"))
+            .build();
+        assert_eq!(
+            client
+                .prepare_create_order_plan(&min_limit, None)
+                .unwrap()
+                .price,
+            1,
+        );
+
+        let max_limit = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.99"))
+            .build();
+        assert_eq!(
+            client
+                .prepare_create_order_plan(&max_limit, None)
+                .unwrap()
+                .price,
+            99,
+        );
+
+        // Zero start_timestamp (open from listing) and zero order_quote_limit (unlimited) are allowed
+        let (unbounded_client, unbounded_inst, _unbounded_cache, _unbounded_rx) =
+            binary_option_test_client(
+                LighterMarketStatus::Active,
+                false,
+                0,
+                1_797_490_800_000,
+                now_ms,
+                "0.000000",
+                Some(0),
+            );
+        let large_limit = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(unbounded_inst.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("5000.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        let plan = unbounded_client
+            .prepare_create_order_plan(&large_limit, None)
+            .unwrap();
+        assert_eq!(plan.price, 50);
+        assert_eq!(plan.own_delay_ms, 0);
+    }
+
+    #[rstest]
+    fn binary_option_state_tracks_live_freeze_delay_updates_and_preserves_monotonic_settlement() {
+        let now_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .build();
+
+        assert_eq!(
+            client
+                .prepare_create_order_plan(&order, None)
+                .unwrap()
+                .own_delay_ms,
+            140,
+        );
+
+        // Refreshed instrument freezes market and switches ActiveDelay to 3500ms
+        let (frozen_inst, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            true,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(3_500),
+            UnixNanos::from_millis(now_ms + 1_000),
+        );
+        client.on_instrument(frozen_inst.clone());
+        cache.borrow_mut().add_instrument(frozen_inst).unwrap();
+        let err = client
+            .prepare_create_order_plan(&order, None)
+            .err()
+            .expect("expected frozen rejection");
+        assert!(err.to_string().contains("frozen"));
+
+        // Refreshed instrument unfreezes market while keeping 3500ms ActiveDelay
+        let (unfrozen_inst, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(3_500),
+            UnixNanos::from_millis(now_ms + 2_000),
+        );
+        client.on_instrument(unfrozen_inst.clone());
+        cache.borrow_mut().add_instrument(unfrozen_inst).unwrap();
+        assert_eq!(
+            client
+                .prepare_create_order_plan(&order, None)
+                .unwrap()
+                .own_delay_ms,
+            3_500,
+        );
+
+        // Live bo_market_stats moves market to waiting-for-settlement; a later Active
+        // instrument refresh must not regress settlement status back to Active.
+        let stats = LighterBinaryOptionMarketStats {
+            symbol: Ustr::from("ETH-UPDOWN-15M-1797489900"),
+            market_id: 17_815,
+            mid_price: None,
+            best_ask_price: None,
+            best_bid_price: None,
+            last_trade_price: dec!(0.51),
+            daily_base_token_volume: Decimal::ZERO,
+            daily_quote_token_volume: Decimal::ZERO,
+            daily_price_low: Decimal::ZERO,
+            daily_price_high: Decimal::ZERO,
+            daily_price_change: Decimal::ZERO,
+            lifetime_quote_token_volume: Decimal::ZERO,
+            lifetime_base_token_volume: None,
+            open_interest: Decimal::ZERO,
+            status: LighterMarketStatus::WaitingForSettlement,
+            outcome: 0,
+        };
+
+        client
+            .binary_option_state
+            .apply_market_stats(instrument.id(), &stats);
+        let (stale_active, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(3_500),
+            UnixNanos::from_millis(now_ms + 3_000),
+        );
+        client.on_instrument(stale_active.clone());
+        cache.borrow_mut().add_instrument(stale_active).unwrap();
+        let err = client
+            .prepare_create_order_plan(&order, None)
+            .err()
+            .expect("expected waiting-for-settlement rejection");
+        assert!(err.to_string().contains("waiting for settlement"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_option_modify_probe_respects_predicted_execution_time_extension() {
+        let start_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            start_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        let tx_lookups = Arc::new(AtomicUsize::new(0));
+        let tx_lookups_route = Arc::clone(&tx_lookups);
+        let tx_requested = Arc::new(tokio::sync::Notify::new());
+        let tx_requested_route = Arc::clone(&tx_requested);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/tx",
+                get(move || {
+                    let count = Arc::clone(&tx_lookups_route);
+                    let notify = Arc::clone(&tx_requested_route);
+
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_one();
+                        axum::Json(serde_json::json!({"code": 21500, "message": "not found"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+
+        let cloid = ClientOrderId::from("BO-MODIFY-DELAY-EXT");
+        let venue_id = VenueOrderId::from("77055");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(cloid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id()))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account_id(),
+                venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            Some(venue_id),
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(start_ms),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_cmd));
+        client
+            .dispatch
+            .set_pending_modify_nonce(&cloid, modify_cmd.command_id, 0, TEST_NEXT_NONCE);
+
+        let pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Modify {
+                command_id: modify_cmd.command_id,
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: cloid,
+                venue_order_id: Some(venue_id),
+            },
+            submitted_at: UnixNanos::from_millis(start_ms),
+            expected_delay_ms: 140,
+            nonce: TEST_NEXT_NONCE,
+            nonce_hold_until: Some(start_ms as i64 + DEFAULT_TX_EXPIRY_MS),
+            nonce_allocation_id: 1,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "modify-delay-ext-hash".to_string(),
+        };
+
+        client.dispatch.enqueue_pending_sendtx(pending.clone());
+
+        let probe_task = tokio::spawn(run_order_probe(
+            Some(pending.clone()),
+            None,
+            acked_probe_context(&client),
+        ));
+        tokio::task::yield_now().await;
+
+        // SendTxAck arrives with predicted_execution_time_ms = start + 5000ms (ActiveDelay raised)
+        let ack_now = UnixNanos::from_millis(start_ms + 50);
+        let acked = handle_send_tx_ack_with_delay(
+            &client.dispatch,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            0,
+            200,
+            Some(&pending.tx_hash),
+            Some((start_ms + 5_000) as i64),
+            ack_now,
+        );
+        assert!(acked.is_some());
+
+        // Advance past original 140ms + 2000ms probe delay (2.5s): probe must still wait for 5s
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tx_lookups.load(Ordering::SeqCst), 0);
+
+        // Advance past extended predicted execution deadline (total 7.5s) so probe runs
+        tokio::time::advance(Duration::from_millis(5_000)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), tx_requested.notified())
+            .await
+            .unwrap();
+        assert!(tx_lookups.load(Ordering::SeqCst) >= 1);
+
+        client.cancellation_token.cancel();
+        probe_task.await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[rstest]
+    fn binary_option_cancel_allowed_during_freeze_and_after_trading_ends() {
+        let now_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            true, // frozen
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+
+        let cloid = ClientOrderId::from("BO-CANCEL-FROZEN");
+        let venue_id = VenueOrderId::from("77002");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(cloid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id()))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account_id(),
+                venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let cancel_cmd = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            Some(venue_id),
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        // Frozen market: create/modify fail while cancel plan succeeds
+        assert!(client.prepare_create_order_plan(&order, None).is_err());
+        let cancel_plan = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
+        assert_eq!(cancel_plan.market_index, 17_815);
+        assert_eq!(cancel_plan.venue_index, 77_002);
+
+        // Post-window and waiting-for-settlement via live bo_market_stats: cancel still succeeds
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(1_797_495_000_000),
+        )));
+
+        let stats = LighterBinaryOptionMarketStats {
+            symbol: Ustr::from("ETH-UPDOWN-15M-1797489900"),
+            market_id: 17_815,
+            mid_price: None,
+            best_ask_price: None,
+            best_bid_price: None,
+            last_trade_price: dec!(0.50),
+            daily_base_token_volume: Decimal::ZERO,
+            daily_quote_token_volume: Decimal::ZERO,
+            daily_price_low: Decimal::ZERO,
+            daily_price_high: Decimal::ZERO,
+            daily_price_change: Decimal::ZERO,
+            lifetime_quote_token_volume: Decimal::ZERO,
+            lifetime_base_token_volume: None,
+            open_interest: Decimal::ZERO,
+            status: LighterMarketStatus::WaitingForSettlement,
+            outcome: 0,
+        };
+
+        client
+            .binary_option_state
+            .apply_market_stats(instrument.id(), &stats);
+
+        assert!(client.prepare_create_order_plan(&order, None).is_err());
+        let post_window_cancel = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
+        assert_eq!(post_window_cancel.venue_index, 77_002);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_option_delayed_taker_probe_waits_for_delay_and_resolves_fill_without_duplicate()
+    {
+        let start_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            start_ms,
+            "1000.000000",
+            Some(3_000),
+        );
+
+        let tx_lookups = Arc::new(AtomicUsize::new(0));
+        let tx_lookups_route = Arc::clone(&tx_lookups);
+        let app = Router::new()
+            .route(
+                "/api/v1/tx",
+                get(move || {
+                    let count = Arc::clone(&tx_lookups_route);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"code": 21500, "message": "not found"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-DELAYED-FILL"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let cloid = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+
+        let pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Create {
+                order: Box::new(order.clone()),
+                client_order_index,
+            },
+            submitted_at: UnixNanos::from_millis(start_ms),
+            expected_delay_ms: 3_000,
+            nonce: TEST_NEXT_NONCE,
+            nonce_hold_until: Some(start_ms as i64 + DEFAULT_TX_EXPIRY_MS),
+            nonce_allocation_id: 1,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "delayed-taker-fill-hash".to_string(),
+        };
+
+        client.dispatch.enqueue_pending_sendtx(pending.clone());
+
+        let acked = handle_send_tx_ack(
+            &client.dispatch,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            200,
+            Some(&pending.tx_hash),
+        )
+        .unwrap();
+
+        let probe_ctx = acked_probe_context(&client);
+
+        let probe_task = tokio::spawn(run_order_probe(
+            None,
+            AckedOrderProbe::from_pending(&acked),
+            probe_ctx,
+        ));
+        tokio::task::yield_now().await;
+
+        // Advance past ACKED_ORDER_LOOKUP_DELAY (2s) while still inside 3s taker delay + 2s lookup
+        tokio::time::advance(ACKED_ORDER_LOOKUP_DELAY + Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tx_lookups.load(Ordering::SeqCst), 0);
+
+        // Delayed fill arrives after 3s taker delay: partial fill (4) + remaining fill (6)
+        let ts_fill = UnixNanos::from_millis(start_ms + 3_100);
+        let venue_order_id = VenueOrderId::from("88001");
+        let mut ws_order: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 88001,
+            "client_order_index": client_order_index,
+            "order_id": "88001",
+            "client_order_id": client_order_index.to_string(),
+            "market_index": 17815,
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "10.0000",
+            "price": "0.51",
+            "nonce": TEST_NEXT_NONCE,
+            "remaining_base_amount": "6.0000",
+            "is_ask": false,
+            "base_size": 100_000,
+            "base_price": 51,
+            "filled_base_amount": "4.0000",
+            "filled_quote_amount": "2.040000",
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "immediate-or-cancel",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 0,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0",
+            "block_height": 1,
+            "timestamp": (start_ms + 3_100) as i64,
+            "created_at": (start_ms + 3_100) as i64,
+            "updated_at": (start_ms + 3_100) as i64,
+            "transaction_time": (start_ms + 3_100) as i64
+        }))
+        .unwrap();
+
+        dispatch_lighter_order(
+            &ws_order,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            ts_fill,
+        );
+
+        let partial_trade: LighterTrade = serde_json::from_value(serde_json::json!({
+            "trade_id": 990_001,
+            "tx_hash": "delayed-taker-fill-hash",
+            "type": "trade",
+            "market_id": 17815,
+            "size": "4.0000",
+            "price": "0.51",
+            "usd_amount": "2.040000",
+            "ask_id": 1001,
+            "bid_id": 88001,
+            "ask_client_id": 55,
+            "bid_client_id": client_order_index,
+            "ask_account_id": 99999,
+            "bid_account_id": TEST_ACCOUNT_INDEX_I64,
+            "is_maker_ask": true,
+            "block_height": 1,
+            "timestamp": (start_ms + 3_100) as i64,
+            "transaction_time": (start_ms + 3_100) as i64,
+            "taker_fee": 4900,
+            "maker_fee": 0
+        }))
+        .unwrap();
+        dispatch_lighter_trade(
+            &partial_trade,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.account_id(),
+            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            ts_fill,
+        );
+
+        ws_order.remaining_base_amount = Decimal::ZERO;
+        ws_order.filled_base_amount = dec!(10.0000);
+        ws_order.status = LighterOrderStatus::Filled;
+        dispatch_lighter_order(
+            &ws_order,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            ts_fill,
+        );
+        let final_trade: LighterTrade = serde_json::from_value(serde_json::json!({
+            "trade_id": 990_002,
+            "tx_hash": "delayed-taker-fill-hash",
+            "type": "trade",
+            "market_id": 17815,
+            "size": "6.0000",
+            "price": "0.51",
+            "usd_amount": "3.060000",
+            "ask_id": 1002,
+            "bid_id": 88001,
+            "ask_client_id": 56,
+            "bid_client_id": client_order_index,
+            "ask_account_id": 99999,
+            "bid_account_id": TEST_ACCOUNT_INDEX_I64,
+            "is_maker_ask": true,
+            "block_height": 2,
+            "timestamp": (start_ms + 3_150) as i64,
+            "transaction_time": (start_ms + 3_150) as i64,
+            "taker_fee": 4900,
+            "maker_fee": 0
+        }))
+        .unwrap();
+        dispatch_lighter_trade(
+            &final_trade,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.account_id(),
+            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            ts_fill,
+        );
+
+        // Advance past full delayed probe deadline: probe sees confirmed create and makes 0 REST calls
+        tokio::time::advance(Duration::from_secs(4)).await;
+        probe_task.await.unwrap();
+        assert_eq!(tx_lookups.load(Ordering::SeqCst), 0);
+
+        let mut accepted_count = 0;
+        let mut fill_qtys = Vec::new();
+
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
+                    assert_eq!(accepted.client_order_id, cloid);
+                    assert_eq!(accepted.venue_order_id, venue_order_id);
+                    accepted_count += 1;
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                    assert_eq!(fill.client_order_id, cloid);
+                    fill_qtys.push(fill.last_qty);
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+
+        assert_eq!(accepted_count, 1);
+        assert_eq!(
+            fill_qtys,
+            vec![Quantity::from("4.0000"), Quantity::from("6.0000")]
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_option_cancellation_during_taker_delay_preserves_nonce_order_and_resolves() {
+        let start_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            start_ms,
+            "1000.000000",
+            Some(3_000),
+        );
+
+        // Resting order already open on the book
+        let resting_cloid = ClientOrderId::from("BO-RESTING-OPEN");
+        let resting_venue_id = VenueOrderId::from("77010");
+        let mut resting_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(resting_cloid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        resting_order
+            .apply(TestOrderEventStubs::submitted(&resting_order, account_id()))
+            .unwrap();
+        resting_order
+            .apply(TestOrderEventStubs::accepted(
+                &resting_order,
+                account_id(),
+                resting_venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(resting_order.clone(), None, None, false)
+            .unwrap();
+        let resting_index = client
+            .dispatch
+            .register_create_identity(&resting_order)
+            .unwrap();
+        client
+            .dispatch
+            .order_identity(&resting_cloid)
+            .unwrap()
+            .bind_confirmed_venue_order_id(resting_venue_id);
+        client.dispatch.claim_accepted_emission(&resting_cloid);
+        client
+            .dispatch
+            .venue_id_map
+            .insert(resting_cloid, VenueOrderBinding::Local(resting_venue_id));
+
+        // Sign delayed taker create (nonce N) and reserve API-key delay window (3000ms)
+        let taker_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-TAKER-FIRST"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        let taker_plan = client
+            .prepare_create_order_plan(&taker_order, None)
+            .unwrap();
+        let taker_prepared = context.sign_create_order(&taker_plan).unwrap();
+        assert_eq!(taker_prepared.nonce, TEST_NEXT_NONCE);
+
+        let taker_delay = client.dispatch.reserve_api_key_delay_ms(
+            TEST_ACCOUNT_INDEX_I64,
+            TEST_API_KEY_INDEX,
+            start_ms as i64,
+            taker_prepared.own_delay_ms,
+        );
+        assert_eq!(taker_delay, 3_000);
+
+        // During the taker delay (+200ms), prepare and sign a cancel on the same API key
+        let cancel_cmd = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            resting_cloid,
+            Some(resting_venue_id),
+            UUID4::new(),
+            UnixNanos::from_millis(start_ms + 200),
+            None,
+            None,
+        );
+
+        let cancel_plan = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
+        let cancel_prepared = context.sign_cancel_order(&cancel_plan).unwrap();
+        // Strict sequential nonce ordering behind the delayed taker order
+        assert_eq!(cancel_prepared.nonce, TEST_NEXT_NONCE + 1);
+
+        // Cancel inherits remaining head-of-line delay (2800ms) on the same API key
+        let cancel_delay = client.dispatch.reserve_api_key_delay_ms(
+            TEST_ACCOUNT_INDEX_I64,
+            TEST_API_KEY_INDEX,
+            (start_ms + 200) as i64,
+            0,
+        );
+        assert_eq!(cancel_delay, 2_800);
+
+        client
+            .dispatch
+            .register_cancel_command(resting_cloid, cancel_cmd.command_id, false);
+        client.dispatch.promote_pending_cancel(
+            &resting_cloid,
+            cancel_cmd.command_id,
+            0,
+            cancel_prepared.nonce,
+            false,
+        );
+
+        let cancel_pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(cancel_cmd.command_id),
+                emit_cancel_rejected: false,
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: resting_cloid,
+                venue_order_id: Some(resting_venue_id),
+            },
+            submitted_at: UnixNanos::from_millis(start_ms + 200),
+            expected_delay_ms: cancel_delay,
+            nonce: cancel_prepared.nonce,
+            nonce_hold_until: Some((start_ms + 200) as i64 + DEFAULT_TX_EXPIRY_MS),
+            nonce_allocation_id: cancel_prepared.send_reservation.allocation.id,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: cancel_prepared.tx_hash.clone(),
+        };
+
+        let probe_ctx = acked_probe_context(&client);
+        let probe_task = tokio::spawn(run_order_probe(Some(cancel_pending), None, probe_ctx));
+
+        // Cancel completes via WebSocket during the head-of-line window
+        let canceled_frame: LighterOrder = serde_json::from_value(serde_json::json!({
+            "order_index": 77010,
+            "client_order_index": resting_index,
+            "order_id": "77010",
+            "client_order_id": resting_index.to_string(),
+            "market_index": 17815,
+            "owner_account_index": TEST_ACCOUNT_INDEX_I64,
+            "initial_base_amount": "10.0000",
+            "price": "0.50",
+            "nonce": cancel_prepared.nonce,
+            "remaining_base_amount": "10.0000",
+            "is_ask": false,
+            "base_size": 100_000,
+            "base_price": 50,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": (start_ms + 600_000) as i64,
+            "status": "canceled",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0",
+            "block_height": 3,
+            "timestamp": (start_ms + 600) as i64,
+            "created_at": start_ms as i64,
+            "updated_at": (start_ms + 600) as i64,
+            "transaction_time": (start_ms + 600) as i64
+        }))
+        .unwrap();
+
+        dispatch_lighter_order(
+            &canceled_frame,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            client.account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from_millis(start_ms + 600),
+        );
+
+        // Advance past probe sleep; cancel token already cleared so probe exits without REST calls
+        tokio::time::advance(ACKED_ORDER_LOOKUP_DELAY + Duration::from_secs(4)).await;
+        probe_task.await.unwrap();
+
+        let event = rx.try_recv().expect("expected OrderCanceled");
+        assert!(matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Canceled(canceled))
+                if canceled.client_order_id == resting_cloid
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_option_reconnect_with_outstanding_delayed_taker_order_preserves_nonce_and_recovers()
+     {
+        let start_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            start_ms,
+            "1000.000000",
+            Some(3_000),
+        );
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-RECONNECT-DELAY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let cloid = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+        let tx_hash = "delayed-reconnect-hash".to_string();
+        let next_nonce_value = Arc::new(AtomicU64::new(TEST_NEXT_NONCE as u64));
+        let next_nonce_route = Arc::clone(&next_nonce_value);
+        let tx_requested = Arc::new(tokio::sync::Notify::new());
+        let tx_requested_route = Arc::clone(&tx_requested);
+        let tx_hash_route = tx_hash.clone();
+
+        let tx_info_json = serde_json::json!({
+            "AccountIndex": TEST_ACCOUNT_INDEX_I64,
+            "ApiKeyIndex": TEST_API_KEY_INDEX,
+            "MarketIndex": 17815,
+            "ClientOrderIndex": client_order_index,
+            "BaseAmount": 100_000,
+            "Price": 51,
+            "IsAsk": 0,
+            "Type": 0,
+            "TimeInForce": 0,
+            "ReduceOnly": 0,
+            "TriggerPrice": 0,
+            "OrderExpiry": 0,
+            "Nonce": TEST_NEXT_NONCE
+        })
+        .to_string();
+        let event_info_json = serde_json::json!({
+            "m": 17815,
+            "ae": "",
+            "to": {
+                "i": 99123,
+                "u": client_order_index,
+                "a": TEST_ACCOUNT_INDEX_I64
+            }
+        })
+        .to_string();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/nextNonce",
+                get(move || {
+                    let nonce = Arc::clone(&next_nonce_route);
+
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "code": 200,
+                            "nonce": nonce.load(Ordering::SeqCst) as i64,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/tx",
+                get(move || {
+                    let notify = Arc::clone(&tx_requested_route);
+                    let hash = tx_hash_route.clone();
+                    let info = tx_info_json.clone();
+                    let event_info = event_info_json.clone();
+
+                    async move {
+                        notify.notify_one();
+                        axum::Json(serde_json::json!({
+                            "code": 200,
+                            "hash": hash,
+                            "type": LighterTxType::CreateOrder as u8,
+                            "info": info,
+                            "event_info": event_info,
+                            "status": LighterTxStatus::Executed as i32,
+                            "account_index": TEST_ACCOUNT_INDEX_I64,
+                            "api_key_index": TEST_API_KEY_INDEX,
+                            "nonce": TEST_NEXT_NONCE,
+                            "block_height": 42
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+
+        let mut pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Create {
+                order: Box::new(order.clone()),
+                client_order_index,
+            },
+            submitted_at: UnixNanos::from_millis(start_ms),
+            expected_delay_ms: 3_000,
+            nonce: TEST_NEXT_NONCE,
+            nonce_hold_until: Some(start_ms as i64 + DEFAULT_TX_EXPIRY_MS),
+            nonce_allocation_id: 1,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: tx_hash.clone(),
+        };
+
+        client.dispatch.enqueue_pending_sendtx(pending.clone());
+        let _ = handle_send_tx_ack(
+            &client.dispatch,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            200,
+            Some(&tx_hash),
+        )
+        .unwrap();
+
+        // Simulate SendTxAck recording acked delayed tx with predicted execution at start + 3000ms
+        let exec_until_ms = (start_ms + 3_000) as i64;
+        client
+            .dispatch
+            .record_acked_delayed_tx(pending.clone(), exec_until_ms, start_ms as i64);
+
+        // Reconnect at +500ms while delayed tx is still outstanding on the venue
+        let reconnect_now = UnixNanos::from_millis(start_ms + 500);
+        let reconnect_ms = (start_ms + 500) as i64;
+        let to_probe = client
+            .dispatch
+            .take_acked_delayed_txs_to_probe(0, reconnect_ms);
+        assert_eq!(to_probe.len(), 1);
+        let (mut reprobe_pending, reprobe_until_ms) = to_probe.into_iter().next().unwrap();
+        assert_eq!(reprobe_until_ms, exec_until_ms);
+
+        // While the venue still reports nextNonce == TEST_NEXT_NONCE, refresh_nonce_baseline
+        // refuses to regress nonce so no subsequent order can collide or duplicate-submit.
+        let credential = client.credential.as_ref().unwrap();
+        let err = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            credential,
+            1,
+            reconnect_now,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("waiting for unresolved transactions")
+        );
+
+        // Spawn receipt-only probe with remaining delay (2500ms) across the new connection epoch
+        reprobe_pending.submitted_at = reconnect_now;
+        reprobe_pending.expected_delay_ms = 2_500;
+        let mut probe = AckedOrderProbe::from_pending(&reprobe_pending).unwrap();
+        probe.connection_epoch = None;
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, reconnect_now)));
+
+        let probe_task = tokio::spawn(run_order_probe(
+            None,
+            Some(probe),
+            acked_probe_context(&client),
+        ));
+        tokio::task::yield_now().await;
+
+        // Advance past remaining delay (2500ms) + ACKED_ORDER_LOOKUP_DELAY (2000ms),
+        // then resume clock so localhost HTTP receipt lookup completes with real I/O time.
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(start_ms + 5_000));
+        tokio::time::advance(Duration::from_millis(2_500) + ACKED_ORDER_LOOKUP_DELAY).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), tx_requested.notified())
+            .await
+            .unwrap();
+        probe_task.await.unwrap();
+
+        // Receipt bound OrderAccepted once and cleared the delayed nonce hold
+        match rx.try_recv().expect("expected OrderAccepted from receipt") {
+            ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
+                assert_eq!(accepted.client_order_id, cloid);
+                assert_eq!(accepted.venue_order_id, VenueOrderId::from("99123"));
+            }
+            other => panic!("expected OrderAccepted, was {other:?}"),
+        }
+
+        assert!(rx.try_recv().is_err());
+
+        // Venue advances nextNonce to N + 1; nonce baseline refreshes cleanly and preserves order
+        next_nonce_value.store((TEST_NEXT_NONCE + 1) as u64, Ordering::SeqCst);
+        let refreshed = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            credential,
+            1,
+            UnixNanos::from_millis(start_ms + 3_500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed, TEST_NEXT_NONCE + 1);
+        pending.nonce = refreshed;
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap()
+                .nonce,
+            TEST_NEXT_NONCE + 1,
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[rstest]
+    #[case::at_the_open(TimeInForce::AtTheOpen)]
+    #[case::at_the_close(TimeInForce::AtTheClose)]
+    fn test_binary_option_post_only_rejects_at_the_open_and_at_the_close_without_nonce(
+        #[case] tif: TimeInForce,
+    ) {
+        let now_ms = 1_797_489_450_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            None,
+        );
+        let bo_id = instrument.id();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(bo_id)
+            .client_order_id(ClientOrderId::from("BO-POST-BAD-TIF"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .time_in_force(tif)
+            .post_only(true)
+            .build();
+        let cloid = order.client_order_id();
+        let order_init = order.init_event().clone();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let _ = client.submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid,
+            order_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+        ));
+
+        match rx.try_recv().expect("expected OrderDenied") {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert!(denied.reason.as_str().contains("post_only"));
+            }
+            other => panic!("expected OrderDenied, was {other:?}"),
+        }
+
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap()
+                .nonce,
+            TEST_NEXT_NONCE,
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_modify_rejects_linked_order_without_nonce() {
+        let now_ms = 1_797_489_450_000_u64;
+        let (client, instrument, cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            None,
+        );
+        let bo_id = instrument.id();
+        let venue_id = VenueOrderId::from("77001");
+        let mut linked = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(bo_id)
+            .client_order_id(ClientOrderId::from("BO-LINKED-MOD-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![ClientOrderId::from("BO-LINKED-CHILD-1")])
+            .build();
+        let cloid = linked.client_order_id();
+        linked
+            .apply(TestOrderEventStubs::submitted(&linked, account_id()))
+            .unwrap();
+        linked
+            .apply(TestOrderEventStubs::accepted(
+                &linked,
+                account_id(),
+                venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(linked, None, None, false)
+            .unwrap();
+
+        client
+            .modify_order(ModifyOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                bo_id,
+                cloid,
+                Some(venue_id),
+                Some(Quantity::from("12.0000")),
+                Some(Price::from("0.56")),
+                None,
+                UUID4::new(),
+                UnixNanos::from_millis(now_ms),
+                None,
+                None,
+            ))
+            .unwrap();
+
+        match rx.try_recv().expect("expected OrderModifyDenied") {
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) => {
+                assert!(denied.reason.as_str().contains("linked order groups"));
+            }
+            other => panic!("expected OrderModifyDenied, was {other:?}"),
+        }
+
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap()
+                .nonce,
+            TEST_NEXT_NONCE,
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_record_instrument_does_not_overwrite_newer_ws_inactive_status() {
+        let now_ms = 1_797_489_450_000_u64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            None,
+        );
+        let bo_id = instrument.id();
+
+        // Live bo_market_stats marks market Inactive
+        let inactive_stats = LighterBinaryOptionMarketStats {
+            symbol: Ustr::from("ETH-UPDOWN-15M-1797489900"),
+            market_id: 17_815,
+            mid_price: None,
+            best_ask_price: None,
+            best_bid_price: None,
+            last_trade_price: dec!(0.51),
+            daily_base_token_volume: Decimal::ZERO,
+            daily_quote_token_volume: Decimal::ZERO,
+            daily_price_low: Decimal::ZERO,
+            daily_price_high: Decimal::ZERO,
+            daily_price_change: Decimal::ZERO,
+            lifetime_quote_token_volume: Decimal::ZERO,
+            lifetime_base_token_volume: None,
+            open_interest: Decimal::ZERO,
+            status: LighterMarketStatus::Inactive,
+            outcome: 0,
+        };
+
+        client
+            .binary_option_state
+            .apply_market_stats(bo_id, &inactive_stats);
+
+        // Out-of-band REST instrument refresh arrives with newer ts_init and Active status
+        let (stale_active, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(2_000),
+            UnixNanos::from_millis(now_ms + 500),
+        );
+        client.binary_option_state.record_instrument(&stale_active);
+
+        // Live WS Inactive status is preserved while metadata (ActiveDelay) still updates
+        let state = client.binary_option_state.markets.get(&bo_id).unwrap();
+        assert_eq!(state.status, LighterMarketStatus::Inactive);
+        assert_eq!(state.taker_delay_ms, Some(2_000));
+    }
+
+    #[rstest]
+    fn test_binary_option_batch_signing_revalidates_live_freeze_without_consuming_nonce() {
+        let now_ms = 1_797_489_450_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            None,
+        );
+        let bo_id = instrument.id();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(bo_id)
+            .client_order_id(ClientOrderId::from("BO-BATCH-REVAL-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+
+        // Freeze market after planning and before signing
+        let (frozen, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            true,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            "1000.000000",
+            None,
+            UnixNanos::from_millis(now_ms + 1_000),
+        );
+        client.binary_option_state.record_instrument(&frozen);
+
+        let err = context
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)))
+            .err()
+            .expect("frozen binary option must fail batch signing");
+        assert!(err.to_string().contains("frozen"));
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap()
+                .nonce,
+            TEST_NEXT_NONCE,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_binary_option_modify_probe_rechecks_late_predicted_execution_time_between_attempts()
+     {
+        let start_ms = 1_797_489_450_000_u64;
+        let tx_lookups = Arc::new(AtomicUsize::new(0));
+        let first_lookup_done = Arc::new(tokio::sync::Notify::new());
+        let second_lookup_done = Arc::new(tokio::sync::Notify::new());
+        let tx_lookups_route = Arc::clone(&tx_lookups);
+        let first_notify = Arc::clone(&first_lookup_done);
+        let second_notify = Arc::clone(&second_lookup_done);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/tx",
+                get(move || {
+                    let tx_lookups = Arc::clone(&tx_lookups_route);
+                    let first_notify = Arc::clone(&first_notify);
+                    let second_notify = Arc::clone(&second_notify);
+
+                    async move {
+                        let count = tx_lookups.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count == 1 {
+                            first_notify.notify_one();
+                        } else if count == 2 {
+                            second_notify.notify_one();
+                        }
+
+                        axum::Json(serde_json::json!({"code": 21500, "message": "tx not found"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_490_800_000,
+            start_ms,
+            "1000.000000",
+            Some(140),
+        );
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+
+        let cloid = ClientOrderId::from("BO-MOD-LATE-ACK-1");
+        let venue_id = VenueOrderId::from("88123");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(cloid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.50"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id()))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account_id(),
+                venue_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            Some(venue_id),
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(start_ms),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&modify_cmd));
+        client
+            .dispatch
+            .set_pending_modify_nonce(&cloid, modify_cmd.command_id, 0, TEST_NEXT_NONCE);
+
+        let pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Modify {
+                command_id: modify_cmd.command_id,
+                client_order_id: cloid,
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                venue_order_id: Some(venue_id),
+            },
+            submitted_at: UnixNanos::from_millis(start_ms),
+            expected_delay_ms: 140,
+            nonce: TEST_NEXT_NONCE,
+            nonce_hold_until: Some(start_ms as i64 + DEFAULT_TX_EXPIRY_MS),
+            nonce_allocation_id: 1,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "modify-late-ack-hash".to_string(),
+        };
+
+        client.dispatch.enqueue_pending_sendtx(pending.clone());
+
+        let probe_task = tokio::spawn(run_order_probe(
+            Some(pending.clone()),
+            None,
+            acked_probe_context(&client),
+        ));
+        tokio::task::yield_now().await;
+
+        // First probe attempt fires after initial 140ms + 2s delay
+        tokio::time::advance(Duration::from_millis(2_200)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), first_lookup_done.notified())
+            .await
+            .unwrap();
+        assert_eq!(tx_lookups.load(Ordering::SeqCst), 1);
+
+        // Late SendTxAck arrives after attempt 1 with predicted_execution_time_ms = start + 8000ms
+        tokio::time::pause();
+        let ack_now = UnixNanos::from_millis(start_ms + 2_200);
+        client.clock.set_time(ack_now);
+        let acked = handle_send_tx_ack_with_delay(
+            &client.dispatch,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            0,
+            200,
+            Some(&pending.tx_hash),
+            Some((start_ms + 8_000) as i64),
+            ack_now,
+        );
+        assert!(acked.is_some());
+
+        // Advance past normal 2s retry interval (to +4.5s): attempt 2 must still wait for +8s
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(start_ms + 4_500));
+        tokio::time::advance(Duration::from_millis(2_300)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(tx_lookups.load(Ordering::SeqCst), 1);
+
+        // Advance past +8s deadline so attempt 2 runs
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(start_ms + 8_500));
+        tokio::time::advance(Duration::from_millis(4_000)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), second_lookup_done.notified())
+            .await
+            .unwrap();
+        assert!(tx_lookups.load(Ordering::SeqCst) >= 2);
+
+        client.cancellation_token.cancel();
+        probe_task.await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_standalone_refresh_updates_freeze_and_taker_delay() {
+        let now_ms = 1_797_489_450_000_i64;
+
+        let app = Router::new().route(
+            "/api/v1/events",
+            get(move || async move {
+                let mut page: serde_json::Value = serde_json::from_str(include_str!(
+                    "../test_data/http_binary_option_events.json"
+                ))
+                .unwrap();
+                page["next_cursor"] = serde_json::json!(0);
+                let event = &mut page["events"][1];
+                event["metadata"]["DelayMsOptions"] =
+                    serde_json::json!({"normal": 140, "news": 3200});
+                event["metadata"]["ActiveDelay"] = serde_json::json!("news");
+                let book = &mut event["order_books"][0];
+                book["status"] = serde_json::json!("active");
+                book["is_frozen"] = serde_json::json!(true);
+                book["start_timestamp"] = serde_json::json!(now_ms - 60_000);
+                book["end_timestamp"] = serde_json::json!(now_ms + 300_000);
+                book["stats"]["status"] = serde_json::json!("active");
+                axum::Json(page)
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            now_ms - 60_000,
+            now_ms + 300_000,
+            now_ms as u64,
+            "1000.000000",
+            None,
+        );
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+        let bo_config = LighterBinaryOptionsConfig::builder().build();
+
+        let count = refresh_binary_option_markets(
+            &client.http_client,
+            &client.registry,
+            &client.ws_client,
+            &client.binary_option_state,
+            &bo_config,
+            client.clock,
+        )
+        .await
+        .unwrap();
+        assert!(count >= 1);
+        let state = client
+            .binary_option_state
+            .markets
+            .get(&instrument.id())
+            .expect("refreshed binary option market");
+        assert!(state.is_frozen);
+        assert_eq!(state.taker_delay_ms, Some(3_200));
+        drop(state);
+
+        // An older overlapping refresh started before the freeze must not undo it
+        let older_ts = UnixNanos::from_millis((now_ms - 1_000) as u64);
+        let (unfrozen, unfrozen_lifecycle) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            now_ms - 60_000,
+            now_ms + 300_000,
+            "1000.000000",
+            Some(140),
+            older_ts,
+        );
+        client.binary_option_state.record_lifecycle(
+            &unfrozen,
+            unfrozen_lifecycle,
+            older_ts,
+            client.binary_option_state.current_epoch(),
+        );
+        let state_after = client
+            .binary_option_state
+            .markets
+            .get(&instrument.id())
+            .unwrap();
+        assert!(state_after.is_frozen);
+        assert_eq!(state_after.taker_delay_ms, Some(3_200));
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[rstest]
+    fn test_binary_option_batch_signing_revalidates_native_gtd_expiry_without_nonce() {
+        let now_ms = 1_797_489_450_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_000_000,
+            1_797_495_000_000,
+            now_ms,
+            "1000.000000",
+            None,
+        );
+        // Valid native GTD at planning time (5m + 2s ahead)
+        let expire_ns = UnixNanos::from_millis(now_ms + 302_000);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-GTD-SIGN-EXPIRY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_ns)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+
+        // Advance clock by 2 seconds during batch ACK wait so remaining GTD lifetime < 5m + 1s
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(now_ms + 2_000));
+        let err = context
+            .sign_create_order(&plan)
+            .err()
+            .expect("stale native GTD must fail signing");
+        assert!(err.to_string().contains("at least 5 minutes"));
+
+        // With use_gtd=false, an elapsed locally managed GTD deadline must also fail signing
+        let mut local_gtd_context = context;
+        local_gtd_context.use_gtd = false;
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(now_ms + 305_000));
+        let err = local_gtd_context
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)))
+            .err()
+            .expect("elapsed locally managed GTD must fail signing");
+        assert!(err.to_string().contains("already elapsed"));
+
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap()
+                .nonce,
+            TEST_NEXT_NONCE,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_refresh_updates_recovered_market_outside_discovery_filter() {
+        let now_ms = 1_797_489_450_000_i64;
+
+        let app = Router::new().route(
+            "/api/v1/events",
+            get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    AHashMap<String, String>,
+                >| async move {
+                    let mut page: serde_json::Value = serde_json::from_str(include_str!(
+                        "../test_data/http_binary_option_events.json"
+                    ))
+                    .unwrap();
+                    page["next_cursor"] = serde_json::json!(0);
+                    if params.get("market_ids").map(String::as_str) == Some("17815") {
+                        let event = &mut page["events"][1];
+                        event["metadata"]["DelayMsOptions"] =
+                            serde_json::json!({"normal": 140, "news": 4100});
+                        event["metadata"]["ActiveDelay"] = serde_json::json!("news");
+                        let book = &mut event["order_books"][0];
+                        book["status"] = serde_json::json!("active");
+                        book["is_frozen"] = serde_json::json!(true);
+                        book["start_timestamp"] = serde_json::json!(now_ms - 60_000);
+                        book["end_timestamp"] = serde_json::json!(now_ms + 300_000);
+                        book["stats"]["status"] = serde_json::json!("active");
+                    } else {
+                        page["events"] = serde_json::json!([]);
+                    }
+
+                    axum::Json(page)
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            now_ms - 60_000,
+            now_ms + 300_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(140),
+        );
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            1,
+            None,
+        )
+        .unwrap();
+
+        // Discovery filter does not return market 17815; follow-up recovery batch must refresh it
+        let bo_config = LighterBinaryOptionsConfig::builder()
+            .tag("other-category".to_string())
+            .build();
+        let count = refresh_binary_option_markets(
+            &client.http_client,
+            &client.registry,
+            &client.ws_client,
+            &client.binary_option_state,
+            &bo_config,
+            client.clock,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        let state = client
+            .binary_option_state
+            .markets
+            .get(&instrument.id())
+            .expect("recovered binary option market refreshed");
+        assert!(state.is_frozen);
+        assert_eq!(state.taker_delay_ms, Some(4_100));
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_refresh_nonce_baseline_rejects_stale_response_when_delayed_tx_confirms_in_flight()
+    {
+        let now_ms = 1_797_485_000_000_i64;
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(2_000),
+        );
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-STALE-NONCE-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let cloid = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let credential = client.credential.as_ref().unwrap().clone();
+        let context = client.fanout_dispatch_context(&credential).unwrap();
+        let mut prepared = context.sign_create_order(&plan).unwrap();
+        let delayed_nonce = prepared.nonce;
+        assert_eq!(delayed_nonce, TEST_NEXT_NONCE);
+
+        let pending = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: prepared.api_key_index,
+            nonce: delayed_nonce,
+            nonce_allocation_id: 0,
+            tx_hash: prepared.tx_hash.clone(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: PendingSendTxKind::Create {
+                order: Box::new(order),
+                client_order_index: prepared.client_order_index,
+            },
+        };
+
+        let _ = client.dispatch.enqueue_pending_sendtx_with_delay(
+            credential.account_index(),
+            pending,
+            now_ms,
+            MAX_TAKER_DELAY_MS,
+        );
+        let _ = client.dispatch.ack_pending_sendtx_with_delay(
+            Some(credential.account_index()),
+            0,
+            Some(&prepared.tx_hash),
+            Some(now_ms + 2_000),
+            UnixNanos::from_millis(now_ms as u64 + 20),
+            MAX_TAKER_DELAY_MS,
+        );
+        prepared.send_reservation.release();
+
+        // Suspend first /api/v1/nextNonce response so the delayed order confirms in flight
+        let first_req_arrived = Arc::new(tokio::sync::Notify::new());
+        let release_first_req = Arc::new(tokio::sync::Notify::new());
+        let call_count = Arc::new(AtomicUsize::new(0));
+
+        let arrived = Arc::clone(&first_req_arrived);
+        let release = Arc::clone(&release_first_req);
+        let calls = Arc::clone(&call_count);
+
+        let app = Router::new().route(
+            "/api/v1/nextNonce",
+            get(move || {
+                let arrived = Arc::clone(&arrived);
+                let release = Arc::clone(&release);
+                let calls = Arc::clone(&calls);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        arrived.notify_one();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({
+                            "code": 200,
+                            "nonce": TEST_NEXT_NONCE,
+                        }))
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "code": 200,
+                            "nonce": TEST_NEXT_NONCE + 1,
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        client.http_client = LighterHttpClient::new(
+            LighterEnvironment::Testnet,
+            Some(format!("http://{addr}")),
+            5,
+            None,
+        )
+        .unwrap();
+
+        let dispatch = client.dispatch.clone();
+        let http = client.http_client.clone();
+        let cred = credential.clone();
+
+        let refresh_handle = tokio::spawn(async move {
+            refresh_nonce_baseline(
+                &dispatch,
+                &http,
+                &cred,
+                1,
+                UnixNanos::from_millis(now_ms as u64 + 100),
+            )
+            .await
+        });
+
+        first_req_arrived.notified().await;
+
+        // Delayed order confirms while /api/v1/nextNonce is still in flight
+        assert!(client.dispatch.confirm_create_submission(
+            &cloid,
+            prepared.client_order_index,
+            delayed_nonce,
+        ));
+        assert!(!client.dispatch.has_active_delayed_nonce_hold(
+            credential.api_key_index(),
+            delayed_nonce,
+            now_ms,
+        ));
+
+        release_first_req.notify_one();
+        let first_result = refresh_handle.await.unwrap();
+        assert!(
+            first_result.is_err(),
+            "stale nextNonce={TEST_NEXT_NONCE} must be rejected after in-flight confirmation"
+        );
+
+        // NonceManager must NOT have been reset back to TEST_NEXT_NONCE
+        let second_result = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            &credential,
+            1,
+            UnixNanos::from_millis(now_ms as u64 + 200),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_result, TEST_NEXT_NONCE + 1);
+        let next_alloc = client
+            .dispatch
+            .nonce_manager
+            .allocate(credential.account_index(), credential.api_key_index())
+            .unwrap()
+            .nonce;
+        assert_eq!(next_alloc, TEST_NEXT_NONCE + 1);
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[rstest]
+    fn test_binary_option_queued_create_and_modify_revalidate_limits_increments_and_precision_at_signing()
+     {
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "100.000000",
+            Some(140),
+        );
+
+        let create_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-Q-REVAL-CREATE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let create_plan = client
+            .prepare_create_order_plan(&create_order, None)
+            .unwrap();
+
+        let existing = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-Q-REVAL-MOD"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.60"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let mod_cloid = existing.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(existing, None, None, false)
+            .unwrap();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            mod_cloid,
+            Some(VenueOrderId::from("88441")),
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        let modify_plan = client.prepare_modify_order_plan(&modify_cmd).unwrap();
+
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+
+        // 1. Lower order_quote_limit to 5.000000 before signing queued create and modify
+        let (tight_limit_inst, tight_limit_lc) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "5.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 1_000),
+        );
+        assert!(client.binary_option_state.record_lifecycle(
+            &tight_limit_inst,
+            tight_limit_lc,
+            UnixNanos::from_millis(now_ms + 1_000),
+            client.binary_option_state.current_epoch(),
+        ));
+
+        let create_err = context
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(CreateOrderPlan {
+                order: create_plan.order.clone(),
+                ..create_plan
+            })))
+            .err()
+            .expect("queued create exceeding lowered order_quote_limit must fail");
+
+        assert!(create_err.to_string().contains("order_quote_limit"));
+
+        let mod_err = context
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()))
+            .err()
+            .expect("queued modify exceeding lowered order_quote_limit must fail");
+        assert!(mod_err.to_string().contains("order_quote_limit"));
+
+        // 2. Widen size_increment on newer instrument snapshot
+        let InstrumentAny::BinaryOption(mut widened_bo) = instrument.clone() else {
+            panic!("expected BinaryOption");
+        };
+
+        widened_bo.size_increment = Quantity::from("3.0000");
+        widened_bo.ts_init = UnixNanos::from_millis(now_ms + 2_000);
+        client
+            .binary_option_state
+            .record_instrument(&InstrumentAny::BinaryOption(widened_bo));
+
+        let create_err = context
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(CreateOrderPlan {
+                order: create_plan.order.clone(),
+                ..create_plan
+            })))
+            .err()
+            .expect("queued create off updated size_increment must fail");
+
+        assert!(create_err.to_string().contains("size_increment"));
+
+        let mod_err = context
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()))
+            .err()
+            .expect("queued modify off updated size_increment must fail");
+        assert!(mod_err.to_string().contains("size_increment"));
+
+        // 3. Change price_precision on newer instrument snapshot
+        let InstrumentAny::BinaryOption(mut reprec_bo) = instrument else {
+            panic!("expected BinaryOption");
+        };
+
+        reprec_bo.price_precision = 3;
+        reprec_bo.price_increment = Price::from("0.001");
+        reprec_bo.ts_init = UnixNanos::from_millis(now_ms + 3_000);
+        client
+            .binary_option_state
+            .record_instrument(&InstrumentAny::BinaryOption(reprec_bo));
+
+        let create_err = context
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(create_plan)))
+            .err()
+            .expect("queued create with stale precision must fail");
+        assert!(create_err.to_string().contains("precision changed"));
+
+        let mod_err = context
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan))
+            .err()
+            .expect("queued modify with stale precision must fail");
+        assert!(mod_err.to_string().contains("precision changed"));
+
+        // None of the 6 rejected signing attempts may consume a nonce
+        let next_nonce = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap()
+            .nonce;
+        assert_eq!(next_nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    fn test_binary_option_status_merge_fails_closed_on_inactive_and_unknown_across_ws_and_rest() {
+        let now_ms = 1_797_485_000_000_u64;
+        let state = BinaryOptionExecutionState::default();
+
+        let (active_t0, active_lc_t0) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms),
+        );
+        let id = active_t0.id();
+        state.record_lifecycle(&active_t0, active_lc_t0, UnixNanos::from_millis(now_ms), 0);
+
+        let make_stats = |status| LighterBinaryOptionMarketStats {
+            symbol: Ustr::from("ETH-UPDOWN-15M-1797489900"),
+            market_id: 17_815,
+            mid_price: Some(Decimal::ZERO),
+            best_ask_price: Some(Decimal::ZERO),
+            best_bid_price: Some(Decimal::ZERO),
+            last_trade_price: Decimal::ZERO,
+            daily_base_token_volume: Decimal::ZERO,
+            daily_quote_token_volume: Decimal::ZERO,
+            daily_price_low: Decimal::ZERO,
+            daily_price_high: Decimal::ZERO,
+            daily_price_change: Decimal::ZERO,
+            lifetime_quote_token_volume: Decimal::ZERO,
+            lifetime_base_token_volume: Some(Decimal::ZERO),
+            open_interest: Decimal::ZERO,
+            status,
+            outcome: 0,
+        };
+
+        // 1. WS Active followed by strictly newer record_instrument(Inactive) must fail closed
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Active));
+        let (inactive_t1, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Inactive,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 1_000),
+        );
+        state.record_instrument(&inactive_t1);
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Inactive
+        );
+
+        // 2. Subsequent record_instrument(Active) without post-WS REST epoch must NOT reopen
+        let (active_t2, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 2_000),
+        );
+        state.record_instrument(&active_t2);
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Inactive
+        );
+
+        // 3. Post-WS REST Active can reopen, then WS Unknown must fail closed
+        let epoch_before_reopen = state.current_epoch();
+        let (active_t3, active_lc_t3) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 3_000),
+        );
+        state.record_lifecycle(
+            &active_t3,
+            active_lc_t3,
+            UnixNanos::from_millis(now_ms + 3_000),
+            epoch_before_reopen,
+        );
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Active
+        );
+
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Unknown));
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Unknown
+        );
+
+        // 4. Stale record_instrument(Active) cannot reopen WS Unknown; WS Active can
+        let (active_t4, _) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "1000.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 4_000),
+        );
+        state.record_instrument(&active_t4);
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Unknown
+        );
+
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Active));
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Active
+        );
+
+        // 5. Post-WS REST Unknown fails closed
+        let epoch_after_ws = state.current_epoch();
+        let mut unknown_lc = active_lc_t3;
+        unknown_lc.status = LighterMarketStatus::Unknown;
+        state.record_lifecycle(
+            &active_t4,
+            unknown_lc,
+            UnixNanos::from_millis(now_ms + 5_000),
+            epoch_after_ws,
+        );
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::Unknown
+        );
+
+        // 6. Settlement remains strictly monotonic against WS Unknown/Inactive/Active
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::WaitingForSettlement));
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Unknown));
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Inactive));
+        state.apply_market_stats(id, &make_stats(LighterMarketStatus::Active));
+        assert_eq!(
+            state.markets.get(&id).unwrap().status,
+            LighterMarketStatus::WaitingForSettlement
+        );
+    }
+
+    #[rstest]
+    fn test_non_binary_perp_and_spot_orders_do_not_apply_binary_option_upper_bounds() {
+        let perp = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("ETH-PERP.LIGHTER"))
+                .raw_symbol(Symbol::new("ETH-PERP"))
+                .base_currency(Currency::from("ETH"))
+                .quote_currency(Currency::from("USDC"))
+                .settlement_currency(Currency::from("USDC"))
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.01"))
+                .size_increment(Quantity::from("0.0001"))
+                .min_quantity(Quantity::from("0.0010"))
+                .max_quantity(Quantity::from("1.0000"))
+                .min_notional(Money::from("10.000000 USDC"))
+                .max_notional(Money::from("50.000000 USDC"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        );
+        let spot = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("ETH-USDC.LIGHTER"))
+                .raw_symbol(Symbol::new("ETH-USDC"))
+                .base_currency(Currency::from("ETH"))
+                .quote_currency(Currency::from("USDC"))
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.01"))
+                .size_increment(Quantity::from("0.0001"))
+                .min_quantity(Quantity::from("0.0010"))
+                .max_quantity(Quantity::from("1.0000"))
+                .min_notional(Money::from("10.000000 USDC"))
+                .max_notional(Money::from("50.000000 USDC"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        );
+
+        // Qty 2.0 @ 2500.00 exceeds both max_quantity (1.0) and max_notional (50.0)
+        for inst in [&perp, &spot] {
+            validate_order_amount(inst, Quantity::from("2.0000"), 250_000, 2)
+                .expect("non-binary create must preserve pre-existing upper-bound behavior");
+            validate_modify_order_amount(
+                inst,
+                None,
+                Quantity::from("2.0000"),
+                Some(Price::from("2500.00")),
+                250_000,
+                2,
+                30_000,
+                10_000,
+            )
+            .expect("non-binary modify must preserve pre-existing upper-bound behavior");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_send_batch_ack_timeout_observes_subsequent_delay_extension() {
+        let now_ms = 1_797_485_000_000_i64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(140),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+
+        let pred_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-BATCH-PRED"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .build();
+        let batch_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-BATCH-ITEM"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.52"))
+            .build();
+
+        let pred_delay = client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            PendingSendTx {
+                connection_epoch: 0,
+                api_key_index: TEST_API_KEY_INDEX,
+                nonce: TEST_NEXT_NONCE,
+                nonce_allocation_id: 0,
+                tx_hash: "pred-tx-hash".to_string(),
+                submitted_at: UnixNanos::from_millis(now_ms as u64),
+                nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+                expected_delay_ms: 140,
+                batch_id: None,
+                kind: PendingSendTxKind::Create {
+                    order: Box::new(pred_order),
+                    client_order_index: 101,
+                },
+            },
+            now_ms,
+            140,
+        );
+
+        assert_eq!(pred_delay, 140);
+
+        let batch_id = "batch:delayed-ext".to_string();
+
+        let batch_delay = client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            PendingSendTx {
+                connection_epoch: 0,
+                api_key_index: TEST_API_KEY_INDEX,
+                nonce: TEST_NEXT_NONCE + 1,
+                nonce_allocation_id: 0,
+                tx_hash: "batch-tx-hash".to_string(),
+                submitted_at: UnixNanos::from_millis(now_ms as u64),
+                nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+                expected_delay_ms: 140,
+                batch_id: Some(batch_id.clone()),
+                kind: PendingSendTxKind::Create {
+                    order: Box::new(batch_order),
+                    client_order_index: 102,
+                },
+            },
+            now_ms,
+            140,
+        );
+
+        assert_eq!(batch_delay, 140);
+
+        let queued_delay_before = client
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .iter()
+            .find(|e| e.nonce == TEST_NEXT_NONCE + 1)
+            .unwrap()
+            .expected_delay_ms;
+        assert_eq!(queued_delay_before, 140);
+
+        let wait_ids = vec![batch_id];
+        let wait_task =
+            tokio::spawn(async move { context.await_batch_acks(&wait_ids, batch_delay).await });
+
+        // Establish that await_batch_acks has entered its sleep loop before advancing the clock
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished());
+
+        // Advance 5s into wait, then predecessor ACK extends queued batch delay to 15s from t0
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished());
+
+        let _ = client.dispatch.ack_pending_sendtx_with_delay(
+            Some(TEST_ACCOUNT_INDEX_I64),
+            0,
+            Some("pred-tx-hash"),
+            Some(now_ms + 15_000),
+            UnixNanos::from_millis(now_ms as u64 + 5_000),
+            MAX_TAKER_DELAY_MS,
+        );
+
+        let queued_delay_after = client
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .iter()
+            .find(|e| e.nonce == TEST_NEXT_NONCE + 1)
+            .unwrap()
+            .expected_delay_ms;
+        assert!(
+            queued_delay_after >= 15_000,
+            "expected queued batch delay to be extended to >= 15_000ms, was {queued_delay_after}"
+        );
+
+        // Advance past original 10.14s deadline (to 12s): must still be waiting
+        tokio::time::advance(Duration::from_secs(7)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !wait_task.is_finished(),
+            "batch ACK wait must observe predecessor delay extension past original 10.14s timeout"
+        );
+
+        // Deliver batch ACK at 12s -> completes cleanly (true = acked, not timed out)
+        let _ = client
+            .dispatch
+            .remove_pending_sendtx_by_nonce(0, TEST_NEXT_NONCE + 1);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(wait_task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_acked_action_releases_delayed_cancel_hold_on_failure_and_preserves_on_unrelated_fill()
+     {
+        let now_ms = 1_797_485_000_000_i64;
+        let (client, instrument, _cache, mut rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(2_000),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let probe_ctx = client
+            .fanout_dispatch_context(credential)
+            .unwrap()
+            .probe_context();
+
+        // Case A: Definitive cancel failure via resolve_acked_action releases delayed nonce hold
+        let cloid_a = ClientOrderId::from("BO-CXL-FAIL-A");
+        let cmd_a = UUID4::new();
+        client
+            .dispatch
+            .register_cancel_command(cloid_a, cmd_a, true);
+        assert!(
+            client
+                .dispatch
+                .promote_pending_cancel(&cloid_a, cmd_a, 0, TEST_NEXT_NONCE, true,)
+        );
+
+        let pending_a = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            nonce: TEST_NEXT_NONCE,
+            nonce_allocation_id: 0,
+            tx_hash: "cancel-fail-hash-a".to_string(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(cmd_a),
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: cloid_a,
+                venue_order_id: Some(VenueOrderId::from("70001")),
+                emit_cancel_rejected: true,
+            },
+        };
+
+        client
+            .dispatch
+            .record_acked_delayed_tx(pending_a.clone(), now_ms + 2_000, now_ms);
+        assert!(client.dispatch.has_active_delayed_nonce_hold(
+            TEST_API_KEY_INDEX,
+            TEST_NEXT_NONCE,
+            now_ms,
+        ));
+
+        let failed_tx: LighterTx = serde_json::from_value(serde_json::json!({
+            "code": 200,
+            "hash": "cancel-fail-hash-a",
+            "type": LighterTxType::CancelOrder as u8,
+            "info": "{}",
+            "event_info": serde_json::json!({"ae": "order not found"}).to_string(),
+            "status": LighterTxStatus::Failed as u8,
+            "account_index": TEST_ACCOUNT_INDEX_I64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE,
+        }))
+        .unwrap();
+
+        let resolved = resolve_acked_action(&pending_a, &probe_ctx, failed_tx)
+            .await
+            .unwrap();
+        assert!(resolved);
+        assert!(
+            !client.dispatch.has_active_delayed_nonce_hold(
+                TEST_API_KEY_INDEX,
+                TEST_NEXT_NONCE,
+                now_ms,
+            ),
+            "definitive cancel failure must release delayed nonce hold"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::CancelRejected(ev)))
+                if ev.client_order_id == cloid_a
+        ));
+
+        // Case B: Unrelated fill clears pending_cancels, but delayed nonce hold stays until tx finality
+        let cloid_b = ClientOrderId::from("BO-CXL-FILL-B");
+        let cmd_b = UUID4::new();
+        client
+            .dispatch
+            .register_cancel_command(cloid_b, cmd_b, true);
+        assert!(client.dispatch.promote_pending_cancel(
+            &cloid_b,
+            cmd_b,
+            0,
+            TEST_NEXT_NONCE + 1,
+            true,
+        ));
+
+        let pending_b = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            nonce: TEST_NEXT_NONCE + 1,
+            nonce_allocation_id: 0,
+            tx_hash: "cancel-fill-hash-b".to_string(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(cmd_b),
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: cloid_b,
+                venue_order_id: Some(VenueOrderId::from("70002")),
+                emit_cancel_rejected: true,
+            },
+        };
+
+        client
+            .dispatch
+            .record_acked_delayed_tx(pending_b, now_ms + 2_000, now_ms);
+
+        // Unrelated fill clears pending_cancels without resolving the cancel tx itself
+        client
+            .dispatch
+            .clear_pending_cancel_if_command(&cloid_b, cmd_b);
+        assert!(
+            client.dispatch.has_active_delayed_nonce_hold(
+                TEST_API_KEY_INDEX,
+                TEST_NEXT_NONCE + 1,
+                now_ms,
+            ),
+            "unrelated target-order fill must preserve delayed cancel nonce hold"
+        );
+
+        // Definitive terminal account_tx frame releases it
+        let ws_tx: LighterWsTx = serde_json::from_value(serde_json::json!({
+            "hash": "cancel-fill-hash-b",
+            "status": LighterTxStatus::Failed as u8,
+            "event_info": serde_json::json!({"ae": "order already filled"}).to_string(),
+            "type": LighterTxType::CancelOrder as u8,
+            "account_index": TEST_ACCOUNT_INDEX_I64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE + 1,
+        }))
+        .unwrap();
+        handle_account_tx(0, &[ws_tx], &probe_ctx);
+
+        assert!(!client.dispatch.has_active_delayed_nonce_hold(
+            TEST_API_KEY_INDEX,
+            TEST_NEXT_NONCE + 1,
+            now_ms,
+        ));
+    }
+
+    #[rstest]
+    fn test_binary_option_single_modify_revalidates_against_newer_execution_instrument() {
+        let now_ms = 1_797_485_000_000_u64;
+        let (client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "100.000000",
+            Some(140),
+        );
+
+        let existing = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-SINGLE-MOD-REVAL"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.55"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let cloid = existing.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(existing, None, None, false)
+            .unwrap();
+
+        // Update execution-side binary option state with a tighter quote limit without yet updating core cache
+        let (tight_inst, tight_lc) = binary_option_fixture_instrument(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            "5.000000",
+            Some(140),
+            UnixNanos::from_millis(now_ms + 1_000),
+        );
+        assert!(client.binary_option_state.record_lifecycle(
+            &tight_inst,
+            tight_lc,
+            UnixNanos::from_millis(now_ms + 1_000),
+            client.binary_option_state.current_epoch(),
+        ));
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            cloid,
+            Some(VenueOrderId::from("88442")),
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms + 1_500),
+            None,
+            None,
+        );
+
+        let credential = client.credential.as_ref().unwrap();
+        let err = client
+            .prepare_signed_modify_order(&modify_cmd, credential)
+            .err()
+            .expect("single modify must reject against newer execution-side order_quote_limit");
+        assert!(err.to_string().contains("order_quote_limit"));
+
+        let next_nonce = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap()
+            .nonce;
+        assert_eq!(next_nonce, TEST_NEXT_NONCE);
+    }
+
+    #[rstest]
+    fn test_failed_create_account_tx_preserves_delayed_create_recovery_across_reconnect() {
+        let now_ms = 1_797_485_000_000_i64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(2_000),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let probe_ctx = client
+            .fanout_dispatch_context(credential)
+            .unwrap()
+            .probe_context();
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-CREATE-FAIL-RECON"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .build();
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+
+        let pending = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            nonce: TEST_NEXT_NONCE,
+            nonce_allocation_id: 0,
+            tx_hash: "create-fail-hash".to_string(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: PendingSendTxKind::Create {
+                order: Box::new(order),
+                client_order_index,
+            },
+        };
+
+        let _ = client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            pending,
+            now_ms,
+            2_000,
+        );
+        let _ = client.dispatch.ack_pending_sendtx_with_delay(
+            Some(TEST_ACCOUNT_INDEX_I64),
+            0,
+            Some("create-fail-hash"),
+            Some(now_ms + 2_000),
+            UnixNanos::from_millis(now_ms as u64 + 10),
+            MAX_TAKER_DELAY_MS,
+        );
+
+        // Failed create account_tx arrives before the order identity has resolved
+        let ws_tx: LighterWsTx = serde_json::from_value(serde_json::json!({
+            "hash": "create-fail-hash",
+            "status": LighterTxStatus::Failed as u8,
+            "event_info": serde_json::json!({"ae": "insufficient margin"}).to_string(),
+            "type": LighterTxType::CreateOrder as u8,
+            "account_index": TEST_ACCOUNT_INDEX_I64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE,
+        }))
+        .unwrap();
+        handle_account_tx(0, &[ws_tx], &probe_ctx);
+
+        // Reconnect must still find the unresolved delayed create to spawn its recovery probe
+        let to_probe = client
+            .dispatch
+            .take_acked_delayed_txs_to_probe(0, now_ms + 100);
+        assert_eq!(to_probe.len(), 1);
+        assert_eq!(to_probe[0].0.tx_hash, "create-fail-hash");
+    }
+
+    #[rstest]
+    fn test_terminal_cancel_evidence_before_late_ack_does_not_create_nonce_hold() {
+        let now_ms = 1_797_485_000_000_i64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(2_000),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let probe_ctx = client
+            .fanout_dispatch_context(credential)
+            .unwrap()
+            .probe_context();
+
+        let cloid = ClientOrderId::from("BO-CXL-PRE-ACK");
+        let cmd_id = UUID4::new();
+
+        let pending = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            nonce: TEST_NEXT_NONCE,
+            nonce_allocation_id: 0,
+            tx_hash: "cancel-pre-ack-hash".to_string(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(cmd_id),
+                strategy_id: strategy_id(),
+                instrument_id: instrument.id(),
+                client_order_id: cloid,
+                venue_order_id: Some(VenueOrderId::from("70003")),
+                emit_cancel_rejected: true,
+            },
+        };
+
+        let _ = client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            pending,
+            now_ms,
+            2_000,
+        );
+
+        // Terminal failure arrives while the cancel is still in pending_sendtx (before SendTxAck)
+        let ws_tx: LighterWsTx = serde_json::from_value(serde_json::json!({
+            "hash": "cancel-pre-ack-hash",
+            "status": LighterTxStatus::Failed as u8,
+            "event_info": serde_json::json!({"ae": "order not found"}).to_string(),
+            "type": LighterTxType::CancelOrder as u8,
+            "account_index": TEST_ACCOUNT_INDEX_I64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE,
+        }))
+        .unwrap();
+        handle_account_tx(0, &[ws_tx], &probe_ctx);
+
+        // Late admission ACK arrives afterward -> must NOT recreate a stale delayed nonce hold
+        let _ = client.dispatch.ack_pending_sendtx_with_delay(
+            Some(TEST_ACCOUNT_INDEX_I64),
+            0,
+            Some("cancel-pre-ack-hash"),
+            Some(now_ms + 2_000),
+            UnixNanos::from_millis(now_ms as u64 + 50),
+            MAX_TAKER_DELAY_MS,
+        );
+        assert!(
+            !client.dispatch.has_active_delayed_nonce_hold(
+                TEST_API_KEY_INDEX,
+                TEST_NEXT_NONCE,
+                now_ms + 50,
+            ),
+            "late ACK after terminal failure must not recreate a delayed nonce hold"
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_create_and_modify_denied_without_binary_options_config_while_cancel_allowed()
+     {
+        let now_ms = 1_797_485_000_000_u64;
+        let (mut client, instrument, cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms,
+            "1000.000000",
+            Some(140),
+        );
+        // Disable execution-side binary_options config (simulating data-only discovery)
+        client.config.binary_options = None;
+
+        let create_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-NO-CFG-CREATE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let create_err = client
+            .prepare_create_order_plan(&create_order, None)
+            .err()
+            .expect("binary option create must fail without execution binary_options config");
+        assert!(create_err.to_string().contains("binary_options"));
+
+        let existing = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-NO-CFG-MOD"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.60"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let mod_cloid = existing.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(existing, None, None, false)
+            .unwrap();
+
+        let modify_cmd = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            mod_cloid,
+            Some(VenueOrderId::from("88443")),
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.58")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        let mod_err = client
+            .prepare_modify_order_plan(&modify_cmd)
+            .err()
+            .expect("binary option modify must fail without execution binary_options config");
+        assert!(mod_err.to_string().contains("binary_options"));
+
+        // Neither rejected create nor modify consumed a nonce
+        let cancel_cmd = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument.id(),
+            mod_cloid,
+            Some(VenueOrderId::from("88443")),
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms),
+            None,
+            None,
+        );
+
+        let cancel_plan = client
+            .prepare_cancel_order_plan(&cancel_cmd)
+            .expect("cancellations must remain allowed without binary_options config");
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        let prepared_cancel = context.sign_cancel_order(&cancel_plan).unwrap();
+        assert_eq!(prepared_cancel.nonce, TEST_NEXT_NONCE);
     }
 }

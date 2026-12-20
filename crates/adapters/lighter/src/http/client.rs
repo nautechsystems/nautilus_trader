@@ -1068,6 +1068,21 @@ impl LighterHttpClient {
         config: Option<&LighterBinaryOptionsConfig>,
         apply: bool,
     ) -> LighterHttpResult<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>> {
+        self.parse_binary_option_events_with_lifecycle_at(
+            events,
+            config,
+            apply,
+            self.generate_ts_init(),
+        )
+    }
+
+    pub(crate) fn parse_binary_option_events_with_lifecycle_at(
+        &self,
+        events: &[LighterEvent],
+        config: Option<&LighterBinaryOptionsConfig>,
+        apply: bool,
+        ts_init: UnixNanos,
+    ) -> LighterHttpResult<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>> {
         let detached;
 
         let registry = if apply {
@@ -1080,7 +1095,6 @@ impl LighterHttpClient {
             &detached
         };
 
-        let ts_init = self.generate_ts_init();
         parse_binary_option_events_with_lifecycle(registry, events, config, ts_init)
             .map_err(LighterHttpError::from)
     }

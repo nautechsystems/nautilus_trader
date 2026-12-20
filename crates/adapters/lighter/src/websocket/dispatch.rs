@@ -61,8 +61,8 @@ use zeroize::Zeroizing;
 use crate::{
     common::{
         credential::Credential,
-        enums::{LighterOrderType, LighterTimeInForce},
-        symbol::MarketRegistry,
+        enums::{LighterOrderType, LighterProductType, LighterTimeInForce},
+        symbol::{MarketRegistry, product_type_from_instrument_id},
     },
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient},
@@ -594,6 +594,8 @@ pub(crate) fn fills_for_order<'a>(
     })
 }
 
+pub(crate) const TX_EXPIRY_CLOCK_MARGIN_MS: i64 = 5_000;
+
 /// In-flight sendTx awaiting a venue response.
 ///
 /// Every signed sendTx (create, cancel, modify, `update_leverage`) enqueues an
@@ -609,11 +611,26 @@ pub(crate) struct PendingSendTx {
     pub(crate) connection_epoch: u64,
     pub(crate) kind: PendingSendTxKind,
     pub(crate) submitted_at: UnixNanos,
+    pub(crate) expected_delay_ms: u64,
     pub(crate) nonce: i64,
     pub(crate) nonce_hold_until: Option<i64>,
     pub(crate) nonce_allocation_id: u64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
+}
+
+impl PendingSendTx {
+    pub(crate) fn remaining_delay_ms(&self, now: UnixNanos) -> u64 {
+        let elapsed_ms = now.as_u64().saturating_sub(self.submitted_at.as_u64()) / 1_000_000;
+        self.expected_delay_ms.saturating_sub(elapsed_ms)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AckedDelayedTx {
+    pub(crate) pending: PendingSendTx,
+    pub(crate) exec_until_ms: i64,
+    reprobe_spawned: bool,
 }
 
 /// What kind of sendTx is sitting at this queue position, and whether the
@@ -651,6 +668,24 @@ pub(crate) enum PendingSendTxKind {
 }
 
 impl PendingSendTxKind {
+    pub(crate) fn is_binary_option(&self) -> bool {
+        match self {
+            Self::Create { order, .. } => {
+                product_type_from_instrument_id(&order.instrument_id())
+                    == Some(LighterProductType::BinaryOptions)
+            }
+            Self::CreateGroup { orders } => orders.iter().any(|(order, _)| {
+                product_type_from_instrument_id(&order.instrument_id())
+                    == Some(LighterProductType::BinaryOptions)
+            }),
+            Self::Cancel { instrument_id, .. } | Self::Modify { instrument_id, .. } => {
+                product_type_from_instrument_id(instrument_id)
+                    == Some(LighterProductType::BinaryOptions)
+            }
+            Self::Other => false,
+        }
+    }
+
     fn ioc_create(&self) -> Option<(&OrderAny, i64)> {
         let Self::Create {
             order,
@@ -1196,6 +1231,8 @@ pub(crate) struct WsDispatchState {
     fill_sequence: Arc<AtomicU64>,
     pending_order_actions: Arc<DashMap<ClientOrderId, PendingOrderActionState>>,
     unanswered_creates: Arc<Mutex<UnansweredCreates>>,
+    acked_delayed_txs: Arc<Mutex<Vec<AckedDelayedTx>>>,
+    delayed_exec_until_ms: Arc<Mutex<AHashMap<(i64, u8), i64>>>,
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
 }
@@ -1419,6 +1456,8 @@ impl WsDispatchState {
             fill_sequence: Arc::new(AtomicU64::new(0)),
             pending_order_actions: Arc::new(DashMap::new()),
             unanswered_creates: Arc::new(Mutex::new(AHashMap::new())),
+            acked_delayed_txs: Arc::new(Mutex::new(Vec::new())),
+            delayed_exec_until_ms: Arc::new(Mutex::new(AHashMap::new())),
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
@@ -1430,6 +1469,11 @@ impl WsDispatchState {
     /// a late venue ACK to the next-head. In normal operation ACKs arrive in
     /// milliseconds; sustained queue growth indicates a stuck WS read loop.
     pub(crate) fn enqueue_pending_sendtx(&self, pending: PendingSendTx) {
+        self.record_pending_sendtx_metadata(&pending);
+        self.pending_sendtx.lock().push_back(pending);
+    }
+
+    fn record_pending_sendtx_metadata(&self, pending: &PendingSendTx) {
         for (order, _) in pending.kind.creates() {
             self.mark_order_submission(&order.client_order_id(), pending.nonce);
         }
@@ -1446,8 +1490,6 @@ impl WsDispatchState {
         {
             modify.transaction = Some(pending.clone());
         }
-
-        self.pending_sendtx.lock().push_back(pending);
     }
 
     /// Pop a pending entry only when it is the sole possible match.
@@ -1473,26 +1515,444 @@ impl WsDispatchState {
     }
 
     /// Pop the sole pending entry only if its `submitted_at` is within
-    /// `max_age_ms` of `now`.
+    /// `max_age_ms + expected_delay_ms` of `now`.
     pub(crate) fn pop_pending_sendtx_if_only_within(
         &self,
         connection_epoch: u64,
         now: UnixNanos,
         max_age_ms: u64,
     ) -> Option<PendingSendTx> {
-        let cutoff_ns = now.as_u64().saturating_sub(max_age_ms * 1_000_000);
         let mut queue = self.pending_sendtx.lock();
         let mut matches = queue
             .iter()
             .enumerate()
             .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
         let (position, pending) = matches.next()?;
+        let effective_age_ms = max_age_ms.saturating_add(pending.expected_delay_ms);
+        let cutoff_ns = now
+            .as_u64()
+            .saturating_sub(effective_age_ms.saturating_mul(1_000_000));
         let fresh = pending.submitted_at.as_u64() >= cutoff_ns;
         if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
             return None;
         }
 
         queue.remove(position)
+    }
+
+    /// Atomically computes the effective delay for `(account_index, pending.api_key_index)` and
+    /// enqueues `pending` while holding `pending_sendtx`, so a concurrent ACK delay extension
+    /// cannot land between deadline inheritance and queue insertion.
+    pub(crate) fn enqueue_pending_sendtx_with_delay(
+        &self,
+        account_index: i64,
+        mut pending: PendingSendTx,
+        now_ms: i64,
+        own_delay_ms: u64,
+    ) -> u64 {
+        let mut queue = self.pending_sendtx.lock();
+        let expected_delay_ms = self.reserve_api_key_delay_ms(
+            account_index,
+            pending.api_key_index,
+            now_ms,
+            own_delay_ms,
+        );
+        pending.expected_delay_ms = expected_delay_ms;
+        self.record_pending_sendtx_metadata(&pending);
+        queue.push_back(pending);
+        expected_delay_ms
+    }
+
+    /// Computes the effective delay for a new transaction on `(account_index, api_key_index)`,
+    /// incorporating any head-of-line delay from an earlier delayed transaction on the same key.
+    pub(crate) fn reserve_api_key_delay_ms(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+        now_ms: i64,
+        own_delay_ms: u64,
+    ) -> u64 {
+        let mut deadlines = self.delayed_exec_until_ms.lock();
+        let key = (account_index, api_key_index);
+        let head_of_line_ms = deadlines
+            .get(&key)
+            .copied()
+            .map_or(0, |until| until.saturating_sub(now_ms).max(0) as u64);
+        if own_delay_ms > 0 {
+            let own_until = now_ms.saturating_add(own_delay_ms as i64);
+            let entry = deadlines.entry(key).or_insert(own_until);
+            *entry = (*entry).max(own_until);
+        } else if head_of_line_ms == 0 {
+            deadlines.remove(&key);
+        }
+
+        own_delay_ms.max(head_of_line_ms)
+    }
+
+    pub(crate) fn update_api_key_delay_until_ms(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+        exec_until_ms: i64,
+    ) {
+        let mut deadlines = self.delayed_exec_until_ms.lock();
+        let entry = deadlines
+            .entry((account_index, api_key_index))
+            .or_insert(exec_until_ms);
+        *entry = (*entry).max(exec_until_ms);
+    }
+
+    /// Atomically pops an acknowledged `sendTx` entry and, when it carried or received a taker
+    /// delay, records its delayed execution hold and extends any higher-nonce entries queued on
+    /// the same API key while still holding `pending_sendtx`.
+    pub(crate) fn ack_pending_sendtx_with_delay(
+        &self,
+        account_index: Option<i64>,
+        connection_epoch: u64,
+        tx_hash: Option<&str>,
+        predicted_execution_time_ms: Option<i64>,
+        now: UnixNanos,
+        max_delay_ms: u64,
+    ) -> Option<PendingSendTx> {
+        let mut queue = self.pending_sendtx.lock();
+        let mut pending = Self::pop_pending_sendtx_locked(&mut queue, connection_epoch, tx_hash)?;
+
+        self.apply_acked_tx_delay_locked(
+            &mut queue,
+            account_index,
+            &mut pending,
+            predicted_execution_time_ms,
+            now,
+            max_delay_ms,
+        );
+
+        Some(pending)
+    }
+
+    fn pop_pending_sendtx_locked(
+        queue: &mut VecDeque<PendingSendTx>,
+        connection_epoch: u64,
+        tx_hash: Option<&str>,
+    ) -> Option<PendingSendTx> {
+        match tx_hash {
+            Some(hash) => {
+                let pos = queue.iter().position(|entry| {
+                    entry.connection_epoch == connection_epoch
+                        && tx_hash_matches(&entry.tx_hash, hash)
+                })?;
+
+                queue.remove(pos)
+            }
+            None => {
+                let mut matches = queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.connection_epoch == connection_epoch);
+                let (pos, entry) = matches.next()?;
+                if entry.batch_id.is_some() || matches.next().is_some() {
+                    return None;
+                }
+
+                queue.remove(pos)
+            }
+        }
+    }
+
+    fn apply_acked_tx_delay_locked(
+        &self,
+        queue: &mut VecDeque<PendingSendTx>,
+        account_index: Option<i64>,
+        pending: &mut PendingSendTx,
+        predicted_execution_time_ms: Option<i64>,
+        now: UnixNanos,
+        max_delay_ms: u64,
+    ) {
+        if pending.nonce_hold_until.is_none() {
+            return;
+        }
+
+        let effective_now = now.max(pending.submitted_at);
+        let now_ms = (effective_now.as_u64() / 1_000_000) as i64;
+        let remaining_ms = pending.remaining_delay_ms(effective_now);
+
+        let has_delayed_queued_predecessor = queue.iter().any(|q| {
+            q.api_key_index == pending.api_key_index
+                && q.nonce < pending.nonce
+                && (q.expected_delay_ms > 0 || q.kind.is_binary_option())
+        });
+
+        let mut txs = self.acked_delayed_txs.lock();
+        let expiry_cutoff_ms = now_ms.saturating_sub(TX_EXPIRY_CLOCK_MARGIN_MS);
+
+        let predecessor_exec_until_ms = txs
+            .iter()
+            .filter(|entry| {
+                entry.pending.api_key_index == pending.api_key_index
+                    && entry.pending.nonce < pending.nonce
+                    && self.is_acked_delayed_tx_held(entry, expiry_cutoff_ms)
+            })
+            .map(|entry| entry.exec_until_ms)
+            .max();
+
+        // Scope taker-delay tracking to binary option transactions and any higher-nonce
+        // transaction queued behind a delayed predecessor on the same API key so pure
+        // perpetual and spot traffic is unaffected by venue/local clock skew.
+        let delay_eligible = pending.kind.is_binary_option()
+            || pending.expected_delay_ms > 0
+            || has_delayed_queued_predecessor
+            || predecessor_exec_until_ms.is_some();
+
+        if !delay_eligible {
+            return;
+        }
+
+        let predicted_ms = predicted_execution_time_ms.map_or(0, |pred| {
+            pred.saturating_sub(now_ms).clamp(0, max_delay_ms as i64) as u64
+        });
+
+        let effective_delay_ms = remaining_ms.max(predicted_ms).min(max_delay_ms);
+
+        let effective_delay_ms = predecessor_exec_until_ms.map_or(effective_delay_ms, |pred| {
+            let pred_ms = pred.saturating_sub(now_ms).clamp(0, max_delay_ms as i64) as u64;
+            effective_delay_ms.max(pred_ms)
+        });
+
+        if pending.expected_delay_ms == 0
+            && effective_delay_ms == 0
+            && !has_delayed_queued_predecessor
+            && predecessor_exec_until_ms.is_none()
+        {
+            return;
+        }
+
+        let exec_until_ms = now_ms.saturating_add(effective_delay_ms as i64);
+
+        if effective_delay_ms > 0 {
+            if let Some(account_index) = account_index {
+                self.update_api_key_delay_until_ms(
+                    account_index,
+                    pending.api_key_index,
+                    exec_until_ms,
+                );
+            }
+
+            Self::extend_queued_api_key_delays_locked(
+                queue,
+                pending.api_key_index,
+                pending.nonce,
+                exec_until_ms,
+                max_delay_ms,
+            );
+            Self::extend_acked_api_key_delays_locked(
+                &mut txs,
+                pending.api_key_index,
+                pending.nonce,
+                exec_until_ms,
+            );
+        }
+
+        pending.submitted_at = effective_now;
+        pending.expected_delay_ms = effective_delay_ms;
+
+        self.insert_acked_delayed_tx_locked(&mut txs, pending.clone(), exec_until_ms, now_ms);
+    }
+
+    fn extend_queued_api_key_delays_locked(
+        queue: &mut VecDeque<PendingSendTx>,
+        api_key_index: u8,
+        after_nonce: i64,
+        exec_until_ms: i64,
+        max_delay_ms: u64,
+    ) {
+        for queued in &mut *queue {
+            if queued.api_key_index == api_key_index && queued.nonce > after_nonce {
+                let queued_ms = (queued.submitted_at.as_u64() / 1_000_000) as i64;
+                let needed_ms = exec_until_ms
+                    .saturating_sub(queued_ms)
+                    .clamp(0, max_delay_ms as i64) as u64;
+                queued.expected_delay_ms = queued.expected_delay_ms.max(needed_ms);
+            }
+        }
+    }
+
+    fn extend_acked_api_key_delays_locked(
+        txs: &mut [AckedDelayedTx],
+        api_key_index: u8,
+        after_nonce: i64,
+        exec_until_ms: i64,
+    ) {
+        for entry in txs {
+            if entry.pending.api_key_index == api_key_index && entry.pending.nonce > after_nonce {
+                entry.exec_until_ms = entry.exec_until_ms.max(exec_until_ms);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_acked_delayed_tx(
+        &self,
+        pending: PendingSendTx,
+        exec_until_ms: i64,
+        now_ms: i64,
+    ) {
+        let mut txs = self.acked_delayed_txs.lock();
+        self.insert_acked_delayed_tx_locked(&mut txs, pending, exec_until_ms, now_ms);
+    }
+
+    fn insert_acked_delayed_tx_locked(
+        &self,
+        txs: &mut Vec<AckedDelayedTx>,
+        pending: PendingSendTx,
+        exec_until_ms: i64,
+        now_ms: i64,
+    ) {
+        if !self.is_acked_delayed_tx_unresolved(&pending) {
+            return;
+        }
+
+        let expiry_cutoff_ms = now_ms.saturating_sub(TX_EXPIRY_CLOCK_MARGIN_MS);
+        txs.retain(|entry| {
+            self.is_acked_delayed_tx_held(entry, expiry_cutoff_ms)
+                && !tx_hash_matches(&entry.pending.tx_hash, &pending.tx_hash)
+        });
+
+        txs.push(AckedDelayedTx {
+            pending,
+            exec_until_ms,
+            reprobe_spawned: false,
+        });
+    }
+
+    pub(crate) fn take_acked_delayed_txs_to_probe(
+        &self,
+        disconnected_epoch: u64,
+        now_ms: i64,
+    ) -> Vec<(PendingSendTx, i64)> {
+        let mut txs = self.acked_delayed_txs.lock();
+        let expiry_cutoff_ms = now_ms.saturating_sub(TX_EXPIRY_CLOCK_MARGIN_MS);
+        txs.retain(|entry| self.is_acked_delayed_tx_held(entry, expiry_cutoff_ms));
+
+        let mut to_probe = Vec::new();
+
+        for entry in &mut *txs {
+            if entry.pending.connection_epoch == disconnected_epoch && !entry.reprobe_spawned {
+                entry.reprobe_spawned = true;
+                to_probe.push((entry.pending.clone(), entry.exec_until_ms));
+            }
+        }
+
+        to_probe
+    }
+
+    pub(crate) fn has_active_delayed_nonce_hold(
+        &self,
+        api_key_index: u8,
+        next_nonce: i64,
+        expiry_cutoff_ms: i64,
+    ) -> bool {
+        self.max_active_delayed_nonce_hold(api_key_index, expiry_cutoff_ms)
+            .is_some_and(|nonce| nonce >= next_nonce)
+    }
+
+    pub(crate) fn max_active_delayed_nonce_hold(
+        &self,
+        api_key_index: u8,
+        expiry_cutoff_ms: i64,
+    ) -> Option<i64> {
+        let mut txs = self.acked_delayed_txs.lock();
+        txs.retain(|entry| self.is_acked_delayed_tx_held(entry, expiry_cutoff_ms));
+
+        txs.iter()
+            .filter(|entry| entry.pending.api_key_index == api_key_index)
+            .map(|entry| entry.pending.nonce)
+            .max()
+    }
+
+    pub(crate) fn release_acked_delayed_nonce(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+        tx_hash: &str,
+    ) -> bool {
+        let mut released_pending = false;
+        let mut pending = self.pending_sendtx.lock();
+        for entry in pending.iter_mut() {
+            if entry.api_key_index == api_key_index
+                && entry.nonce == nonce
+                && tx_hash_matches(&entry.tx_hash, tx_hash)
+                && (entry.expected_delay_ms > 0 || entry.kind.is_binary_option())
+            {
+                entry.nonce_hold_until = None;
+                entry.expected_delay_ms = 0;
+                released_pending = true;
+            }
+        }
+
+        self.acked_delayed_txs.lock().retain(|entry| {
+            !(entry.pending.api_key_index == api_key_index
+                && entry.pending.nonce == nonce
+                && tx_hash_matches(&entry.pending.tx_hash, tx_hash))
+        });
+
+        released_pending
+    }
+
+    pub(crate) fn tx_delayed_exec_until_ms(&self, tx_hash: &str) -> Option<i64> {
+        let pending_until = self
+            .pending_sendtx
+            .lock()
+            .iter()
+            .find(|entry| entry.expected_delay_ms > 0 && tx_hash_matches(&entry.tx_hash, tx_hash))
+            .map(|entry| {
+                let submitted_ms = (entry.submitted_at.as_u64() / 1_000_000) as i64;
+                submitted_ms.saturating_add(entry.expected_delay_ms as i64)
+            });
+
+        let acked_until = self
+            .acked_delayed_txs
+            .lock()
+            .iter()
+            .find(|entry| tx_hash_matches(&entry.pending.tx_hash, tx_hash))
+            .map(|entry| entry.exec_until_ms);
+
+        match (pending_until, acked_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(crate) fn clear_acked_delayed_txs(&self) {
+        self.acked_delayed_txs.lock().clear();
+        self.delayed_exec_until_ms.lock().clear();
+    }
+
+    fn is_acked_delayed_tx_held(&self, entry: &AckedDelayedTx, expiry_cutoff_ms: i64) -> bool {
+        entry
+            .pending
+            .nonce_hold_until
+            .is_some_and(|expiry| expiry >= expiry_cutoff_ms)
+            && self.is_acked_delayed_tx_unresolved(&entry.pending)
+    }
+
+    fn is_acked_delayed_tx_unresolved(&self, pending: &PendingSendTx) -> bool {
+        match &pending.kind {
+            PendingSendTxKind::Create { .. } | PendingSendTxKind::CreateGroup { .. } => {
+                pending.kind.creates().any(|(order, index)| {
+                    self.create_submission_is_pending(
+                        &order.client_order_id(),
+                        index,
+                        pending.nonce,
+                    )
+                })
+            }
+            // Modify, Cancel, and account-wide cancel-all nonces remain held until explicit
+            // tx resolution (`release_acked_delayed_nonce` / definitive modify completion),
+            // venue nextNonce advancement, or signed tx expiry (`nonce_hold_until`) so neither
+            // pre-promotion ACKs nor unrelated target-order fills drop the nonce hold
+            PendingSendTxKind::Modify { .. }
+            | PendingSendTxKind::Cancel { .. }
+            | PendingSendTxKind::Other => true,
+        }
     }
 
     #[cfg(test)]
@@ -1527,6 +1987,8 @@ impl WsDispatchState {
     }
 
     pub(crate) fn release_pending_nonce(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
+        self.release_acked_delayed_nonce(api_key_index, nonce, tx_hash);
+
         if let Some(pending) = self.pending_sendtx.lock().iter_mut().find(|pending| {
             pending.api_key_index == api_key_index
                 && pending.nonce == nonce
@@ -1859,7 +2321,7 @@ impl WsDispatchState {
         connection_epoch: u64,
         nonce: i64,
     ) -> bool {
-        self.clear_pending_modify_matching(cloid, |modify| {
+        self.clear_pending_modify_matching(cloid, true, |modify| {
             modify.submission == Some((connection_epoch, nonce))
         })
     }
@@ -1870,7 +2332,7 @@ impl WsDispatchState {
         connection_epoch: u64,
         nonce: i64,
     ) -> bool {
-        self.clear_pending_modify_matching(cloid, |modify| {
+        self.clear_pending_modify_matching(cloid, false, |modify| {
             !modify.executed && modify.submission == Some((connection_epoch, nonce))
         })
     }
@@ -1880,7 +2342,7 @@ impl WsDispatchState {
         cloid: &ClientOrderId,
         command_id: UUID4,
     ) -> bool {
-        self.clear_pending_modify_matching(cloid, |modify| modify.command_id == command_id)
+        self.clear_pending_modify_matching(cloid, true, |modify| modify.command_id == command_id)
     }
 
     pub(crate) fn clear_pending_modify_if_update(
@@ -1890,7 +2352,7 @@ impl WsDispatchState {
         price: Option<Price>,
         trigger_price: Option<Price>,
     ) {
-        self.clear_pending_modify_matching(cloid, |modify| {
+        self.clear_pending_modify_matching(cloid, true, |modify| {
             modify.order_version.is_none()
                 && modify.shape.as_ref()
                     == Some(&OrderShapeSnapshot {
@@ -1904,20 +2366,40 @@ impl WsDispatchState {
     fn clear_pending_modify_matching(
         &self,
         cloid: &ClientOrderId,
+        release_delayed_hold: bool,
         matches: impl FnOnce(&PendingModify) -> bool,
     ) -> bool {
-        let Entry::Occupied(mut entry) = self.pending_order_actions.entry(*cloid) else {
-            return false;
+        let submission = {
+            let Entry::Occupied(mut entry) = self.pending_order_actions.entry(*cloid) else {
+                return false;
+            };
+
+            if !entry.get().modify.as_ref().is_some_and(matches) {
+                return false;
+            }
+
+            let submission = entry.get().modify.as_ref().and_then(|m| m.submission);
+            if entry.get().action == PendingOrderAction::Modify {
+                entry.remove();
+            } else {
+                entry.get_mut().modify = None;
+            }
+
+            submission
         };
 
-        if !entry.get().modify.as_ref().is_some_and(matches) {
-            return false;
-        }
-
-        if entry.get().action == PendingOrderAction::Modify {
-            entry.remove();
-        } else {
-            entry.get_mut().modify = None;
+        if release_delayed_hold && let Some((connection_epoch, nonce)) = submission {
+            self.acked_delayed_txs.lock().retain(|entry| {
+                !(entry.pending.connection_epoch == connection_epoch
+                    && entry.pending.nonce == nonce
+                    && matches!(
+                        entry.pending.kind,
+                        PendingSendTxKind::Modify {
+                            client_order_id,
+                            ..
+                        } if client_order_id == *cloid
+                    ))
+            });
         }
 
         true
@@ -4133,6 +4615,51 @@ pub(crate) fn derive_market_order_price_ticks(
     })
 }
 
+/// Derive a worst-acceptable YES price (in venue ticks) for binary option
+/// `MARKET` orders, clamped strictly inside `(0, settlement_cap)`.
+pub(crate) fn derive_binary_option_market_order_price_ticks(
+    base: Decimal,
+    is_buy: bool,
+    price_precision: u8,
+    slippage_bps: u32,
+    settlement_cap: i32,
+) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        settlement_cap > 1,
+        "binary option settlement_cap `{settlement_cap}` must exceed 1 tick",
+    );
+
+    let max_ticks = u32::try_from(settlement_cap - 1)
+        .context("binary option settlement_cap exceeds u32 range")?;
+    let full_payout = Decimal::new(i64::from(settlement_cap), u32::from(price_precision));
+    anyhow::ensure!(
+        base > Decimal::ZERO && base < full_payout,
+        "binary option market reference price `{base}` must be strictly inside (0, {full_payout})",
+    );
+
+    let slippage = Decimal::new(i64::from(slippage_bps), 4);
+    let widened = if is_buy {
+        base * (Decimal::ONE + slippage)
+    } else {
+        base * (Decimal::ONE - slippage)
+    };
+
+    let scale = Decimal::from(10_i64.pow(u32::from(price_precision)));
+    let scaled = widened * scale;
+    let rounded = if is_buy {
+        scaled.ceil()
+    } else {
+        scaled.floor()
+    };
+
+    let value = decimal_trunc_to_i64(rounded).with_context(|| {
+        format!("derived market price `{widened}` overflows i64 at precision {price_precision}")
+    })?;
+
+    let clamped = value.clamp(1, i64::from(max_ticks));
+    u32::try_from(clamped).context("clamped binary option market price overflows u32")
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future::Future, str::FromStr, thread};
@@ -5906,6 +6433,420 @@ mod tests {
         assert!(err.to_string().contains("rounds to 0 ticks"));
     }
 
+    #[rstest]
+    #[case::buy_mid_2dp(Decimal::new(50, 2), true, 2, 50, 100, 51)]
+    #[case::sell_mid_2dp(Decimal::new(50, 2), false, 2, 50, 100, 49)]
+    #[case::buy_clamped_below_cap_2dp(Decimal::new(98, 2), true, 2, 500, 100, 99)]
+    #[case::buy_at_max_tick_clamped_2dp(Decimal::new(99, 2), true, 2, 50, 100, 99)]
+    #[case::sell_at_min_tick_clamped_2dp(Decimal::new(1, 2), false, 2, 50, 100, 1)]
+    #[case::sell_heavy_slippage_clamped_2dp(Decimal::new(2, 2), false, 2, 9_999, 100, 1)]
+    #[case::buy_clamped_below_cap_3dp(Decimal::new(999, 3), true, 3, 50, 1_000, 999)]
+    #[case::sell_at_min_tick_clamped_3dp(Decimal::new(1, 3), false, 3, 50, 1_000, 1)]
+    fn derive_binary_option_market_order_price_ticks_clamps_inside_payout(
+        #[case] base: Decimal,
+        #[case] is_buy: bool,
+        #[case] price_precision: u8,
+        #[case] slippage_bps: u32,
+        #[case] settlement_cap: i32,
+        #[case] expected: u32,
+    ) {
+        let ticks = derive_binary_option_market_order_price_ticks(
+            base,
+            is_buy,
+            price_precision,
+            slippage_bps,
+            settlement_cap,
+        )
+        .unwrap();
+        assert_eq!(ticks, expected);
+    }
+
+    #[rstest]
+    #[case::zero_quote(Decimal::ZERO, true, 2, 50, 100)]
+    #[case::negative_quote(Decimal::new(-1, 2), false, 2, 50, 100)]
+    #[case::at_full_payout_2dp(Decimal::ONE, true, 2, 50, 100)]
+    #[case::above_full_payout_2dp(Decimal::new(101, 2), true, 2, 50, 100)]
+    #[case::at_full_payout_3dp(Decimal::ONE, false, 3, 50, 1_000)]
+    fn derive_binary_option_market_order_price_ticks_rejects_out_of_bounds_reference(
+        #[case] base: Decimal,
+        #[case] is_buy: bool,
+        #[case] price_precision: u8,
+        #[case] slippage_bps: u32,
+        #[case] settlement_cap: i32,
+    ) {
+        let err = derive_binary_option_market_order_price_ticks(
+            base,
+            is_buy,
+            price_precision,
+            slippage_bps,
+            settlement_cap,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("strictly inside"));
+    }
+
+    #[rstest]
+    fn pop_pending_sendtx_if_only_within_respects_expected_delay_ms() {
+        let dispatch = WsDispatchState::new();
+        let mut pending = stub_pending_other(7, 1_000_000_000);
+        pending.expected_delay_ms = 2_500;
+        dispatch.enqueue_pending_sendtx(pending);
+
+        // At +3000ms (1000ms base + 2500ms expected delay = 3500ms window): still attributable
+        let popped =
+            dispatch.pop_pending_sendtx_if_only_within(0, UnixNanos::from(4_000_000_000), 1_000);
+        assert_eq!(popped.map(|p| p.nonce), Some(7));
+
+        // Past 3500ms window: not attributed
+        let mut expired = stub_pending_other(8, 1_000_000_000);
+        expired.expected_delay_ms = 2_500;
+        dispatch.enqueue_pending_sendtx(expired);
+        assert!(
+            dispatch
+                .pop_pending_sendtx_if_only_within(0, UnixNanos::from(4_600_000_000), 1_000)
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    fn ack_pending_sendtx_with_delay_holds_until_signed_expiry_and_extends_queued_key() {
+        let dispatch = WsDispatchState::new();
+        let start_ms = 1_700_000_000_000_i64;
+        let signed_expiry_ms = start_ms + 300_000;
+
+        let mut taker = stub_pending_create("BO-DELAY-HOLD-1", 10, (start_ms as u64) * 1_000_000);
+        taker.expected_delay_ms = 500;
+        taker.nonce_hold_until = Some(signed_expiry_ms);
+
+        if let PendingSendTxKind::Create {
+            order,
+            client_order_index,
+        } = &mut taker.kind
+        {
+            *client_order_index = dispatch.register_create_identity(order).unwrap();
+        }
+
+        dispatch.enqueue_pending_sendtx(taker.clone());
+
+        // Higher-nonce cancel queued on the same API key before taker ACK extends delay
+        let mut cancel = stub_pending_other(11, ((start_ms + 100) as u64) * 1_000_000);
+        cancel.expected_delay_ms = 400;
+        dispatch.enqueue_pending_sendtx(cancel);
+
+        // Late ACK arrives at start + 600ms (remaining_ms == 0) with predicted execution at +4000ms
+        let ack_now = UnixNanos::from_millis((start_ms + 600) as u64);
+        let acked = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some(&taker.tx_hash),
+                Some(start_ms + 4_000),
+                ack_now,
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(acked.nonce, 10);
+        assert_eq!(acked.expected_delay_ms, 3_400);
+
+        // Higher-nonce queued tx inherited the extended deadline (start + 4000 - (start + 100) = 3900ms)
+        let queued_cancel = dispatch.pending_sendtx.lock().front().unwrap().clone();
+        assert_eq!(queued_cancel.nonce, 11);
+        assert_eq!(queued_cancel.expected_delay_ms, 3_900);
+
+        // Hold persists well past exec_until_ms + 5s while signed transaction has not expired
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 10, start_ms + 60_000));
+        // Hold drops only once expiry_cutoff_ms passes signed_expiry_ms
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 10, signed_expiry_ms + 1));
+    }
+
+    #[rstest]
+    fn acked_delayed_modify_hold_is_scoped_to_submission_epoch_and_nonce() {
+        let dispatch = WsDispatchState::new();
+        let cloid = ClientOrderId::new("BO-MOD-SCOPE-1");
+        let instrument_id = InstrumentId::from("ETH-PERP.LIGHTER");
+        let start_ms = 1_700_000_000_000_i64;
+
+        let cmd1 = ModifyOrder::new(
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("S-001"),
+            instrument_id,
+            cloid,
+            None,
+            Some(Quantity::from("10.0000")),
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(start_ms as u64),
+            None,
+            None,
+        );
+
+        let cmd2 = ModifyOrder::new(
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("S-001"),
+            instrument_id,
+            cloid,
+            None,
+            Some(Quantity::from("12.0000")),
+            Some(Price::from("0.56")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((start_ms + 100) as u64),
+            None,
+            None,
+        );
+
+        assert!(dispatch.set_pending_modify_action(&cmd1));
+        dispatch.set_pending_modify_nonce(&cloid, cmd1.command_id, 0, 20);
+
+        let modify_tx = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Modify {
+                command_id: cmd1.command_id,
+                client_order_id: cloid,
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id,
+                venue_order_id: None,
+            },
+            submitted_at: UnixNanos::from_millis(start_ms as u64),
+            expected_delay_ms: 1_000,
+            nonce: 20,
+            nonce_hold_until: Some(start_ms + 300_000),
+            nonce_allocation_id: 1,
+            api_key_index: 0,
+            tx_hash: "mod-hash-20".to_string(),
+        };
+
+        dispatch.record_acked_delayed_tx(modify_tx, start_ms + 1_000, start_ms);
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 20, start_ms));
+
+        // First modify resolves and a second modify starts on the same cloid with nonce 21
+        assert!(dispatch.clear_pending_modify_if_command(&cloid, cmd1.command_id));
+        assert!(dispatch.set_pending_modify_action(&cmd2));
+        dispatch.set_pending_modify_nonce(&cloid, cmd2.command_id, 0, 21);
+
+        // Earlier delayed modify (nonce 20) was definitively cleared, so cmd2 (nonce 21) does not keep it held
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 20, start_ms));
+
+        // Unconfirmed terminal recovery clears pending_order_actions without releasing the delayed nonce hold
+        let modify_tx_2 = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Modify {
+                command_id: cmd2.command_id,
+                client_order_id: cloid,
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id,
+                venue_order_id: None,
+            },
+            submitted_at: UnixNanos::from_millis((start_ms + 100) as u64),
+            expected_delay_ms: 1_000,
+            nonce: 21,
+            nonce_hold_until: Some(start_ms + 300_000),
+            nonce_allocation_id: 2,
+            api_key_index: 0,
+            tx_hash: "mod-hash-21".to_string(),
+        };
+
+        dispatch.record_acked_delayed_tx(modify_tx_2, start_ms + 1_100, start_ms + 100);
+        assert!(dispatch.clear_unconfirmed_modify_if_nonce(&cloid, 0, 21));
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 21, start_ms + 100));
+        dispatch.release_acked_delayed_nonce(0, 21, "mod-hash-21");
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 21, start_ms + 100));
+    }
+
+    #[rstest]
+    fn ack_pending_sendtx_with_delay_retains_unpromoted_delayed_cancel_hold() {
+        let dispatch = WsDispatchState::new();
+        let cloid = ClientOrderId::new("BO-UNPROMOTED-CANCEL-1");
+        let cmd_id = UUID4::new();
+        let start_ms = 1_700_000_000_000_i64;
+
+        dispatch.register_cancel_command(cloid, cmd_id, true);
+
+        let cancel_tx = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(cmd_id),
+                client_order_id: cloid,
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id: InstrumentId::from("ETH-PERP.LIGHTER"),
+                venue_order_id: None,
+                emit_cancel_rejected: true,
+            },
+            submitted_at: UnixNanos::from_millis(start_ms as u64),
+            expected_delay_ms: 0,
+            nonce: 30,
+            nonce_hold_until: Some(start_ms + 300_000),
+            nonce_allocation_id: 1,
+            api_key_index: 0,
+            tx_hash: "unpromoted-cancel-hash".to_string(),
+        };
+
+        let inherited = dispatch.enqueue_pending_sendtx_with_delay(42, cancel_tx, start_ms, 1_500);
+        assert_eq!(inherited, 1_500);
+
+        // ACK arrives before promote_pending_cancel runs
+        let acked = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some("unpromoted-cancel-hash"),
+                None,
+                UnixNanos::from_millis((start_ms + 100) as u64),
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(acked.nonce, 30);
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 30, start_ms));
+        assert!(
+            dispatch
+                .tx_delayed_exec_until_ms("unpromoted-cancel-hash")
+                .is_some()
+        );
+
+        // Unrelated order retirement clears pending_order_actions, yet cancel nonce hold persists
+        // until explicit tx release or signed expiry
+        dispatch.pending_order_actions.remove(&cloid);
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 30, start_ms));
+        dispatch.release_acked_delayed_nonce(0, 30, "unpromoted-cancel-hash");
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 30, start_ms));
+    }
+
+    #[rstest]
+    fn higher_nonce_zero_delay_ack_before_predecessor_retains_hold_and_receives_extension() {
+        let dispatch = WsDispatchState::new();
+        let start_ms = 1_700_000_000_000_i64;
+        let signed_expiry_ms = start_ms + 300_000;
+
+        let mut taker = stub_pending_create("BO-OOO-ACK-1", 40, (start_ms as u64) * 1_000_000);
+        taker.nonce_hold_until = Some(signed_expiry_ms);
+
+        if let PendingSendTxKind::Create {
+            order,
+            client_order_index,
+        } = &mut taker.kind
+        {
+            *client_order_index = dispatch.register_create_identity(order).unwrap();
+        }
+
+        dispatch.enqueue_pending_sendtx_with_delay(42, taker.clone(), start_ms, 140);
+
+        // Cancel N+1 arrives after local 140ms elapsed -> 0 local delay
+        let cancel_ts = start_ms + 200;
+
+        let cancel = PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(UUID4::new()),
+                client_order_id: ClientOrderId::new("BO-OOO-CANCEL-1"),
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id: InstrumentId::from("ETH-PERP.LIGHTER"),
+                venue_order_id: None,
+                emit_cancel_rejected: true,
+            },
+            submitted_at: UnixNanos::from_millis(cancel_ts as u64),
+            expected_delay_ms: 0,
+            nonce: 41,
+            nonce_hold_until: Some(signed_expiry_ms),
+            nonce_allocation_id: 2,
+            api_key_index: 0,
+            tx_hash: "ooo-cancel-41".to_string(),
+        };
+
+        let inherited = dispatch.enqueue_pending_sendtx_with_delay(42, cancel, cancel_ts, 0);
+        assert_eq!(inherited, 0);
+
+        // Cancel 41 ACKs FIRST with no prediction while taker 40 is still pending in queue
+        let ack_41 = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some("ooo-cancel-41"),
+                None,
+                UnixNanos::from_millis((cancel_ts + 10) as u64),
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(ack_41.nonce, 41);
+        assert!(dispatch.has_active_delayed_nonce_hold(0, 41, cancel_ts));
+
+        // Taker 40 ACKs LATER with predicted execution at start + 5000ms -> extends cancel 41 too
+        let ack_40 = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some(&taker.tx_hash),
+                Some(start_ms + 5_000),
+                UnixNanos::from_millis((cancel_ts + 20) as u64),
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(ack_40.nonce, 40);
+        assert_eq!(
+            dispatch.tx_delayed_exec_until_ms("ooo-cancel-41"),
+            Some(start_ms + 5_000),
+        );
+    }
+
+    #[rstest]
+    fn test_perp_ack_with_future_predicted_time_and_queued_predecessor_skips_delayed_hold() {
+        let dispatch = WsDispatchState::new();
+        let start_ms = 1_700_000_000_000_i64;
+        let signed_expiry_ms = start_ms + 300_000;
+
+        let mut perp_1 = stub_pending_create("PERP-NO-DELAY-1", 50, (start_ms as u64) * 1_000_000);
+        perp_1.nonce_hold_until = Some(signed_expiry_ms);
+
+        let mut perp_2 =
+            stub_pending_create("PERP-NO-DELAY-2", 51, ((start_ms + 10) as u64) * 1_000_000);
+        perp_2.nonce_hold_until = Some(signed_expiry_ms);
+
+        assert_eq!(
+            dispatch.enqueue_pending_sendtx_with_delay(42, perp_1.clone(), start_ms, 0),
+            0,
+        );
+        assert_eq!(
+            dispatch.enqueue_pending_sendtx_with_delay(42, perp_2.clone(), start_ms + 10, 0),
+            0,
+        );
+
+        // Even with a queued lower-nonce perp tx and a future predicted_execution_time_ms
+        // (e.g. venue/local clock skew), pure perp ACKs must not enter acked_delayed_txs.
+        let ack_2 = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some(&perp_2.tx_hash),
+                Some(start_ms + 5_000),
+                UnixNanos::from_millis((start_ms + 20) as u64),
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(ack_2.nonce, 51);
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 50, start_ms));
+        assert_eq!(dispatch.tx_delayed_exec_until_ms(&perp_2.tx_hash), None);
+
+        let ack_1 = dispatch
+            .ack_pending_sendtx_with_delay(
+                Some(42),
+                0,
+                Some(&perp_1.tx_hash),
+                Some(start_ms + 5_000),
+                UnixNanos::from_millis((start_ms + 30) as u64),
+                15_000,
+            )
+            .unwrap();
+        assert_eq!(ack_1.nonce, 50);
+        assert!(!dispatch.has_active_delayed_nonce_hold(0, 50, start_ms));
+        assert_eq!(dispatch.tx_delayed_exec_until_ms(&perp_1.tx_hash), None);
+    }
+
     fn stub_pending_create(
         client_order_id: &str,
         nonce: i64,
@@ -5927,6 +6868,7 @@ mod tests {
                 client_order_index: nonce,
             },
             submitted_at: UnixNanos::from(submitted_at_ns),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
@@ -5941,6 +6883,7 @@ mod tests {
             connection_epoch: 0,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(submitted_at_ns),
+            expected_delay_ms: 0,
             nonce,
             nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,

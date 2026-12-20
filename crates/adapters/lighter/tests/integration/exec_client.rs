@@ -82,7 +82,7 @@ use nautilus_common::{
     msgbus::{MessageBus, set_message_bus},
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -90,6 +90,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
+    data::QuoteTick,
     enums::{
         AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TriggerType,
@@ -125,7 +126,7 @@ use crate::{
             LIGHTER_VENUE, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::Credential,
-        enums::{LighterDeployment, LighterEnvironment, LighterTxType},
+        enums::{LighterDeployment, LighterEnvironment, LighterMarketStatus, LighterTxType},
     },
     config::{LighterBinaryOptionsConfig, LighterExecutionClientConfig},
     execution::{ACKED_ORDER_LOOKUP_DELAY, BatchOrderPlan, LighterExecutionClient},
@@ -138,7 +139,9 @@ use crate::{
             L2TxAttributes, ModifyOrderTxInfo, OrderInfo, TxContext, compute_tx_hash,
         },
     },
-    websocket::dispatch::{PendingOrderAction, PendingSendTx, UnownedOrder},
+    websocket::dispatch::{
+        LIGHTER_INSTRUMENT_CACHE, PendingOrderAction, PendingSendTx, UnownedOrder,
+    },
 };
 
 const PRIVATE_KEY_HEX: &str =
@@ -16200,6 +16203,711 @@ async fn test_exec_binary_option_multipage_connect_recovery_and_zero_startup_ord
     assert_eq!(seeded_mass.order_reports().len(), 1);
     assert_eq!(state.active_orders_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.inactive_orders_calls.load(Ordering::SeqCst), 2);
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo_market_stats() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["metadata"]["DelayMsOptions"] = json!({"normal": 140, "news": 1500});
+    active_event["metadata"]["ActiveDelay"] = json!("news");
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["is_frozen"] = json!(false);
+    active_event["order_books"][0]["start_timestamp"] = json!(now_ms - 60_000);
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 600_000);
+    active_event["order_books"][0]["min_base_amount"] = json!("5.0000");
+    active_event["order_books"][0]["min_quote_amount"] = json!("1.000000");
+    active_event["order_books"][0]["order_quote_limit"] = json!("100.000000");
+    active_event["order_books"][0]["stats"]["status"] = json!("active");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    // Verify bo_market_stats/all was subscribed on the execution socket
+    let subs = state.subscribes().await;
+    assert!(
+        subs.iter()
+            .any(|s| s["channel"].as_str() == Some("bo_market_stats/all")),
+        "expected bo_market_stats/all subscription, was {subs:?}",
+    );
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_instrument = LIGHTER_INSTRUMENT_CACHE
+        .get(&bo_id)
+        .expect("binary option instrument cached")
+        .value()
+        .clone();
+    cache.borrow_mut().add_instrument(bo_instrument).unwrap();
+
+    // Pre-sign rejection (reduce_only) consumes 0 nonces and sends 0 WS frames
+    let bad_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-BAD-RO"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .reduce_only(true)
+        .build();
+    let bad_id = bad_order.client_order_id();
+    let bad_init = bad_order.init_event().clone();
+    cache_order(&cache, bad_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            bad_id,
+            bad_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(_)),
+    ));
+    assert!(state.send_txs().await.is_empty());
+
+    // Buy Limit GTC: verify signed fields and initial nonce (proving 0 consumed on denial)
+    let buy_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-BUY-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.51"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_id = buy_order.client_order_id();
+    let buy_init = buy_order.init_event().clone();
+    cache_order(&cache, buy_order);
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 200,
+        "predicted_execution_time_ms": now_ms + 1_500,
+    }));
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_id,
+            buy_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let buy_info = send_tx_info(&state.send_txs().await[0]);
+    assert_eq!(buy_info["MarketIndex"], 17_815);
+    assert_eq!(buy_info["BaseAmount"], 100_000);
+    assert_eq!(buy_info["Price"], 51);
+    assert_eq!(buy_info["IsAsk"], 0);
+    assert_eq!(buy_info["Type"], 0);
+    assert_eq!(buy_info["TimeInForce"], 1);
+    assert_eq!(buy_info["ReduceOnly"], 0);
+    assert_eq!(buy_info["TriggerPrice"], 0);
+    assert_eq!(buy_info["Nonce"], TEST_NEXT_NONCE);
+
+    let buy_cloid_idx = buy_info["ClientOrderIndex"].as_i64().unwrap();
+    let mut buy_open = http_order_fixture("91001", &buy_cloid_idx.to_string(), "open", "4.0000");
+    buy_open["market_index"] = json!(17_815);
+    buy_open["initial_base_amount"] = json!("10.0000");
+    buy_open["remaining_base_amount"] = json!("6.0000");
+    buy_open["price"] = json!("0.51");
+    buy_open["base_size"] = json!(100_000);
+    buy_open["base_price"] = json!(51);
+    buy_open["nonce"] = json!(TEST_NEXT_NONCE);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_open] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(accepted)) if accepted.client_order_id == buy_id,
+    ));
+
+    let mut partial_trade = http_trade_fixture(920_001, buy_cloid_idx);
+    partial_trade["market_id"] = json!(17_815);
+    partial_trade["bid_id"] = json!(91_001);
+    partial_trade["bid_id_str"] = json!("91001");
+    partial_trade["size"] = json!("4.0000");
+    partial_trade["price"] = json!("0.51");
+    partial_trade["usd_amount"] = json!("2.040000");
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": { "17815": [partial_trade] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(OrderEventAny::Filled(fill)) => {
+            assert_eq!(fill.client_order_id, buy_id);
+            assert_eq!(fill.last_qty, Quantity::from("4.0000"));
+            assert_eq!(fill.last_px, Price::from("0.51"));
+        }
+        other => panic!("expected OrderFilled, was {other:?}"),
+    }
+
+    // Sell Limit GTC (NO / reduce YES), amend price/qty, then transition via bo_market_stats
+    // to waiting-for-settlement so modify is denied while cancel succeeds.
+    let sell_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-SELL-1"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.62"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_id = sell_order.client_order_id();
+    let sell_init = sell_order.init_event().clone();
+    cache_order(&cache, sell_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            sell_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    let sell_submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(sell_submitted, OrderEventAny::Submitted(_)));
+    cache.borrow_mut().update_order(&sell_submitted).unwrap();
+    await_send_tx_count(&state, 2).await;
+    let sell_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(sell_info["IsAsk"], 1);
+    assert_eq!(sell_info["Price"], 62);
+    assert_eq!(sell_info["Nonce"], TEST_NEXT_NONCE + 1);
+
+    let sell_cloid_idx = sell_info["ClientOrderIndex"].as_i64().unwrap();
+    let sell_venue_id = VenueOrderId::from("91002");
+    let mut sell_open = http_order_fixture("91002", &sell_cloid_idx.to_string(), "open", "0.0000");
+    sell_open["market_index"] = json!(17_815);
+    sell_open["initial_base_amount"] = json!("10.0000");
+    sell_open["remaining_base_amount"] = json!("10.0000");
+    sell_open["price"] = json!("0.62");
+    sell_open["is_ask"] = json!(true);
+    sell_open["side"] = json!("sell");
+    sell_open["base_size"] = json!(100_000);
+    sell_open["base_price"] = json!(62);
+    sell_open["nonce"] = json!(TEST_NEXT_NONCE + 1);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_open.clone()] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(ref event @ OrderEventAny::Accepted(ref accepted))
+            if accepted.client_order_id == sell_id =>
+        {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+        other => panic!("expected OrderAccepted, was {other:?}"),
+    }
+
+    // Amend Sell Limit from 0.62 -> 0.65 and 10 -> 12 shares
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            Some(Quantity::from("12.0000")),
+            Some(Price::from("0.65")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 3).await;
+    let modify_frame = state.send_txs().await[2].clone();
+    let modify_info = send_tx_info(&modify_frame);
+    let modify_hash = modify_frame["data"]["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("tx:"))
+        .expect("modify request id carries tx hash")
+        .to_string();
+    assert_eq!(modify_info["MarketIndex"], 17_815);
+    assert_eq!(modify_info["Index"], 91_002);
+    assert_eq!(modify_info["BaseAmount"], 120_000);
+    assert_eq!(modify_info["Price"], 65);
+    assert_eq!(modify_info["TriggerPrice"], 0);
+    assert_eq!(modify_info["Nonce"], TEST_NEXT_NONCE + 2);
+
+    state.push_frame(&json!({
+        "type": "update/account_tx",
+        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
+        "txs": [{
+            "hash": modify_hash,
+            "type": LighterTxType::ModifyOrder as u8,
+            "info": modify_frame["data"]["tx_info"].to_string(),
+            "event_info": "{}",
+            "status": 2,
+            "account_index": TEST_ACCOUNT_INDEX as i64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE + 2,
+        }],
+    }));
+
+    let mut sell_updated = sell_open.clone();
+    sell_updated["initial_base_amount"] = json!("12.0000");
+    sell_updated["remaining_base_amount"] = json!("12.0000");
+    sell_updated["price"] = json!("0.65");
+    sell_updated["base_size"] = json!(120_000);
+    sell_updated["base_price"] = json!(65);
+    sell_updated["updated_at"] = json!(now_ms + 500);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_updated.clone()] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(ref event @ OrderEventAny::Updated(ref updated)) => {
+            assert_eq!(updated.client_order_id, sell_id);
+            assert_eq!(updated.quantity, Quantity::from("12.0000"));
+            assert_eq!(updated.price, Some(Price::from("0.65")));
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+        other => panic!("expected OrderUpdated, was {other:?}"),
+    }
+
+    // Push live bo_market_stats transitioning market 17815 to waiting-for-settlement
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms + 1_000,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17815,
+                "mid_price": "0.60",
+                "best_ask_price": "0.65",
+                "best_bid_price": "0.55",
+                "last_trade_price": "0.51",
+                "daily_base_token_volume": 100,
+                "daily_quote_token_volume": 50,
+                "daily_price_low": 0.40,
+                "daily_price_high": 0.70,
+                "daily_price_change": 0.01,
+                "lifetime_quote_token_volume": 50,
+                "lifetime_base_token_volume": 100,
+                "open_interest": "10.0000",
+                "status": "waiting-for-settlement",
+                "outcome": 0
+            }
+        }
+    }));
+    wait_until_async(
+        || {
+            let bo_state = client.binary_option_state.clone();
+            async move {
+                bo_state
+                    .markets
+                    .get(&bo_id)
+                    .is_some_and(|m| m.status == LighterMarketStatus::WaitingForSettlement)
+            }
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Modify is denied without sending a WS frame or consuming a nonce
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            Some(Quantity::from("11.0000")),
+            Some(Price::from("0.66")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 1_100) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::ModifyDenied(denied))
+            if denied.reason.as_str().contains("waiting for settlement"),
+    ));
+    assert_eq!(state.send_txs().await.len(), 3);
+
+    // Cancel still succeeds during waiting-for-settlement and uses nonce TEST_NEXT_NONCE + 3
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 1_200) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 4).await;
+    let cancel_info = send_tx_info(&state.send_txs().await[3]);
+    assert_eq!(cancel_info["MarketIndex"], 17_815);
+    assert_eq!(cancel_info["Index"], 91_002);
+    assert_eq!(cancel_info["Nonce"], TEST_NEXT_NONCE + 3);
+
+    let mut sell_canceled = sell_updated;
+    sell_canceled["status"] = json!("canceled");
+    sell_canceled["updated_at"] = json!(now_ms + 1_300);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_canceled] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Canceled(canceled)) if canceled.client_order_id == sell_id,
+    ));
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["metadata"]["DelayMsOptions"] = json!({"slow": 2_000});
+    active_event["metadata"]["ActiveDelay"] = json!("slow");
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["is_frozen"] = json!(false);
+    active_event["order_books"][0]["start_timestamp"] = json!(now_ms - 60_000);
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 600_000);
+    active_event["order_books"][0]["stats"]["status"] = json!("active");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_instrument = LIGHTER_INSTRUMENT_CACHE
+        .get(&bo_id)
+        .expect("binary option instrument cached")
+        .value()
+        .clone();
+    cache.borrow_mut().add_instrument(bo_instrument).unwrap();
+    cache
+        .borrow_mut()
+        .add_quote(QuoteTick::new(
+            bo_id,
+            Price::from("0.97"),
+            Price::from("0.99"),
+            Quantity::from("100.0000"),
+            Quantity::from("100.0000"),
+            UnixNanos::from_millis(now_ms as u64),
+            UnixNanos::from_millis(now_ms as u64),
+        ))
+        .unwrap();
+
+    // Submit Market IOC buy near payout cap (0.99 -> clamped to 99 ticks) with a 2000ms taker delay
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-MKT-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    let cloid = order.client_order_id();
+    let order_init = order.init_event().clone();
+    cache_order(&cache, order);
+
+    // Server acks with valid jsonapi/sendtx frame and predicted_execution_time_ms = now + 2000
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 200,
+        "predicted_execution_time_ms": now_ms + 2_000,
+    }));
+
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid,
+            order_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let first_info = send_tx_info(&state.send_txs().await[0]);
+    assert_eq!(first_info["Price"], 99);
+    assert_eq!(first_info["Type"], 1);
+    assert_eq!(first_info["TimeInForce"], 0);
+    assert_eq!(first_info["Nonce"], TEST_NEXT_NONCE);
+    let cloid_idx = first_info["ClientOrderIndex"].as_i64().unwrap();
+
+    // Wait for SendTxAck to transfer nonce N from pending_sendtx into acked_delayed_txs
+    wait_until_async(
+        || {
+            let dispatch = client.dispatch.clone();
+            async move {
+                dispatch.pending_sendtx_len() == 0
+                    && dispatch.has_active_delayed_nonce_hold(
+                        TEST_API_KEY_INDEX,
+                        TEST_NEXT_NONCE,
+                        now_ms,
+                    )
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Disconnect while venue nextNonce is still TEST_NEXT_NONCE (delayed tx not yet executed)
+    let mut nonce_requests = state.next_nonce_requested.subscribe();
+    let subs_before = state.subscribes().await.len();
+    state.close_after_next_frame.store(true, Ordering::Release);
+    client
+        .ws_client
+        .subscribe_book(bo_id)
+        .await
+        .expect("send book subscription to trigger server close");
+
+    // Wait for reconnect plus both the initial nextNonce refresh and a retry while venue nextNonce
+    // is still TEST_NEXT_NONCE, proving the first refresh checked the delayed hold and stayed gated
+    await_subscribe_count(&state, subs_before + 6).await;
+    tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
+        .await
+        .expect("expected initial reconnect nextNonce request")
+        .expect("nextNonce broadcast open");
+    tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
+        .await
+        .expect("expected retry nextNonce request proving first refresh stayed gated")
+        .expect("nextNonce broadcast open");
+    let reconnected_epoch = client.ws_client.connection_epoch();
+    assert!(reconnected_epoch > 0);
+
+    // Nonce recovery stays gated while delayed tx at TEST_NEXT_NONCE is unresolved
+    let blocked_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-BLOCKED"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .post_only(true)
+        .build();
+    let blocked_id = blocked_order.client_order_id();
+    let blocked_init = blocked_order.init_event().clone();
+    cache_order(&cache, blocked_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            blocked_id,
+            blocked_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 500) as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(denied)) if denied.client_order_id == blocked_id,
+    ));
+    assert_ne!(
+        client.nonce_ready_connection_epoch.load(Ordering::Acquire),
+        reconnected_epoch,
+    );
+    assert_eq!(state.send_txs().await.len(), 1);
+
+    // Delayed fill arrives on the reconnected socket and venue advances nextNonce to N + 1
+    state
+        .next_nonce
+        .store(TEST_NEXT_NONCE + 1, Ordering::SeqCst);
+    let mut filled_order = http_order_fixture("91010", &cloid_idx.to_string(), "filled", "10.0000");
+    filled_order["market_index"] = json!(17_815);
+    filled_order["initial_base_amount"] = json!("10.0000");
+    filled_order["remaining_base_amount"] = json!("0.0000");
+    filled_order["price"] = json!("0.99");
+    filled_order["type"] = json!("market");
+    filled_order["time_in_force"] = json!("immediate-or-cancel");
+    filled_order["base_size"] = json!(100_000);
+    filled_order["base_price"] = json!(99);
+    filled_order["nonce"] = json!(TEST_NEXT_NONCE);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [filled_order] },
+    }));
+    let mut trade = http_trade_fixture(920_010, cloid_idx);
+    trade["market_id"] = json!(17_815);
+    trade["bid_id"] = json!(91_010);
+    trade["bid_id_str"] = json!("91010");
+    trade["size"] = json!("10.0000");
+    trade["price"] = json!("0.99");
+    trade["usd_amount"] = json!("9.900000");
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": { "17815": [trade] },
+    }));
+
+    let mut saw_accepted = false;
+    let mut saw_filled = false;
+    while !(saw_accepted && saw_filled) {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Accepted(accepted)) if accepted.client_order_id == cloid => {
+                saw_accepted = true;
+            }
+            Some(OrderEventAny::Filled(fill)) if fill.client_order_id == cloid => {
+                assert_eq!(fill.last_qty, Quantity::from("10.0000"));
+                assert_eq!(fill.last_px, Price::from("0.99"));
+                saw_filled = true;
+            }
+            other => panic!("unexpected event during delayed reconnect recovery: {other:?}"),
+        }
+    }
+
+    // Once the delayed order resolves and venue advances nextNonce, nonce readiness recovers
+    wait_until_async(
+        || {
+            let ready = Arc::clone(&client.nonce_ready_connection_epoch);
+            async move { ready.load(Ordering::Acquire) == reconnected_epoch }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Verify zero duplicate submission for the first order and next order takes nonce N + 1
+    assert_eq!(state.send_txs().await.len(), 1);
+    let follow_up = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-NEXT-2"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .post_only(true)
+        .build();
+    let follow_up_id = follow_up.client_order_id();
+    let follow_up_init = follow_up.init_event().clone();
+    cache_order(&cache, follow_up);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            follow_up_id,
+            follow_up_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 2_500) as u64),
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    let second_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(second_info["Nonce"], TEST_NEXT_NONCE + 1);
+    assert_eq!(second_info["TimeInForce"], 2);
 
     client.disconnect().await.unwrap();
 }

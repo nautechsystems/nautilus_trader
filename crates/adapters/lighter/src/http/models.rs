@@ -458,6 +458,29 @@ pub struct LighterEvent {
     pub lifetime_quote_token_volume: Decimal,
 }
 
+impl LighterEvent {
+    pub(crate) fn active_taker_delay_ms(&self) -> Option<u64> {
+        parse_taker_delay_ms(&self.metadata)
+    }
+}
+
+/// Parses the active operator-configured taker delay in milliseconds from Lighter
+/// event metadata (`DelayMsOptions` and `ActiveDelay`).
+///
+/// See <https://docs.lighter.xyz/developers/binary-options/deploy-events#taker-delay>.
+pub(crate) fn parse_taker_delay_ms(metadata: &serde_json::Value) -> Option<u64> {
+    let active = metadata.get("ActiveDelay")?.as_str()?;
+    if active.is_empty() {
+        return None;
+    }
+
+    metadata
+        .get("DelayMsOptions")?
+        .as_object()?
+        .get(active)?
+        .as_u64()
+}
+
 /// Trading configuration and statistics for an outcome book.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterBinaryOptionBook {
@@ -1138,6 +1161,39 @@ mod tests {
 
         assert!(decoded.events[0].order_books.is_empty());
         assert_eq!(decoded.events[1].order_books[0].order_book.market_id, 17815);
+    }
+
+    #[rstest]
+    #[case::active_selected(
+        serde_json::json!({"DelayMsOptions": {"normal": 140, "news": 1000}, "ActiveDelay": "news"}),
+        Some(1000),
+    )]
+    #[case::explicit_zero(
+        serde_json::json!({"DelayMsOptions": {"fast": 0, "news": 2500}, "ActiveDelay": "fast"}),
+        Some(0),
+    )]
+    #[case::unknown_active_key(
+        serde_json::json!({"DelayMsOptions": {"normal": 140}, "ActiveDelay": "missing"}),
+        None,
+    )]
+    #[case::missing_active_delay(
+        serde_json::json!({"DelayMsOptions": {"normal": 140}}),
+        None,
+    )]
+    #[case::negative_delay_ignored(
+        serde_json::json!({"DelayMsOptions": {"normal": -5}, "ActiveDelay": "normal"}),
+        None,
+    )]
+    #[case::non_integer_delay_ignored(
+        serde_json::json!({"DelayMsOptions": {"normal": "140"}, "ActiveDelay": "normal"}),
+        None,
+    )]
+    #[case::absent(serde_json::json!({}), None)]
+    fn test_parse_taker_delay_ms(
+        #[case] metadata: serde_json::Value,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(parse_taker_delay_ms(&metadata), expected);
     }
 
     #[rstest]

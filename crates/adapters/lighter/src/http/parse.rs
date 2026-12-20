@@ -205,6 +205,7 @@ pub(crate) struct BinaryOptionBookLifecycle {
     pub settlement_cap: i32,
     pub settlement_price_ticks: Option<i32>,
     pub outcome: Option<i32>,
+    pub taker_delay_ms: Option<u64>,
 }
 
 /// Parses Lighter binary option events into YES-priced Nautilus [`BinaryOption`] instruments
@@ -1077,12 +1078,14 @@ fn parse_binary_option_instrument(
     let outcome_meta = event_ctx.outcome_metadata(order_book.market_id);
     let description = build_binary_option_description(event_ctx.event, outcome_meta.label);
     let outcome = Ustr::from("YES");
+    let taker_delay_ms = event_ctx.event.active_taker_delay_ms();
     let info = build_binary_option_info(
         event_ctx,
         order_book,
         price_decimals,
         &validated,
         &outcome_meta,
+        taker_delay_ms,
     );
 
     anyhow::ensure!(
@@ -1148,6 +1151,7 @@ fn parse_binary_option_instrument(
         settlement_cap: validated.settlement_cap,
         settlement_price_ticks: order_book.settlement_price,
         outcome: order_book.outcome.or(Some(book.stats.outcome)),
+        taker_delay_ms,
     };
 
     Ok((InstrumentAny::BinaryOption(instrument), lifecycle))
@@ -1175,6 +1179,7 @@ fn build_binary_option_info(
     price_decimals: u8,
     validated: &ValidatedBinaryOptionBook,
     outcome: &BinaryOptionOutcomeMetadata<'_>,
+    taker_delay_ms: Option<u64>,
 ) -> Params {
     let event = event_ctx.event;
     let mut entries = Vec::with_capacity(32);
@@ -1322,6 +1327,10 @@ fn build_binary_option_info(
     push_opt("rules", outcome.rules.or(event_ctx.event_rules).cloned());
     push_opt("event_rules", event_ctx.event_rules.cloned());
     push_opt("resolution", event_ctx.resolution.cloned());
+    push_opt(
+        "taker_delay_ms",
+        taker_delay_ms.map(serde_json::Value::from),
+    );
     push_opt(
         "event_metadata",
         (!event.metadata.is_null()).then(|| event.metadata.clone()),
@@ -2925,5 +2934,26 @@ mod tests {
         let info = parsed[0].0.info().expect("binary option info");
         assert_eq!(info.get_i64("settlement_price_ticks"), None);
         assert_eq!(info.get_str("settlement_price"), None);
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_with_lifecycle_extracts_taker_delay_ms() {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        events[0].metadata["DelayMsOptions"] = serde_json::json!({"normal": 140, "news": 2500});
+        events[0].metadata["ActiveDelay"] = serde_json::json!("news");
+
+        let parsed = parse_binary_option_events_with_lifecycle(
+            &registry,
+            &events[..1],
+            None,
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        let (instrument, lifecycle) = &parsed[0];
+        assert_eq!(lifecycle.taker_delay_ms, Some(2500));
+        let info = instrument.info().expect("binary option info");
+        assert_eq!(info.get_u64("taker_delay_ms"), Some(2500));
     }
 }

@@ -1153,6 +1153,7 @@ mod tests {
             settlement_cap: 1_000,
             settlement_price_ticks,
             outcome,
+            taker_delay_ms: None,
         }
     }
 
