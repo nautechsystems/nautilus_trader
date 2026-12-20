@@ -48,7 +48,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap,
-    datetime::datetime_to_unix_nanos,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -1413,13 +1413,16 @@ impl DataClient for CoinbaseDataClient {
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let limit = request.limit.map_or(100, |n| n.get() as u32);
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
+        let start_nanos = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end_nanos = request.end.map(try_datetime_to_unix_nanos).transpose()?;
         let params = request.params;
         let clock = self.clock;
 
         self.spawn_command(async move {
-            match http.get_market_trades(&product_id, limit).await {
+            match http
+                .get_market_trades_in_range(&product_id, limit, start_nanos, end_nanos)
+                .await
+            {
                 Ok(json) => {
                     let ticker: TickerResponse = match serde_json::from_value(json) {
                         Ok(r) => r,
@@ -1430,6 +1433,8 @@ impl DataClient for CoinbaseDataClient {
                     };
 
                     let ts_init = clock.get_time_ns();
+                    let is_bounded = start_nanos.is_some() || end_nanos.is_some();
+
                     let mut trades: Vec<_> = ticker
                         .trades
                         .iter()
@@ -1443,6 +1448,18 @@ impl DataClient for CoinbaseDataClient {
                             )
                             .map_err(|e| log::warn!("Failed to parse trade: {e}"))
                             .ok()
+                        })
+                        .filter(|trade| {
+                            start_nanos.is_none_or(|start| trade.ts_event >= start)
+                                && end_nanos.is_none_or(|end| trade.ts_event <= end)
+                        })
+                        .map(|mut trade| {
+                            // The data engine trims bounded responses on ts_init
+                            if is_bounded {
+                                trade.ts_init = trade.ts_event;
+                            }
+
+                            trade
                         })
                         .collect();
 

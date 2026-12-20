@@ -30,6 +30,7 @@ use arc_swap::ArcSwap;
 use jiff::{Timestamp, tz::Offset};
 use nautilus_core::{
     AtomicMap, UnixNanos,
+    datetime::NANOSECONDS_IN_SECOND,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
@@ -465,7 +466,26 @@ impl CoinbaseRawHttpClient {
 
     /// Gets market trades for a product via the public endpoint.
     pub async fn get_market_trades(&self, product_id: &str, limit: u32) -> Result<Value> {
-        let query = format!("limit={limit}");
+        self.get_market_trades_in_range(product_id, limit, None, None)
+            .await
+    }
+
+    async fn get_market_trades_in_range(
+        &self,
+        product_id: &str,
+        limit: u32,
+        start_secs: Option<u64>,
+        end_secs: Option<u64>,
+    ) -> Result<Value> {
+        let mut query = format!("limit={limit}");
+        if let Some(start) = start_secs {
+            query.push_str(&format!("&start={start}"));
+        }
+
+        if let Some(end) = end_secs {
+            query.push_str(&format!("&end={end}"));
+        }
+
         self.get_public_with_query(&format!("/market/products/{product_id}/ticker"), &query)
             .await
     }
@@ -973,6 +993,21 @@ impl CoinbaseHttpClient {
     /// Gets market trades for a product.
     pub async fn get_market_trades(&self, product_id: &str, limit: u32) -> Result<Value> {
         self.inner.get_market_trades(product_id, limit).await
+    }
+
+    pub(crate) async fn get_market_trades_in_range(
+        &self,
+        product_id: &str,
+        limit: u32,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+    ) -> Result<Value> {
+        // Widen fractional bounds because the ticker endpoint accepts whole seconds
+        let start_secs = start.map(|ts| ts.as_seconds());
+        let end_secs = end.map(|ts| ts.as_u64().div_ceil(NANOSECONDS_IN_SECOND));
+        self.inner
+            .get_market_trades_in_range(product_id, limit, start_secs, end_secs)
+            .await
     }
 
     /// Gets best bid/ask for one or more products.

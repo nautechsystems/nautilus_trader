@@ -18,6 +18,7 @@
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc,
@@ -29,13 +30,14 @@ use std::{
 use axum::{
     Router,
     extract::{
-        Path, Query, State,
+        Path, Query, RawQuery, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::{IntoResponse, Json, Response},
     routing::get,
 };
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use nautilus_coinbase::{
     CoinbaseDataClient, CoinbaseDataClientConfig,
     common::consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
@@ -55,12 +57,12 @@ use nautilus_common::{
     },
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{BarType, Data},
     enums::BookType,
-    identifiers::InstrumentId,
+    identifiers::{ClientId, InstrumentId},
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -96,6 +98,7 @@ struct TestServerState {
     product_stall_enabled: Arc<AtomicBool>,
     product_release: Arc<tokio::sync::Semaphore>,
     candle_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+    trade_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
     send_candles_before_ticker: bool,
 }
 
@@ -108,6 +111,7 @@ impl Default for TestServerState {
             product_stall_enabled: Arc::default(),
             product_release: Arc::new(tokio::sync::Semaphore::new(0)),
             candle_requests: None,
+            trade_requests: None,
             send_candles_before_ticker: false,
         }
     }
@@ -184,8 +188,20 @@ async fn handle_candles(
     Json(candles)
 }
 
-async fn handle_ticker(State(_state): State<TestServerState>) -> impl IntoResponse {
-    let ticker = load_json("http_ticker.json");
+async fn handle_ticker(
+    State(state): State<TestServerState>,
+    Path(product_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> impl IntoResponse {
+    if let Some(tx) = state.trade_requests {
+        tx.send((product_id, query.unwrap())).unwrap();
+    }
+
+    let mut ticker = load_json("http_ticker.json");
+    let trades = ticker["trades"].as_array_mut().unwrap();
+    let mut invalid_trade = trades[1].clone();
+    invalid_trade["time"] = json!("invalid timestamp");
+    trades.push(invalid_trade);
     Json(ticker)
 }
 
@@ -846,9 +862,38 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
 }
 
 #[rstest]
+#[case::latest(None, None, None, "limit=100", 0..3)]
+#[case::start_only(Some("2026-04-07T00:28:58.300000Z"), None, Some(7), "limit=7&start=1775521738", 2..3)]
+#[case::end_only(None, Some("2026-04-07T00:28:58.250358Z"), Some(7), "limit=7&end=1775521739", 0..2)]
+#[case::same_second(
+    Some("2026-04-07T00:28:58.250358Z"),
+    Some("2026-04-07T00:28:58.400000Z"),
+    Some(7),
+    "limit=7&start=1775521738&end=1775521739",
+    1..2
+)]
+#[case::whole_seconds(
+    Some("2026-04-07T00:28:57Z"),
+    Some("2026-04-07T00:28:58Z"),
+    Some(7),
+    "limit=7&start=1775521737&end=1775521738",
+    0..1
+)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_trades() {
-    let state = TestServerState::default();
+async fn test_data_client_request_trades(
+    #[case] start: Option<&str>,
+    #[case] end: Option<&str>,
+    #[case] limit: Option<usize>,
+    #[case] query: &str,
+    #[case] expected: Range<usize>,
+) {
+    let (trade_tx, mut trade_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        trade_requests: Some(trade_tx),
+        ..TestServerState::default()
+    };
+
     let addr = start_mock_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
@@ -860,15 +905,22 @@ async fn test_data_client_request_trades() {
     while rx.try_recv().is_ok() {}
 
     let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let client_id = ClientId::from("TRADE-REQUEST");
+    let request_id = UUID4::new();
+    let start = start.map(|ts| ts.parse::<Timestamp>().unwrap());
+    let end = end.map(|ts| ts.parse::<Timestamp>().unwrap());
+    let params = Params::new([("source".to_owned(), json!("request_trades"))].into());
+    let request_ts = get_atomic_clock_realtime().get_time_ns();
+
     let request = RequestTrades::new(
         instrument_id,
-        None,
-        None,
-        None,
-        Some(*COINBASE_CLIENT_ID),
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
+        start,
+        end,
+        limit.map(|n| NonZeroUsize::new(n).unwrap()),
+        Some(client_id),
+        request_id,
+        request_ts,
+        Some(params.clone()),
     );
     client.request_trades(request).unwrap();
 
@@ -877,21 +929,57 @@ async fn test_data_client_request_trades() {
         .expect("timeout waiting for trades response")
         .expect("channel closed");
 
-    match event {
-        DataEvent::Response(DataResponse::Trades(trades_response)) => {
-            assert_eq!(trades_response.instrument_ids, vec![instrument_id]);
-            assert!(!trades_response.data.is_empty(), "should have trades");
+    let DataEvent::Response(mut response) = event else {
+        panic!("Expected Trades response, was: {event:?}");
+    };
 
-            // Trades should be sorted ascending by ts_event
-            let events: Vec<_> = trades_response.data.iter().map(|t| t.ts_event).collect();
+    let DataResponse::Trades(trades_response) = &response else {
+        panic!("Expected Trades response, was: {response:?}");
+    };
 
-            for window in events.windows(2) {
-                assert!(window[0] <= window[1], "trades not sorted ascending");
-            }
+    let trades: Vec<_> = trades_response
+        .data
+        .iter()
+        .map(|trade| (trade.trade_id.as_str(), trade.ts_event.as_u64()))
+        .collect();
+
+    let ordered_trades = [
+        ("995098661", 1_775_521_737_296_283_000),
+        ("995098662", 1_775_521_738_250_358_000),
+        ("995098663", 1_775_521_738_544_778_000),
+    ];
+
+    let expected_trades = &ordered_trades[expected];
+
+    assert_eq!(
+        trade_rx.try_recv().unwrap(),
+        ("BTC-USD".into(), query.into())
+    );
+    assert_eq!(trades_response.correlation_id, request_id);
+    assert_eq!(trades_response.client_id, client_id);
+    assert_eq!(trades_response.instrument_ids, [instrument_id]);
+    assert_eq!(trades_response.start, start.map(UnixNanos::from));
+    assert_eq!(trades_response.end, end.map(UnixNanos::from));
+    assert_eq!(trades_response.params, Some(params));
+    assert_eq!(trades, expected_trades);
+    assert!(trades_response.ts_init >= request_ts);
+
+    let receipt_window = request_ts..=trades_response.ts_init;
+
+    for trade in trades_response.data.iter() {
+        if start.is_some() || end.is_some() {
+            assert_eq!(trade.ts_init, trade.ts_event);
+        } else {
+            assert!(
+                receipt_window.contains(&trade.ts_init),
+                "expected receipt timestamp, was {}",
+                trade.ts_init
+            );
         }
-        other => panic!("Expected Trades response, was: {other:?}"),
     }
 
+    response.trim_to_bounds();
+    assert_eq!(response.record_count(), Some(expected_trades.len()));
     client.disconnect().await.unwrap();
 }
 

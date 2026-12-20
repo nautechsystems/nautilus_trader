@@ -341,8 +341,8 @@ inspecting the portfolio wallet list.
 
 ## Market data
 
-The data client serves everything except derivatives index and funding data
-from WebSocket channels. Coinbase Advanced Trade does not publish index
+The data client serves live subscriptions from WebSocket channels, except for
+derivatives index and funding data. Coinbase Advanced Trade does not publish index
 prices or funding rates on any WebSocket channel, so those two streams are
 sourced from REST polling instead.
 
@@ -350,7 +350,7 @@ sourced from REST polling instead.
 | --------------------- | --------------------------- | --------------------------------------------------------------------------- |
 | Book deltas           | `level2` channel            | `L2_MBP` only; other book types are rejected.                               |
 | Quotes                | `ticker` channel            | Top-of-book from the venue's ticker payload.                                |
-| Trades                | `market_trades` channel     | Also available as a REST request.                                           |
+| Trades                | `market_trades` channel     | Also available as a REST request. See [Trades](#trades).                    |
 | Bars                  | `candles` channel           | `5-MINUTE-LAST-EXTERNAL` only. See [Bars](#bars).                           |
 | Instrument status     | `status` channel            | See [Instrument status](#instrument-status).                                |
 | Index prices          | REST `/products/{id}` poll  | Derivatives only, at `derivatives_poll_interval_secs`.                      |
@@ -406,6 +406,17 @@ CARGO_BUILD_JOBS=4 bash scripts/strip-adapter-env.bash \
 
 Every scenario checks bounded shutdown with a recovery running. See
 [Stress harnesses](../developer_guide/spec_data_testing.md#stress-harnesses) for shared flags and output.
+
+### Trades
+
+Historical trade requests accept either or both of `start` and `end`. Omit both to request the
+latest trades. The adapter filters trades to the original inclusive bounds and returns them in
+ascending timestamp order.
+
+Coinbase accepts only whole-second bounds. The adapter rounds fractional `start` down and
+fractional `end` up for the REST request. Coinbase applies `limit` (100 by default in the adapter)
+to that range, so filtering can leave fewer trades within the original bounds. See
+[Coinbase's public market trades endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-market-trades).
 
 ### Bars
 
