@@ -4968,10 +4968,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         // Last shared slot drops payload before returning its storage charge
         assert_eq!(drain(1).unwrap().delivered, 1);
-        assert!(
-            bytes_at_drop
-                .get()
-                .is_some_and(|bytes| bytes >= shared_bytes)
+        assert_eq!(
+            bytes_at_drop.get(),
+            Some(CHAIN_BYTES + slot_bytes + shared_bytes)
         );
         assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
 
@@ -5005,10 +5004,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
             drop(slot);
             drop(shared);
         }
-        assert!(
-            guard_drop_bytes
-                .get()
-                .is_some_and(|bytes| bytes >= shared_bytes)
+        assert_eq!(
+            guard_drop_bytes.get(),
+            Some(CHAIN_BYTES + slot_bytes + shared_bytes)
         );
         assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
 
@@ -5215,8 +5213,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         use nautilus_model::data::{
             DataType, OrderBookDelta, OrderBookDeltas, stubs::stub_custom_data,
         };
-
-        use crate::signal::Signal;
 
         clear().unwrap();
         *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
