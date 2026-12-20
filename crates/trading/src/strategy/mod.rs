@@ -4931,6 +4931,91 @@ mod tests {
     }
 
     #[rstest]
+    fn test_submit_order_list_routes_mixed_orders_to_order_emulator() {
+        let mut strategy = create_test_strategy();
+        let clock = register_strategy_with_clock(&mut strategy);
+        let ts_init = UnixNanos::from(10);
+        clock.borrow_mut().set_time(ts_init);
+
+        let (emulator_handler, emulator_messages) =
+            get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::order_emulator_execute(),
+            emulator_handler,
+        );
+        let (risk_handler, risk_messages) =
+            get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+
+        let mut entry = make_initialized_market_order("O-LIST-ENTRY");
+        let order_list_id = OrderListId::from("OL-MIXED-EMULATION");
+        entry.set_order_list_id(order_list_id);
+        let stop = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id(entry.trader_id())
+            .strategy_id(entry.strategy_id())
+            .instrument_id(entry.instrument_id())
+            .client_order_id(ClientOrderId::from("O-LIST-STOP"))
+            .order_list_id(order_list_id)
+            .side(OrderSide::Sell)
+            .trigger_price(Price::from("49000.0"))
+            .quantity(Quantity::from(100_000))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let orders = vec![entry, stop];
+        let order_list = OrderList::from_orders(&orders, ts_init);
+        let order_inits = orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect();
+        let position_id = PositionId::from("P-EMULATED-LIST");
+        let client_id = ClientId::from("EXEC-EMULATED-LIST");
+        let params = Params::new([("source".to_string(), serde_json::json!("test"))].into());
+
+        strategy
+            .submit_order_list(
+                orders,
+                Some(position_id),
+                Some(client_id),
+                Some(params.clone()),
+            )
+            .unwrap();
+
+        let commands = emulator_messages.get_messages();
+
+        let [TradingCommand::SubmitOrderList(command)] = commands.as_slice() else {
+            panic!("Expected one emulator order list submission, was {commands:?}");
+        };
+
+        assert_eq!(
+            command.order_list.client_order_ids,
+            order_list.client_order_ids
+        );
+        assert_eq!(command.order_list.instrument_id, order_list.instrument_id);
+        assert_eq!(command.order_list.strategy_id, order_list.strategy_id);
+        assert_eq!(command.order_list.ts_init, order_list.ts_init);
+        assert_eq!(
+            *command,
+            SubmitOrderList::new(
+                TraderId::from("TRADER-001"),
+                Some(client_id),
+                StrategyId::from("TEST-001"),
+                order_list,
+                order_inits,
+                None,
+                Some(position_id),
+                Some(params),
+                command.command_id,
+                ts_init,
+                None,
+            ),
+        );
+        assert!(risk_messages.get_messages().is_empty());
+    }
+
+    #[rstest]
     fn test_submit_order_list_publishes_order_initialized_after_cache_insert_before_send() {
         let mut strategy = create_test_strategy();
         register_strategy(&mut strategy);

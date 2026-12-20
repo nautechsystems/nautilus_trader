@@ -1211,11 +1211,11 @@ fn test_submit_order_when_risk_bypassed_ignores_trading_state(
     process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
     execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
 ) {
-    consume_fixture(process_order_event_handler);
     let mut risk_engine = get_risk_engine(None, None, None, true);
     risk_engine.set_trading_state(TradingState::Halted);
 
-    // TODO: Limit -> Market
+    let position_id = PositionId::from("P-BYPASS-001");
+    let params = Params::new([("client_tag".to_string(), "halted-bypass".into())].into());
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument_audusd.id())
         .side(OrderSide::Buy)
@@ -1226,7 +1226,12 @@ fn test_submit_order_when_risk_bypassed_ignores_trading_state(
     risk_engine
         .cache()
         .borrow_mut()
-        .add_order(order.clone(), None, Some(client_id_binance), false)
+        .add_order(
+            order.clone(),
+            Some(position_id),
+            Some(client_id_binance),
+            false,
+        )
         .unwrap();
 
     let submit_order = SubmitOrder::new(
@@ -1237,22 +1242,21 @@ fn test_submit_order_when_risk_bypassed_ignores_trading_state(
         order.client_order_id(),
         order.init_event().clone(),
         None,
-        None,
-        None, // params
+        Some(position_id),
+        Some(params),
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
-        None, // correlation_id
+        Some(UUID4::new()),
     );
 
-    risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
+    let command = TradingCommand::SubmitOrder(submit_order);
+    risk_engine.execute(command.clone());
 
-    let saved_execute_messages =
-        get_execute_order_event_handler_messages(&execute_order_event_handler);
-    assert_eq!(saved_execute_messages.len(), 1);
     assert_eq!(
-        saved_execute_messages.first().unwrap().instrument_id(),
-        instrument_audusd.id()
+        get_execute_order_event_handler_messages(&execute_order_event_handler),
+        vec![command],
     );
+    assert!(get_process_order_event_handler_messages(&process_order_event_handler).is_empty());
 }
 
 #[rstest]
@@ -6144,18 +6148,6 @@ fn test_submit_order_list_check_order_uses_each_orders_own_instrument(
 
 // SUBMIT BRACKET ORDER TESTS
 
-// Verify bracket orders with emulated orders are sent to emulator.
-//
-// This test requires the order emulator component to be implemented. The emulator
-// handles client-side order management for conditional orders (stop-loss, take-profit, etc.)
-// that need to be triggered locally before being sent to the venue.
-//
-// TODO: Re-enable once the emulator component is integrated with the risk engine.
-// Dependencies: Order emulation infrastructure in execution engine
-#[ignore = "Waiting on emulator implementation"]
-#[rstest]
-fn test_submit_bracket_with_emulated_orders_sends_to_emulator() {}
-
 #[rstest]
 fn test_submit_bracket_order_when_instrument_not_in_cache_then_denies(
     strategy_id_ema_cross: StrategyId,
@@ -6252,17 +6244,6 @@ fn test_submit_bracket_order_when_instrument_not_in_cache_then_denies(
         );
     }
 }
-
-// Verify that orders marked for emulation are correctly routed to the emulator.
-//
-// This test should verify that when an order is submitted with emulation flags,
-// the risk engine routes it to the order emulator rather than directly to execution.
-//
-// TODO: Re-enable once the emulator component is integrated with the risk engine.
-// Dependencies: Order emulation infrastructure in execution engine
-#[ignore = "Waiting on emulator implementation"]
-#[rstest]
-fn test_submit_order_for_emulation_sends_command_to_emulator() {}
 
 // MODIFY ORDER TESTS
 #[rstest]
@@ -10847,18 +10828,6 @@ fn test_modify_order_when_risk_bypassed_ignores_trading_state(
     );
 }
 
-// Verify that modifications to emulated orders are routed to the emulator.
-//
-// This test should verify that when modifying an order that's being managed by
-// the emulator, the modification command is sent to the emulator rather than
-// directly to the venue.
-//
-// TODO: Re-enable once the emulator component is integrated with the risk engine.
-// Dependencies: Order emulation infrastructure in execution engine
-#[ignore = "Waiting on emulator implementation"]
-#[rstest]
-fn test_modify_order_for_emulated_order_then_sends_to_emulator() {}
-
 #[rstest]
 fn test_submit_order_when_betting_back_order_liability_within_free_balance_then_accepts(
     strategy_id_ema_cross: StrategyId,
@@ -11216,21 +11185,6 @@ fn test_submit_order_for_less_than_max_cum_transaction_value_adausdt_with_crypto
         );
     }
 }
-
-// Verify that account balances are correctly updated with partial and full order fills.
-//
-// This test should verify that when orders are partially or fully filled, the
-// account balance tracking reflects the correct values including:
-// - Reserved margin/capital being released
-// - Commission being deducted
-// - Realized P&L being applied to account balance
-//
-// TODO: Re-enable once real-time account balance tracking is implemented.
-// Dependencies: Account balance tracking in portfolio/risk engine integration
-// Related: Real-time position valuation and margin calculations
-#[ignore = "Waiting on account balance tracking implementation"]
-#[rstest]
-fn test_partial_fill_and_full_fill_account_balance_correct() {}
 
 #[rstest]
 fn test_submit_order_with_gtd_expire_time_already_passed(

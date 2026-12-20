@@ -397,7 +397,7 @@ DataTesterConfig::builder()
 
 ## Group 2: Order book
 
-Test order book subscription modes and snapshot requests.
+Test order book subscriptions, snapshot requests, and historical delta requests.
 
 | TC     | Name                       | Description                         | Skip when         |
 | ------ | -------------------------- | ----------------------------------- | ----------------- |
@@ -580,9 +580,12 @@ DataTesterConfig::builder()
     .build()?
 ```
 
-`DataTesterConfig` exposes `request_book_deltas`, but `DataTester` does not issue that historical
-request. Test an adapter's historical book delta support through a custom actor until the tester
-implements the request path.
+### Request historical book deltas
+
+For adapters that support historical book deltas, enable `request_book_deltas` to request them on
+startup for each configured instrument. This request works independently of live subscriptions.
+With `log_data` enabled, the tester logs the count and up to five deltas per historical batch.
+Only live subscription deltas update the tester's managed book.
 
 ---
 
@@ -1242,13 +1245,13 @@ Cover these overlaps:
 ## DataTester configuration reference
 
 The Python constructor accepts the parameters below. Defaults are resolved values after construction.
-Historical quote, trade, and bar requests default to a one-hour lookback. Funding rate requests default to
-seven days. Set `request_start` and `request_end` to choose a historical window, and `request_limit` to cap
-records per request. Use timezone-aware datetimes. An unset start uses the default lookback before
-`request_end`, or before now when the end is unset. These settings apply to quotes, trades, bars, and funding
-rates. The start must not be later than the end.
+Historical book delta, quote, trade, and bar requests default to a one-hour lookback. Funding rate
+requests default to seven days. Use timezone-aware datetimes for `request_start` and `request_end`.
+An unset start uses the default lookback before `request_end`, or before now when the end is unset.
+Both bounds must be at or before the actor's current time, and the start must be at or before the end.
+Set `request_limit` to include a record limit in the request.
 
-| Parameter                     | Type                 | Default  | Affects groups  |
+| Parameter                     | Type                 | Default  | Affected groups |
 | ----------------------------- | -------------------- | -------- | --------------- |
 | `actor_id`                    | `ActorId?`           | `None`   | All             |
 | `client_id`                   | `ClientId?`          | `None`   | All             |
@@ -1270,14 +1273,14 @@ rates. The start must not be later than the end.
 | `can_unsubscribe`             | `bool`               | `True`   | 9               |
 | `request_instruments`         | `bool`               | `False`  | 1               |
 | `request_book_snapshot`       | `bool`               | `False`  | 2               |
-| `request_book_deltas`         | `bool`               | `False`  | Not implemented |
+| `request_book_deltas`         | `bool`               | `False`  | 2               |
 | `request_quotes`              | `bool`               | `False`  | 3               |
 | `request_trades`              | `bool`               | `False`  | 4               |
 | `request_bars`                | `bool`               | `False`  | 5               |
 | `request_funding_rates`       | `bool`               | `False`  | 6               |
-| `request_start`               | `datetime?`          | `None`   | 3, 4, 5, 6      |
-| `request_end`                 | `datetime?`          | `None`   | 3, 4, 5, 6      |
-| `request_limit`               | `PositiveInt?`       | `None`   | 3, 4, 5, 6      |
+| `request_start`               | `datetime?`          | `None`   | 2, 3, 4, 5, 6   |
+| `request_end`                 | `datetime?`          | `None`   | 2, 3, 4, 5, 6   |
+| `request_limit`               | `PositiveInt?`       | `None`   | 2, 3, 4, 5, 6   |
 | `book_type`                   | `BookType`           | `L2_MBP` | 2               |
 | `book_depth`                  | `PositiveInt?`       | `None`   | 2               |
 | `book_interval_ms`            | `PositiveInt`        | `1000`   | 2               |
@@ -1290,7 +1293,7 @@ rates. The start must not be later than the end.
 
 The Rust builder also exposes these parameters:
 
-| Parameter          | Type      | Default | Affects groups |
-| ------------------ | --------- | ------- | -------------- |
-| `subscribe_params` | `Params?` | `None`  | 9              |
-| `request_params`   | `Params?` | `None`  | 9              |
+| Parameter          | Type      | Default | Affected groups |
+| ------------------ | --------- | ------- | --------------- |
+| `subscribe_params` | `Params?` | `None`  | 9               |
+| `request_params`   | `Params?` | `None`  | 9               |

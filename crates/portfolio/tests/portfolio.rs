@@ -4060,7 +4060,7 @@ fn test_order_rejected_after_trigger_releases_reservation(
 }
 
 #[rstest]
-fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
+fn test_margin_fills_update_initial_margin_and_deduct_commissions(
     mut simple_cache: Cache,
     clock: VirtualClock,
     instrument_audusd: InstrumentAny,
@@ -4113,28 +4113,31 @@ fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    let filled = build_order_filled(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        VenueOrderId::new("1"),
-        account_id,
-        TradeId::new("1"),
-        OrderSide::Buy,
-        OrderType::Limit,
-        Quantity::from("40"),
-        Price::from("1.00000"),
-        Currency::USD(),
-        LiquiditySide::Maker,
-        Some(PositionId::new("P-001")),
-        None,
-    );
+
+    let fill = |trade_id: &str, quantity: &str, commission: &str| {
+        OrderEventAny::Filled(build_order_filled(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::new("1"),
+            account_id,
+            TradeId::new(trade_id),
+            OrderSide::Buy,
+            OrderType::Limit,
+            Quantity::from(quantity),
+            Price::from("1.00000"),
+            Currency::USD(),
+            LiquiditySide::Maker,
+            Some(PositionId::new("P-001")),
+            Some(Money::from(commission)),
+        ))
+    };
 
     for event in [
         OrderEventAny::Submitted(submitted),
         OrderEventAny::Accepted(accepted),
-        OrderEventAny::Filled(filled),
+        fill("1", "40", "0.25 USD"),
     ] {
         portfolio.cache().borrow_mut().update_order(&event).unwrap();
         msgbus::send_order_event(MessagingSwitchboard::portfolio_update_order(), event);
@@ -4144,6 +4147,48 @@ fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
     assert_eq!(
         margins,
         IndexMap::from([(instrument_audusd.id(), Money::from("1.80 USD"))])
+    );
+
+    let usd_balance = || {
+        portfolio
+            .cache()
+            .borrow()
+            .account(&account_id)
+            .unwrap()
+            .balance(Some(Currency::USD()))
+            .copied()
+            .unwrap()
+    };
+
+    assert_eq!(
+        usd_balance(),
+        AccountBalance::new(
+            Money::from("9.75 USD"),
+            Money::from("1.80 USD"),
+            Money::from("7.95 USD"),
+        ),
+    );
+
+    let filled = fill("2", "60", "0.50 USD");
+    portfolio
+        .cache()
+        .borrow_mut()
+        .update_order(&filled)
+        .unwrap();
+    msgbus::send_order_event(MessagingSwitchboard::portfolio_update_order(), filled);
+
+    assert!(
+        portfolio
+            .instrument_initial_margins(&Venue::from("SIM"), None)
+            .is_empty()
+    );
+    assert_eq!(
+        usd_balance(),
+        AccountBalance::new(
+            Money::from("9.25 USD"),
+            Money::zero(Currency::USD()),
+            Money::from("9.25 USD"),
+        ),
     );
 }
 
@@ -13216,6 +13261,30 @@ fn test_missing_xrate_flags_instrument(
     clock: VirtualClock,
     instrument_audusd: InstrumentAny,
 ) {
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct MissingXrateWarnings;
+
+    impl log::Log for MissingXrateWarnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nautilus_portfolio::portfolio"
+                && metadata.level() == log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                let message = record.args().to_string();
+                if message.starts_with("Cannot calculate unrealized PnL") {
+                    WARNINGS.with_borrow_mut(|warnings| warnings.push(message));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
     // Account base currency EUR with no mark-xrate configured;
     // calculate_xrate_to_base returns None and the position must surface as unpriced.
     let mut simple_cache = simple_cache;
@@ -13270,7 +13339,16 @@ fn test_missing_xrate_flags_instrument(
         .borrow_mut()
         .add_position(&position, OmsType::Hedging)
         .unwrap();
+    log::set_logger(&MissingXrateWarnings).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
     portfolio.update_position(&PositionEvent::PositionOpened(get_open_position(&position)));
+
+    WARNINGS.with_borrow(|warnings| {
+        assert_eq!(
+            warnings.as_slice(),
+            ["Cannot calculate unrealized PnL for AUD/USD.SIM: missing exchange rate for USD/EUR"],
+        );
+    });
 
     // No xrate data => nothing contributes and the instrument is flagged.
     let mark_values = portfolio.mark_values(&Venue::test_default(), None);

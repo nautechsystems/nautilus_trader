@@ -54,6 +54,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `DataTester` ignoring `request_book_deltas` on startup
 - Fixed execution algorithms silently dropping commands during strategy startup and shutdown
 - Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
 - Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline

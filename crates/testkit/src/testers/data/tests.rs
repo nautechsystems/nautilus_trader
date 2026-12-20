@@ -20,7 +20,10 @@ use nautilus_common::{
     actor::DataActor,
     cache::Cache,
     clock::VirtualClock,
-    messages::data::{DataCommand, RequestCommand},
+    messages::data::{
+        BookDeltasResponse, DataCommand, DataResponse, DataResponseEnvelope, RequestCommand,
+        SubscribeCommand,
+    },
     msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
     timer::TimeEvent,
 };
@@ -132,17 +135,22 @@ fn test_on_start_historical_request_bounds(
     let start = start.map(|value| value.parse::<Timestamp>().unwrap());
     let end = end.map(|value| value.parse::<Timestamp>().unwrap());
     let limit = limit.map(|value| NonZeroUsize::new(value).unwrap());
+    let request_params = Params::new([("source".to_string(), serde_json::json!("archive"))].into());
     let config = DataTesterConfig::builder()
         .client_id(client_id)
         .instrument_ids(vec![instrument_id])
         .bar_types(vec![bar_type])
         .request_quotes(true)
+        .request_book_snapshot(true)
+        .request_book_deltas(true)
+        .book_depth(7)
         .request_trades(true)
         .request_bars(true)
         .request_funding_rates(true)
         .maybe_request_start(start)
         .maybe_request_end(end)
         .maybe_request_limit(limit)
+        .request_params(request_params.clone())
         .stats_interval_secs(0)
         .build()
         .unwrap();
@@ -167,6 +175,28 @@ fn test_on_start_historical_request_bounds(
                 assert_eq!(request.instrument_ids, vec![instrument_id]);
                 (
                     "quotes",
+                    request.start,
+                    request.end,
+                    request.limit,
+                    request.client_id,
+                )
+            }
+            DataCommand::Request(RequestCommand::BookSnapshot(request)) => {
+                assert_eq!(request.instrument_ids, vec![instrument_id]);
+                assert_eq!(request.depth, NonZeroUsize::new(7));
+                assert_eq!(request.params.as_ref(), Some(&request_params));
+                assert_eq!(request.ts_init, UnixNanos::from(now));
+                assert!(actor.core.is_pending_request(&request.request_id));
+                ("book snapshot", None, None, None, request.client_id)
+            }
+            DataCommand::Request(RequestCommand::BookDeltas(request)) => {
+                assert_eq!(request.instrument_ids, vec![instrument_id]);
+                assert_eq!(request.params.as_ref(), Some(&request_params));
+                assert_eq!(request.ts_init, UnixNanos::from(now));
+                assert!(actor.core.is_pending_request(&request.request_id));
+
+                (
+                    "book deltas",
                     request.start,
                     request.end,
                     request.limit,
@@ -213,6 +243,8 @@ fn test_on_start_historical_request_bounds(
         bounds,
         vec![
             ("quotes", expected_start, end, limit, Some(client_id)),
+            ("book snapshot", None, None, None, Some(client_id)),
+            ("book deltas", expected_start, end, limit, Some(client_id)),
             ("trades", expected_start, end, limit, Some(client_id)),
             (
                 "funding",
@@ -418,13 +450,115 @@ fn test_config_request_funding_rates() {
 }
 
 #[rstest]
-fn test_config_request_book_deltas() {
-    let client_id = ClientId::new("TEST");
-    let instrument_ids = vec![InstrumentId::from("BTC-USDT.TEST")];
-    let mut config = DataTesterConfig::new(client_id, instrument_ids);
-    config.request_book_deltas = true;
+fn test_historical_book_deltas_log_without_updating_managed_book(
+    #[values(false, true)] request: bool,
+) {
+    thread_local! {
+        static HISTORY_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
 
-    assert!(config.request_book_deltas);
+    struct BookHistoryLogs;
+
+    impl log::Log for BookHistoryLogs {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nautilus_testkit::testers::data::actor"
+                && metadata.level() == log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                HISTORY_LOGS.with_borrow_mut(|logs| logs.push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    let client_id = ClientId::new("TEST");
+    let instrument_id = InstrumentId::from("BTC-USDT.TEST");
+    let now = UnixNanos::from("2026-11-01T00:00:00Z".parse::<Timestamp>().unwrap());
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(now);
+    let config = DataTesterConfig::builder()
+        .client_id(client_id)
+        .instrument_ids(vec![instrument_id])
+        .subscribe_book_deltas(true)
+        .request_book_deltas(request)
+        .stats_interval_secs(0)
+        .build()
+        .unwrap();
+    let mut actor = DataTester::new(config);
+    actor
+        .core
+        .register(
+            TraderId::from("TESTER-001"),
+            clock,
+            Rc::new(RefCell::new(Cache::default())),
+        )
+        .unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+
+    actor.on_start().unwrap();
+
+    let commands = saver.get_messages();
+
+    if !request {
+        assert!(matches!(
+            commands.as_slice(),
+            [DataCommand::Subscribe(SubscribeCommand::BookDeltas(_))]
+        ));
+        return;
+    }
+
+    let [
+        DataCommand::Subscribe(SubscribeCommand::BookDeltas(_)),
+        DataCommand::Request(RequestCommand::BookDeltas(request)),
+    ] = commands.as_slice()
+    else {
+        panic!("Expected a book delta subscription and request, was {commands:?}");
+    };
+
+    let live_delta = OrderBookDelta::clear(instrument_id, 8, now, now);
+    actor
+        .on_book_deltas(&OrderBookDeltas::new(instrument_id, vec![live_delta]))
+        .unwrap();
+    let historical_time = UnixNanos::from(request.start.unwrap());
+    let historical_delta =
+        OrderBookDelta::clear(instrument_id, 3, historical_time, historical_time);
+    let response = DataResponse::BookDeltas(BookDeltasResponse::new(
+        request.request_id,
+        client_id,
+        instrument_id,
+        vec![historical_delta],
+        Some(historical_time),
+        None,
+        now,
+        None,
+    ));
+    log::set_logger(&BookHistoryLogs).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    actor.handle_response(&DataResponseEnvelope::new(response, true, None));
+
+    HISTORY_LOGS.with_borrow(|logs| {
+        assert_eq!(
+            logs.as_slice(),
+            [
+                "Received 1 historical book deltas".to_string(),
+                format!("  {historical_delta:?}")
+            ],
+        );
+    });
+
+    let book = &actor.books[&instrument_id];
+    assert_eq!(
+        (book.sequence, book.ts_last, book.update_count),
+        (8, now, 1)
+    );
+    assert!(actor.core.pending_requests().is_empty());
 }
 
 #[rstest]
