@@ -1030,6 +1030,7 @@ async fn test_generate_order_status_reports_open_only_retains_recent_closed() {
     state
         .rejected_orders_realtime
         .store(true, Ordering::Relaxed);
+    let history_before = state.orders_history_requests.load(Ordering::Relaxed);
 
     let command = GenerateOrderStatusReports::new(
         UUID4::new(),
@@ -1051,6 +1052,10 @@ async fn test_generate_order_status_reports_open_only_retains_recent_closed() {
     assert_eq!(reports[0].order_status, OrderStatus::Rejected);
     assert_eq!(reports[1].venue_order_id, "open-order-2".into());
     assert_eq!(reports[1].order_status, OrderStatus::Accepted);
+    assert_eq!(
+        state.orders_history_requests.load(Ordering::Relaxed),
+        history_before
+    );
 
     client.disconnect().await.unwrap();
 }
@@ -2618,7 +2623,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
     assert_eq!(state.cancel_order_requests.load(Ordering::Relaxed), count);
     assert_eq!(
         state.orders_history_requests.load(Ordering::Relaxed) - history_before,
-        count * 2
+        count * 4
     );
     assert!(rx.try_recv().is_err());
     assert!(

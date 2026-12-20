@@ -16,7 +16,7 @@
 //! Integration tests for Bybit HTTP client using a mock server.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc,
@@ -453,7 +453,7 @@ struct TestServerState {
     // (endpoint, settle_coin)
     settle_coin_queries: SettleCoinQueries,
     realtime_requests: Arc<tokio::sync::Mutex<usize>>,
-    history_requests: Arc<tokio::sync::Mutex<usize>>,
+    history_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     position_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     order_submissions: Arc<tokio::sync::Mutex<Vec<CapturedOrder>>>,
     batch_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -472,7 +472,7 @@ impl Default for TestServerState {
             wallet_balance_requests: Arc::new(tokio::sync::Mutex::new(0)),
             settle_coin_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             realtime_requests: Arc::new(tokio::sync::Mutex::new(0)),
-            history_requests: Arc::new(tokio::sync::Mutex::new(0)),
+            history_queries: Arc::default(),
             position_queries: Arc::default(),
             order_submissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             batch_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -1304,7 +1304,7 @@ async fn handle_get_orders_realtime(
 
 #[allow(dead_code)]
 async fn handle_get_orders_history_reconciliation(
-    query: Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
     State(state): State<TestServerState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -1367,11 +1367,6 @@ async fn handle_get_orders_history_reconciliation(
         queries.push(("history".to_string(), settle_coin.clone()));
     }
 
-    {
-        let mut count = state.history_requests.lock().await;
-        *count += 1;
-    }
-
     let mut orders = load_test_data("http_get_orders_history_with_duplicate.json");
 
     // Make order IDs unique per settle coin for regression testing
@@ -1402,6 +1397,7 @@ async fn handle_get_orders_history_reconciliation(
         array.truncate(limit);
     }
 
+    state.history_queries.lock().await.push(query);
     Json(orders).into_response()
 }
 
@@ -3890,8 +3886,18 @@ async fn test_unscoped_spot_position_reports_fail_without_wallet_request() {
 }
 
 #[rstest]
+#[case::retained(None, Some(1), 10, true)]
+#[case::outside_terminal_retention(None, Some(24), 10, false)]
+#[case::zero_limit(None, Some(24), 0, true)]
+#[case::end_without_start(None, None, 10, false)]
+#[case::zero_limit_without_start(Some("ETHUSDT.BYBIT"), None, 0, true)]
 #[tokio::test]
-async fn test_request_order_status_reports_with_time_filtering() {
+async fn test_request_order_status_reports_with_time_filtering(
+    #[case] instrument_id: Option<&str>,
+    #[case] lookback_hours: Option<i64>,
+    #[case] limit: u32,
+    #[case] complete: bool,
+) {
     let (addr, state) = start_reconciliation_test_server().await.unwrap();
     let base_url = format!("http://{addr}");
 
@@ -3918,30 +3924,59 @@ async fn test_request_order_status_reports_with_time_filtering() {
     }
 
     let account_id = AccountId::from("BYBIT-UNIFIED");
-    let start_time = Timestamp::now() - jiff::SignedDuration::from_hours(24 * (7));
     let end_time = Timestamp::now();
+    let start_time = lookback_hours.map(|hours| end_time - jiff::SignedDuration::from_hours(hours));
 
-    let _reports = client
+    let result = client
         .request_order_status_reports(
             account_id,
             BybitProductType::Linear,
-            None,
+            instrument_id.map(InstrumentId::from),
             false, // Query history
-            Some(start_time),
+            start_time,
             Some(end_time),
-            Some(10),
+            Some(limit),
         )
-        .await
-        .unwrap();
+        .await;
 
-    // The history endpoint should have been called with startTime and endTime
     let queries = state.settle_coin_queries.lock().await;
 
-    // Should have called history endpoint for each settle coin (USDT, USDC)
-    assert!(
-        queries.len() >= 2,
-        "Should have called history endpoint at least twice (one per settle coin)"
-    );
+    if limit == 0 {
+        assert_eq!(result.unwrap(), vec![]);
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if start_time.is_none() {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "full order history requests with an end time require a start time"
+        );
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if complete {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "requested order history reaches Bybit's 24-hour terminal-order retention"
+        );
+    }
+
+    let history_queries = state.history_queries.lock().await;
+    let start_ms = start_time.unwrap().as_millisecond().to_string();
+    let end_ms = end_time.as_millisecond().to_string();
+    let mut settle_coins = HashSet::new();
+
+    for query in history_queries.iter() {
+        assert_eq!(query.get("startTime"), Some(&start_ms));
+        assert_eq!(query.get("endTime"), Some(&end_ms));
+        settle_coins.insert(query["settleCoin"].as_str());
+    }
+
+    assert_eq!(settle_coins, HashSet::from(["USDT", "USDC"]));
 }
 
 /// Handler that returns only a partial bar on first page, then closed bars on second page.

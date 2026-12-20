@@ -848,6 +848,9 @@ impl BybitHttpClient {
 
     /// Cancel all orders for an instrument.
     ///
+    /// Returns available order history after Bybit accepts the request. The reports may omit
+    /// recent cancellations. Use `query_order` to confirm an order's status.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -1231,20 +1234,27 @@ impl BybitHttpClient {
 
     /// Requests multiple order status reports.
     ///
-    /// When `open_only` is true the realtime endpoint is queried for currently
-    /// open orders and again for recently closed orders, so terminal reports
-    /// are included. The closed pass fetches the most recent page only.
+    /// When `open_only` is true, the client queries the realtime endpoint for open orders
+    /// and the most recent page of closed orders.
     ///
-    /// Terminal orders are filtered by `updatedTime` against `start` and `end`.
-    /// Open orders are returned regardless of age.
+    /// Full-history requests query ordinary history and separately request `Cancelled`, `Rejected`,
+    /// and `Deactivated`. Without explicit time bounds, ordinary history covers seven days and
+    /// those three statuses have 24-hour retention. Bybit returns up to 10,000 orders per query
+    /// across those three statuses.
+    ///
+    /// Bybit applies `start` and `end` to creation time in full-history queries. The client filters
+    /// closed reports by `updatedTime` and returns open reports regardless of age.
+    /// A limit of zero returns no reports.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - The request fails.
-    /// - The API returns an error.
+    /// - The request fails, the instrument ID is invalid, or pagination cannot advance.
     /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
+    /// - A full-history query reaches the 10,000-order cap for those three statuses.
+    /// - A full-history request supplies `end` without `start`, or `start` is at least 24 hours
+    ///   old when collection completes. A limit of zero skips this check.
     #[pyo3(name = "request_order_status_reports")]
     #[pyo3(signature = (account_id, product_type, instrument_id=None, open_only=false, start=None, end=None, limit=None))]
     #[expect(clippy::too_many_arguments)]

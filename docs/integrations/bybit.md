@@ -105,18 +105,28 @@ Uncached instruments follow the
 Bybit uses the execution client's `load_ids` for this scope.
 
 - A closed order or fill with an uncached in-scope instrument fails direct report requests.
+- Bybit's ordinary history omits `Cancelled`, `Rejected`, and `Deactivated`. The adapter requests
+  those statuses separately and uses the ordinary pass to retrieve partially filled orders. Bybit's
+  default ordinary query covers seven days. The three requested statuses have 24-hour retention and
+  share a 10,000-order cap per query. See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
 - With `reconciliation_lookback_mins`, mass status records one cutoff at millisecond precision
-  for order and fill history, marks missing historical instruments or unlinked fills incomplete,
-  and keeps open orders of any age.
-- Lookbacks of 24 hours or longer mark history incomplete because fully canceled, rejected,
-  and deactivated orders have only
-  [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
-  The default venue order-history query covers seven days. With a lookback longer than seven days,
-  the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
+  for order and fill history, marks missing historical fill instruments or unlinked fills incomplete,
+  and keeps open orders of any age. With a lookback longer than seven days, the fill query returns only
+  the first seven days after the cutoff, so recent fills can be absent.
+- Mass status preserves successful order reports and marks history incomplete when an order-history
+  pass fails, a terminal-status query reaches its cap, or the cutoff is at least 24 hours old when
+  collection finishes. A missing historical order instrument also marks history incomplete.
+- Periodic order checks keep valid reports when history is incomplete and use targeted queries for
+  missing orders. If a targeted query finds no match, it leaves the order unresolved when history
+  is incomplete or the cached submission time is unknown or at least 24 hours old.
+- Without `reconciliation_lookback_mins`, incomplete order history sets the cutoff to the earliest
+  closed order or fill in the reports. Fills for instruments without a position report, such as
+  spot pairs, then update order state but not positions.
 - With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
   Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
   so bounded mass status marks the entire report incomplete when `OPTION` is configured.
-- Order parse and commission construction errors fail the request.
+- An active order parse error or a commission construction error fails the request.
+  A parse error for an identifiable historical order marks mass status incomplete.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
 
@@ -419,11 +429,21 @@ orders per call. It splits them into requests within the batch limits above.
 
 For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter, the adapter updates
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
-reconciliation. The cancel request, history lookup, and confirmation queries share one
-`http_timeout_secs` deadline. The adapter waits
-`retry_delay_initial_ms` (at least 1 ms) between polling rounds. If a request fails or the deadline
-expires, unconfirmed orders stay open locally until a later order update or reconciliation confirms
-closure. With an `order_side` filter, the adapter uses batch cancel for matching orders instead.
+reconciliation.
+
+- After a successful cancel request, the adapter reads the first pages of ordinary and filtered
+  order history and applies confirmations as each page arrives. It then checks unresolved orders
+  individually, including after a history read fails.
+- The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
+  The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
+- If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
+  stay open locally until a later update or reconciliation confirms closure.
+
+Direct HTTP cancel-all returns a snapshot of order history after Bybit accepts the request. The
+snapshot may omit recent cancellations. Use order updates or query the order to confirm its status.
+The call can return a history error after Bybit accepts the cancel request.
+
+With an `order_side` filter, the adapter uses batch cancel for matching orders.
 See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for command routing.
 
 ### Reconciliation reports

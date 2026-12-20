@@ -953,6 +953,14 @@ pub struct BybitOrderHistoryParams {
     pub cursor: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BybitTerminalOrderHistoryParams<'a> {
+    #[serde(flatten)]
+    pub(crate) history: &'a BybitOrderHistoryParams,
+    pub(crate) order_status: &'static str,
+}
+
 /// Query parameters for `GET /v5/execution/list`.
 ///
 /// # References
