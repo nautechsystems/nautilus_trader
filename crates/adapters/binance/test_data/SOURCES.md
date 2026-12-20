@@ -38,15 +38,20 @@ for cases where a docs example is missing or stale.
 
 ## Portfolio Margin
 
-| Surface           | Parser functions                                 | Primary source                                                                                                                                 |
-| ----------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| PAPI account REST | Response models under `src/papi/http/models.rs`. | [PAPI account docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/account) |
+| Surface               | Parser functions                                     | Primary source                                                                                                                                 |
+| --------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| PAPI account REST     | Response models under `src/papi/http/models.rs`.     | [PAPI account docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/account) |
+| PAPI user data stream | Event models under `src/papi/websocket/messages.rs`. | [PAPI user data streams](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/user-data-streams)               |
 
 ## Notes
 
 - The `papi/http_json/*.json` fixtures are synthetic, independently authored from the official PAPI
   response schemas and examples. They cover exact decimal values, missing/empty/zero fields, and
   both balance response shapes; they are not documentation or live captures.
+
+- The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
+  of the 12 Portfolio Margin private event families. They cover partial updates and both
+  open-order loss formats described in the [PAPI change log](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/change-log).
 
 - As of March 12, 2026, Binance spot REST, user-data stream, and WS API docs
   publish canonical JSON examples for the major parser surfaces.

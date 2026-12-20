@@ -28,7 +28,7 @@ use std::{
 
 use ahash::AHashMap;
 use jiff::Timestamp;
-use nautilus_core::datetime::SECONDS_IN_DAY;
+use nautilus_core::{datetime::SECONDS_IN_DAY, string::secret::SecretString};
 use nautilus_network::{
     http::{
         HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
@@ -37,7 +37,7 @@ use nautilus_network::{
     retry::{RetryError, RetryManager},
 };
 use parking_lot::Mutex;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ustr::Ustr;
 
 use super::error::{BinancePapiHttpError, BinancePapiHttpResult};
@@ -56,6 +56,7 @@ use crate::common::{
 
 const BINANCE_GLOBAL_RATE_KEY: &str = "binance:global";
 const BINANCE_ORDERS_RATE_KEY: &str = "binance:orders";
+const LISTEN_KEY_PATH: &str = "listenKey";
 
 type BinancePapiLimiter = RateLimiter<Ustr, MonotonicClock>;
 type BinancePapiRateLimiter = Arc<BinancePapiLimiter>;
@@ -82,6 +83,12 @@ static BINANCE_PAPI_REQUEST_LIMITERS: LazyLock<
 static BINANCE_PAPI_ORDER_LIMITERS: LazyLock<
     Mutex<AHashMap<BinancePapiOrderScope, Weak<BinancePapiLimiter>>>,
 > = LazyLock::new(|| Mutex::new(AHashMap::new()));
+
+#[derive(Deserialize)]
+struct ListenKeyResponse {
+    #[serde(rename = "listenKey")]
+    listen_key: SecretString,
+}
 
 struct PapiRateLimitConfig {
     request_quota: Quota,
@@ -288,6 +295,40 @@ impl BinanceRawPapiHttpClient {
         limiter
     }
 
+    pub(crate) async fn create_listen_key(&self) -> BinancePapiHttpResult<SecretString> {
+        let response = self.request_listen_key(Method::POST).await?;
+
+        let response =
+            serde_json::from_slice::<ListenKeyResponse>(&response.body).map_err(|_| {
+                BinancePapiHttpError::JsonError("Invalid PAPI listen key response".into())
+            })?;
+
+        if matches!(response.listen_key.expose_secret(), "" | "." | "..") {
+            return Err(BinancePapiHttpError::ValidationError(
+                "Invalid PAPI listen key".into(),
+            ));
+        }
+
+        Ok(response.listen_key)
+    }
+
+    pub(crate) async fn keepalive_listen_key(&self) -> BinancePapiHttpResult<()> {
+        self.request_listen_key(Method::PUT).await.map(drop)
+    }
+
+    pub(crate) async fn close_listen_key(&self) -> BinancePapiHttpResult<()> {
+        self.request_listen_key(Method::DELETE).await.map(drop)
+    }
+
+    async fn request_listen_key(&self, method: Method) -> BinancePapiHttpResult<HttpResponse> {
+        if !self.has_credentials() {
+            return Err(BinancePapiHttpError::MissingCredentials);
+        }
+
+        self.request_response(method, LISTEN_KEY_PATH, None::<&()>, false, false)
+            .await
+    }
+
     /// Performs a GET request and deserializes the response body.
     ///
     /// # Errors
@@ -330,7 +371,7 @@ impl BinanceRawPapiHttpClient {
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        self.request_once(Method::POST, path, params, signed, use_order_quota, None)
+        self.request_once(Method::POST, path, params, signed, use_order_quota)
             .await
     }
 
@@ -389,8 +430,7 @@ impl BinanceRawPapiHttpClient {
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let operation =
-            || self.request_once(method.clone(), path, params, signed, use_order_quota, None);
+        let operation = || self.request_once(method.clone(), path, params, signed, use_order_quota);
 
         if method != Method::GET {
             return operation().await;
@@ -428,12 +468,26 @@ impl BinanceRawPapiHttpClient {
         params: Option<&P>,
         signed: bool,
         use_order_quota: bool,
-        body: Option<Vec<u8>>,
     ) -> BinancePapiHttpResult<T>
     where
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
+        let response = self
+            .request_response(method, path, params, signed, use_order_quota)
+            .await?;
+        serde_json::from_slice::<T>(&response.body)
+            .map_err(|e| BinancePapiHttpError::JsonError(e.to_string()))
+    }
+
+    async fn request_response<P: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        params: Option<&P>,
+        signed: bool,
+        use_order_quota: bool,
+    ) -> BinancePapiHttpResult<HttpResponse> {
         let mut query = params
             .map(serde_urlencoded::to_string)
             .transpose()
@@ -491,7 +545,7 @@ impl BinanceRawPapiHttpClient {
                 url,
                 None::<&HashMap<String, Vec<String>>>,
                 Some(headers),
-                body,
+                None,
                 None,
                 None,
             )
@@ -501,8 +555,7 @@ impl BinanceRawPapiHttpClient {
             return self.parse_error_response(&response);
         }
 
-        serde_json::from_slice::<T>(&response.body)
-            .map_err(|e| BinancePapiHttpError::JsonError(e.to_string()))
+        Ok(response)
     }
 
     fn build_url(&self, path: &str, query: &str) -> String {
@@ -650,8 +703,8 @@ impl BinanceRawPapiHttpClient {
         headers
     }
 
-    /// Percent-encodes a string for use in URL query parameters.
-    fn percent_encode(input: &str) -> String {
+    /// Percent-encodes a URL component.
+    pub(in crate::papi) fn percent_encode(input: &str) -> String {
         let mut result = String::with_capacity(input.len() * 3);
         for byte in input.bytes() {
             match byte {
@@ -793,6 +846,57 @@ mod tests {
             result,
             Err(BinancePapiHttpError::MissingCredentials)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_listen_key_requests_use_api_key_without_query() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let app = Router::new().route(
+            "/papi/v1/listenKey",
+            any(move |request: axum::extract::Request| {
+                let tx = tx.clone();
+
+                async move {
+                    let method = request.method().clone();
+                    let key = request.headers()[BINANCE_API_KEY_HEADER].clone();
+                    let query = request.uri().query().map(String::from);
+                    tx.send((method.clone(), key, query)).unwrap();
+
+                    match method {
+                        AxumMethod::POST => {
+                            axum::Json(json!({"listenKey": "test-stream"})).into_response()
+                        }
+                        AxumMethod::PUT => axum::Json(json!({})).into_response(),
+                        AxumMethod::DELETE => axum::http::StatusCode::OK.into_response(),
+                        _ => unreachable!(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = new_client(&url, Some(5000)).await;
+
+        let key = client.create_listen_key().await.unwrap();
+        client.keepalive_listen_key().await.unwrap();
+        client.close_listen_key().await.unwrap();
+        server.abort();
+
+        assert_eq!(key.expose_secret(), "test-stream");
+        assert_eq!(format!("{key:?}"), "<redacted>");
+
+        for expected in [AxumMethod::POST, AxumMethod::PUT, AxumMethod::DELETE] {
+            let (method, key, query) = rx.try_recv().unwrap();
+            assert_eq!(method, expected);
+            assert_eq!(key, "papi-test-key");
+            assert_eq!(query, None);
+        }
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
