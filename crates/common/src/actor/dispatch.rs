@@ -125,15 +125,11 @@ pub(crate) struct PublicationScope {
 #[must_use]
 pub(crate) struct SharedGuard<'a> {
     scope: Option<&'a mut PublicationScope>,
-    marker: std::marker::PhantomData<(&'a (), Rc<()>)>,
 }
 
 impl SharedGuard<'_> {
     const fn inactive() -> Self {
-        Self {
-            scope: None,
-            marker: std::marker::PhantomData,
-        }
+        Self { scope: None }
     }
 }
 
@@ -298,7 +294,6 @@ impl PublicationScope {
 
         SharedGuard {
             scope: active.then_some(self),
-            marker: std::marker::PhantomData,
         }
     }
 }
@@ -485,45 +480,45 @@ pub(super) fn reserve_shared<SharedT: 'static, E: 'static>(
                         return SharedAdmission::FallbackOwned(None);
                     }
 
-                    let cached = active.payload.is_some();
-                    let extra_bytes = if cached {
-                        Some(0)
-                    } else {
-                        let heap_bytes = heap_bytes();
-                        if heap_bytes == 0 {
-                            shared.shared = None;
-                            set_shared_active(false);
-                            return SharedAdmission::FallbackOwned(Some(0));
-                        }
+                    let extra_bytes = match active.payload.as_ref() {
+                        Some(_) => Some(0),
+                        None => {
+                            let heap_bytes = heap_bytes();
+                            if heap_bytes == 0 {
+                                shared.shared = None;
+                                set_shared_active(false);
+                                return SharedAdmission::FallbackOwned(Some(0));
+                            }
 
-                        heap_bytes
-                            .checked_add(size_of::<SharedPayload<E>>())
-                            .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
+                            heap_bytes
+                                .checked_add(size_of::<SharedPayload<E>>())
+                                .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
+                        }
                     };
 
                     let Some(admission) = admit_slot::<SharedT>(&mut state, 0, extra_bytes) else {
                         return SharedAdmission::Rejected;
                     };
 
-                    let slot = if cached {
-                        let payload = shared
-                            .shared
-                            .as_ref()
-                            .and_then(|active| active.payload.as_ref())
-                            .expect("shared publication payload exists");
-                        let payload = Rc::clone(payload)
-                            .downcast::<SharedPayload<E>>()
-                            .expect("shared publication payload matches TypeId");
-                        SharedSlot::Cached(payload)
-                    } else {
-                        SharedSlot::Reserved(SharedReservation {
+                    let slot = match shared
+                        .shared
+                        .as_ref()
+                        .and_then(|active| active.payload.as_ref())
+                    {
+                        Some(payload) => {
+                            let payload = Rc::clone(payload)
+                                .downcast::<SharedPayload<E>>()
+                                .expect("shared publication payload matches TypeId");
+                            SharedSlot::Cached(payload)
+                        }
+                        None => SharedSlot::Reserved(SharedReservation {
                             ptr,
                             charge: SharedCharge {
                                 accounting: Rc::clone(&state.accounting),
                                 bytes: extra_bytes.expect("admitted shared bytes"),
                             },
                             marker: std::marker::PhantomData,
-                        })
+                        }),
                     };
 
                     SharedAdmission::Admitted(admission, slot)
