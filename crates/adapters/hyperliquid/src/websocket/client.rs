@@ -73,7 +73,7 @@ use crate::{
             bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
         },
     },
     config::HyperliquidBookFeed,
@@ -774,6 +774,11 @@ impl HyperliquidWebSocketClient {
     /// order), or `None` when the venue deferred the order without an oid (for
     /// example a `waitingForFill` trigger child): the order stays `SUBMITTED`
     /// until the user-events stream delivers the first `OrderAccepted`.
+    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` fails before posting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the order is invalid, the request fails, or the venue rejects the order.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order submit surface"
@@ -888,6 +893,7 @@ impl HyperliquidWebSocketClient {
     /// order. Deferred trigger children of a `normalTpsl` bracket are absent
     /// from the result; they stay `SUBMITTED` until the user-events stream
     /// delivers an `OrderAccepted` with the real oid.
+    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` prevents posting the batch.
     ///
     /// # Errors
     ///
@@ -911,6 +917,8 @@ impl HyperliquidWebSocketClient {
                 )));
             }
 
+            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
+                .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = signer.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -1224,6 +1232,10 @@ impl HyperliquidWebSocketClient {
     }
 
     /// Modify an order through the Hyperliquid WebSocket post API.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` replacement uses `Fok`.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order modify surface"
@@ -2802,6 +2814,9 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
+    validate_market_order_time_in_force(order_type, time_in_force)
+        .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+
     match order_type {
         OrderType::Market => Ok(HyperliquidExchangeOrderKind::Limit {
             limit: HyperliquidExchangeLimitParams {

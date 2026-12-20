@@ -86,7 +86,7 @@ use crate::{
             order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
-            time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2619,7 +2619,7 @@ impl HyperliquidHttpClient {
     /// # Errors
     ///
     /// Returns an error if the asset index is not found, no safe modify target
-    /// exists, the venue order ID is invalid, or the API returns an error.
+    /// exists, the replacement order or venue order ID is invalid, or the API returns an error.
     #[expect(clippy::too_many_arguments)]
     pub async fn modify_order(
         &self,
@@ -2635,6 +2635,8 @@ impl HyperliquidHttpClient {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> Result<()> {
+        validate_market_order_time_in_force(order_type, time_in_force)
+            .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset_id = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
             Error::bad_request(format!(
@@ -4142,6 +4144,8 @@ impl HyperliquidHttpClient {
         post_only: bool,
         reduce_only: bool,
     ) -> Result<OrderStatusReport> {
+        validate_market_order_time_in_force(order_type, time_in_force)
+            .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
             Error::bad_request(format!(
@@ -4403,6 +4407,8 @@ impl HyperliquidHttpClient {
                 )));
             }
 
+            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
+                .map_err(|e| Error::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {

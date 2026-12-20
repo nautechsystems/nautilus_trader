@@ -82,7 +82,7 @@ use crate::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
             order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins,
+            parse_combined_account_balances_and_margins, validate_market_order_time_in_force,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -185,7 +185,7 @@ impl HyperliquidExecutionClient {
             .map_or(self.config.market_order_slippage_bps, |v| v as u32)
     }
 
-    fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
+    fn validate_order(&self, order: &OrderAny) -> anyhow::Result<()> {
         validate_order_for_hyperliquid(order)?;
         anyhow::ensure!(
             self.http_client.allows_instrument(order.instrument_id()),
@@ -194,13 +194,17 @@ impl HyperliquidExecutionClient {
         Ok(())
     }
 
+    fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
+        self.validate_order(order)?;
+        validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
+        Ok(())
+    }
+
     fn order_request(
         &self,
         order: &OrderAny,
         slippage_bps: u32,
     ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
-        self.validate_order_submission(order)?;
-
         let symbol = order.instrument_id().symbol.inner();
         let asset = self
             .http_client
@@ -304,7 +308,7 @@ impl HyperliquidExecutionClient {
         let mut ready_parent_ids = Vec::new();
 
         for order_list in order_lists {
-            let orders = {
+            let mut orders = {
                 let cache = self.core.cache();
                 order_list
                     .client_order_ids
@@ -321,9 +325,18 @@ impl HyperliquidExecutionClient {
                 continue;
             }
 
+            let parent_id = orders[0].client_order_id();
+            let order_count = orders.len();
+            orders.retain(|order| Self::can_restore_bracket_order(order, parent_id));
+            let skipped_children = orders.len() < order_count;
+
             let (mut orders, mut requests) = match orders
                 .iter()
-                .map(|order| self.order_request(order, self.config.market_order_slippage_bps))
+                .map(|order| {
+                    self.validate_order(order).and_then(|()| {
+                        self.order_request(order, self.config.market_order_slippage_bps)
+                    })
+                })
                 .collect::<anyhow::Result<Vec<_>>>()
             {
                 Ok(requests) => order_normal_tpsl_submission(
@@ -338,7 +351,6 @@ impl HyperliquidExecutionClient {
             };
             let parent = orders.remove(0);
             let parent_request = requests.remove(0);
-            let parent_id = parent.client_order_id();
             let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
                 .drain(..)
                 .zip(requests.drain(..))
@@ -346,10 +358,12 @@ impl HyperliquidExecutionClient {
                 .map(|(order, request)| StagedBracketChild { order, request })
                 .partition(|child| child.order.status() == OrderStatus::Initialized);
 
-            if (staged_children.is_empty() && active_children.is_empty())
-                || (!parent.is_open() && parent.filled_qty().is_zero())
-                || self.staged_brackets.lock().contains_parent(&parent_id)
-            {
+            if !self.can_restore_bracket_parent(
+                &parent,
+                &staged_children,
+                &active_children,
+                skipped_children,
+            ) {
                 continue;
             }
 
@@ -379,6 +393,46 @@ impl HyperliquidExecutionClient {
         }
 
         ready_parent_ids
+    }
+
+    fn can_restore_bracket_parent(
+        &self,
+        parent: &OrderAny,
+        staged_children: &[StagedBracketChild],
+        active_children: &[StagedBracketChild],
+        skipped_children: bool,
+    ) -> bool {
+        let parent_id = parent.client_order_id();
+
+        if staged_children.is_empty()
+            && active_children.is_empty()
+            && (!skipped_children
+                || !parent.is_open()
+                || parent.is_quote_quantity()
+                || self.ws_dispatch_state.lookup_context(&parent_id).is_some())
+        {
+            return false;
+        }
+
+        (parent.is_open() || parent.filled_qty().non_zero())
+            && !self.staged_brackets.lock().contains_parent(&parent_id)
+    }
+
+    fn can_restore_bracket_order(order: &OrderAny, parent_id: ClientOrderId) -> bool {
+        let client_order_id = order.client_order_id();
+        if client_order_id == parent_id || order.status() != OrderStatus::Initialized {
+            return true;
+        }
+
+        if let Err(reason) =
+            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
+        {
+            // Persisted status can lag a venue send, so leave the order eligible for reconciliation
+            log::warn!("Skipping staged Hyperliquid bracket child {client_order_id}: {reason}");
+            return false;
+        }
+
+        true
     }
 
     fn restore_order_context(
@@ -1262,7 +1316,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let mut hyperliquid_orders = Vec::new();
 
         for order in &orders {
-            match self.order_request(order, slippage_bps) {
+            match self
+                .validate_order_submission(order)
+                .and_then(|()| self.order_request(order, slippage_bps))
+            {
                 Ok(request) => {
                     // Deny MARKET orders without a cached quote, matching
                     // the single-order path.

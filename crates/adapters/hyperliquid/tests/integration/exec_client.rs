@@ -67,7 +67,7 @@ use nautilus_hyperliquid::{
     common::{
         consts::{HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE, NAUTILUS_BUILDER_ADDRESS},
         enums::{HyperliquidEnvironment, HyperliquidProductType},
-        parse::make_fill_trade_id,
+        parse::{make_fill_trade_id, order_to_hyperliquid_request_with_asset},
     },
     config::HyperliquidExecutionClientConfig,
     execution::HyperliquidExecutionClient,
@@ -10308,6 +10308,18 @@ fn make_market_order(id: &str) -> OrderAny {
     ))
 }
 
+fn make_fok_market_order(order_type: OrderType) -> OrderAny {
+    OrderTestBuilder::new(order_type)
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .client_order_id(ClientOrderId::from("O-FOK-MARKET"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.0001"))
+        .time_in_force(TimeInForce::Fok)
+        .trigger_price(Price::from("57000.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .build()
+}
+
 fn make_quote_quantity_limit_order(id: &str, order_side: OrderSide, quantity: &str) -> OrderAny {
     OrderAny::Limit(LimitOrder::new(
         TraderId::from("TESTER-001"),
@@ -11099,6 +11111,216 @@ async fn test_submit_order_market_no_quote_emits_denied() {
 }
 
 #[rstest]
+#[case::market(OrderType::Market)]
+#[case::stop_market(OrderType::StopMarket)]
+#[case::market_if_touched(OrderType::MarketIfTouched)]
+#[tokio::test]
+async fn test_submit_fok_market_order_emits_denied(
+    #[case] order_type: OrderType,
+    #[values(false, true)] batch: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let order = make_fok_market_order(order_type);
+    let instrument_id = order.instrument_id();
+    let client_order_id = order.client_order_id();
+
+    let quote = QuoteTick::new(
+        instrument_id,
+        Price::from("56800.0"),
+        Price::from("56801.0"),
+        Quantity::from("1.0"),
+        Quantity::from("1.0"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+
+    cache.borrow_mut().add_quote(quote).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    if batch {
+        let list = OrderList::new(
+            OrderListId::from("OL-FOK-MARKET"),
+            instrument_id,
+            order.strategy_id(),
+            vec![client_order_id],
+            UnixNanos::default(),
+        );
+
+        client
+            .submit_order_list(SubmitOrderList::new(
+                order.trader_id(),
+                Some(*HYPERLIQUID_CLIENT_ID),
+                order.strategy_id(),
+                list,
+                vec![order.init_event().clone()],
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client.submit_order(make_submit_cmd(&order)).unwrap();
+    }
+
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let events = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                ExecutionEvent::Order(_) | ExecutionEvent::OrderSubmittedBatch(_)
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(request_count, 0);
+
+    let [ExecutionEvent::Order(OrderEventAny::Denied(denied))] = events.as_slice() else {
+        panic!("Expected one OrderDenied, was {events:?}");
+    };
+
+    assert_eq!(denied.client_order_id, client_order_id);
+    assert_eq!(denied.reason, "UNSUPPORTED_TIME_IN_FORCE: FOK");
+}
+
+#[rstest]
+#[case::market(OrderType::Market)]
+#[case::stop_market(OrderType::StopMarket)]
+#[case::market_if_touched(OrderType::MarketIfTouched)]
+#[tokio::test]
+async fn test_raw_submit_fok_market_order_sends_no_request(#[case] order_type: OrderType) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+
+    let mut ws_client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    ws_client.connect().await.unwrap();
+    let order = make_fok_market_order(order_type);
+
+    let http_single = signer.submit_order_from_order_any(&order).await;
+    let http_list = signer.submit_orders(&[&order]).await;
+    let ws_single = ws_client
+        .submit_order(
+            &signer,
+            order.instrument_id(),
+            order.client_order_id(),
+            order.order_side(),
+            order.order_type(),
+            order.quantity(),
+            order.time_in_force(),
+            order.price(),
+            order.trigger_price(),
+            order.is_post_only(),
+            order.is_reduce_only(),
+        )
+        .await;
+    let ws_list = ws_client.submit_orders(&signer, &[&order]).await;
+    let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, 50);
+    let request_count = *state.exchange_request_count.lock().await;
+    ws_client.disconnect().await.unwrap();
+
+    assert_eq!(request_count, 0);
+    let reason = "bad request: UNSUPPORTED_TIME_IN_FORCE: FOK";
+    assert_eq!(http_single.unwrap_err().to_string(), reason);
+    assert_eq!(http_list.unwrap_err().to_string(), reason);
+    assert_eq!(ws_single.unwrap_err().to_string(), reason);
+    assert_eq!(ws_list.unwrap_err().to_string(), reason);
+    assert_eq!(
+        converted.unwrap_err().to_string(),
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    );
+}
+
+#[rstest]
+#[case::market(OrderType::Market)]
+#[case::stop_market(OrderType::StopMarket)]
+#[case::market_if_touched(OrderType::MarketIfTouched)]
+#[tokio::test]
+async fn test_raw_replace_fok_market_order_sends_no_request(#[case] order_type: OrderType) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+
+    let mut ws_client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    ws_client.connect().await.unwrap();
+
+    let order = make_fok_market_order(order_type);
+    let price = Price::from("57001.0");
+    let venue_order_id = Some(VenueOrderId::from("12345"));
+    let http_result = signer
+        .modify_order(
+            order.instrument_id(),
+            venue_order_id,
+            order.order_side(),
+            order.order_type(),
+            price,
+            order.quantity(),
+            order.trigger_price(),
+            order.is_reduce_only(),
+            order.is_post_only(),
+            order.time_in_force(),
+            None,
+        )
+        .await;
+    let ws_result = ws_client
+        .modify_order(
+            &signer,
+            order.instrument_id(),
+            venue_order_id,
+            order.order_side(),
+            order.order_type(),
+            price,
+            order.quantity(),
+            order.trigger_price(),
+            order.is_reduce_only(),
+            order.is_post_only(),
+            order.time_in_force(),
+            None,
+        )
+        .await;
+    let request_count = *state.exchange_request_count.lock().await;
+    ws_client.disconnect().await.unwrap();
+
+    assert_eq!(request_count, 0);
+    let reason = "bad request: UNSUPPORTED_TIME_IN_FORCE: FOK";
+    assert_eq!(http_result.unwrap_err().to_string(), reason);
+    assert_eq!(ws_result.unwrap_err().to_string(), reason);
+}
+
+#[rstest]
 #[case::buy_converts_at_ask(OrderSide::Buy, "100", "0.00398")]
 #[case::sell_converts_at_bid(OrderSide::Sell, "100", "0.004")]
 #[tokio::test(flavor = "multi_thread")]
@@ -11471,8 +11693,10 @@ async fn test_modify_order_quote_quantity_emits_denied() {
 }
 
 #[rstest]
+#[case::gtc(TimeInForce::Gtc)]
+#[case::ioc(TimeInForce::Ioc)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_submit_market_order_uses_resolved_slippage_from_params() {
+async fn test_submit_market_order_uses_resolved_slippage_from_params(#[case] tif: TimeInForce) {
     // Submitting a MARKET order with `Params{"market_order_slippage_bps": 50}`
     // overrides the config default (50 in test config; pick a value clearly
     // distinct so the action's price reflects the override). The action sent
@@ -11500,7 +11724,13 @@ async fn test_submit_market_order_uses_resolved_slippage_from_params() {
     );
     cache.borrow_mut().add_quote(quote).unwrap();
 
-    let order = make_market_order("O-MARKET-PARAMS");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("O-MARKET-PARAMS"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.0001"))
+        .time_in_force(tif)
+        .build();
     cache
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
@@ -11532,6 +11762,7 @@ async fn test_submit_market_order_uses_resolved_slippage_from_params() {
     // 50000 (default 50 bps) would be ~50125; 2000 bps yields ~61122 after
     // rounding. The exact value depends on price-precision rounding, but it
     // must be substantially higher than the 50-bps default.
+    assert_eq!(action["orders"][0]["t"]["limit"]["tif"], "Ioc");
     assert!(
         price > 55_000.0,
         "params override should produce a much wider limit; got {price}",
@@ -12499,16 +12730,21 @@ async fn test_submit_order_list_market_bracket_no_quote_denies_children() {
 }
 
 #[rstest]
+#[case::gtc(TimeInForce::Gtc, OrderType::Limit, false)]
+#[case::legacy_fok(TimeInForce::Fok, OrderType::Limit, false)]
+#[case::legacy_fok_children(TimeInForce::Fok, OrderType::MarketIfTouched, false)]
+#[case::quote_parent(TimeInForce::Fok, OrderType::MarketIfTouched, true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_connect_restores_market_parent_bracket_without_quote() {
-    // restore_staged_brackets never resubmits the entry, so a MARKET
-    // parent's price is unused there: a cold start without a cached quote
-    // must still restore the bracket, not skip it.
+async fn test_connect_restores_market_parent_bracket(
+    #[case] market_tif: TimeInForce,
+    #[case] take_profit_type: OrderType,
+    #[case] quote_parent: bool,
+) {
     let state = TestServerState::default();
-    let exchange_count = state.exchange_request_count.clone();
-    let addr = start_mock_server(state).await;
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
     client.start().unwrap();
 
     let trader_id = TraderId::from("TESTER-001");
@@ -12519,18 +12755,34 @@ async fn test_connect_restores_market_parent_bracket_without_quote() {
     let cid_tp = ClientOrderId::new("O-MKT-RST-TP");
     let cid_sl = ClientOrderId::new("O-MKT-RST-SL");
 
+    let (parent_quantity, parent_tif) = if quote_parent {
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from("100000.0"),
+            Price::from("100001.0"),
+            Quantity::from("0.01"),
+            Quantity::from("0.02"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        cache.borrow_mut().add_quote(quote).unwrap();
+        (Quantity::from("10.01"), TimeInForce::Gtc)
+    } else {
+        (Quantity::from("0.0001"), market_tif)
+    };
+
     let mut parent = MarketOrder::new(
         trader_id,
         strategy_id,
         instrument_id,
         cid_p,
         OrderSide::Buy,
-        Quantity::from("0.0001"),
-        TimeInForce::Gtc,
+        parent_quantity,
+        parent_tif,
         UUID4::new(),
         UnixNanos::default(),
         false,
-        false,
+        quote_parent,
         Some(ContingencyType::Oto),
         None,
         Some(vec![cid_tp, cid_sl]),
@@ -12566,33 +12818,28 @@ async fn test_connect_restores_market_parent_bracket_without_quote() {
     parent.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let parent = OrderAny::Market(parent);
 
-    let take_profit = OrderAny::Limit(LimitOrder::new(
-        trader_id,
-        strategy_id,
-        instrument_id,
-        cid_tp,
-        OrderSide::Sell,
-        Quantity::from("0.0001"),
-        Price::from("110000.00"),
-        TimeInForce::Gtc,
-        None,
-        false,
-        true,
-        false,
-        None,
-        None,
-        None,
-        Some(ContingencyType::Ouo),
-        None,
-        Some(vec![cid_sl]),
-        Some(cid_p),
-        None,
-        None,
-        None,
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-    ));
+    let take_profit_tif = if take_profit_type == OrderType::MarketIfTouched {
+        TimeInForce::Fok
+    } else {
+        TimeInForce::Gtc
+    };
+
+    let take_profit = OrderTestBuilder::new(take_profit_type)
+        .trader_id(trader_id)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(cid_tp)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.0001"))
+        .price(Price::from("110000.00"))
+        .trigger_price(Price::from("110000.00"))
+        .trigger_type(TriggerType::LastPrice)
+        .time_in_force(take_profit_tif)
+        .reduce_only(true)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![cid_sl])
+        .parent_order_id(cid_p)
+        .build();
     let stop_loss = OrderAny::StopMarket(StopMarketOrder::new(
         trader_id,
         strategy_id,
@@ -12602,10 +12849,10 @@ async fn test_connect_restores_market_parent_bracket_without_quote() {
         Quantity::from("0.0001"),
         Price::from("100000.00"),
         TriggerType::LastPrice,
-        TimeInForce::Gtc,
+        market_tif,
         None,
         true,
-        false,
+        market_tif == TimeInForce::Fok,
         None,
         None,
         None,
@@ -12645,10 +12892,155 @@ async fn test_connect_restores_market_parent_bracket_without_quote() {
 
     client.connect().await.unwrap();
 
-    // The restored context lets venue events resolve; with no entry fills,
-    // children stay staged and nothing is submitted
+    if quote_parent {
+        let cloid = Cloid::from_client_order_id(cid_p).to_hex();
+        let mut update = historical_order("BTC", 900);
+        update["order"]["limitPx"] = json!("100001.0");
+        update["order"]["origSz"] = json!("0.0001");
+        update["order"]["cloid"] = json!(cloid);
+        state
+            .stream_frames
+            .send(order_updates_frame(&[update]))
+            .unwrap();
+
+        let (report, events) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+
+            while let Some(event) = rx.recv().await {
+                match event {
+                    ExecutionEvent::Report(ExecutionReport::Order(report))
+                        if report.venue_order_id == VenueOrderId::from("900") =>
+                    {
+                        return (report, events);
+                    }
+                    ExecutionEvent::Order(event) => events.push(event),
+                    _ => {}
+                }
+            }
+
+            panic!("Execution channel closed before the venue's filled status report");
+        })
+        .await
+        .expect("quote-denominated parent must retain the venue's filled status report");
+        client.disconnect().await.unwrap();
+
+        assert!(client.ws_dispatch_state().lookup_context(&cid_p).is_none());
+        assert_eq!(
+            report.client_order_id,
+            Some(ClientOrderId::from(cloid.as_str()))
+        );
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.quantity, Quantity::from("0.0001"));
+        assert_eq!(report.filled_qty, Quantity::from("0.0001"));
+        assert!(events.is_empty());
+        assert_eq!(*state.exchange_request_count.lock().await, 0);
+        return;
+    }
+
+    // Supported children stay staged until the entry fills
     assert!(client.ws_dispatch_state().lookup_context(&cid_p).is_some());
-    assert_eq!(*exchange_count.lock().await, 0);
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|event| !matches!(event, ExecutionEvent::Order(OrderEventAny::Denied(_))))
+    );
+
+    if market_tif == TimeInForce::Fok {
+        let venue_order_id = VenueOrderId::from("901");
+        let cloid = Cloid::from_client_order_id(cid_sl).to_hex();
+        let mut stop_update = historical_order("BTC", 901);
+        stop_update["order"]["side"] = json!("A");
+        stop_update["order"]["sz"] = json!("0.0001");
+        stop_update["order"]["origSz"] = json!("0.0001");
+        stop_update["order"]["reduceOnly"] = json!(true);
+        stop_update["order"]["cloid"] = json!(cloid);
+        stop_update["status"] = json!("open");
+        *state.frontend_open_orders_response.lock().await =
+            Some(json!([stop_update["order"].clone()]));
+        let startup_orders = client
+            .generate_mass_status(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .order_reports();
+        let startup_report = startup_orders.get(&venue_order_id).unwrap();
+        assert_eq!(
+            startup_report.client_order_id,
+            Some(ClientOrderId::from(cloid.as_str()))
+        );
+        assert_eq!(startup_report.order_status, OrderStatus::Accepted);
+
+        state
+            .stream_frames
+            .send(order_updates_frame(&[stop_update]))
+            .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if let ExecutionEvent::Report(ExecutionReport::Order(report)) = event
+                    && report.venue_order_id == venue_order_id
+                {
+                    return report;
+                }
+            }
+
+            panic!("Execution channel closed before the legacy stop report");
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.client_order_id, startup_report.client_order_id);
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+    }
+
+    let mut parent_fill = user_fill("BTC", 900);
+    parent_fill["sz"] = json!("0.0001");
+    parent_fill["time"] = json!(get_atomic_clock_realtime().get_time_ns().as_millis());
+    parent_fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
+    state
+        .stream_frames
+        .send(json!({"channel": "user", "data": {"fills": [parent_fill]}}))
+        .unwrap();
+
+    if take_profit_tif == TimeInForce::Fok {
+        let events = recv_order_events_until(
+            &mut rx,
+            |event| matches!(event, OrderEventAny::Filled(fill) if fill.client_order_id == cid_p),
+        )
+        .await;
+        client.disconnect().await.unwrap();
+
+        assert!(matches!(
+            events.as_slice(),
+            [OrderEventAny::Filled(fill)] if fill.client_order_id == cid_p
+        ));
+        assert_eq!(*state.exchange_request_count.lock().await, 0);
+        return;
+    }
+
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+
+    let wire_cloids = action["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|order| order["c"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let mut expected_cloids = vec![Cloid::from_client_order_id(cid_tp).to_hex()];
+    if market_tif == TimeInForce::Gtc {
+        expected_cloids.push(Cloid::from_client_order_id(cid_sl).to_hex());
+    }
+
+    assert_eq!(wire_cloids, expected_cloids);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
 
     client.disconnect().await.unwrap();
 }

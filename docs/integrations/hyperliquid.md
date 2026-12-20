@@ -1255,8 +1255,10 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
-- **Restart**: The adapter restores held children from cached order lists when it connects, and
-  submits those whose entry already has a fill.
+- **Restart**: When the cache contains the order list, the adapter restores held children and
+  submits those whose entry already has a fill. It skips resubmission of held `FOK` market and
+  trigger-market children. A skipped child that already reached the venue can appear as an
+  external order under its CLOID.
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
 
@@ -1343,6 +1345,11 @@ so excess precision produces a misleading "user or API wallet does not exist" er
 | `IOC`         | ✓          | ✓    | Immediate or Cancel. |
 | `FOK`         | -          | -    | *Not supported*.     |
 | `GTD`         | -          | -    | *Not supported*.     |
+
+The execution client emits `OrderDenied` before submission for `MARKET`, `STOP_MARKET`, and
+`MARKET_IF_TOUCHED` orders with `FOK`. Direct HTTP and WebSocket submissions and replacements return
+an error before posting these orders. The adapter submits `MARKET` orders with `GTC` or `IOC` as
+IOC limit orders.
 
 Venue `orderStatus` and `historicalOrders` payloads can report `FrontendMarket`
 or `LiquidationMarket` instead of `IOC`. The adapter maps both to `IOC` and does

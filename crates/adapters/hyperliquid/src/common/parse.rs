@@ -70,6 +70,7 @@ use nautilus_model::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
         TimeInForce,
     },
+    events::OrderDeniedReason,
     identifiers::{ClientOrderId, TradeId},
     instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
@@ -477,6 +478,22 @@ pub fn time_in_force_to_hyperliquid_tif(
     }
 }
 
+pub(crate) fn validate_market_order_time_in_force(
+    order_type: OrderType,
+    time_in_force: TimeInForce,
+) -> Result<(), OrderDeniedReason> {
+    if time_in_force == TimeInForce::Fok
+        && matches!(
+            order_type,
+            OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+        )
+    {
+        return Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force));
+    }
+
+    Ok(())
+}
+
 fn determine_tpsl_type(
     order_type: OrderType,
     order_side: OrderSide,
@@ -569,6 +586,10 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
 /// from the instrument cache (e.g., for SPOT instruments where the index
 /// cannot be derived from the symbol alone). `slippage_bps` controls the
 /// buffer applied when deriving a limit from a stop trigger price.
+///
+/// # Errors
+///
+/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
 pub fn order_to_hyperliquid_request_with_asset(
     order: &OrderAny,
     asset: u32,
@@ -587,6 +608,10 @@ pub fn order_to_hyperliquid_request_with_asset(
 }
 
 /// Converts a Nautilus order to Hyperliquid request with an explicit CLOID.
+///
+/// # Errors
+///
+/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
 pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     order: &OrderAny,
     asset: u32,
@@ -595,6 +620,7 @@ pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     slippage_bps: u32,
     cloid: Option<Cloid>,
 ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+    validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
     order_to_hyperliquid_request_with_optional_decimals(
         order,
         asset,
