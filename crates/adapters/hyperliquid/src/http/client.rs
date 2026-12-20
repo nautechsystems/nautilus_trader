@@ -3125,6 +3125,15 @@ impl HyperliquidHttpClient {
             ) {
                 Ok(mut report) => {
                     report.order_type = historical_order_type;
+                    if matches!(
+                        historical_order_type,
+                        OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+                    ) && matches!(
+                        OrderStatus::from(entry.status),
+                        OrderStatus::Filled | OrderStatus::PartiallyFilled
+                    ) {
+                        report.price = None;
+                    }
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
                     reports.push(report);
                 }
@@ -7014,8 +7023,8 @@ mod tests {
         assert_eq!(sweep.reports.len(), 1);
         let report = &sweep.reports[0];
         assert_eq!(report.order_type, OrderType::StopLimit);
-        // The filled row carries no price; the merge takes it from the earlier rows
-        assert_eq!(report.price, Some(Price::from("58800.0")));
+        // The filled row keeps its limit price; the merge takes the trigger from earlier rows
+        assert_eq!(report.price, Some(Price::from("58200.0")));
         assert_eq!(report.trigger_price, Some(Price::from("59500.0")));
         assert_eq!(report.trigger_type, Some(TriggerType::Default));
         assert_initializes_order(report);
@@ -7024,8 +7033,8 @@ mod tests {
     #[rstest]
     #[case("Stop Market", "filled", OrderType::Market)]
     #[case("Take Profit Market", "filled", OrderType::Market)]
-    #[case("Stop Limit", "filled", OrderType::Market)]
-    #[case("Take Profit Limit", "filled", OrderType::Market)]
+    #[case("Stop Limit", "filled", OrderType::Limit)]
+    #[case("Take Profit Limit", "filled", OrderType::Limit)]
     #[case("Stop Market", "canceled", OrderType::Market)]
     #[case("Take Profit Market", "canceled", OrderType::Market)]
     #[case("Stop Limit", "canceled", OrderType::Limit)]
@@ -7035,8 +7044,8 @@ mod tests {
         #[case] status: &str,
         #[case] expected: OrderType,
     ) {
-        // Only the zeroed final row survives (older rows aged out of the history window). A
-        // filled row carries no price, so only a canceled limit-style row can stay a limit order.
+        // Only the zeroed final row survives (older rows aged out of the history window).
+        // Limit-style rows retain their limit price and reconcile as Limit; market stops drop it.
         let client = btc_history_client();
         let mut row = filled_stop_row();
         row["order"]["orderType"] = json!(label);

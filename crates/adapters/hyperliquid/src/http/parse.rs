@@ -1091,10 +1091,13 @@ pub fn parse_order_status_report_from_basic(
         report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
-    // Only set price for orders the venue did not report as filled. For filled orders, the
-    // limit price is not the execution price, and setting it would cause bogus inferred fills
-    // to be created during reconciliation. Real fills arrive via the userEvents WebSocket channel.
-    if !matches!(
+    // Retain the order's limit price on limit-priced order types regardless of status so
+    // reconciliation can initialize external filled limit orders from a single terminal row.
+    // The execution client requires authoritative fills, so a limit price never fabricates fills.
+    if matches!(
+        order_type,
+        OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
+    ) || !matches!(
         venue_status,
         OrderStatus::Filled | OrderStatus::PartiallyFilled
     ) {
@@ -3136,7 +3139,7 @@ mod tests {
         assert_eq!(report.order_status, expected_status);
         assert_eq!(report.quantity, Quantity::from("0.015"));
         assert_eq!(report.filled_qty, Quantity::from(expected_filled));
-        assert!(report.price.is_none(), "venue-filled rows carry no price");
+        assert_eq!(report.price, Some(Price::from("49000.0")));
         assert_eq!(
             report.cancel_reason.is_some(),
             expected_status == OrderStatus::Canceled

@@ -4102,8 +4102,7 @@ async fn test_reconnect_rebinds_modified_bracket_child_before_its_fill() {
         updated_newest.venue_order_id,
         Some(VenueOrderId::from("702"))
     );
-    // History omits a filled leg's limit price, so its rebind keeps the previous leg's
-    assert_eq!(updated_newest.price, Some(Price::from("3175.00")));
+    assert_eq!(updated_newest.price, Some(Price::from("3150.00")));
     assert_eq!(filled.client_order_id, cid_tp);
     assert_eq!(filled.venue_order_id, VenueOrderId::from("702"));
     assert_eq!(filled.last_qty.as_decimal(), rust_decimal_macros::dec!(1));
@@ -8863,7 +8862,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             let cache = cache.borrow();
             let current = cache.order(&coid).unwrap();
             assert_eq!(current.venue_order_id(), Some(VenueOrderId::from("900029")));
-            assert_eq!(current.avg_px(), Some(dec!(93000)));
+            assert_eq!(current.avg_px(), Some(dec!(92000.00)));
             assert!(current.commissions().is_empty());
         }
     }
@@ -13938,6 +13937,88 @@ async fn test_generate_mass_status_reconstructs_filled_order_for_retained_fill()
     assert_eq!(stop_report.price, None);
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_reconciliation_restores_single_row_filled_limit_order_and_position() {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
+    *state.user_fills_response.lock().await = Some(json!([
+        {
+            "coin": "BTC", "px": "100.0", "sz": "0.10000", "side": "B",
+            "time": 1_754_000_000_000_u64, "startPosition": "0",
+            "dir": "Open Long", "closedPnl": "0", "hash": "0xeeee",
+            "oid": 200_009_u64, "crossed": false, "fee": "0.01", "tid": 777_u64,
+            "feeToken": "USDC", "cloid": "0x00000000000000000000000000000009",
+        }
+    ]));
+    // Hyperliquid historicalOrders returns only the terminal filled row without a prior open row.
+    *state.historical_orders_response.lock().await = Some(json!([
+        {
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "105.0", "sz": "0",
+                "oid": 200_009_u64, "timestamp": 1_754_000_000_000_u64,
+                "origSz": "0.10000", "reduceOnly": false, "orderType": "Limit",
+                "tif": "Alo", "cloid": "0x00000000000000000000000000000009",
+            },
+            "status": "filled",
+            "statusTimestamp": 1_754_000_000_001_u64,
+        }
+    ]));
+
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+    let mut manager = ExecutionManager::new(
+        clock,
+        cache.clone(),
+        ExecutionManagerConfig {
+            generate_missing_orders: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let expected_trade_id = mass
+        .fill_reports()
+        .get(&VenueOrderId::from("200009"))
+        .expect("fill report for oid 200009")[0]
+        .trade_id;
+    let result = manager.reconcile_execution_mass_status(&mass, &engine);
+
+    assert!(
+        result.unresolved_positions.is_empty(),
+        "unexpected unresolved positions: {:?}",
+        result.unresolved_positions,
+    );
+    let cache = cache.borrow();
+    let coid = ClientOrderId::from("0x00000000000000000000000000000009");
+    let order = cache.order(&coid).expect("filled limit order reconciled");
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.price(), Some(Price::from("105.00")));
+    assert_eq!(order.filled_qty(), Quantity::from("0.10000"));
+    assert_eq!(order.avg_px(), Some(dec!(100.0)));
+    assert_eq!(order.trade_ids(), vec![&expected_trade_id]);
+    assert_eq!(
+        order.commissions().get(&Currency::USDC()),
+        Some(&Money::from("0.01 USDC")),
+    );
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from("0.10000"));
+    assert_eq!(positions[0].events[0].trade_id, expected_trade_id);
 }
 
 // A reduce-only stop sized 0.002 that closed a 0.0015 position: the venue reports it `filled`

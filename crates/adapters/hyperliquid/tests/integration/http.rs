@@ -2836,7 +2836,7 @@ async fn test_request_order_status_report_filled_with_remainder_is_canceled() {
     assert_eq!(report.order_status, OrderStatus::Canceled);
     assert_eq!(report.quantity, Quantity::from("0.1"));
     assert_eq!(report.filled_qty, Quantity::from("0.08"));
-    assert!(report.price.is_none());
+    assert_eq!(report.price, Some(Price::from("95000.0")));
     assert_eq!(
         report.cancel_reason.as_deref(),
         Some("Unfilled remainder canceled")
