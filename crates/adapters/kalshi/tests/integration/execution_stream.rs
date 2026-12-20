@@ -98,10 +98,24 @@ use nautilus_model::{
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
+};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use super::{http_request::read_headers, keys};
+
+#[derive(Debug)]
+enum UpgradeDecision {
+    Proceed,
+    Discard,
+}
+
+struct UpgradeGate {
+    arrived: oneshot::Sender<()>,
+    decision: oneshot::Receiver<UpgradeDecision>,
+}
 
 struct Peer {
     config: KalshiExecutionClientConfig,
@@ -113,6 +127,8 @@ struct Peer {
     positions: Arc<Mutex<Value>>,
     positions_settled: Arc<Mutex<Value>>,
     subscriptions: Arc<Mutex<Vec<String>>>,
+    subscribe_params: Arc<Mutex<Vec<Value>>>,
+    upgrade_gate: Arc<Mutex<Option<UpgradeGate>>>,
     notification: Arc<Mutex<Option<Value>>>,
     notification_ready: Arc<tokio::sync::Notify>,
     balance_reads: Arc<AtomicUsize>,
@@ -434,6 +450,8 @@ impl Peer {
 
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
         let channels = Arc::clone(&subscriptions);
+        let subscribe_params = Arc::new(Mutex::new(Vec::new()));
+        let upgrade_gate = Arc::new(Mutex::new(None));
         let sessions = Arc::new(AtomicUsize::new(0));
         let active = Arc::clone(&sessions);
 
@@ -444,6 +462,8 @@ impl Peer {
         let websocket = tokio::spawn(Self::run_websocket(
             websocket_listener,
             channels,
+            Arc::clone(&subscribe_params),
+            Arc::clone(&upgrade_gate),
             active,
             pending,
             Arc::clone(&notification_ready),
@@ -459,6 +479,8 @@ impl Peer {
             positions,
             positions_settled,
             subscriptions,
+            subscribe_params,
+            upgrade_gate,
             notification,
             notification_ready,
             balance_reads,
@@ -485,17 +507,44 @@ impl Peer {
         }
     }
 
+    fn hold_next_upgrade(&self) -> (oneshot::Receiver<()>, oneshot::Sender<UpgradeDecision>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (decide, decision) = oneshot::channel();
+        let mut gate = self.upgrade_gate.lock().unwrap();
+        assert!(gate.is_none());
+        *gate = Some(UpgradeGate { arrived, decision });
+        (arrival, decide)
+    }
+
+    fn disconnect_websocket(&self) {
+        *self.notification.lock().unwrap() = Some(json!({"type": "disconnect"}));
+        self.notification_ready.notify_one();
+    }
+
     async fn run_websocket(
         websocket_listener: tokio::net::TcpListener,
         channels: Arc<Mutex<Vec<String>>>,
+        subscribe_params: Arc<Mutex<Vec<Value>>>,
+        upgrade_gate: Arc<Mutex<Option<UpgradeGate>>>,
         active: Arc<AtomicUsize>,
         pending: Arc<Mutex<Option<Value>>>,
         notification_ready: Arc<tokio::sync::Notify>,
     ) {
         loop {
-            let (stream, _) = websocket_listener.accept().await.unwrap();
-            active.fetch_add(1, Ordering::SeqCst);
+            let (mut stream, _) = websocket_listener.accept().await.unwrap();
+            let gate = upgrade_gate.lock().unwrap().take();
+            if let Some(UpgradeGate { arrived, decision }) = gate {
+                arrived.send(()).unwrap();
+                if matches!(decision.await.unwrap(), UpgradeDecision::Discard) {
+                    if let Err(e) = stream.read_to_end(&mut Vec::new()).await {
+                        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+                    }
+                    continue;
+                }
+            }
+
             let mut ws_client = accept_async(stream).await.unwrap();
+            active.fetch_add(1, Ordering::SeqCst);
             let mut sid = 0;
             let mut private_sids = std::collections::HashMap::new();
 
@@ -518,6 +567,7 @@ impl Peer {
                 }
 
                 let channel = value["params"]["channels"][0].as_str().unwrap().to_string();
+                subscribe_params.lock().unwrap().push(value["params"].clone());
                 channels.lock().unwrap().push(channel.clone());
                 sid += 1;
                 ws_client.send(Message::text(json!({"type":"subscribed","id":value["id"],"msg":{"channel":channel,"sid":sid}}).to_string())).await.unwrap();
@@ -7757,6 +7807,152 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
 }
 
 #[tokio::test]
+async fn native_automatic_reconnect_recovers_missed_fill_once() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.submissions.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        let session = || {
+            let cache = harness.cache().borrow();
+            let account = cache.account(&harness.account_id()).unwrap();
+            account.last_event().unwrap().info.as_ref().unwrap()["kalshi_session"].clone()
+        };
+        let order = native_order_builder(&harness, "automatic-recovery", OrderSide::Buy)
+            .quantity(Quantity::from("0.20"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let id = order.client_order_id();
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && connected()
+        })
+        .await;
+
+        let original_session = session();
+        let writes = peer.submissions.writes.lock().unwrap().clone();
+        let changes = peer.changes.writes.lock().unwrap().clone();
+        let batches = peer.batches.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        let subscriptions = ["fill", "market_positions", "user_orders"]
+            .map(|channel| json!({"channels": [channel]}));
+        let assert_replays = |sessions: usize| {
+            let params = peer.subscribe_params.lock().unwrap();
+            assert_eq!(params.len(), sessions * subscriptions.len());
+            for replay in params.chunks_exact(subscriptions.len()) {
+                assert_eq!(replay, subscriptions);
+            }
+        };
+        assert_replays(1);
+
+        let (arrival, decide) = peer.hold_next_upgrade();
+        peer.disconnect_websocket();
+        arrival.await.unwrap();
+        wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+        assert_eq!(session(), original_session);
+        let cash = native_fill_for_order(&peer, id.as_str(), "0.10", false);
+        let fill = peer.fills.lock().unwrap()["fills"][0].clone();
+        let trade_id = TradeId::from(fill["fill_id"].as_str().unwrap());
+        let ts: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
+        let notice = json!({
+            "type": "fill",
+            "msg": {
+                "trade_id": fill["fill_id"],
+                "market_ticker": fill["market_ticker"],
+                "order_id": fill["order_id"],
+                "exchange_index": 3,
+                "subaccount_number": 0,
+                "ts_ms": ts.as_millisecond(),
+            }
+        });
+        let hold_balance = || {
+            peer.balance_gate
+                .forget_permits(peer.balance_gate.available_permits());
+            peer.balance_reads.load(Ordering::SeqCst)
+        };
+        let release_balance = || {
+            peer.balance_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        };
+        let reads = hold_balance();
+        decide.send(UpgradeDecision::Proceed).unwrap();
+
+        while peer.balance_reads.load(Ordering::SeqCst) == reads {
+            peer.balance_read.notified().await;
+        }
+        assert_replays(2);
+        assert!(!connected());
+        release_balance();
+        let mut events = native_wait(&mut output, || {
+            connected()
+                && session() != original_session
+                && native_status(&harness, id) == OrderStatus::PartiallyFilled
+                && native_balance(&harness).total.as_decimal() == cash
+        })
+        .await;
+        let reads = hold_balance();
+        *peer.notification.lock().unwrap() = Some(notice);
+        peer.notification_ready.notify_one();
+
+        while peer.balance_reads.load(Ordering::SeqCst) == reads {
+            peer.balance_read.notified().await;
+        }
+        assert!(!connected());
+        release_balance();
+        events.extend(native_wait(&mut output, connected).await);
+        assert_replays(2);
+
+        let restored_session = session();
+        let (arrival, decide) = peer.hold_next_upgrade();
+        peer.disconnect_websocket();
+        arrival.await.unwrap();
+        wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+        let reads = hold_balance();
+        decide.send(UpgradeDecision::Proceed).unwrap();
+
+        while peer.balance_reads.load(Ordering::SeqCst) == reads {
+            peer.balance_read.notified().await;
+        }
+        assert!(!connected());
+        assert_replays(3);
+        release_balance();
+        events.extend(
+            native_wait(&mut output, || connected() && session() != restored_session).await,
+        );
+        assert_eq!(native_status(&harness, id), OrderStatus::PartiallyFilled);
+        assert_eq!(native_balance(&harness).total.as_decimal(), cash);
+        native_disconnect(&harness).await;
+        events.extend(native_dispatch(std::iter::from_fn(|| {
+            output.try_recv().ok()
+        })));
+
+        let fills: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some(fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, id);
+        assert_eq!(fills[0].trade_id, trade_id);
+        assert_eq!(fills[0].last_qty, Quantity::from("0.10"));
+        assert_eq!(*peer.submissions.writes.lock().unwrap(), writes);
+        assert_eq!(*peer.changes.writes.lock().unwrap(), changes);
+        assert_eq!(*peer.batches.writes.lock().unwrap(), batches);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn native_queued_submission_stops_when_connection_drops_before_dispatch() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let peer = Peer::with_timeout(None, 10).await;
@@ -7780,9 +7976,9 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
         };
 
         assert!(connected());
-        *peer.notification.lock().unwrap() = Some(json!({"type":"disconnect"}));
-        peer.notification_ready.notify_one();
-        // Automatic reconnection is disabled, so the dropped transport stays inactive
+        let (arrival, decide) = peer.hold_next_upgrade();
+        peer.disconnect_websocket();
+        arrival.await.unwrap();
         wait_until_async(|| async { !connected() }, Duration::from_secs(10)).await;
         drop(discovery);
 
@@ -7800,6 +7996,9 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
         };
 
         assert_eq!(rejected.reason.as_str(), "Order was not sent");
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        decide.send(UpgradeDecision::Proceed).unwrap();
+        native_wait(&mut output, connected).await;
         assert!(peer.submissions.writes.lock().unwrap().is_empty());
         native_disconnect(&harness).await;
     })
@@ -10521,22 +10720,20 @@ async fn single_write_rechecks_connection_after_admitted_discovery(#[case] opera
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
         assert_eq!(peer.changes.writes.lock().unwrap().len(), 0);
         let subscriptions = peer.subscriptions.lock().unwrap().len();
-        *peer.notification.lock().unwrap() = Some(json!({"type":"disconnect"}));
-        peer.notification_ready.notify_one();
-        wait_until_async(
-            || async { peer.notification.lock().unwrap().is_none() },
-            Duration::from_secs(10),
-        )
-        .await;
+        let (arrival, decide) = peer.hold_next_upgrade();
+        peer.disconnect_websocket();
+        arrival.await.unwrap();
         {
             let mut engine = harness.exec_engine().borrow_mut();
             let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
             client.stop().unwrap();
         }
+        assert_eq!(peer.subscriptions.lock().unwrap().len(), subscriptions);
+        decide.send(UpgradeDecision::Discard).unwrap();
 
         drop(discovery);
         let mut recovery = native_reconnect(&harness, &mut output).await.into_iter();
-        assert!(peer.subscriptions.lock().unwrap().len() > subscriptions);
+        assert_eq!(peer.subscriptions.lock().unwrap().len(), subscriptions + 3);
 
         let outcome = loop {
             let event = if let Some(event) = recovery.next() {

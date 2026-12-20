@@ -1337,15 +1337,14 @@ mod tests {
         Arc<WebSocketClient>,
         tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     ) {
-        let mut config = transport_config(config);
-        // Exercise shared epoch handling independently of Kalshi's disabled reconnect policy.
-        config.reconnect_max_attempts = None;
+        let (config, provider) = transport_config(config);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let changed = Arc::new(tokio::sync::Notify::new());
         let notification = Arc::clone(&changed);
 
         let ws_client = WebSocketClient::epoch_builder()
             .config(config)
+            .header_provider(provider)
             .epoch_handler(Arc::new(move |epoch, message| {
                 let reconnect = message.as_text() == Some(RECONNECTED);
 
@@ -1649,12 +1648,13 @@ mod tests {
 
             let (shared, mut events) = shared(config.clone());
             shared.auth.succeed();
-            let mut transport = transport_config(&config);
+            let (mut transport, provider) = transport_config(&config);
             transport.writer_capacity = Some(1);
 
             let ws_client = Arc::new(
                 WebSocketClient::epoch_builder()
                     .config(transport)
+                    .header_provider(provider)
                     .epoch_handler(Arc::new(|_, _| {}))
                     .connect()
                     .await

@@ -24,8 +24,8 @@
 //! verify healthy books, recover from a shared-SID sequence gap and one dropped recovery snapshot
 //! per book without reconnecting, wait for final oracle coverage, and stop.
 //!
-//! Reconnect-dependent live scenarios are unavailable while transparent Kalshi WebSocket
-//! reconnects are disabled. No orders are submitted. Every emitted batch passes through the shared
+//! Reconnect-dependent live scenarios await separate harness work and live validation.
+//! No orders are submitted. Every emitted batch passes through the shared
 //! `BookStreamChecker` and is verified against raw frames before proxy faults.
 
 #[path = "../../../../live/tests/book/stress/mod.rs"]
@@ -110,7 +110,7 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId]) -> String {
     assert_eq!(
         args.rounds(),
         0,
-        "churn requires --rounds 0 while transparent Kalshi WebSocket reconnects are disabled"
+        "churn requires --rounds 0 pending live validation of reconnect scenarios"
     );
 
     let mut session = KalshiSession::connect(args).await;
