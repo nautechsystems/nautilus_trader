@@ -29,6 +29,7 @@ use nautilus_common::live::dst::time;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_live::task::TaskGroup;
 use nautilus_network::{
+    SocketState, SocketStateSink,
     http::create_standard_nautilus_headers,
     websocket::{AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig},
 };
@@ -145,6 +146,14 @@ impl KalshiWebSocketClient {
     /// Returns an error if the client is disposed, credentials or signing fail, the connection or
     /// task admission fails, or retained subscriptions are not restored before the timeout.
     pub async fn connect(&self) -> anyhow::Result<()> {
+        self.connect_inner(false).await
+    }
+
+    pub(crate) async fn connect_private(&self) -> anyhow::Result<()> {
+        self.connect_inner(true).await
+    }
+
+    async fn connect_inner(&self, report_disconnect: bool) -> anyhow::Result<()> {
         let _lifecycle = self.inner.lifecycle.lock().await;
 
         let exists = {
@@ -164,6 +173,14 @@ impl KalshiWebSocketClient {
 
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let input = sender.clone();
+            let state_sink = report_disconnect.then(|| {
+                let sender = sender.clone();
+                SocketStateSink::new(move |state| {
+                    if state == SocketState::Disconnected {
+                        let _ = sender.send(HandlerCommand::Disconnected);
+                    }
+                })
+            });
             let config = connection_config(&self.inner.config)?;
             self.inner.auth.begin();
 
@@ -176,6 +193,7 @@ impl KalshiWebSocketClient {
                         message,
                     });
                 }))
+                .maybe_state_sink(state_sink)
                 .connect()
                 .await;
 
@@ -206,7 +224,7 @@ impl KalshiWebSocketClient {
                     self.tasks.cancellation_token(),
                 );
 
-                self.tasks.spawn(handler.run())?;
+                self.tasks.spawn(handler.run(report_disconnect))?;
                 state.ws_client = Some(ws_client);
                 state.sender = Some(sender.clone());
                 let _ = sender.send(HandlerCommand::Reconcile);
@@ -648,13 +666,16 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
     Ok(transport)
 }
 
-#[cfg(all(test, not(all(feature = "simulation", madsim))))]
+#[cfg(test)]
 pub(super) mod tests {
     use std::sync::Arc;
 
-    use super::{KalshiWebSocketClient, KalshiWsEvent, Shared, WebSocketConfig};
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    use super::WebSocketConfig;
+    use super::{KalshiWebSocketClient, KalshiWsEvent, Shared};
     use crate::config::KalshiDataClientConfig;
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
     pub(in crate::websocket) fn transport_config(
         config: &KalshiDataClientConfig,
     ) -> WebSocketConfig {

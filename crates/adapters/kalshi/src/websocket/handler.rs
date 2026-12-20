@@ -74,7 +74,7 @@ impl KalshiWsHandler {
         }
     }
 
-    pub(super) async fn run(mut self) {
+    pub(super) async fn run(mut self, report_disconnect: bool) {
         loop {
             if self.cancellation.is_cancelled() || self.shared.events.is_closed() {
                 break;
@@ -112,9 +112,8 @@ impl KalshiWsHandler {
                 () = self.shared.events.closed() => break,
                 Some(()) = snapshots.next() => {},
                 () = time::sleep_until(deadline) => {
-                    self.expire().await;
-
-                    if self.ws_client.is_closed() { break; }
+                    let queued = self.receiver.len();
+                    if self.expire(queued, report_disconnect).await { break; }
                 }
                 command = self.receiver.recv() => {
                     let Some(command) = command else { break; };
@@ -128,11 +127,10 @@ impl KalshiWsHandler {
         self.ws_client.disconnect().await;
     }
 
-    async fn expire(&mut self) {
-        let queued = self.receiver.len();
+    async fn expire(&mut self, queued: usize, report_disconnect: bool) -> bool {
         for _ in 0..queued {
             if self.cancellation.is_cancelled() {
-                return;
+                return true;
             }
 
             let Ok(command) = self.receiver.try_recv() else {
@@ -143,6 +141,13 @@ impl KalshiWsHandler {
         }
 
         self.expire_pending();
+
+        let closed = self.ws_client.is_closed();
+        if closed && report_disconnect {
+            // The disconnect command can arrive after the expiry drain sampled the queue
+            self.forward_disconnect();
+        }
+        closed
     }
 
     fn expire_pending(&mut self) {
@@ -166,6 +171,7 @@ impl KalshiWsHandler {
 
         match command {
             HandlerCommand::Reconcile => self.reconcile().await,
+            HandlerCommand::Disconnected => self.forward_disconnect(),
             HandlerCommand::Snapshot { topic, markets } => self.snapshot(topic, markets).await,
             HandlerCommand::BookSnapshot {
                 topic,
@@ -178,6 +184,16 @@ impl KalshiWsHandler {
                 let _ = completed.send(result);
             }
             HandlerCommand::Frame { epoch, message, .. } => self.frame(epoch, message).await,
+        }
+    }
+
+    fn forward_disconnect(&self) {
+        // Stop and handler-initiated reconnect clear readiness before closing the socket
+        if !self.cancellation.is_cancelled()
+            && self.owns_connection()
+            && self.shared.ready.swap(false, Ordering::AcqRel)
+        {
+            self.error("Kalshi WebSocket transport disconnected");
         }
     }
 
@@ -886,6 +902,7 @@ impl KalshiWsHandler {
 
 pub(super) enum HandlerCommand {
     Reconcile,
+    Disconnected,
     Snapshot {
         topic: String,
         markets: Vec<String>,
@@ -943,6 +960,121 @@ mod sequence_tests {
         assert_eq!(advance_sid_sequence(4, 5), Some(false));
         assert_eq!(advance_sid_sequence(4, 7), Some(true));
         assert_eq!(advance_sid_sequence(u64::MAX, u64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
+
+    use futures_util::StreamExt;
+    use nautilus_common::live::dst::{task, time};
+    use nautilus_network::{
+        SocketState, SocketStateSink,
+        dst::net::TcpListener,
+        websocket::{TransportBackend, WebSocketClient, WebSocketConfig},
+    };
+    use rstest::rstest;
+    use tokio_tungstenite::accept_async;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{HandlerCommand, KalshiWsHandler};
+    use crate::{
+        config::KalshiDataClientConfig,
+        websocket::client::{KalshiWsEvent, tests::shared},
+    };
+
+    #[rstest]
+    #[case::queued_before_sample(false, false)]
+    #[case::queued_after_sample(true, false)]
+    #[case::shutdown_after_sample(true, true)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    async fn terminal_expiry_forwards_disconnect_once(#[case] late: bool, #[case] stopping: bool) {
+        time::timeout(Duration::from_secs(5), async {
+            #[cfg(all(feature = "simulation", madsim))]
+            let address = "127.0.0.1:44080";
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let address = "127.0.0.1:0";
+            let listener = TcpListener::bind(address).await.unwrap();
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            let address = listener.local_addr().unwrap();
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let _ = socket.next().await;
+            });
+
+            let (shared, mut events) = shared(KalshiDataClientConfig::default());
+            shared.generation.store(7, Ordering::Release);
+            let config = WebSocketConfig::builder()
+                .url(format!("ws://{address}/ws"))
+                .backend(TransportBackend::Tungstenite)
+                .reconnect_max_attempts(0)
+                .build()
+                .unwrap();
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let ws_client = Arc::new(
+                WebSocketClient::epoch_builder()
+                    .config(config)
+                    .epoch_handler(Arc::new(|_, _| {}))
+                    .state_sink(SocketStateSink::new(move |state| {
+                        if state == SocketState::Disconnected {
+                            sender.send(HandlerCommand::Disconnected).unwrap();
+                        }
+                    }))
+                    .connect()
+                    .await
+                    .unwrap(),
+            );
+
+            let cancellation = CancellationToken::new();
+            let mut handler = KalshiWsHandler::new(
+                Arc::clone(&shared),
+                Arc::clone(&ws_client),
+                receiver,
+                cancellation.clone(),
+            );
+            shared.ready.store(true, Ordering::Release);
+            let before_close = handler.receiver.len();
+            assert!(ws_client.request_reconnect());
+            while !ws_client.is_closed() {
+                task::yield_now().await;
+            }
+            assert_eq!(handler.receiver.len(), 1);
+            if stopping {
+                cancellation.cancel();
+            }
+
+            let queued = if late {
+                before_close
+            } else {
+                handler.receiver.len()
+            };
+            assert!(handler.expire(queued, true).await);
+            if !stopping {
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    KalshiWsEvent::Error {
+                        generation: 7,
+                        message: "Kalshi WebSocket transport disconnected".into(),
+                    }
+                );
+                assert!(!shared.ready.load(Ordering::Acquire));
+            }
+
+            if late {
+                let queued = handler.receiver.try_recv().unwrap();
+                handler.command(queued).await;
+            }
+            assert!(events.try_recv().is_err());
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -1372,7 +1504,7 @@ mod tests {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 sender.send(frame).unwrap();
                 handler.receiver = receiver;
-                handler.expire().await;
+                handler.expire(handler.receiver.len(), false).await;
             } else {
                 handler.command(frame).await;
             }
@@ -1465,7 +1597,7 @@ mod tests {
             sender.send(HandlerCommand::Reconcile).unwrap();
             handler.receiver = receiver;
             {
-                let mut expiry = std::pin::pin!(handler.expire());
+                let mut expiry = std::pin::pin!(handler.expire(handler.receiver.len(), false));
                 assert!(futures_util::poll!(expiry.as_mut()).is_pending());
 
                 for _ in 0..256 {
@@ -1829,7 +1961,7 @@ mod tests {
             let event = events.try_recv().unwrap();
             snapshot_cancel.cancel();
 
-            let running = task::spawn(handler.run());
+            let running = task::spawn(handler.run(false));
             let (snapshot, unsubscribe) = peer.await.unwrap();
             cancellation.cancel();
             running.await.unwrap();
@@ -1896,7 +2028,7 @@ mod tests {
                 .active
                 .insert(topic.clone(), super::ActiveSubscription { sid: 7, args });
 
-            let running = task::spawn(handler.run());
+            let running = task::spawn(handler.run(false));
             let snapshot_cancel = CancellationToken::new();
             let (completed, result) = tokio::sync::oneshot::channel();
             commands
