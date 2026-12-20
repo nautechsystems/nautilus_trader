@@ -77,7 +77,7 @@ use nautilus_execution::{
         generate_reconciliation_order_pre_fill_events,
         generate_reconciliation_order_snapshot_events_with_commission,
         inferred_fill_price_and_liquidity, initialize_external_order_price,
-        inverse_reconciliation_price_ceiling, is_synthetic_position_fill,
+        inverse_reconciliation_price_ceiling, is_synthetic_position_fill, log_inferred_fills,
         mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
         process_mass_status_for_reconciliation,
         process_mass_status_for_reconciliation_without_synthetic_reports,
@@ -5684,6 +5684,8 @@ impl ExecutionManager {
             if !defer_terminal && let Some(event) = terminal_event {
                 order_events.push(event);
             }
+        } else {
+            log_inferred_fills(&order_events);
         }
 
         let metadata = ExternalOrderMetadata {

@@ -17,7 +17,7 @@ use nautilus_common::msgbus::ShareableMessageHandler;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
     order_manager::{OrderManagerAction, manager::OrderManager},
-    reconciliation::reconcile_fill_report,
+    reconciliation::{is_inferred_reconciliation_trade_id_format, reconcile_fill_report},
 };
 use nautilus_live::manager::PositionFillReportPreparation;
 use nautilus_model::{data::QuoteTick, events::order::spec::OrderEmulatedSpec};
@@ -3428,6 +3428,91 @@ async fn test_external_order_filled_uses_real_fills() {
         cache.orders(None, None, None, None, None)[0].filled_qty(),
         Quantity::from("2.0"),
     );
+}
+
+#[rstest]
+#[case::inferred_fill_kept(None, 1)]
+#[case::fill_report_replaces_inferred_fill(Some("T-EXT-LOG"), 0)]
+#[tokio::test]
+async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
+    #[case] fill_trade_id: Option<&str>,
+    #[case] expected_log_count: usize,
+) {
+    let _log_guard = MANAGER_LOG_TEST_LOCK.lock().await;
+    install_manager_log_capture();
+
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    let venue_order_id = VenueOrderId::from("V-EXT-LOG");
+    ctx.add_instrument(test_instrument());
+
+    let mut mass_status = ExecutionMassStatus::new(
+        test_client_id(),
+        test_account_id(),
+        test_venue(),
+        UnixNanos::default(),
+        Some(UUID4::new()),
+    );
+    let report = create_order_report(
+        None,
+        venue_order_id,
+        instrument_id,
+        OrderStatus::Filled,
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+    )
+    .with_avg_px(dec!(3000.50));
+    mass_status.add_order_reports(vec![report]);
+
+    if let Some(trade_id) = fill_trade_id {
+        let fill = FillReport::new(
+            test_account_id(),
+            instrument_id,
+            venue_order_id,
+            TradeId::from(trade_id),
+            OrderSide::Buy,
+            Quantity::from("1.000"),
+            Price::from("3000.50"),
+            Money::from("0.50 USDT"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::from(1_000_000),
+            UnixNanos::from(1_000_000),
+            None,
+        );
+        mass_status.add_fill_reports(vec![fill]);
+    }
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    let fills: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .collect();
+    let inferred_fill_logs: Vec<_> = MANAGER_LOG_CAPTURE
+        .order_info_messages
+        .lock()
+        .iter()
+        .filter(|message| message.starts_with("Generated inferred fill"))
+        .cloned()
+        .collect();
+    let expected_log = "Generated inferred fill for V-EXT-LOG (V-EXT-LOG) qty=1.000 px=3000.50";
+
+    assert_eq!(fills.len(), 1);
+    match fill_trade_id {
+        Some(trade_id) => assert_eq!(fills[0].trade_id, TradeId::from(trade_id)),
+        None => assert!(is_inferred_reconciliation_trade_id_format(
+            &fills[0].trade_id
+        )),
+    }
+    assert_eq!(inferred_fill_logs, vec![expected_log; expected_log_count]);
 }
 
 #[tokio::test]

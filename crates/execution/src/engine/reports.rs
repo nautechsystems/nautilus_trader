@@ -38,7 +38,7 @@ use crate::reconciliation::{
     SnapshotFills, fill_precedes_snapshot_reconciled_position,
     generate_external_order_status_events, generate_reconciliation_order_events,
     generate_reconciliation_order_pre_fill_events, generate_reconciliation_order_snapshot_events,
-    needs_external_order_price_placeholder, preserve_order_amendment,
+    log_inferred_fills, needs_external_order_price_placeholder, preserve_order_amendment,
     reconcile_fill_report as reconcile_fill, reconcile_order_report,
 };
 
@@ -791,6 +791,7 @@ impl<'a> ReportReconciler<'a> {
             instrument,
             ts_now,
         );
+        log_inferred_fills(&events);
 
         for event in &events {
             self.process(event);

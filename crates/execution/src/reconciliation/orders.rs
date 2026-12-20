@@ -632,6 +632,24 @@ pub fn generate_external_order_status_events_with_commission(
     }
 }
 
+/// Logs each inferred fill among external order status events.
+///
+/// Call this only where the events are applied: a caller that replaces inferred fills
+/// with fill reports must not log them.
+pub fn log_inferred_fills(events: &[OrderEventAny]) {
+    for event in events {
+        if let OrderEventAny::Filled(fill) = event {
+            log::info!(
+                "Generated inferred fill for {} ({}) qty={} px={}",
+                fill.client_order_id,
+                fill.venue_order_id,
+                fill.last_qty,
+                fill.last_px,
+            );
+        }
+    }
+}
+
 fn reconcile_external_void(
     order: &OrderAny,
     report: &OrderStatusReport,
@@ -1247,14 +1265,6 @@ pub(super) fn create_inferred_fill(
         last_px,
         position_id,
         report.ts_last,
-    );
-
-    log::info!(
-        "Generated inferred fill for {} ({}) qty={} px={}",
-        order.client_order_id(),
-        report.venue_order_id,
-        report.filled_qty,
-        last_px,
     );
 
     Some(OrderEventAny::Filled(OrderFilled::new(
