@@ -1357,12 +1357,6 @@ impl OrderEmulator {
             Some(mut transformed) => {
                 transformed.liquidity_side = order.liquidity_side();
 
-                // TODO: fix
-                // let triggered_price = order.trigger_price();
-                // if triggered_price.is_some() {
-                //     transformed.trigger_price() = (triggered_price.unwrap());
-                // }
-
                 transformed.prepend_events(order.events().into_iter().cloned());
                 OrderAny::Limit(transformed)
             }

@@ -214,16 +214,10 @@ impl DefiSubscribeCommand {
         }
     }
 
-    // TODO: TBD
+    /// Returns `None` so the data engine skips venue routing.
+    /// The engine uses the default client only when the command omits its client ID.
     pub fn venue(&self) -> Option<&Venue> {
-        match self {
-            Self::Blocks(_) => None,
-            Self::Pool(_) => None,
-            Self::PoolSwaps(_) => None,
-            Self::PoolLiquidityUpdates(_) => None,
-            Self::PoolFeeCollects(_) => None,
-            Self::PoolFlashEvents(_) => None,
-        }
+        None
     }
 
     pub fn ts_init(&self) -> UnixNanos {
@@ -301,16 +295,10 @@ impl DefiUnsubscribeCommand {
         }
     }
 
-    // TODO: TBD
+    /// Returns `None` so the data engine skips venue routing.
+    /// The engine uses the default client only when the command omits its client ID.
     pub fn venue(&self) -> Option<&Venue> {
-        match self {
-            Self::Blocks(_) => None,
-            Self::Pool(_) => None,
-            Self::PoolSwaps(_) => None,
-            Self::PoolLiquidityUpdates(_) => None,
-            Self::PoolFeeCollects(_) => None,
-            Self::PoolFlashEvents(_) => None,
-        }
+        None
     }
 
     pub fn ts_init(&self) -> UnixNanos {

@@ -643,7 +643,6 @@ pub trait Strategy: DataActor {
             )
         };
 
-        // TODO: Snapshot all orders from the cache. See `cancel_order` for the rationale.
         let orders: Vec<OrderAny> = {
             let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
             let cache = cache_rc.borrow();

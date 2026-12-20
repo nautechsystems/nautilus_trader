@@ -79,7 +79,7 @@ impl StubInfo {
             let normalized_name = name.replace("-", "_");
             let path = normalized_name.replace(".", "/");
 
-            if self.is_pyo3_generated(name) {
+            if is_stub_module(&self.default_module_name, name, self.is_mixed_layout) {
                 // PyO3 module: generate .pyi stub file
                 let dest = if self.is_mixed_layout {
                     self.python_root.join(&path).join("__init__.pyi")
@@ -157,18 +157,6 @@ impl StubInfo {
         );
         Ok(())
     }
-
-    /// Check if a module is part of the PyO3 shared library.
-    ///
-    /// In mixed layout, the stub root for `module-name` defines the output boundary.
-    fn is_pyo3_generated(&self, module: &str) -> bool {
-        // In pure Rust layout, all modules are PyO3-generated
-        if !self.is_mixed_layout {
-            return true;
-        }
-
-        is_stub_module(&self.default_module_name, module)
-    }
 }
 
 struct StubInfoBuilder {
@@ -238,7 +226,7 @@ impl StubInfoBuilder {
                 let parent = path[..i].join(".");
 
                 // Only collect if parent is PyO3-generated
-                if self.is_pyo3_generated(&parent) {
+                if is_stub_module(&self.default_module_name, &parent, self.is_mixed_layout) {
                     let child = path[i].to_string();
                     parent_to_children.entry(parent).or_default().insert(child);
                 }
@@ -252,22 +240,6 @@ impl StubInfoBuilder {
             module.default_module_name = self.default_module_name.clone();
             module.submodules.extend(children);
         }
-    }
-
-    /// Check if a module is part of the PyO3 shared library.
-    ///
-    /// In mixed layout, the stub root for `module-name` defines the output boundary.
-    ///
-    /// FIXME: Currently this uses `module-name` from pyproject.toml as a heuristic.
-    /// Ideally, we should detect actual `add_submodule` calls in #[pymodule] functions
-    /// to more accurately determine which modules are part of the PyO3 library.
-    fn is_pyo3_generated(&self, module: &str) -> bool {
-        // In pure Rust layout, all modules are PyO3-generated
-        if !self.is_mixed_layout {
-            return true;
-        }
-
-        is_stub_module(&self.default_module_name, module)
     }
 
     fn add_class(&mut self, info: &PyClassInfo) {
@@ -613,7 +585,11 @@ impl StubInfoBuilder {
     }
 }
 
-fn is_stub_module(default_module_name: &str, module: &str) -> bool {
+fn is_stub_module(default_module_name: &str, module: &str, is_mixed_layout: bool) -> bool {
+    if !is_mixed_layout {
+        return true;
+    }
+
     // The extension supplies bindings to the surrounding public package
     let output_root = match default_module_name {
         "nautilus_trader._libnautilus" => "nautilus_trader".to_string(),
@@ -634,13 +610,18 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::public_root("nautilus_trader", true)]
-    #[case::public_model_module("nautilus_trader.model", true)]
-    #[case::native_default_module("nautilus_trader._libnautilus", true)]
-    #[case::unrelated_package_with_common_prefix("nautilus_trader_extra.model", false)]
-    fn test_nautilus_module_paths(#[case] module: &str, #[case] expected: bool) {
+    #[case::public_root("nautilus_trader", true, true)]
+    #[case::public_model_module("nautilus_trader.model", true, true)]
+    #[case::native_default_module("nautilus_trader._libnautilus", true, true)]
+    #[case::unrelated_package_with_common_prefix("nautilus_trader_extra.model", true, false)]
+    #[case::pure_rust_module_outside_default_path("another_module", false, true)]
+    fn test_nautilus_module_paths(
+        #[case] module: &str,
+        #[case] is_mixed_layout: bool,
+        #[case] expected: bool,
+    ) {
         assert_eq!(
-            is_stub_module("nautilus_trader._libnautilus", module),
+            is_stub_module("nautilus_trader._libnautilus", module, is_mixed_layout),
             expected
         );
     }

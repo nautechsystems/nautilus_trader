@@ -3465,7 +3465,6 @@ where
 
 /// Core functionality for all actors.
 #[derive(Clone)]
-#[allow(dead_code, reason = "TODO: Under development (signal_classes)")]
 pub struct DataActorCore {
     /// The actor identifier.
     pub actor_id: ActorId,
@@ -3493,7 +3492,6 @@ pub struct DataActorCore {
     warning_events: AHashSet<String>, // TODO: TBD
     requests: RefCell<RequestLifecycle>,
     bar_warmup: BarWarmupBuffer,
-    signal_classes: AHashMap<String, String>,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
     #[cfg(feature = "defi")]
@@ -4446,7 +4444,6 @@ impl DataActorCore {
             warning_events: AHashSet::new(),
             requests: RefCell::new(RequestLifecycle::default()),
             bar_warmup: BarWarmupBuffer::default(),
-            signal_classes: AHashMap::new(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
             #[cfg(feature = "defi")]
