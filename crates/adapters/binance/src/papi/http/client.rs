@@ -48,7 +48,7 @@ use crate::common::{
     },
     credential::SigningCredential,
     enums::{BinanceEnvironment, BinanceRateLimitInterval, BinanceRateLimitType},
-    http::{BinanceHttpBackoff, BinanceHttpEndpointScope, sha256},
+    http::{BinanceHttpBackoff, BinanceHttpEndpointScope, BinanceHttpRateLimitKeys, sha256},
     http_weights::{papi_creates_download, papi_route, request_weight_papi},
     models::BinanceErrorResponse,
     urls::get_papi_base_url,
@@ -589,27 +589,25 @@ impl BinanceRawPapiHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight = request_weight_papi(method, path, query);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
 
-        if use_orders {
-            // The venue counts one OCO placement as two orders against the order rate limit.
-            // <https://developers.binance.com/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#margin-account-new-oco>
-            let order_cost = if *method == Method::POST && papi_route(path) == "margin/order/oco" {
-                2
-            } else {
-                1
-            };
+        // The venue counts one OCO placement as two orders against the order rate limit.
+        // <https://developers.binance.com/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#margin-account-new-oco>
+        let orders = if !use_orders {
+            0
+        } else if *method == Method::POST && papi_route(path) == "margin/order/oco" {
+            2
+        } else {
+            1
+        };
 
-            keys.extend(
-                self.order_rate_keys
-                    .iter()
-                    .flat_map(|key| std::iter::repeat_n(Ustr::from(key), order_cost)),
-            );
-        }
-
-        keys
+        BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            orders,
+        )
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinancePapiHttpResult<T> {
@@ -1666,11 +1664,11 @@ mod tests {
         .unwrap();
 
         let read = client.rate_limit_keys(&Method::GET, "/papi/v1/um/income/asyn", "", false);
-        assert_eq!(read.len(), 1_500);
+        assert_eq!(read.pacing.len(), 1_500);
 
         let order = client.rate_limit_keys(&Method::POST, "/papi/v1/um/order", "", true);
-        assert_eq!(order.len(), 2);
-        assert!(order[1].as_str().starts_with("binance:orders"));
+        assert_eq!(order.pacing.len(), 2);
+        assert!(order.pacing[1].as_str().starts_with("binance:orders"));
     }
 
     #[tokio::test]
@@ -1812,8 +1810,8 @@ mod tests {
         let oco = client.rate_limit_keys(&Method::POST, "/papi/v1/margin/order/oco", "", true);
 
         // One OCO placement consumes two order-count units against the venue limit.
-        assert_eq!(order.len(), 2);
-        assert_eq!(oco.len(), 3);
+        assert_eq!(order.pacing.len(), 2);
+        assert_eq!(oco.pacing.len(), 3);
     }
 
     #[rstest]

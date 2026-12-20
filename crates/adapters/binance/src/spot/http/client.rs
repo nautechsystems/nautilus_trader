@@ -110,7 +110,7 @@ use crate::{
             BinanceEnvironment, BinanceOrderStatus, BinanceProductType, BinanceRateLimitInterval,
             BinanceRateLimitType, BinanceSelfTradePreventionMode, BinanceSide, BinanceTimeInForce,
         },
-        http::BinanceHttpBackoff,
+        http::{BinanceHttpBackoff, BinanceHttpRateLimitKeys},
         http_weights::request_weight_spot,
         instruments::BinanceInstrumentSelector,
         models::BinanceErrorResponse,
@@ -842,14 +842,15 @@ impl BinanceRawSpotHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight = request_weight_spot(method, path, query);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
-        if use_orders {
-            keys.extend(self.order_rate_keys.iter().map(|key| Ustr::from(key)));
-        }
 
-        keys
+        BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            u32::from(use_orders),
+        )
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinanceSpotHttpResult<T> {
@@ -2148,7 +2149,7 @@ impl BinanceRawSpotHttpClient {
             .as_ref()
             .ok_or(BinanceSpotHttpError::MissingCredentials)?;
 
-        let keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY)];
+        let keys = BinanceHttpRateLimitKeys::new(BINANCE_GLOBAL_RATE_KEY, 1, &[], 0);
 
         if !self
             .backoff

@@ -102,7 +102,8 @@ use crate::{
             BinanceSide, BinanceTimeInForce, BinanceWorkingType,
         },
         http::{
-            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope, sha256,
+            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope,
+            BinanceHttpRateLimitKeys, sha256,
         },
         http_weights::request_weight_futures,
         instruments::BinanceInstrumentSelector,
@@ -229,7 +230,7 @@ impl BinanceRawFuturesHttpClient {
         };
 
         let backoff = BinanceHttpBackoff::new(
-            product_type,
+            BinanceProductType::UsdM,
             environment,
             base_url_override.as_deref(),
             proxy_url.as_deref(),
@@ -799,20 +800,25 @@ impl BinanceRawFuturesHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight =
             request_weight_futures(method, path, query, self.api_path == BINANCE_DAPI_PATH);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
-        if use_orders {
-            keys.extend(self.order_rate_keys.iter().map(|key| Ustr::from(key)));
-        }
+
+        let mut keys = BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            u32::from(use_orders),
+        );
 
         if self.api_path == BINANCE_FAPI_PATH {
             let path = path.trim_start_matches('/');
             match path.strip_prefix("fapi/v1/").unwrap_or(path) {
-                "fundingRate" | "fundingInfo" => keys.push(Ustr::from(BINANCE_FUNDING_RATE_KEY)),
+                "fundingRate" | "fundingInfo" => {
+                    keys.pacing.push(Ustr::from(BINANCE_FUNDING_RATE_KEY));
+                }
                 "futures/data/openInterestHist" => {
-                    keys.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
+                    keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
                 }
                 _ => {}
             }
@@ -4772,7 +4778,7 @@ mod tests {
         ));
         assert_eq!(ip_available, Ok(()));
         assert_eq!(
-            client.rate_limit_keys(&Method::GET, path, "", false),
+            client.rate_limit_keys(&Method::GET, path, "", false).pacing,
             vec![Ustr::from(key)]
         );
     }
@@ -5380,11 +5386,15 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            client.rate_limit_keys(&Method::GET, "time", "", false),
+            client
+                .rate_limit_keys(&Method::GET, "time", "", false)
+                .pacing,
             vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY)]
         );
         assert_eq!(
-            client.rate_limit_keys(&Method::DELETE, "order", "", true),
+            client
+                .rate_limit_keys(&Method::DELETE, "order", "", true)
+                .pacing,
             vec![
                 Ustr::from(BINANCE_GLOBAL_RATE_KEY),
                 Ustr::from("binance:orders:10:Second"),

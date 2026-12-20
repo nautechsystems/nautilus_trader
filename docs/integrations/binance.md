@@ -1318,10 +1318,13 @@ per IP address.
 
 Binance's own per-IP weight allowance, which the endpoint costs below draw from:
 
-| Product     | Weight limit | Interval |
-| ----------- | ------------ | -------- |
-| Spot/Margin | 6,000        | 1 minute |
-| Futures     | 2,400        | 1 minute |
+| Product          | Weight limit | Interval |
+| ---------------- | ------------ | -------- |
+| Spot/Margin      | 6,000        | 1 minute |
+| Futures (shared) | 2,400        | 1 minute |
+| Portfolio Margin | 6,000        | 1 minute |
+
+USD-M and COIN-M share the Futures weight and order budgets.
 
 ### Endpoint weight costs
 
@@ -1359,31 +1362,42 @@ REST API:
 
 ### Adapter pacing
 
-The adapter runs token bucket limiters ahead of the venue's fixed-window accounting. Each supported
-HTTP endpoint consumes its published request weight before transmission. Retries and history pages
-acquire their full weight for every attempt. Placements and applicable modifications draw from
-the order-count buckets:
+The adapter applies continuous token bucket pacing and caps REST usage within each UTC minute.
+Each supported HTTP endpoint consumes its published request weight before transmission. Retries
+and history pages acquire their full weight for every attempt. Placements and applicable
+modifications draw from the order-count buckets below.
 
-| Product                    | Request weight | Order operations             |
-| -------------------------- | -------------- | ---------------------------- |
-| Spot                       | 1,200/minute   | 10/second, 100,000/day       |
-| Futures (USD-M and COIN-M) | 2,400/minute   | 300/10 seconds, 1,200/minute |
+| Product          | Request weight | Order operations                               |
+| ---------------- | -------------- | ---------------------------------------------- |
+| Spot             | 1,200/minute   | 10/second, 100,000-order burst at 1/day refill |
+| Futures (shared) | 2,400/minute   | 300/10 seconds, 1,200/minute                   |
+| Portfolio Margin | 6,000/minute   | 1,200/minute                                   |
+
+The adapter caps each minute quota in the table. The local Spot weight cap of 1,200 per minute is
+below Binance's allowance of 6,000. Binance tracks Spot unfilled orders over 10 seconds and one day.
+The fixed minute cap covers Spot request weight only.
+
+If a request exceeds the remaining budget, ordinary reads wait for the next UTC minute within
+their timeout, subject to pacing and cooldowns. REST mutations fail locally as `RateLimitBlocked`.
+Preparatory order-identity reads fail fast and do not retry.
 
 The order-count buckets cover submit (including Spot replacement placement), OCO submit, batch
 submit, algo submit, and USD-M modify and batch modify. Cancellations and COIN-M modifications
 use the request bucket alone.
 Non-order authenticated requests, such as leverage and margin-type changes and listen-key keepalives,
-also use the request bucket alone. Mutations are rejected as `NotSent` when an applicable bucket is empty.
+also use the request bucket alone. Portfolio Margin raw REST callers select whether to use order
+quota. An OCO placement uses two units when order counting applies.
 Futures data and execution clients share the request bucket for matching configurations.
 
 The `/fapi/v1/fundingRate` and `/fapi/v1/fundingInfo` endpoints share a USD-M bucket of 500 requests
 per 5 minutes. `/futures/data/openInterestHist` has its own USD-M bucket of 1,000 requests per 5 minutes.
 These endpoints consume no global IP request weight.
 
-Local buckets refill continuously and do not track the venue's exact fixed-window counters or
-traffic from other processes. Monitor `X-MBX-USED-WEIGHT-*` headers and coordinate shared IP usage
-externally; large history requests may still need manual pacing. Order book snapshot requests also
-wait on a separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
+The local counters use the host clock to identify the UTC minute. Keep the host clock synchronized
+and monitor the venue's `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` headers.
+
+Large history requests may still need manual pacing. Order book snapshot requests also wait on a
+separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
 
 ### Shared REST backoff
 
@@ -1392,16 +1406,19 @@ failed quota. Reads, including book recovery snapshots, wait before signing and 
 fail locally as `RateLimitBlocked` before transmission when an applicable cooldown or local quota blocks them.
 Later responses cannot shorten the cooldown. Requests already in flight can still complete.
 
-- IP cooldowns apply across clients in the same process with the same environment, endpoint scope, and
-  configured proxy. Spot and Futures remain separate; USD-M and COIN-M share one Futures scope.
-- An order-count 429 identified by error `-1015`, with a usable `Retry-After` header, blocks placements
-  and modifications that use order-count quota with the same API key, product family, environment, and
-  endpoint scope, including through different proxies. Market-data and cancellation requests continue,
-  subject to IP cooldowns and the request bucket.
+- IP cooldowns and minute weight counts apply across clients in the same process with the same
+  environment, endpoint scope, and configured proxy. Spot, Futures, and Portfolio Margin have
+  separate scopes. USD-M and COIN-M share one Futures scope.
+- Order-count cooldowns and minute order counts apply to placements and modifications that use
+  order quota with the same API key, product family, environment, and endpoint scope, including
+  through different proxies. A 429 with error `-1015` and a usable `Retry-After` header triggers an
+  order-count cooldown. Market-data and cancellation requests remain subject to IP cooldowns and
+  request-weight limits.
 
 Separate processes, different custom URLs, and different proxy settings need external coordination
 when they reach the same IP quota. Multiple API keys for one account also need external coordination.
-WebSocket requests do not use this REST cooldown.
+These cooldowns and counters cover adapter REST traffic. Coordinate WebSocket traffic that shares
+the venue quota.
 
 Submit, modify, and cancel commands blocked by a shared cooldown or local quota are classified as `NotSent`.
 The execution client emits the corresponding rejection event for single orders and tracked batch children.
@@ -1409,7 +1426,6 @@ If the local REST cooldown or quota blocks Spot replacement placement after a co
 the order closes as canceled.
 Cancel-all failures are logged without per-order rejection events. Check order status after a failed
 cancel-all. Blocked commands are not queued for later transmission or retried automatically.
-Preparatory order-identity reads also fail fast and do not retry.
 Strategy code decides whether to issue a new command when quota is available.
 
 A 418 without a parseable `Retry-After`, or a delay beyond the supported clock range on either status,
@@ -1426,10 +1442,13 @@ for repeat offenders).
 :::
 
 :::info
-For the latest rate limits, query `/api/v3/exchangeInfo` (Spot) or `/fapi/v1/exchangeInfo` (Futures), or see:
+Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/v1/exchangeInfo`
+(COIN-M) for the venue's reported limits. See the Binance API documentation for details.
 
-- [Spot API Limits](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/limits)
-- [Futures API Limits](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info)
+- [Spot API limits](https://developers.binance.com/en/docs/products/spot/rest-api#limits)
+- [USD-M Futures API limits](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info#limits)
+- [Shared USD-M and COIN-M rate limits](https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/Important-CM-UM-Integration-Notice#a3-um-and-cm-share-the-same-rate-limit-pools)
+- [Portfolio Margin API limits](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/general-info#limits)
 
 :::
 
