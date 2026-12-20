@@ -100,7 +100,9 @@ pub async fn subscribe_account_summary(
 ) -> anyhow::Result<AccountSnapshot> {
     let mut subscription = open_account_summary(client, ib_account).await?;
     let mut accumulator = AccountSummaryAccumulator::default();
-    read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await;
+    if !read_account_summary_cycle(&mut subscription, ib_account, &mut accumulator, None).await {
+        anyhow::bail!("Account summary stream ended before snapshot completed");
+    }
     account_snapshot(client, ib_account, &accumulator).await
 }
 
@@ -344,6 +346,7 @@ where
             Some(Ok(AccountSummaryResult::End)) => return true,
             Some(Err(e)) => {
                 tracing::warn!("Error receiving account summary: {}", e);
+                return false;
             }
             None => return false,
         }
@@ -382,6 +385,8 @@ async fn account_snapshot(
     ))
 }
 
+const ACCOUNT_UPDATES_TIMEOUT: Duration = Duration::from_secs(5);
+
 // Drains one `reqAccountUpdates` snapshot into `info`, keyed by the raw IB key like the
 // summary tags. Dropping the subscription sends the cancel, so no stream stays open.
 async fn merge_account_updates_snapshot(
@@ -390,26 +395,49 @@ async fn merge_account_updates_snapshot(
     info: &mut IndexMap<String, serde_json::Value>,
 ) -> anyhow::Result<()> {
     let account = IbAccountId(raw_account_id.to_string());
-    let subscription = client
-        .account_updates(&account)
-        .await
-        .context("Failed to subscribe to account updates")?;
+    let subscription =
+        tokio::time::timeout(ACCOUNT_UPDATES_TIMEOUT, client.account_updates(&account))
+            .await
+            .context("Timeout subscribing to account updates")?
+            .context("Failed to subscribe to account updates")?;
     let mut subscription = subscription.filter_data();
 
-    while let Some(result) = subscription.next().await {
-        match result {
-            Ok(AccountUpdate::AccountValue(value)) => {
-                merge_account_value(info, raw_account_id, &value);
-            }
-            Ok(AccountUpdate::End) => break,
-            Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
-            Err(e) => {
-                tracing::warn!("Error receiving account updates: {}", e);
+    drain_account_updates(
+        &mut subscription,
+        raw_account_id,
+        info,
+        ACCOUNT_UPDATES_TIMEOUT,
+    )
+    .await
+}
+
+async fn drain_account_updates<S>(
+    subscription: &mut S,
+    raw_account_id: &str,
+    info: &mut IndexMap<String, serde_json::Value>,
+    timeout: Duration,
+) -> anyhow::Result<()>
+where
+    S: futures_util::Stream<Item = Result<AccountUpdate, ibapi::Error>> + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        while let Some(result) = subscription.next().await {
+            match result {
+                Ok(AccountUpdate::AccountValue(value)) => {
+                    merge_account_value(info, raw_account_id, &value);
+                }
+                Ok(AccountUpdate::End) => break,
+                Ok(AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_)) => {}
+                Err(e) => {
+                    tracing::warn!("Error receiving account updates: {}", e);
+                    anyhow::bail!("Error receiving account updates: {e}");
+                }
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
+    .context("Timeout waiting for account updates snapshot")?
 }
 
 fn merge_account_value(
@@ -936,11 +964,17 @@ fn parse_currency(currency: &str) -> anyhow::Result<Currency> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use futures_util::{StreamExt, stream, stream::BoxStream};
     use ibapi::{
-        accounts::{AccountSummary, AccountSummaryResult, AccountValue},
+        accounts::{AccountSummary, AccountSummaryResult, AccountUpdate, AccountValue},
         orders::ExecutionSide,
     };
     use indexmap::IndexMap;
@@ -955,10 +989,10 @@ mod tests {
 
     use super::{
         ACCOUNT_SUMMARY_QUIET, AccountSummaryAccumulator, AccountSummaryTags,
-        check_external_position_change, create_position_tracker, finalize_account_summary_balances,
-        ib_account_code, merge_account_summary_balance, merge_account_summary_margin,
-        merge_account_value, parse_currency, read_account_summary_cycle, record_own_fill,
-        run_account_summary_stream,
+        check_external_position_change, create_position_tracker, drain_account_updates,
+        finalize_account_summary_balances, ib_account_code, merge_account_summary_balance,
+        merge_account_summary_margin, merge_account_value, parse_currency,
+        read_account_summary_cycle, record_own_fill, run_account_summary_stream,
     };
     use crate::execution::updates::RebindDelays;
 
@@ -1598,5 +1632,104 @@ mod tests {
         );
 
         assert!(open_calls >= 3, "open_calls = {open_calls}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_read_account_summary_cycle_returns_false_on_stream_error() {
+        let mut stream = stream::iter([Err(ibapi::Error::Simple(
+            "322 Maximum number of account summary requests exceeded".to_string(),
+        ))])
+        .chain(stream::pending());
+        let mut accumulator = AccountSummaryAccumulator::default();
+
+        let completed = read_account_summary_cycle(
+            &mut stream,
+            ustr::Ustr::from("DU123"),
+            &mut accumulator,
+            None,
+        )
+        .await;
+
+        assert!(!completed);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_account_summary_stream_reopens_after_stream_error() {
+        let initial: SummaryStream = stream::iter([Err(ibapi::Error::Simple(
+            "322 Maximum number of account summary requests exceeded".to_string(),
+        ))])
+        .chain(stream::pending())
+        .boxed();
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let open_calls_clone = Arc::clone(&open_calls);
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        let open = move || {
+            open_calls_clone.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<SummaryStream, anyhow::Error>(ending_stream("2500.00")) }
+        };
+        let mut seen = Vec::new();
+        let on_snapshot = |values: Vec<Decimal>| {
+            seen.push(values);
+            canceller.cancel();
+        };
+
+        run_account_summary_stream(
+            initial,
+            open,
+            async |accumulator: &AccountSummaryAccumulator| Ok(vec![net_liquidation(accumulator)]),
+            on_snapshot,
+            AccountSummaryAccumulator::default(),
+            ustr::Ustr::from("DU123"),
+            cancel,
+            TEST_DELAYS,
+        )
+        .await;
+
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen, vec![vec![Decimal::new(250_000, 2)]]);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_account_updates_times_out_preserving_collected_values() {
+        let value = AccountValue {
+            key: "PostExpirationExcess".to_string(),
+            value: "123.45".to_string(),
+            currency: "USD".to_string(),
+            account: Some("DU123".to_string()),
+        };
+        let mut stream =
+            stream::iter([Ok(AccountUpdate::AccountValue(value))]).chain(stream::pending());
+        let mut info = IndexMap::new();
+
+        let err = drain_account_updates(&mut stream, "DU123", &mut info, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Timeout waiting for account updates")
+        );
+        assert_eq!(
+            info.get("PostExpirationExcess"),
+            Some(&serde_json::json!("123.45"))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_drain_account_updates_fails_fast_on_stream_error() {
+        let mut stream = stream::iter([Err(ibapi::Error::Simple("322 error".to_string()))])
+            .chain(stream::pending());
+        let mut info = IndexMap::new();
+
+        let err = drain_account_updates(&mut stream, "DU123", &mut info, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Error receiving account updates"));
     }
 }

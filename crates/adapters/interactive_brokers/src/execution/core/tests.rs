@@ -8868,3 +8868,60 @@ async fn test_run_order_update_stream_stops_when_bind_fails_with_shutdown() {
         "no retry after a bind failed with a shutdown"
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_account_state_sender_caches_latest_snapshot_for_query_account() {
+    let (mut client, mut rx, _cache) = create_test_execution_client();
+    let balance = AccountBalance::new(
+        Money::from("10000.00 USD"),
+        Money::from("0.00 USD"),
+        Money::from("10000.00 USD"),
+    );
+    let margin = MarginBalance::new(Money::from("500.00 USD"), Money::from("250.00 USD"), None);
+    let mut info_map = indexmap::IndexMap::new();
+    info_map.insert(
+        "PostExpirationExcess".to_string(),
+        serde_json::json!("42.0"),
+    );
+    let info = Some(nautilus_core::Params::new(info_map));
+
+    (client.account_state_sender())((vec![balance], vec![margin], info));
+    match rx.try_recv().expect("initial account event") {
+        ExecutionEvent::Account(state) => {
+            assert_eq!(state.balances, vec![balance]);
+            assert_eq!(state.margins, vec![margin]);
+        }
+        other => panic!("expected ExecutionEvent::Account, got {other:?}"),
+    }
+
+    assert!(client.try_emit_cached_account_state());
+    match rx.try_recv().expect("cached query_account event") {
+        ExecutionEvent::Account(state) => {
+            assert_eq!(state.balances, vec![balance]);
+            assert_eq!(state.margins, vec![margin]);
+        }
+        other => panic!("expected ExecutionEvent::Account, got {other:?}"),
+    }
+
+    client.teardown_partial_connect().await.unwrap();
+    assert!(!client.try_emit_cached_account_state());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_account_returns_error_when_disconnected() {
+    let (client, _rx, _cache) = create_test_execution_client();
+    let cmd = QueryAccount::new(
+        client.core.trader_id,
+        Some(client.core.client_id),
+        client.core.account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let err = client.query_account(cmd).unwrap_err();
+    assert!(err.to_string().contains("IB client not connected"));
+}

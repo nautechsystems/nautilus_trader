@@ -172,6 +172,9 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) pending_execution_cache: Arc<Mutex<PendingExecutionCache>>,
     /// Position tracker for detecting external position changes (e.g., option exercises).
     pub(super) position_tracker: PositionTracker,
+    /// Latest account snapshot from the long-lived `reqAccountSummary` stream, used to answer
+    /// `query_account` without opening a second concurrent `reqAccountSummary` subscription.
+    pub(super) last_account_snapshot: Arc<Mutex<Option<AccountSnapshot>>>,
 }
 
 pub(super) type CommissionCache = FifoCacheMap<String, (f64, String), 10_000>;
@@ -515,6 +518,7 @@ impl InteractiveBrokersExecutionClient {
             commission_cache: Arc::new(Mutex::new(CommissionCache::new())),
             pending_execution_cache: Arc::new(Mutex::new(PendingExecutionCache::new())),
             position_tracker: create_position_tracker(),
+            last_account_snapshot: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1001,6 +1005,7 @@ impl InteractiveBrokersExecutionClient {
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
         self.begin_task_shutdown();
         self.ib_client = None;
+        *self.last_account_snapshot.lock() = None;
         let tasks_result = self.finish_tasks().await;
         self.is_connected.store(false, Ordering::Release);
         self.core.set_disconnected();
@@ -1563,6 +1568,10 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
     fn query_account(&self, _cmd: QueryAccount) -> anyhow::Result<()> {
         let client = self.ib_client.as_ref().context("IB client not connected")?;
+
+        if self.try_emit_cached_account_state() {
+            return Ok(());
+        }
 
         let client_clone = client.as_arc().clone();
         let ib_account = self.ib_account;
@@ -2294,6 +2303,15 @@ fn validate_order(order: &impl Order) -> Result<(), OrderDeniedReason> {
 }
 
 impl InteractiveBrokersExecutionClient {
+    pub(super) fn try_emit_cached_account_state(&self) -> bool {
+        let snapshot = self.last_account_snapshot.lock().clone();
+        if let Some(snapshot) = snapshot {
+            self.account_state_sender()(snapshot);
+            return true;
+        }
+        false
+    }
+
     // Captures the thread-local exec event sender here so tokio worker threads, which have no
     // sender or message bus of their own, can still deliver account states.
     fn account_state_sender(&self) -> impl Fn(AccountSnapshot) + Send + 'static {
@@ -2307,7 +2325,10 @@ impl InteractiveBrokersExecutionClient {
         let mismatch_logged = AtomicBool::new(false);
         let exec_sender = get_exec_event_sender();
         let clock = get_atomic_clock_realtime();
-        move |(balances, margins, info)| {
+        let last_snapshot = Arc::clone(&self.last_account_snapshot);
+        move |snapshot: AccountSnapshot| {
+            *last_snapshot.lock() = Some(snapshot.clone());
+            let (balances, margins, info) = snapshot;
             // IB reports the summary tags in the account's base currency, so a balance in
             // another currency means the configured base currency is not the account's
             if let Some(base_currency) = base_currency
