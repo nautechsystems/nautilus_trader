@@ -57,7 +57,7 @@ impl ParquetDataCatalog {
     ///
     /// - Data is automatically sorted by type before writing.
     /// - Each data type is written to its own directory structure.
-    /// - Instrument data handling is not yet implemented (TODO).
+    /// - Instrument definitions use their own `ts_init` range.
     ///
     /// # Examples
     ///

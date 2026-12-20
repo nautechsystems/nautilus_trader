@@ -1017,10 +1017,9 @@ impl RequestCommand {
             Self::Trades(cmd) => first_venue(&cmd.instrument_ids),
             Self::FundingRates(cmd) => first_venue(&cmd.instrument_ids),
             Self::OptionChainReferencePrice(cmd) => Some(&cmd.series_id.venue),
-            // TODO: Extract the below somewhere
             Self::Bars(cmd) => match cmd.bar_types.first()? {
-                BarType::Standard { instrument_id, .. } => Some(&instrument_id.venue),
-                BarType::Composite { instrument_id, .. } => Some(&instrument_id.venue),
+                BarType::Standard { instrument_id, .. }
+                | BarType::Composite { instrument_id, .. } => Some(&instrument_id.venue),
             },
             Self::Join(_) => None,
         }
@@ -1400,6 +1399,34 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::standard("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL", "SIM")]
+    #[case::composite("ESM4.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL", "GLBX")]
+    fn test_bar_request_uses_first_venue(#[case] bar_type: &str, #[case] venue: &str) {
+        let mut request = RequestBars::new(
+            vec![
+                BarType::from(bar_type),
+                BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL"),
+            ],
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        assert_eq!(
+            RequestCommand::Bars(request.clone()).venue(),
+            Some(&Venue::from(venue))
+        );
+
+        request.bar_types.clear();
+
+        assert_eq!(RequestCommand::Bars(request).venue(), None);
+    }
 
     #[rstest::rstest]
     fn failure_envelopes_complete_the_request() {

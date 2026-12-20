@@ -400,6 +400,22 @@ pub(crate) fn format_scaled_u128(raw: u128, precision: u8) -> String {
     )
 }
 
+pub(super) fn min_increment_precision(raw: u128, precision: u8) -> u8 {
+    let mut fraction = raw % 10_u128.pow(u32::from(precision));
+    if fraction == 0 {
+        return precision;
+    }
+
+    let mut precision = precision;
+
+    while fraction.is_multiple_of(10) {
+        fraction /= 10;
+        precision -= 1;
+    }
+
+    precision
+}
+
 /// Returns `lhs * rhs / FIXED_SCALAR`, truncated toward zero.
 ///
 /// Returns `None` only when the scaled result exceeds [`QuantityRaw::MAX`].

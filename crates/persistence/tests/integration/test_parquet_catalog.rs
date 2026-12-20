@@ -2697,6 +2697,38 @@ fn test_generic_query_bars() {
 }
 
 #[rstest]
+fn test_write_data_enum_instrument_and_quote_round_trip() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let mut currency_pair = audusd_sim();
+    currency_pair.ts_event = UnixNanos::from(1_499);
+    currency_pair.ts_init = UnixNanos::from(1_500);
+    let instrument = InstrumentAny::CurrencyPair(currency_pair);
+    let quote = create_quote_tick(1_000);
+
+    let data = [
+        Data::Instrument(Box::new(instrument.clone())),
+        Data::Quote(quote),
+    ];
+
+    catalog
+        .write_data_enum(&data, Some(500.into()), Some(2_000.into()), None)
+        .unwrap();
+
+    let instruments = catalog.query_instruments(None).unwrap();
+    let quotes = catalog.query::<QuoteTick>().execute().unwrap();
+    let instrument_intervals = catalog
+        .get_intervals(&NautilusInstrumentType::CurrencyPair.into(), None)
+        .unwrap();
+
+    assert_eq!(
+        serde_json::to_value(instruments).unwrap(),
+        serde_json::to_value([instrument]).unwrap()
+    );
+    assert_eq!(quotes, [quote]);
+    assert_eq!(instrument_intervals, vec![(1_500, 1_500)]);
+}
+
+#[rstest]
 fn test_write_data_enum_option_greeks_round_trip() {
     let (_temp_dir, mut catalog) = create_temp_catalog();
     let greeks = vec![create_option_greeks(1000), create_option_greeks(2000)];
