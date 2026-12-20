@@ -1577,8 +1577,10 @@ mod tests {
         data::subscriptions::SubscriptionKind,
         filters::{EventSlugFilter, GammaQueryFilter, PredicateFilter, TagFilter},
         http::{
-            clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient,
+            clob::PolymarketClobPublicClient,
+            data_api::PolymarketDataApiHttpClient,
             gamma::PolymarketGammaHttpClient,
+            parse::{create_instrument_from_def, parse_gamma_market},
         },
         resolve::{
             pause_resolve_watch_entries, upsert_data_resolve_watch_entry_from_instrument,
@@ -2843,7 +2845,7 @@ mod tests {
             assert_eq!(instrument.expiration_ns(), expiry);
             assert_eq!(info.get_str("game_id"), Some("456"));
             assert_eq!(info["fee_schedule"]["rate"], "0.07");
-            assert_eq!(info["fee_schedule"]["rebateRate"], "0.15");
+            assert_eq!(info["fee_schedule"]["rebateRate"], "0");
             assert!(ptr_eq(
                 info.get("gamma_event").unwrap(),
                 source.info().unwrap().get("gamma_event").unwrap(),
@@ -2914,17 +2916,12 @@ mod tests {
     fn instrument_selection_uses_corrected_effective_fees() {
         let update_state = Mutex::new(InstrumentUpdateState::default());
         let instruments = AtomicMap::new();
-        let mut market = tracked_market("2099-12-01T00:00:00Z", "0.07", false);
-        market.parent_event = Some(Arc::new(
-            from_str(r#"{"id":"123","category":"Sports"}"#).unwrap(),
-        ));
-        let original = parse_markets_with_transient(from_ref(&market), UnixNanos::from(1))
-            .0
-            .pop()
-            .unwrap();
+        let market = tracked_market("2099-12-01T00:00:00Z", "0.07", false);
+        let mut def = parse_gamma_market(&market).unwrap().pop().unwrap();
+        def.fee_schedule.as_mut().unwrap().rebate_rate = "0.15".parse().unwrap();
+        let original = create_instrument_from_def(&def, UnixNanos::from(1)).unwrap();
         instruments.insert(original.id(), original.clone());
         let snapshot = Arc::clone(&instruments.load());
-        enrich_market_fee_schedule(&mut market);
         let corrected = parse_markets_with_transient(&[market], UnixNanos::from(2))
             .0
             .pop()
@@ -2934,14 +2931,17 @@ mod tests {
             original.info().unwrap()["gamma_market"],
             corrected.info().unwrap()["gamma_market"]
         );
-        assert_eq!(original.info().unwrap()["fee_schedule"]["rebateRate"], "0");
+        assert_eq!(
+            original.info().unwrap()["fee_schedule"]["rebateRate"],
+            "0.15"
+        );
 
         let Ok(selected) = select_current_instrument(
             &update_state,
             &instruments,
             &snapshot,
             &original,
-            |instrument| instrument.info().unwrap()["fee_schedule"]["rebateRate"] == "0.15",
+            |instrument| instrument.info().unwrap()["fee_schedule"]["rebateRate"] == "0",
             &CancellationToken::new(),
         ) else {
             panic!("expected the corrected rebate to pass the filter");
@@ -2950,7 +2950,7 @@ mod tests {
         assert!(!selected.replace);
         assert_eq!(
             selected.instrument.info().unwrap()["fee_schedule"]["rebateRate"],
-            "0.15"
+            "0"
         );
     }
 

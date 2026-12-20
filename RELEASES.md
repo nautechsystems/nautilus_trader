@@ -110,6 +110,7 @@ Released on TBD (UTC).
 - Fixed Polymarket rate-limit waits leaving unsent orders and cancels with unknown outcomes
 - Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
 - Fixed Polymarket fill reports and mass status dropping fills in window boundary seconds
+- Fixed Polymarket backtests crediting legacy maker rebates on Gamma-derived instruments
 
 ### Internal Improvements
 

@@ -1840,17 +1840,17 @@ The public schedule uses exponent `1`, which is Polymarket's published
 `C * feeRate * p * (1 - p)` formula. Platform fees peak at `p = 0.50`, decrease
 symmetrically toward the extremes, and apply only to taker fills.
 
-Polymarket schedules changes to DeFi taker fee coefficients and taker rebate tiers for
-November 20, 2026 at 23:59 UTC. Maker rebate tiers replace daily market-wide pools at the same
-time. The taker fee formula stays the same.
-See the [November fee and rebate changes](https://docs.polymarket.com/programs/fee-and-rebate-changes-november-2026).
+Since November 20, 2026 at 23:59 UTC, Polymarket DeFi uses revised taker fee coefficients,
+revised taker rebate tiers, and account-level maker tiers that replace daily market-wide pools.
+The taker fee formula stays the same.
+See the [November fee and rebate changes](https://docs.polymarket.com/changelog/predictions#defi-fee-and-rebate-changes).
 
 Quote-quantity market buys and newly admitted taker fills can use the prior coefficient while
 the adapter holds stale instrument metadata. See [Periodic instrument refresh](#periodic-instrument-refresh)
 for refresh coverage and [Fee basis across instrument updates](#fee-basis-across-instrument-updates)
 for retained fills.
 
-The table shows the published schedule before that change.
+The table shows the published schedule before the cutover.
 
 | Category        | Taker `feeRate` | Maker `feeRate` | Maker rebate |
 | --------------- | --------------- | --------------- | ------------ |
@@ -1934,16 +1934,25 @@ recreate its quantity without the Polymarket commission.
 
 ### Backtest fee model
 
-Use `PolymarketFeeModel` to estimate taker fees before rebates and maker rebates under the daily pool
-program. The model reads `rate`, `rebateRate`, `exponent`, and `takerOnly` from each binary option
-instrument's `fee_schedule`. It requires a maker or taker liquidity side, a fill price in `[0, 1]`, and
-a taker-only schedule with exponent `1`. Unsupported instruments and invalid inputs return an error.
-An instrument without a fee schedule produces zero commission.
+Use `PolymarketFeeModel` to estimate taker fees before rebates. When parsing live or saved Gamma
+responses, the adapter keeps the taker fee parameters and retains the market-level `rebateRate` in
+the raw response. It sets the instrument's effective `rebateRate` to zero, so the model returns zero
+maker commission.
 
-`PolymarketDataLoader` reads the Gamma fee schedule at instrument load time. The date range passed to
-`load_trades` filters trades independently of that schedule. The fee model uses the attached rate
-for both taker fees and maker rebate estimates. Use the instrument schedule in effect for each simulated
-period, including replays that fall entirely before or after the cutover.
+Live maker fills have zero commission. Polymarket pays maker rebates separately, based on the
+account's tier or an applicable campaign. Fee-free trades and combos are ineligible for maker rebates.
+Maker and taker rebate tiers use separate 30-day weighted volumes. Model account-level rebates
+separately. See the [Maker Rebates Program](https://docs.polymarket.com/programs/maker-rebates).
+
+The model reads `rate`, `rebateRate`, `exponent`, and `takerOnly` from each binary option instrument's
+`fee_schedule`. It requires a maker or taker liquidity side, a fill price in `[0, 1]`, and a taker-only
+schedule with exponent `1`. Unsupported instruments and invalid inputs return an error. An instrument
+without a fee schedule produces zero commission.
+
+`PolymarketDataLoader` reads the current taker schedule at instrument load time. The date range passed
+to `load_trades` filters trades. The fee model uses the attached instrument schedule for every fill. Use the effective
+schedule for each simulated period, and split replays that span the November 20, 2026 fee cutover.
+For current-period replays, reload any instrument that still carries a legacy pool share.
 
 ```rust tab="Rust"
 use nautilus_execution::models::fee::FeeModelHandle;
@@ -1962,21 +1971,15 @@ Pass the Rust handle through
 `nautilus_backtest::config::SimulatedVenueConfig::builder().fee_model(...)`. In Python, pass the model
 to `BacktestEngine.add_venue` as `fee_model` or set it on `BacktestVenueConfig.fee_model`.
 
-#### Maker rebate approximation
+#### Historical maker pool estimates
 
-For maker fills, `fee_equivalent` is the platform fee formula above using the schedule's taker
-`rate`. The model credits `fee_equivalent * rebateRate` as negative commission. This approximates
-Polymarket's daily pool allocation because a backtest does not know the total fee equivalent from
-other makers in that market.
+For replays before the cutover, attach the effective pool schedule for that period or use an archived
+instrument that carries it. For maker fills, the model credits `fee_equivalent * rebateRate` as negative
+commission. The fee equivalent uses the platform fee formula with the historical taker `rate`. The table
+in [Fees](#fees) lists the historical category shares.
 
-The provider and historical loader supply the category-based maker rebate rates shown above.
-The announced maker and taker rebate tiers use separate 30-day weighted volumes for each account. Both
-account-level rebate programs require separate modeling.
-
-Live maker fills have zero commission. Under the pool program, Polymarket pays the pUSD rebate
-separately each day. The model does not represent that payment as a separate event, and it does not
-model competition between makers, daily aggregation, or the minimum payout threshold. See Polymarket's
-[Maker Rebates Program](https://docs.polymarket.com/programs/maker-rebates) for the venue formula.
+The estimate applies the pool share to each fill. Other makers' fee equivalents, daily aggregation,
+the minimum payout threshold, and separate pUSD payments are outside the model.
 
 ## Reconciliation
 

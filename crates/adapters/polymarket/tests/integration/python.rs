@@ -33,7 +33,11 @@ use nautilus_model::{
     identifiers::{AccountId, ClientId, InstrumentId, TraderId},
     instruments::{Instrument, InstrumentAny},
     orders::{builder::OrderTestBuilder, stubs::TestOrderStubs},
-    types::{Price, Quantity},
+    python::{
+        instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
+        orders::order_any_to_pyobject,
+    },
+    types::{Money, Price, Quantity},
 };
 use nautilus_polymarket::{
     common::consts::POLYMARKET,
@@ -51,10 +55,11 @@ use nautilus_polymarket::{
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{
-    Py, Python,
+    Bound, Py, PyAny, Python,
     types::{PyAnyMethods, PyModule, PyString},
 };
 use rstest::rstest;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 const SMOKE_PRIVATE_KEY: &str =
@@ -184,6 +189,8 @@ fn test_polymarket_python_fee_model_uses_runtime_handle() {
             .expect("PolymarketFeeModel should construct");
         let handle = pyobject_to_fee_model_handle(&model).expect("fee model should extract");
         let instrument = fee_instrument();
+        let py_instrument = instrument_any_to_pyobject(py, instrument.clone()).unwrap();
+        assert_python_fee_model_commissions(&model, py_instrument.bind(py), dec!(-0.25), dec!(1));
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
@@ -202,9 +209,43 @@ fn test_polymarket_python_fee_model_uses_runtime_handle() {
             .unwrap();
 
         assert!(model.is_instance_of::<PyFeeModel>());
-        assert_eq!(commission.as_decimal(), dec!(-0.18750));
+        assert_eq!(commission.as_decimal(), dec!(-0.25));
         assert_eq!(commission.currency, instrument.quote_currency());
     });
+}
+
+fn assert_python_fee_model_commissions(
+    model: &Bound<'_, PyAny>,
+    py_instrument: &Bound<'_, PyAny>,
+    maker_commission: Decimal,
+    taker_commission: Decimal,
+) {
+    let py = model.py();
+    let instrument = pyobject_to_instrument_any(py, py_instrument.clone().unbind()).unwrap();
+    let quantity = Quantity::from("100");
+    let price = Price::from("0.50");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(price)
+        .quantity(quantity)
+        .build();
+
+    for (side, expected) in [
+        (LiquiditySide::Maker, maker_commission),
+        (LiquiditySide::Taker, taker_commission),
+    ] {
+        let order = TestOrderStubs::make_filled_order(&order, &instrument, side);
+        let py_order = order_any_to_pyobject(py, order).unwrap();
+        let commission: Money = model
+            .call_method1("get_commission", (py_order, quantity, price, py_instrument))
+            .unwrap()
+            .extract()
+            .unwrap();
+
+        assert_eq!(commission.as_decimal(), expected);
+        assert_eq!(commission.currency, instrument.quote_currency());
+    }
 }
 
 fn setup_data_event_sender() {
@@ -334,11 +375,13 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
 
 fn fee_instrument() -> InstrumentAny {
     let market: GammaMarket = serde_json::from_str(include_str!(
-        "../../test_data/gamma_market_sports_market_money_line.json"
+        "../../test_data/gamma_market_fee_politics.json"
     ))
     .unwrap();
-    let def = parse_gamma_market(&market).unwrap().remove(0);
-    create_instrument_from_def(&def, UnixNanos::default()).unwrap()
+    let mut def = parse_gamma_market(&market).unwrap().remove(0);
+    def.fee_schedule = market.fee_schedule;
+    def.fee_schedule.as_mut().unwrap().rebate_rate = dec!(0.25);
+    create_instrument_from_def(&def, UnixNanos::from("2026-11-20T23:58:59Z")).unwrap()
 }
 
 mod fee_loader {
@@ -354,26 +397,33 @@ mod fee_loader {
         types::{PyAnyMethods, PyDict, PyDictMethods, PyModule},
     };
     use rstest::rstest;
+    use rust_decimal::Decimal;
     use serde_json::{Value, json};
 
+    use super::assert_python_fee_model_commissions;
+
     #[rstest]
-    #[case(false, "0")]
-    #[case(true, "0")]
-    #[case(true, "0.04")]
+    #[case(false, "0", "0")]
+    #[case(true, "0", "0")]
+    #[case(false, "0.01", "0.25")]
+    #[case(true, "0.01", "0.25")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_loader_uses_gamma_taker_rate_without_clob_fee_rate(
         #[case] missing_schedule: bool,
         #[case] expected_rate: &str,
+        #[case] expected_taker_commission: Decimal,
     ) {
         Python::initialize();
         let calls = Arc::new(AtomicUsize::new(0));
         let asserted = calls.clone();
-        let mut market: Value =
-            serde_json::from_str(include_str!("../../test_data/gamma_market_fee_crypto.json"))
-                .unwrap();
+        let mut market: Value = serde_json::from_str(include_str!(
+            "../../test_data/gamma_market_fee_politics.json"
+        ))
+        .unwrap();
         market["conditionId"] = "0xcondition".into();
         market["clobTokenIds"] = json!("[\"101\",\"202\"]");
         market["feeSchedule"]["rate"] = serde_json::from_str(expected_rate).unwrap();
+        market["feeSchedule"]["rebateRate"] = json!(0.25);
         let recovery = json!({"markets": [market.clone()]}).to_string();
 
         if missing_schedule {
@@ -457,15 +507,28 @@ async def check_loader():
     assert Decimal(str(schedule["rate"])) == Decimal(expected_rate)
     assert Decimal(str(schedule["exponent"])) == Decimal("1")
     assert schedule["takerOnly"] is True
-    assert Decimal(str(schedule["rebateRate"])) == Decimal("0.2")
+    assert Decimal(str(schedule["rebateRate"])) == Decimal("0")
+    return loader.instrument
 
-asyncio.run(check_loader())
+instrument = asyncio.run(check_loader())
 "#
                 ),
                 Some(&globals),
                 None,
             )
             .unwrap();
+            let instrument = globals.get_item("instrument").unwrap().unwrap();
+            let model = module
+                .getattr("PolymarketFeeModel")
+                .unwrap()
+                .call0()
+                .unwrap();
+            assert_python_fee_model_commissions(
+                &model,
+                &instrument,
+                Decimal::ZERO,
+                expected_taker_commission,
+            );
         });
 
         server.abort();

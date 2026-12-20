@@ -31,9 +31,9 @@ use crate::http::models::FeeSchedule;
 
 /// Polymarket fee model for binary-option backtests.
 ///
-/// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
-/// per-fill approximation of the daily maker rebate by applying the market's
-/// configured rebate rate to that fee-equivalent amount.
+/// Taker fills pay the instrument's fee-equivalent amount. Maker fills have
+/// zero commission with schedules loaded from Gamma. With a historical pool
+/// schedule, the model estimates the maker rebate as negative commission.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(
     feature = "python",
@@ -150,6 +150,96 @@ mod tests {
         models::{FeeSchedule, GammaMarket},
         parse::{create_instrument_from_def, parse_gamma_market},
     };
+
+    #[rstest]
+    #[case::historical_politics("2026-11-20T23:58:59Z", "politics_fees", dec!(0.04), Some(dec!(0.25)), dec!(-0.25), dec!(1))]
+    #[case::historical_sports("2026-11-20T23:58:59Z", "sports_fees_v2", dec!(0.05), Some(dec!(0.15)), dec!(-0.1875), dec!(1.25))]
+    #[case::current_sports("2026-11-20T23:59:00Z", "sports_fees_v2", dec!(0.05), None, Decimal::ZERO, dec!(1.25))]
+    #[case::current_politics("2026-11-20T23:59:00Z", "politics_fees", dec!(0.01), None, Decimal::ZERO, dec!(0.25))]
+    #[case::current_fee_free(
+        "2026-11-20T23:59:00Z",
+        "zero_fees",
+        Decimal::ZERO,
+        None,
+        Decimal::ZERO,
+        Decimal::ZERO
+    )]
+    #[case::current_combo("2026-11-20T23:59:00Z", "combo_fees", dec!(0.05), None, Decimal::ZERO, dec!(1.25))]
+    fn test_commission_uses_effective_schedule(
+        #[case] effective_at: &str,
+        #[case] fee_type: &str,
+        #[case] rate: Decimal,
+        #[case] historical_rebate_rate: Option<Decimal>,
+        #[case] maker_commission: Decimal,
+        #[case] taker_commission: Decimal,
+    ) {
+        const COMBO_YES_POSITION: &str =
+            "1356938545749799165119972480570561420155507632800475359837393562592731987968";
+
+        let schedule = fee_schedule(rate, dec!(0.25));
+
+        let market: GammaMarket = if fee_type == "combo_fees" {
+            // The V2 position IDs use the Combo tag checked by execution admission
+            serde_json::from_value(serde_json::json!({
+                "id": "combo-fee-case",
+                "conditionId": "0x0300000000000000000000000000000000000000000000000000000000000000",
+                "question": "Do both legs win?",
+                "version": "v2",
+                "positionIds": [
+                    COMBO_YES_POSITION,
+                    "1356938545749799165119972480570561420155507632800475359837393562592731987969",
+                ],
+                "outcomes": "[\"Yes\", \"No\"]",
+                "orderPriceMinTickSize": 0.01,
+                "feeType": fee_type,
+                "feesEnabled": true,
+                "feeSchedule": schedule,
+            }))
+            .unwrap()
+        } else {
+            let mut market: GammaMarket =
+                serde_json::from_str(include_str!("../test_data/gamma_market_fee_politics.json"))
+                    .unwrap();
+            market.fee_type = Some(fee_type.to_string());
+            market.fees_enabled = Some(!rate.is_zero());
+            market.fee_schedule = Some(schedule);
+            market
+        };
+
+        let mut def = parse_gamma_market(&market).unwrap().remove(0);
+        if let Some(rebate_rate) = historical_rebate_rate {
+            def.fee_schedule = Some(fee_schedule(rate, rebate_rate));
+        }
+
+        let instrument = create_instrument_from_def(&def, effective_at.into()).unwrap();
+        let instrument: InstrumentAny =
+            serde_json::from_value(serde_json::to_value(instrument).unwrap()).unwrap();
+
+        if fee_type == "combo_fees" {
+            assert_eq!(instrument.raw_symbol().as_str(), COMBO_YES_POSITION);
+            assert_eq!(
+                instrument.info().unwrap().get_str("market_version"),
+                Some("v2")
+            );
+        }
+
+        for (side, expected) in [
+            (LiquiditySide::Maker, maker_commission),
+            (LiquiditySide::Taker, taker_commission),
+        ] {
+            let commission = PolymarketFeeModel
+                .get_commission(
+                    &fill_order(&instrument, side),
+                    Quantity::from("100"),
+                    Price::from("0.50"),
+                    &instrument,
+                )
+                .unwrap();
+
+            assert_eq!(commission.as_decimal(), expected);
+            assert_eq!(commission.currency, instrument.quote_currency());
+        }
+    }
 
     #[rstest]
     fn test_fee_model_preserves_instrument_metadata_precision() {
@@ -429,12 +519,12 @@ mod tests {
     }
 
     fn instrument_with_schedule(schedule: Option<FeeSchedule>) -> InstrumentAny {
-        let mut market: GammaMarket = serde_json::from_str(include_str!(
+        let market: GammaMarket = serde_json::from_str(include_str!(
             "../test_data/gamma_market_sports_market_money_line.json"
         ))
         .unwrap();
-        market.fee_schedule = schedule;
-        let def = parse_gamma_market(&market).unwrap().remove(0);
+        let mut def = parse_gamma_market(&market).unwrap().remove(0);
+        def.fee_schedule = schedule;
         create_instrument_from_def(&def, UnixNanos::default()).unwrap()
     }
 
