@@ -144,7 +144,7 @@ impl WalletVerifier {
 
         if block.hash.is_zero() {
             return Err(Error::decode(
-                "Polygon RPC returned an empty finalized block hash",
+                "Polygon RPC returned a zero finalized block hash",
             ));
         }
 

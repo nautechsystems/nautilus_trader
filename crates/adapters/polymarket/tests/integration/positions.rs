@@ -1370,22 +1370,16 @@ async fn test_terminal_submission_allows_advanced_nonce(#[values(false, true)] v
     );
 }
 
-#[rstest]
-#[case("failed")]
-#[case("invalid")]
-#[case("unknown")]
-#[tokio::test]
-async fn test_expired_non_advancing_submission_releases_reservation(#[case] mode: &str) {
-    const HASH: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+async fn setup_blocked_submission(
+    relayer_state: Option<&str>,
+) -> (TestServerState, SocketAddr, u64) {
     let state = TestServerState::default();
-    if mode == "unknown" {
-        *state.submit_empty_body.lock().await = true;
-    } else {
-        let tx = json!({
-            "transaction_id": "tx-1",
-            "state": if mode == "failed" { "STATE_FAILED" } else { "STATE_INVALID" }
-        });
+
+    if let Some(s) = relayer_state {
+        let tx = json!({"transaction_id": "tx-1", "state": s});
         *state.poll_pages.lock().await = VecDeque::from([tx.clone(), tx]);
+    } else {
+        *state.submit_empty_body.lock().await = true;
     }
 
     let addr = start_mock_server(state.clone()).await;
@@ -1393,32 +1387,41 @@ async fn test_expired_non_advancing_submission_releases_reservation(#[case] mode
         .split_position(CONDITION_ID, dec!(1))
         .await;
 
-    if mode == "unknown" {
+    if relayer_state.is_none() {
         first.unwrap_err();
         *state.submit_empty_body.lock().await = false;
     } else {
         first.unwrap();
     }
 
-    let deadline: u64 =
+    let deadline =
         state.last_submit.lock().await.as_ref().unwrap()["depositWalletParams"]["deadline"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
+    (state, addr, deadline)
+}
+
+#[rstest]
+#[case(Some("STATE_FAILED"), "nonce has not advanced")]
+#[case(Some("STATE_INVALID"), "nonce has not advanced")]
+#[case(None, "Previous Deposit Wallet submit outcome is unknown")]
+#[tokio::test]
+async fn test_expired_non_advancing_submission_releases_reservation(
+    #[case] relayer_state: Option<&str>,
+    #[case] expected_err: &str,
+) {
+    const HASH: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let (state, addr, deadline) = setup_blocked_submission(relayer_state).await;
+
     *state.finalized_block.lock().await =
         json!({"hash": HASH, "timestamp": format!("{deadline:#x}")});
-
     let err = position_client(&addr)
         .merge_positions(CONDITION_ID, dec!(1))
         .await
         .unwrap_err();
-    let expected = if mode == "unknown" {
-        "Previous Deposit Wallet submit outcome is unknown"
-    } else {
-        "nonce has not advanced"
-    };
-    assert!(err.to_string().contains(expected), "{err}");
+    assert!(err.to_string().contains(expected_err), "{err}");
     assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
     assert!(
         !state
@@ -1426,7 +1429,7 @@ async fn test_expired_non_advancing_submission_releases_reservation(#[case] mode
             .lock()
             .await
             .iter()
-            .any(|read| read["params"][1].get("blockHash").is_some())
+            .any(|r| r["params"][1].get("blockHash").is_some())
     );
 
     *state.finalized_block.lock().await =
@@ -1452,71 +1455,58 @@ async fn test_expired_non_advancing_submission_releases_reservation(#[case] mode
 }
 
 #[rstest]
-#[case(
-    "unknown_nonce_advanced",
-    "Previous Deposit Wallet submit outcome is unknown"
-)]
+#[case("unknown_finalized_nonce_advanced", "submit outcome is unknown")]
+#[case("unknown_latest_nonce_advanced", "submit outcome is unknown")]
+#[case("unknown_latest_nonce_regressed", "submit outcome is unknown")]
 #[case("failed_finalized_nonce_advanced", "nonce has not advanced")]
+#[case("failed_latest_nonce_regressed", "nonce has not advanced")]
 #[case("confirmed_nonce_not_advanced", "nonce has not advanced")]
 #[case("pending_past_deadline", "is still pending")]
 #[case("null_finalized_block", "omitted its result")]
-#[case("zero_finalized_hash", "empty finalized block hash")]
+#[case("zero_finalized_hash", "zero finalized block hash")]
 #[case("pinned_nonce_rpc_error", "eth_call failed (code -32000)")]
-#[case("unknown_latest_nonce_regressed", "nonce has not advanced")]
-#[case("failed_latest_nonce_regressed", "nonce has not advanced")]
 #[tokio::test]
 async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected_err: &str) {
     const HASH: &str = "0x3333333333333333333333333333333333333333333333333333333333333333";
-    let state = TestServerState::default();
-    let is_unknown = scenario.starts_with("unknown_");
-    if is_unknown {
-        *state.submit_empty_body.lock().await = true;
-    }
 
-    let addr = start_mock_server(state.clone()).await;
-    let first = position_client(&addr)
-        .split_position(CONDITION_ID, dec!(1))
-        .await;
+    let relayer_state = match scenario {
+        s if s.starts_with("unknown_") => None,
+        "confirmed_nonce_not_advanced" => Some("STATE_CONFIRMED"),
+        "pending_past_deadline" => Some("STATE_NEW"),
+        _ => Some("STATE_FAILED"),
+    };
 
-    if is_unknown {
-        first.unwrap_err();
-        *state.submit_empty_body.lock().await = false;
-    } else {
-        first.unwrap();
-    }
-
-    let deadline: u64 =
-        state.last_submit.lock().await.as_ref().unwrap()["depositWalletParams"]["deadline"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
+    let (state, addr, deadline) = setup_blocked_submission(relayer_state).await;
     let expired_ts = format!("{:#x}", deadline + 1);
     *state.finalized_block.lock().await = json!({"hash": HASH, "timestamp": expired_ts});
-
-    let failed_tx = json!({"transaction_id": "tx-1", "state": "STATE_FAILED"});
     let nonce_ok = |n: u64| json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{n:064x}")});
 
-    if !matches!(
-        scenario,
-        "confirmed_nonce_not_advanced" | "pending_past_deadline"
-    ) && !is_unknown
-    {
-        *state.poll_pages.lock().await = VecDeque::from([failed_tx.clone(), failed_tx]);
-    }
-
-    match scenario {
-        "unknown_nonce_advanced" | "failed_finalized_nonce_advanced" => {
+    let skips_finalized_read = match scenario {
+        "unknown_finalized_nonce_advanced" | "failed_finalized_nonce_advanced" => {
             *state.finalized_nonce.lock().await = Some(nonce_ok(8));
+            false
         }
-        "confirmed_nonce_not_advanced" => {}
-        "pending_past_deadline" => state.poll_pages.lock().await.clear(),
-        "null_finalized_block" => *state.finalized_block.lock().await = Value::Null,
+        "unknown_latest_nonce_advanced" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce.lock().await = json!({"nonce": "8"});
+            true
+        }
+        "unknown_latest_nonce_regressed" | "failed_latest_nonce_regressed" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce.lock().await = json!({"nonce": "6"});
+            true
+        }
+        "confirmed_nonce_not_advanced" | "pending_past_deadline" => true,
+        "null_finalized_block" => {
+            *state.finalized_block.lock().await = Value::Null;
+            false
+        }
         "zero_finalized_hash" => {
             *state.finalized_block.lock().await = json!({
                 "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
                 "timestamp": expired_ts
             });
+            false
         }
         "pinned_nonce_rpc_error" => {
             *state.finalized_nonce.lock().await = Some(json!({
@@ -1524,13 +1514,10 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
                 "id": 1,
                 "error": {"code": -32000, "message": "pruned at https://rpc.example/dummy-secret"}
             }));
-        }
-        "unknown_latest_nonce_regressed" | "failed_latest_nonce_regressed" => {
-            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
-            *state.nonce.lock().await = json!({"nonce": "6"});
+            false
         }
         _ => unreachable!(),
-    }
+    };
 
     let err = position_client(&addr)
         .merge_positions(CONDITION_ID, dec!(1))
@@ -1540,10 +1527,7 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
     assert!(err.to_string().contains(expected_err), "{err}");
     assert!(!format!("{err}; {err:?}").contains("dummy-secret"));
 
-    if matches!(
-        scenario,
-        "confirmed_nonce_not_advanced" | "pending_past_deadline"
-    ) {
+    if skips_finalized_read {
         assert!(
             !state
                 .rpc_reads
