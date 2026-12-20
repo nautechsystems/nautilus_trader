@@ -451,6 +451,7 @@ impl PrivateStream {
         };
 
         let mut coverage = Ok(());
+
         for (id, had_fill_notice) in pending {
             if !self
                 .definitions
@@ -2639,7 +2640,6 @@ mod tests {
         };
         use nautilus_network::dst::task;
         use serde_json::{Value, json};
-        use tokio::sync::Notify;
 
         time::timeout(Duration::from_secs(10), async {
             let (listener, address) = bind_recovery_peer().await;
@@ -2665,6 +2665,7 @@ mod tests {
             let order_start = UnixNanos::from(1_792_700_000_000_000_000);
             let (first, second) = {
                 let mut state = private.state.lock().unwrap();
+
                 for key in ["live", "settled"] {
                     position["msg"]["market_ticker"] =
                         fixtures["definitions"][key]["market"]["ticker"].clone();
@@ -2687,8 +2688,9 @@ mod tests {
                 state.start = start;
                 (first, second)
             };
-            let blocked = Arc::new(Notify::new());
+            let blocked = Arc::new(tokio::sync::Notify::new());
             let resume = CancellationToken::new();
+
             let server = task::spawn(serve_recovery_responses(listener, {
                 let blocked = Arc::clone(&blocked);
                 let resume = resume.clone();
@@ -2792,7 +2794,6 @@ mod tests {
         use futures_util::poll;
         use nautilus_network::dst::task;
         use serde_json::{Value, json};
-        use tokio::sync::Notify;
 
         use crate::http::error::KalshiHttpError;
 
@@ -2819,7 +2820,7 @@ mod tests {
                 ts_init: UnixNanos::from(1),
             };
 
-            let blocked = Arc::new(Notify::new());
+            let blocked = Arc::new(tokio::sync::Notify::new());
             let resume = CancellationToken::new();
             let market_reply = json!({"market": market});
             let event_reply =
@@ -2861,6 +2862,7 @@ mod tests {
                         if hold {
                             blocked.notify_one();
                             resume.cancelled().await;
+
                             if matches!(incoming, HeldReadEvent::MalformedThenNoticeWithMarketError) {
                                 return (400, json!({}));
                             }
@@ -2878,6 +2880,7 @@ mod tests {
                 base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
                 ..Default::default()
             };
+
             let http = task::spawn(server);
             #[cfg(not(all(feature = "simulation", madsim)))]
             let close_peer = CancellationToken::new();
@@ -2887,6 +2890,7 @@ mod tests {
                 async move {
                     let (socket, _) = websocket.accept().await.unwrap();
                     let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
                     loop {
                         tokio::select! {
                             () = close_peer.cancelled() => {
@@ -2932,6 +2936,7 @@ mod tests {
                     state.notice(&serde_json::from_value(notice.clone()).unwrap(), false)
                         .unwrap();
                 }
+
                 if held_path != "/portfolio/settlements" {
                     let net = if scoping { Decimal::ZERO } else { Decimal::ONE };
                     state.positions.insert(id, net);
@@ -3006,6 +3011,7 @@ mod tests {
                             })
                             .unwrap();
                     }
+
                     if scoping && !matches!(incoming, HeldReadEvent::Notice) {
                         notice["msg"]["market_ticker"] = "MARKET-AFTER-MALFORMED".into();
                     }
@@ -3094,6 +3100,7 @@ mod tests {
             }
 
             drop(recovery);
+
             if !scoping
                 && matches!(
                     incoming,

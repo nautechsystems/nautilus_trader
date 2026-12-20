@@ -1045,6 +1045,7 @@ mod expiry_tests {
                 task::yield_now().await;
             }
             assert_eq!(handler.receiver.len(), 1);
+
             if stopping {
                 cancellation.cancel();
             }
@@ -1055,6 +1056,7 @@ mod expiry_tests {
                 handler.receiver.len()
             };
             assert!(handler.expire(queued, true).await);
+
             if !stopping {
                 assert_eq!(
                     events.try_recv().unwrap(),
