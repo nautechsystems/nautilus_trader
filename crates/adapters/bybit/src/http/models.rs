@@ -653,6 +653,8 @@ pub struct BybitInstrumentLinear {
     /// Market region of the underlying, which sets its trading calendar (TradFi only).
     #[serde(default, deserialize_with = "deserialize_empty_string_as_none")]
     pub market_region: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for inverse contracts.
@@ -681,6 +683,8 @@ pub struct BybitInstrumentInverse {
     pub symbol_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_symbol_type")]
     pub symbol_type: Option<BybitSymbolType>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for option contracts.

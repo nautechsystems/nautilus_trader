@@ -97,6 +97,10 @@ The data and execution clients load all instruments for their configured `produc
 connect. The default is `LINEAR`. Include each product type required by your subscriptions or
 orders.
 
+When Bybit provides a `tags` array for a linear or inverse instrument, the adapter exposes it
+as `instrument.info["tags"]`. The metadata preserves tag values, their order, and empty arrays.
+When the data client accepts a definition with changed tags, it publishes an instrument update.
+
 ## Reconciliation
 
 `BybitExecutionClientConfig.load_ids` limits reconciliation to the listed instrument IDs.

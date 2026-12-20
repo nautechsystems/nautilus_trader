@@ -250,6 +250,8 @@ use crate::{
     websocket::parse::parse_millis_i64,
 };
 
+pub(crate) const INSTRUMENT_TAGS_KEY: &str = "tags";
+
 const BYBIT_HOUR_INTERVALS: &[u64] = &[1, 2, 4, 6, 12];
 
 const BYBIT_POST_ONLY_REJECT_REASON: &str = "EC_PostOnlyWillTakeLiquidity";
@@ -417,6 +419,7 @@ pub fn parse_spot_instrument(
         definition.xstock_multiplier.as_deref(),
         None,
         None,
+        None,
     )
     .unwrap_or_default();
     info.insert(
@@ -546,6 +549,7 @@ pub fn parse_linear_instrument(
         None,
         definition.full_name.as_deref(),
         definition.market_region.as_deref(),
+        definition.tags.as_deref(),
     )
     .map(Params::new);
 
@@ -732,7 +736,14 @@ pub fn parse_inverse_instrument(
         "lotSizeFilter.minNotionalValue",
     )?;
 
-    let info = build_instrument_info(definition.symbol_type, None, None, None).map(Params::new);
+    let info = build_instrument_info(
+        definition.symbol_type,
+        None,
+        None,
+        None,
+        definition.tags.as_deref(),
+    )
+    .map(Params::new);
 
     match definition.contract_type {
         BybitContractType::InversePerpetual => {
@@ -804,33 +815,42 @@ fn build_instrument_info(
     xstock_multiplier: Option<&str>,
     full_name: Option<&str>,
     market_region: Option<&str>,
+    tags: Option<&[String]>,
 ) -> Option<IndexMap<String, serde_json::Value>> {
-    let symbol_type = symbol_type?;
-    let value = symbol_type.as_str()?;
-    let mut info = IndexMap::from([(
-        "symbol_type".to_string(),
-        serde_json::Value::String(value.to_string()),
-    )]);
-
-    if symbol_type == BybitSymbolType::Xstocks
-        && let Some(multiplier) = xstock_multiplier.filter(|value| !value.is_empty())
+    let mut info = IndexMap::new();
+    if let Some(symbol_type) = symbol_type
+        && let Some(value) = symbol_type.as_str()
     {
         info.insert(
-            "xstock_multiplier".to_string(),
-            serde_json::Value::String(multiplier.to_string()),
+            "symbol_type".to_string(),
+            serde_json::Value::String(value.to_string()),
         );
-    }
 
-    for (key, value) in [("full_name", full_name), ("market_region", market_region)] {
-        if let Some(value) = value {
+        if symbol_type == BybitSymbolType::Xstocks
+            && let Some(multiplier) = xstock_multiplier.filter(|value| !value.is_empty())
+        {
             info.insert(
-                key.to_string(),
-                serde_json::Value::String(value.to_string()),
+                "xstock_multiplier".to_string(),
+                serde_json::Value::String(multiplier.to_string()),
             );
+        }
+
+        for (key, value) in [("full_name", full_name), ("market_region", market_region)] {
+            if let Some(value) = value {
+                info.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
+            }
         }
     }
 
-    Some(info)
+    if let Some(tags) = tags {
+        let value = serde_json::json!(tags);
+        info.insert(INSTRUMENT_TAGS_KEY.to_string(), value);
+    }
+
+    (!info.is_empty()).then_some(info)
 }
 
 /// Parses a Bybit option contract definition into a Nautilus [`CryptoOption`].
@@ -2888,6 +2908,37 @@ mod tests {
     }
 
     #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some([].as_slice()))]
+    #[case::populated(Some(["ST", "linearTag", "ST", "LinearOther"].as_slice()))]
+    fn parse_linear_instrument_forwards_tags(#[case] tags: Option<&[&str]>) {
+        let json = load_test_json("http_get_instruments_linear.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(tags) = tags {
+            payload["result"]["list"][0]["tags"] = json!(tags);
+        }
+
+        let response: BybitInstrumentLinearResponse = serde_json::from_value(payload).unwrap();
+        let instrument = &response.result.list[0];
+        let parsed = parse_linear_instrument(instrument, TS, TS).unwrap();
+
+        let expected_tags = tags.map(|tags| {
+            tags.iter()
+                .map(|tag| (*tag).to_string())
+                .collect::<Vec<_>>()
+        });
+
+        let expected_value = tags.map(|tags| json!(tags));
+
+        assert_eq!(instrument.tags, expected_tags);
+        assert_eq!(
+            parsed.info().and_then(|info| info.get("tags")),
+            expected_value.as_ref(),
+        );
+        assert_eq!(parsed.info().map(|info| info.len()), tags.map(|_| 1));
+    }
+
+    #[rstest]
     #[case::perpetual(BybitContractType::LinearPerpetual)]
     #[case::future(BybitContractType::LinearFutures)]
     fn parse_linear_instrument_forwards_symbol_info(#[case] contract_type: BybitContractType) {
@@ -2910,7 +2961,8 @@ mod tests {
         assert_eq!(info.get_str("symbol_type"), Some("stock"));
         assert_eq!(info.get_str("full_name"), Some("Advanced Micro Devices"));
         assert_eq!(info.get_str("market_region"), Some("US"));
-        assert_eq!(info.len(), 3);
+        assert_eq!(info.get("tags"), Some(&json!([])));
+        assert_eq!(info.len(), 4);
     }
 
     #[rstest]
@@ -3001,6 +3053,37 @@ mod tests {
             }
             other => panic!("unexpected instrument variant: {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some([].as_slice()))]
+    #[case::populated(Some(["inverseTag", "ST", "InverseOther", "inverseTag"].as_slice()))]
+    fn parse_inverse_instrument_forwards_tags(#[case] tags: Option<&[&str]>) {
+        let json = load_test_json("http_get_instruments_inverse.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(tags) = tags {
+            payload["result"]["list"][0]["tags"] = json!(tags);
+        }
+
+        let response: BybitInstrumentInverseResponse = serde_json::from_value(payload).unwrap();
+        let instrument = &response.result.list[0];
+        let parsed = parse_inverse_instrument(instrument, TS, TS).unwrap();
+
+        let expected_tags = tags.map(|tags| {
+            tags.iter()
+                .map(|tag| (*tag).to_string())
+                .collect::<Vec<_>>()
+        });
+
+        let expected_value = tags.map(|tags| json!(tags));
+
+        assert_eq!(instrument.tags, expected_tags);
+        assert_eq!(
+            parsed.info().and_then(|info| info.get("tags")),
+            expected_value.as_ref(),
+        );
+        assert_eq!(parsed.info().map(|info| info.len()), tags.map(|_| 1));
     }
 
     #[rstest]

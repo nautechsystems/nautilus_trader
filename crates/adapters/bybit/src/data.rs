@@ -84,7 +84,7 @@ use crate::{
         credential::credential_env_vars,
         enums::BybitProductType,
         instruments::economics_differ,
-        parse::{extract_raw_symbol, make_bybit_symbol},
+        parse::{INSTRUMENT_TAGS_KEY, extract_raw_symbol, make_bybit_symbol},
         status::{diff_and_emit_statuses, emit_status},
     },
     config::{BybitDataClientConfig, diagnostic_credential},
@@ -946,7 +946,15 @@ fn apply_instrument_definitions(
         }
 
         if publish_unchanged
-            || previous.is_none_or(|previous| economics_differ(previous, instrument))
+            || previous.is_none_or(|previous| {
+                economics_differ(previous, instrument)
+                    || previous
+                        .info()
+                        .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+                        != instrument
+                            .info()
+                            .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+            })
         {
             changed.push(instrument);
         }
@@ -2560,11 +2568,12 @@ pub(crate) mod tests {
     #[cfg(feature = "python")]
     use pyo3::types::{PyAnyMethods, PyDictMethods};
     use rstest::rstest;
+    use serde_json::{Value, json};
     use ustr::Ustr;
 
     use super::{
-        BybitDataClient, apply_instrument_definitions, handle_orderbook_deltas, handle_ws_message,
-        remove_owned_liquidation_sub, validate_orderbook_depth,
+        BybitDataClient, BybitHttpClient, apply_instrument_definitions, handle_orderbook_deltas,
+        handle_ws_message, remove_owned_liquidation_sub, validate_orderbook_depth,
     };
     use crate::{
         book::{BookSequenceOutcome, sync::BookSyncTracker},
@@ -2594,6 +2603,79 @@ pub(crate) mod tests {
         let instrument = &response.result.list[0];
         let ts = UnixNanos::new(1_700_000_000_000_000_000);
         parse_linear_instrument(instrument, ts, ts).unwrap()
+    }
+
+    #[rstest]
+    #[case::changed(json!({"tags": ["ST"]}), json!({"tags": ["newTag", "ST"]}), true)]
+    #[case::empty_added(json!({}), json!({"tags": []}), true)]
+    #[case::removed(json!({"tags": ["ST"]}), json!({}), true)]
+    #[case::unchanged(
+        json!({"tags": ["ST"], "full_name": "Before"}),
+        json!({"tags": ["ST"], "full_name": "After"}),
+        false,
+    )]
+    #[tokio::test]
+    async fn test_instrument_refresh_publishes_changed_tags(
+        #[case] previous_info: Value,
+        #[case] next_info: Value,
+        #[case] publishes: bool,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let base = linear_instrument();
+        let id = base.id();
+        let next_ts = UnixNanos::new(base.ts_init().as_u64() + 1);
+        let next_info: Params = serde_json::from_value(next_info).unwrap();
+        let previous_info: Params = serde_json::from_value(previous_info).unwrap();
+
+        for (ts, info) in [
+            (base.ts_init(), previous_info),
+            (next_ts, next_info.clone()),
+        ] {
+            let mut instrument = base.clone();
+
+            let InstrumentAny::CryptoPerpetual(definition) = &mut instrument else {
+                panic!("expected a linear perpetual instrument");
+            };
+
+            definition.ts_init = ts;
+            definition.info = Some(info);
+            apply_instrument_definitions(&http, &cache, &sender, &[instrument], false);
+        }
+
+        let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
+            panic!("expected the initial instrument definition");
+        };
+
+        let refreshed = match events.try_recv() {
+            Ok(DataEvent::Data(Data::Instrument(instrument))) => Some(instrument),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            other => panic!("unexpected refresh event: {other:?}"),
+        };
+
+        assert_eq!(initial.id(), id);
+        assert_eq!(
+            refreshed.as_deref().map(|definition| (
+                definition.id(),
+                definition.ts_init(),
+                definition.info()
+            )),
+            publishes.then_some((id, next_ts, Some(&next_info))),
+        );
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+
+        for cached in [
+            cache.get_cloned(&id).unwrap(),
+            http.get_instrument(&id.symbol.inner()).unwrap(),
+        ] {
+            assert_eq!(cached.ts_init(), next_ts);
+            assert_eq!(cached.info(), Some(&next_info));
+        }
     }
 
     #[rstest]
