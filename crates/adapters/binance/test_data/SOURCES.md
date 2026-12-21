@@ -60,6 +60,15 @@ for cases where a docs example is missing or stale.
   The fields match the official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel.
   The `papi/http_json/account_trade_edge_cases.json` fixture covers empty lists and malformed responses.
 
+- The `papi/http_json/*_order_response.json` fixtures follow the published Binance order examples.
+  They use distinct identifiers, prices, quantities, and timestamps to detect precision loss and
+  field swaps. The fields match the official `binance-sdk-derivatives-trading-portfolio-margin`
+  17.1.0 wheel for [Query UM Order][papi-query-um-order], [Query CM Order][papi-query-cm-order],
+  and [Query Margin Account Order][papi-query-margin-account-order].
+
+- The `papi/http_json/order_query_edge_cases.json` fixture covers missing metadata, JSON `null`
+  and string `"null"` prevention fields, unavailable historical quote quantity, and malformed responses.
+
 - The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
   of the 12 Portfolio Margin private event families. They cover partial updates and both
   open-order loss formats described in the [PAPI change log](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/change-log).
@@ -106,3 +115,7 @@ for cases where a docs example is missing or stale.
   with distinct child identities and microsecond timestamps, encoded from the
   [Spot SBE schema 3:5](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_3_5.xml).
   They cover an executing OCO list and a rejected list with a venue reason; they are not mainnet captures.
+
+[papi-query-um-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-um-order
+[papi-query-cm-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-cm-order
+[papi-query-margin-account-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-margin-account-order

@@ -1,0 +1,22 @@
+{
+  "symbol": "BNBFDUSD",
+  "orderId": 9007199254741043,
+  "clientOrderId": "margin-iceberg-43",
+  "origQty": "1.25",
+  "executedQty": "0.500000000000000001",
+  "cummulativeQuoteQty": "312.625",
+  "icebergQty": "0.125",
+  "price": "625.25",
+  "stopPrice": "621.75",
+  "side": "SELL",
+  "status": "EXPIRED_IN_MATCH",
+  "timeInForce": "GTC",
+  "type": "STOP_LOSS_LIMIT",
+  "isWorking": false,
+  "accountId": 50043,
+  "selfTradePreventionMode": "EXPIRE_TAKER",
+  "preventedMatchId": "9007199254741099",
+  "preventedQuantity": "0.750000000000000002",
+  "time": 1790000043126,
+  "updateTime": 1790000044239
+}

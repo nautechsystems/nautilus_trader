@@ -1,0 +1,22 @@
+{
+  "symbol": "SOLUSDT",
+  "orderId": 9007199254741049,
+  "clientOrderId": "um-gtd-49",
+  "origQty": "20.125",
+  "executedQty": "4.375",
+  "cumQuote": "701.640625000000000001",
+  "price": "160.875",
+  "avgPrice": "160.375",
+  "side": "BUY",
+  "positionSide": "BOTH",
+  "status": "PARTIALLY_FILLED",
+  "timeInForce": "GTD",
+  "type": "LIMIT",
+  "origType": "STOP",
+  "reduceOnly": true,
+  "selfTradePreventionMode": "EXPIRE_MAKER",
+  "goodTillDate": 1790000997000,
+  "priceMatch": "QUEUE_5",
+  "time": 1790000049537,
+  "updateTime": 1790000054928
+}

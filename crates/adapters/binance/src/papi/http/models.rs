@@ -15,7 +15,7 @@
 
 //! Binance Portfolio Margin (PAPI) HTTP response models.
 //!
-//! Trade decimal strings deserialize without rounding. Numeric JSON tokens are invalid.
+//! Position risk, trade, and order decimal fields reject JSON numbers and inexact decimal strings.
 //!
 //! Optional decimal fields distinguish missing, `null`, and empty inputs, which deserialize to
 //! `None`, from an explicit `"0"` input, which deserializes to `Some(Decimal::ZERO)`.
@@ -27,7 +27,10 @@ use ustr::Ustr;
 
 use crate::{
     common::enums::BinanceSide,
-    papi::serialization::{deserialize_exact_decimal, deserialize_optional_exact_decimal},
+    papi::serialization::{
+        deserialize_exact_decimal, deserialize_optional_exact_decimal,
+        deserialize_optional_prevented_match_id, deserialize_optional_prevented_qty,
+    },
 };
 
 /// Response from `GET /papi/v1/balance`.
@@ -388,6 +391,176 @@ pub struct BinancePapiCmPositionRisk {
     /// Last update time in milliseconds.
     #[serde(default)]
     pub update_time: Option<i64>,
+}
+
+/// USD-M order from `GET /papi/v1/um/order`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiUmOrder {
+    /// Contract symbol.
+    pub symbol: Ustr,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Client order ID.
+    pub client_order_id: String,
+    /// Original order quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub orig_qty: Decimal,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub executed_qty: Decimal,
+    /// Cumulative executed quantity in the quote asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub cum_quote: Decimal,
+    /// Order price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Average execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub avg_price: Decimal,
+    /// Order side.
+    pub side: BinanceSide,
+    /// Venue position side. `BOTH` denotes One-way Mode.
+    pub position_side: Ustr,
+    /// Venue order status.
+    pub status: Ustr,
+    /// Venue time in force.
+    pub time_in_force: Ustr,
+    /// Current venue order type.
+    #[serde(rename = "type")]
+    pub order_type: Ustr,
+    /// Original venue order type.
+    pub orig_type: Ustr,
+    /// Whether the order can only reduce the position.
+    pub reduce_only: bool,
+    /// Venue self-trade prevention mode, if reported.
+    #[serde(default)]
+    pub self_trade_prevention_mode: Option<Ustr>,
+    /// Scheduled cancellation time for a GTD order in milliseconds. Preserves a reported `0`.
+    #[serde(default)]
+    pub good_till_date: Option<i64>,
+    /// Venue price match mode, if reported.
+    #[serde(default)]
+    pub price_match: Option<Ustr>,
+    /// Order creation time in milliseconds.
+    pub time: i64,
+    /// Last update time in milliseconds.
+    pub update_time: i64,
+}
+
+/// COIN-M order from `GET /papi/v1/cm/order`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiCmOrder {
+    /// Contract symbol.
+    pub symbol: Ustr,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Client order ID.
+    pub client_order_id: String,
+    /// Underlying pair shared by contracts, such as `ETHUSD`.
+    pub pair: Ustr,
+    /// Original order quantity in contracts.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub orig_qty: Decimal,
+    /// Executed quantity in contracts.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub executed_qty: Decimal,
+    /// Cumulative executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub cum_base: Decimal,
+    /// Order price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Average execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub avg_price: Decimal,
+    /// Order side.
+    pub side: BinanceSide,
+    /// Venue position side. `BOTH` denotes One-way Mode.
+    pub position_side: Ustr,
+    /// Venue order status.
+    pub status: Ustr,
+    /// Venue time in force.
+    pub time_in_force: Ustr,
+    /// Current venue order type.
+    #[serde(rename = "type")]
+    pub order_type: Ustr,
+    /// Original venue order type.
+    pub orig_type: Ustr,
+    /// Whether the order can only reduce the position.
+    pub reduce_only: bool,
+    /// Order creation time in milliseconds.
+    pub time: i64,
+    /// Last update time in milliseconds.
+    pub update_time: i64,
+}
+
+/// Margin order from `GET /papi/v1/margin/order`.
+///
+/// The venue string `"null"` deserializes to `None` in both prevention fields.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiMarginAccountOrder {
+    /// Trading pair symbol.
+    pub symbol: Ustr,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Client order ID.
+    pub client_order_id: String,
+    /// Original order quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub orig_qty: Decimal,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub executed_qty: Decimal,
+    /// Cumulative executed quote quantity. Preserves the negative value Binance uses when this
+    /// quantity is unavailable for a historical order.
+    #[serde(
+        rename = "cummulativeQuoteQty",
+        deserialize_with = "deserialize_exact_decimal"
+    )]
+    pub cumulative_quote_qty: Decimal,
+    /// Iceberg quantity in the base asset, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub iceberg_qty: Option<Decimal>,
+    /// Order price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Stop price, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub stop_price: Option<Decimal>,
+    /// Order side.
+    pub side: BinanceSide,
+    /// Venue order status.
+    pub status: Ustr,
+    /// Venue time in force.
+    pub time_in_force: Ustr,
+    /// Venue order type.
+    #[serde(rename = "type")]
+    pub order_type: Ustr,
+    /// Whether the order is working.
+    pub is_working: bool,
+    /// Venue account ID, if reported.
+    #[serde(default)]
+    pub account_id: Option<i64>,
+    /// Venue self-trade prevention mode, if reported.
+    #[serde(default)]
+    pub self_trade_prevention_mode: Option<Ustr>,
+    /// Prevented match ID, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_prevented_match_id")]
+    pub prevented_match_id: Option<String>,
+    /// Prevented base quantity, if reported.
+    #[serde(
+        default,
+        rename = "preventedQuantity",
+        deserialize_with = "deserialize_optional_prevented_qty"
+    )]
+    pub prevented_qty: Option<Decimal>,
+    /// Order event time in milliseconds.
+    pub time: i64,
+    /// Last update time in milliseconds.
+    pub update_time: i64,
 }
 
 /// USD-M trade from the array returned by `GET /papi/v1/um/userTrades`.

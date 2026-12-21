@@ -43,8 +43,9 @@ use nautilus_binance::{
     papi::http::{
         BinancePapiHttpError, BinancePapiHttpResult, BinanceRawPapiHttpClient,
         models::{
-            BinancePapiCmAccountTrade, BinancePapiCmPositionRisk, BinancePapiMarginAccountTrade,
-            BinancePapiUmAccountTrade, BinancePapiUmPositionRisk,
+            BinancePapiCmAccountTrade, BinancePapiCmOrder, BinancePapiCmPositionRisk,
+            BinancePapiMarginAccountOrder, BinancePapiMarginAccountTrade,
+            BinancePapiUmAccountTrade, BinancePapiUmOrder, BinancePapiUmPositionRisk,
         },
     },
     spot::{
@@ -167,7 +168,7 @@ async fn test_signed_query_assembly(
 #[rstest]
 #[tokio::test]
 async fn test_signed_papi_um_position_risk() {
-    let positions: Vec<BinancePapiUmPositionRisk> = get_signed_papi_list(
+    let positions: Vec<BinancePapiUmPositionRisk> = get_signed_papi(
         "/papi/v1/um/positionRisk",
         None,
         include_str!("../../test_data/papi/http_json/um_position_risk_response.json"),
@@ -196,7 +197,7 @@ async fn test_signed_papi_um_position_risk() {
 #[rstest]
 #[tokio::test]
 async fn test_signed_papi_cm_position_risk() {
-    let positions: Vec<BinancePapiCmPositionRisk> = get_signed_papi_list(
+    let positions: Vec<BinancePapiCmPositionRisk> = get_signed_papi(
         "/papi/v1/cm/positionRisk",
         None,
         include_str!("../../test_data/papi/http_json/cm_position_risk_response.json"),
@@ -239,8 +240,207 @@ async fn test_signed_papi_cm_position_risk() {
 
 #[rstest]
 #[tokio::test]
+async fn test_signed_papi_um_order() {
+    let order: BinancePapiUmOrder = get_signed_papi(
+        "/papi/v1/um/order",
+        Some(&[("symbol", "SOLUSDT"), ("origClientOrderId", "um-gtd-49")]),
+        include_str!("../../test_data/papi/http_json/um_order_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        order,
+        BinancePapiUmOrder {
+            symbol: Ustr::from("SOLUSDT"),
+            order_id: 9_007_199_254_741_049,
+            client_order_id: "um-gtd-49".to_string(),
+            orig_qty: dec!(20.125),
+            executed_qty: dec!(4.375),
+            cum_quote: dec!(701.640625000000000001),
+            price: dec!(160.875),
+            avg_price: dec!(160.375),
+            side: BinanceSide::Buy,
+            position_side: Ustr::from("BOTH"),
+            status: Ustr::from("PARTIALLY_FILLED"),
+            time_in_force: Ustr::from("GTD"),
+            order_type: Ustr::from("LIMIT"),
+            orig_type: Ustr::from("STOP"),
+            reduce_only: true,
+            self_trade_prevention_mode: Some(Ustr::from("EXPIRE_MAKER")),
+            good_till_date: Some(1_790_000_997_000),
+            price_match: Some(Ustr::from("QUEUE_5")),
+            time: 1_790_000_049_537,
+            update_time: 1_790_000_054_928,
+        },
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_order() {
+    let order: BinancePapiCmOrder = get_signed_papi(
+        "/papi/v1/cm/order",
+        Some(&[("symbol", "ETHUSD_PERP"), ("orderId", "9007199254741051")]),
+        include_str!("../../test_data/papi/http_json/cm_order_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        order,
+        BinancePapiCmOrder {
+            symbol: Ustr::from("ETHUSD_PERP"),
+            order_id: 9_007_199_254_741_051,
+            client_order_id: "cm-order-51".to_string(),
+            pair: Ustr::from("ETHUSD"),
+            orig_qty: dec!(14),
+            executed_qty: dec!(7),
+            cum_base: dec!(0.022507528393490001),
+            price: dec!(3110.25),
+            avg_price: dec!(3110.07),
+            side: BinanceSide::Buy,
+            position_side: Ustr::from("LONG"),
+            status: Ustr::from("PARTIALLY_FILLED"),
+            time_in_force: Ustr::from("GTC"),
+            order_type: Ustr::from("LIMIT"),
+            orig_type: Ustr::from("TAKE_PROFIT"),
+            reduce_only: false,
+            time: 1_790_000_051_842,
+            update_time: 1_790_000_052_906,
+        },
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_margin_account_order() {
+    let order: BinancePapiMarginAccountOrder = get_signed_papi(
+        "/papi/v1/margin/order",
+        Some(&[("symbol", "BNBFDUSD"), ("orderId", "9007199254741043")]),
+        include_str!("../../test_data/papi/http_json/margin_account_order_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        order,
+        BinancePapiMarginAccountOrder {
+            symbol: Ustr::from("BNBFDUSD"),
+            order_id: 9_007_199_254_741_043,
+            client_order_id: "margin-iceberg-43".to_string(),
+            orig_qty: dec!(1.25),
+            executed_qty: dec!(0.500000000000000001),
+            cumulative_quote_qty: dec!(312.625),
+            iceberg_qty: Some(dec!(0.125)),
+            price: dec!(625.25),
+            stop_price: Some(dec!(621.75)),
+            side: BinanceSide::Sell,
+            status: Ustr::from("EXPIRED_IN_MATCH"),
+            time_in_force: Ustr::from("GTC"),
+            order_type: Ustr::from("STOP_LOSS_LIMIT"),
+            is_working: false,
+            account_id: Some(50_043),
+            self_trade_prevention_mode: Some(Ustr::from("EXPIRE_TAKER")),
+            prevented_match_id: Some("9007199254741099".to_string()),
+            prevented_qty: Some(dec!(0.750000000000000002)),
+            time: 1_790_000_043_126,
+            update_time: 1_790_000_044_239,
+        },
+    );
+}
+
+#[fixture]
+fn order_query_edge_cases() -> HashMap<&'static str, &'static RawValue> {
+    serde_json::from_str(include_str!(
+        "../../test_data/papi/http_json/order_query_edge_cases.json"
+    ))
+    .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_order_without_metadata(
+    order_query_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let order: BinancePapiUmOrder = get_signed_papi(
+        "/papi/v1/um/order",
+        Some(&[("symbol", "SOLUSDT"), ("orderId", "9007199254741047")]),
+        order_query_edge_cases["um_without_metadata"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(order.self_trade_prevention_mode, None);
+    assert_eq!(order.good_till_date, None);
+    assert_eq!(order.price_match, None);
+}
+
+#[rstest]
+#[case::literal_null("literal_null", dec!(-1.250000000000000001), false)]
+#[case::json_null("json_null", Decimal::ZERO, true)]
+#[case::omitted("omitted", dec!(2.75), true)]
+#[tokio::test]
+async fn test_signed_papi_margin_account_order_without_prevention_values(
+    order_query_edge_cases: HashMap<&'static str, &'static RawValue>,
+    #[case] name: &str,
+    #[case] cumulative_quote_qty: Decimal,
+    #[case] is_working: bool,
+) {
+    let order: BinancePapiMarginAccountOrder = get_signed_papi(
+        "/papi/v1/margin/order",
+        Some(&[
+            ("symbol", "BNBFDUSD"),
+            ("origClientOrderId", "margin-sparse-41"),
+        ]),
+        order_query_edge_cases[name].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(order.cumulative_quote_qty, cumulative_quote_qty);
+    assert_eq!(order.is_working, is_working);
+    assert_eq!(order.iceberg_qty, None);
+    assert_eq!(order.stop_price, None);
+    assert_eq!(order.account_id, None);
+    assert_eq!(order.self_trade_prevention_mode, None);
+    assert_eq!(order.prevented_match_id, None);
+    assert_eq!(order.prevented_qty, None);
+}
+
+#[rstest]
+#[case::missing_order_id("missing_order_id", "missing field `orderId`")]
+#[case::empty_order_list("empty_order_list", "invalid length 0")]
+#[case::numeric_qty("numeric_prevented_qty", "expected a string")]
+#[case::excess_precision("inexact_prevented_qty", "high precision")]
+#[tokio::test]
+async fn test_signed_papi_margin_account_order_rejects_malformed_response(
+    order_query_edge_cases: HashMap<&'static str, &'static RawValue>,
+    #[case] name: &str,
+    #[case] expected: &str,
+) {
+    let e = get_signed_papi::<BinancePapiMarginAccountOrder>(
+        "/papi/v1/margin/order",
+        Some(&[
+            ("symbol", "BNBFDUSD"),
+            ("origClientOrderId", "margin-sparse-41"),
+        ]),
+        order_query_edge_cases[name].get(),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains(expected), "{message}");
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_signed_papi_um_account_trades() {
-    let trades: Vec<BinancePapiUmAccountTrade> = get_signed_papi_list(
+    let trades: Vec<BinancePapiUmAccountTrade> = get_signed_papi(
         "/papi/v1/um/userTrades",
         Some(&[("symbol", "ETHUSDT")]),
         include_str!("../../test_data/papi/http_json/um_account_trades_response.json"),
@@ -290,7 +490,7 @@ async fn test_signed_papi_um_account_trades() {
 #[rstest]
 #[tokio::test]
 async fn test_signed_papi_cm_account_trades() {
-    let trades: Vec<BinancePapiCmAccountTrade> = get_signed_papi_list(
+    let trades: Vec<BinancePapiCmAccountTrade> = get_signed_papi(
         "/papi/v1/cm/userTrades",
         Some(&[("pair", "ETHUSD")]),
         include_str!("../../test_data/papi/http_json/cm_account_trades_response.json"),
@@ -344,7 +544,7 @@ async fn test_signed_papi_cm_account_trades() {
 #[rstest]
 #[tokio::test]
 async fn test_signed_papi_margin_account_trades() {
-    let trades: Vec<BinancePapiMarginAccountTrade> = get_signed_papi_list(
+    let trades: Vec<BinancePapiMarginAccountTrade> = get_signed_papi(
         "/papi/v1/margin/myTrades",
         Some(&[("symbol", "ETHBTC")]),
         include_str!("../../test_data/papi/http_json/margin_account_trades_response.json"),
@@ -398,7 +598,7 @@ fn account_trade_edge_cases() -> HashMap<&'static str, &'static RawValue> {
 async fn test_signed_papi_account_trades_empty(
     account_trade_edge_cases: HashMap<&'static str, &'static RawValue>,
 ) {
-    let trades: Vec<BinancePapiUmAccountTrade> = get_signed_papi_list(
+    let trades: Vec<BinancePapiUmAccountTrade> = get_signed_papi(
         "/papi/v1/um/userTrades",
         Some(&[("symbol", "ETHUSDT")]),
         account_trade_edge_cases["empty"].get(),
@@ -414,7 +614,7 @@ async fn test_signed_papi_account_trades_empty(
 async fn test_signed_papi_account_trades_reject_malformed_response(
     account_trade_edge_cases: HashMap<&'static str, &'static RawValue>,
 ) {
-    let e = get_signed_papi_list::<BinancePapiMarginAccountTrade>(
+    let e = get_signed_papi::<Vec<BinancePapiMarginAccountTrade>>(
         "/papi/v1/margin/myTrades",
         Some(&[("symbol", "LTCUSDT")]),
         account_trade_edge_cases["margin_invalid_commission"].get(),
@@ -429,11 +629,11 @@ async fn test_signed_papi_account_trades_reject_malformed_response(
     assert!(message.contains("Invalid decimal"), "{message}");
 }
 
-async fn get_signed_papi_list<T: DeserializeOwned>(
+async fn get_signed_papi<T: DeserializeOwned>(
     path: &str,
     params: Option<&[(&str, &str)]>,
     body: &'static str,
-) -> BinancePapiHttpResult<Vec<T>> {
+) -> BinancePapiHttpResult<T> {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let requests = captured.clone();
 

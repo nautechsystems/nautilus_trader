@@ -18,11 +18,13 @@ use std::borrow::Cow;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, de};
 
+const NULL_PREVENTION_VALUE: &str = "null";
+
 pub(super) fn deserialize_exact_decimal<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let DecimalToken(value) = DecimalToken::deserialize(deserializer)?;
+    let StringToken(value) = StringToken::deserialize(deserializer)?;
     Decimal::from_str_exact(&value).map_err(de::Error::custom)
 }
 
@@ -32,13 +34,40 @@ pub(super) fn deserialize_optional_exact_decimal<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let value = Option::<DecimalToken<'_>>::deserialize(deserializer)?;
+    parse_optional_exact_decimal(Option::<StringToken<'_>>::deserialize(deserializer)?)
+}
+
+pub(super) fn deserialize_optional_prevented_match_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<StringToken<'_>>::deserialize(deserializer)?;
+    Ok(value
+        .filter(|value| value.0 != NULL_PREVENTION_VALUE)
+        .map(|value| value.0.into_owned()))
+}
+
+pub(super) fn deserialize_optional_prevented_qty<'de, D>(
+    deserializer: D,
+) -> Result<Option<Decimal>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<StringToken<'_>>::deserialize(deserializer)?;
+    parse_optional_exact_decimal(value.filter(|value| value.0 != NULL_PREVENTION_VALUE))
+}
+
+fn parse_optional_exact_decimal<E: de::Error>(
+    value: Option<StringToken<'_>>,
+) -> Result<Option<Decimal>, E> {
     value
         .filter(|value| !value.0.is_empty())
-        .map(|value| Decimal::from_str_exact(&value.0).map_err(de::Error::custom))
+        .map(|value| Decimal::from_str_exact(&value.0).map_err(E::custom))
         .transpose()
 }
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct DecimalToken<'a>(#[serde(borrow)] Cow<'a, str>);
+struct StringToken<'a>(#[serde(borrow)] Cow<'a, str>);
