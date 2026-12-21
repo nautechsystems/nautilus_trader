@@ -1671,6 +1671,36 @@ mod tests {
         assert!(order.pacing[1].as_str().starts_with("binance:orders"));
     }
 
+    #[rstest]
+    #[case("cm/algo/algoOrder", "algoId=2146760", 1)]
+    #[case("cm/algo/openAlgoOrders", "symbol=BTCUSD_PERP", 1)]
+    #[case("cm/algo/openAlgoOrders", "algoType=CONDITIONAL", 40)]
+    #[case("cm/algo/allAlgoOrders", "symbol=BTCUSD_PERP", 5)]
+    fn test_rate_limit_keys_cm_algo_queries(
+        #[values("", "/papi/v1/")] prefix: &str,
+        #[case] route: &str,
+        #[case] query: &str,
+        #[case] weight: usize,
+    ) {
+        let client = BinanceRawPapiHttpClient::new(
+            BinanceEnvironment::Live,
+            None,
+            None,
+            Some("http://127.0.0.1:9999".to_string()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let path = format!("{prefix}{route}");
+        let keys = client.rate_limit_keys(&Method::GET, &path, query, false);
+        assert_eq!(
+            keys.pacing,
+            vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight]
+        );
+    }
+
     #[tokio::test]
     async fn test_download_creation_requires_full_ip_weight_before_dispatch() {
         let requests = Arc::new(Mutex::new(Vec::new()));

@@ -115,11 +115,12 @@ pub(crate) fn papi_route(path: &str) -> &str {
 ///
 /// PAPI charges route-specific IP weight for mutating requests as well as reads, including
 /// order placement and amendment, so every route is matched on both method and path.
-/// Parameter-dependent costs follow the official catalog: `um/openOrders`, `cm/openOrders`,
-/// `um/algo/openAlgoOrders`, `cm/conditional/allOrders`, and `cm/conditional/openOrders` cost 1
-/// with a `symbol` and 40 without one, `um/apiTradingStatus` costs 1 with a `symbol` and 10 without, `um/forceOrders`
-/// and `cm/forceOrders` cost 20 with a `symbol` and 50 without, and `cm/allOrders` and
-/// `cm/userTrades` cost 20 with a `symbol` and 40 with a `pair`.
+///
+/// - `um/openOrders`, `cm/openOrders`, `um/algo/openAlgoOrders`, `cm/algo/openAlgoOrders`,
+///   `cm/conditional/allOrders`, and `cm/conditional/openOrders` cost 1 with a `symbol` and 40 without.
+/// - `um/apiTradingStatus` costs 1 with a `symbol` and 10 without.
+/// - `um/forceOrders` and `cm/forceOrders` cost 20 with a `symbol` and 50 without.
+/// - `cm/allOrders` and `cm/userTrades` cost 20 with a `symbol` and 40 with a `pair`.
 ///
 /// References:
 /// - <https://developers.binance.com/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade>
@@ -156,11 +157,12 @@ pub(crate) fn request_weight_papi(method: &Method, path: &str, query: &str) -> u
             | "margin/orderList",
         ) => 5,
         (&Method::GET, "margin/marginInterestHistory" | "margin/forceOrders") => 1,
-        (&Method::GET, "um/allOrders" | "um/algo/allAlgoOrders") => 5,
+        (&Method::GET, "um/allOrders" | "um/algo/allAlgoOrders" | "cm/algo/allAlgoOrders") => 5,
         (&Method::GET, "um/leverageBracket" | "cm/leverageBracket" | "cm/positionRisk") => 1,
         (
             &Method::GET,
             "um/algo/algoOrder"
+            | "cm/algo/algoOrder"
             | "um/order"
             | "um/openOrder"
             | "um/orderAmendment"
@@ -175,6 +177,7 @@ pub(crate) fn request_weight_papi(method: &Method, path: &str, query: &str) -> u
             "um/openOrders"
             | "cm/openOrders"
             | "um/algo/openAlgoOrders"
+            | "cm/algo/openAlgoOrders"
             | "cm/conditional/allOrders"
             | "cm/conditional/openOrders",
         ) => {
