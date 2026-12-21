@@ -31,6 +31,7 @@ use jiff::{Timestamp, tz::Offset};
 use nautilus_core::{
     AtomicMap, UnixNanos,
     datetime::NANOSECONDS_IN_SECOND,
+    serialization::deserialize_decimal_or_zero,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
@@ -50,6 +51,7 @@ use nautilus_network::{
     retry::{RetryConfig, RetryManager},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
@@ -72,7 +74,7 @@ use crate::{
         urls,
     },
     http::{
-        error::{Error, Result},
+        error::{Error, FillPageError, Result},
         models::{
             Account, AccountsResponse, CancelOrdersResponse, CfmBalanceSummary,
             CfmBalanceSummaryResponse, CfmPositionResponse, CfmPositionsResponse,
@@ -624,7 +626,10 @@ impl CoinbaseRawHttpClient {
     /// parameter directly). Stops once the configured `limit` is reached.
     pub async fn fetch_all_orders(&self, query: &OrderListQuery) -> Result<Vec<Order>> {
         let status = query.open_only.then_some(ORDER_STATUS_OPEN);
-        self.fetch_orders(query, status, false).await
+        let mut orders = Vec::new();
+        self.collect_order_pages(query, status, false, &mut orders)
+            .await?;
+        Ok(orders)
     }
 
     pub(crate) async fn fetch_orders_for_reconciliation(
@@ -633,16 +638,19 @@ impl CoinbaseRawHttpClient {
         status: Option<CoinbaseOrderStatus>,
     ) -> Result<Vec<Order>> {
         let status = status.as_ref().map(AsRef::as_ref);
-        self.fetch_orders(query, status, true).await
+        let mut orders = Vec::new();
+        self.collect_order_pages(query, status, true, &mut orders)
+            .await?;
+        Ok(orders)
     }
 
-    async fn fetch_orders(
+    pub(crate) async fn collect_order_pages(
         &self,
         query: &OrderListQuery,
         status: Option<&str>,
         require_complete: bool,
-    ) -> Result<Vec<Order>> {
-        let mut collected: Vec<Order> = Vec::new();
+        collected: &mut Vec<Order>,
+    ) -> Result<()> {
         let mut cursor = String::new();
         let mut seen_cursors = HashSet::new();
         let start = query
@@ -710,67 +718,87 @@ impl CoinbaseRawHttpClient {
             cursor = response.cursor;
         }
 
-        Ok(collected)
+        Ok(())
     }
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
-        self.fetch_fills_by_product_type(query, None).await
+        let mut fills = Vec::new();
+        self.collect_fill_pages(query, None, false, &mut fills)
+            .await
+            .map_err(Error::from)?;
+        Ok(fills)
     }
 
-    pub(crate) async fn fetch_fills_by_product_type(
+    pub(crate) async fn collect_fill_pages(
         &self,
         query: &FillListQuery,
         product_type: Option<CoinbaseProductType>,
-    ) -> Result<Vec<Fill>> {
+        require_complete: bool,
+        collected: &mut Vec<Fill>,
+    ) -> std::result::Result<(), FillPageError> {
         let product_type = product_type.map(|kind| kind.to_string());
         let product_id = query.product_id.as_deref();
         let order_id = query.venue_order_id.as_deref();
-        let mut collected: Vec<Fill> = Vec::new();
-        let mut cursor: Option<String> = None;
+        let start = query
+            .start
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let end = query
+            .end
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let limit = query.limit.map(|limit| limit.to_string());
+
+        // List Fills rejects combined selectors, so use `order_ids` and filter the product locally
+        let selector = match order_id {
+            Some(_) => (QUERY_KEY_ORDER_IDS, order_id),
+            None => (QUERY_KEY_PRODUCT_IDS, product_id),
+        };
+
+        let filters = [
+            selector,
+            ("product_types", product_type.as_deref()),
+            (QUERY_KEY_START_SEQUENCE_TIMESTAMP, start.as_deref()),
+            (QUERY_KEY_END_SEQUENCE_TIMESTAMP, end.as_deref()),
+            (QUERY_KEY_LIMIT, limit.as_deref()),
+        ];
+
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
 
         loop {
-            let start_str = query
-                .start
-                .map(|s| s.display_with_offset(Offset::UTC).to_string());
-            let end_str = query
-                .end
-                .map(|e| e.display_with_offset(Offset::UTC).to_string());
-            let limit_str = query.limit.map(|l| l.to_string());
-
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-
-            // List Fills rejects combined order and product selectors, so use `order_ids`
-            // to bound the request and apply the product filter locally.
-            if let Some(order_id) = order_id {
-                pairs.push((QUERY_KEY_ORDER_IDS, order_id));
-            } else if let Some(product_id) = product_id {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, product_id));
-            }
-
-            if let Some(product_type) = product_type.as_deref() {
-                pairs.push(("product_types", product_type));
-            }
-
-            if let Some(s) = start_str.as_deref() {
-                pairs.push((QUERY_KEY_START_SEQUENCE_TIMESTAMP, s));
-            }
-
-            if let Some(e) = end_str.as_deref() {
-                pairs.push((QUERY_KEY_END_SEQUENCE_TIMESTAMP, e));
-            }
-
-            if let Some(l) = limit_str.as_deref() {
-                pairs.push((QUERY_KEY_LIMIT, l));
-            }
-
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
-                pairs.push((QUERY_KEY_CURSOR, c));
-            }
-
+            let cursor_filter = (!cursor.is_empty()).then_some(cursor.as_str());
+            let pairs: Vec<_> = filters
+                .into_iter()
+                .chain([(QUERY_KEY_CURSOR, cursor_filter)])
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_fills(&query_str).await?;
-            let mut response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            if require_complete && json["proof_token_required"] == true {
+                return Err(Error::decode("Coinbase fill list requires a proof token").into());
+            }
+
+            let mut response = if require_complete {
+                FillsResponse::deserialize(&json).map_err(|decode_error| {
+                    if let Some(error) = fill_commission_decode_error(&json) {
+                        return FillPageError::Commission(error);
+                    }
+
+                    let fills = json["fills"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| Fill::deserialize(row).ok())
+                        .collect();
+                    FillPageError::Malformed {
+                        error: decode_error,
+                        fills,
+                    }
+                })?
+            } else {
+                serde_json::from_value::<FillsResponse>(json).map_err(Error::Serde)?
+            };
+
             if let (Some(order_id), Some(product_id)) = (order_id, product_id) {
                 response.fills.retain(|fill| {
                     fill.order_id == order_id && fill.product_id.as_str() == product_id
@@ -789,10 +817,15 @@ impl CoinbaseRawHttpClient {
             if response.cursor.is_empty() {
                 break;
             }
-            cursor = Some(response.cursor);
+
+            if require_complete && !seen_cursors.insert(response.cursor.clone()) {
+                return Err(Error::decode("Coinbase fill list cursor did not advance").into());
+            }
+
+            cursor = response.cursor;
         }
 
-        Ok(collected)
+        Ok(())
     }
 
     /// Creates a new order via `POST /orders`.
@@ -833,6 +866,14 @@ impl CoinbaseRawHttpClient {
         let json = self.post("/orders/edit", &body).await?;
         serde_json::from_value(json).map_err(Error::Serde)
     }
+}
+
+fn fill_commission_decode_error(page: &Value) -> Option<serde_json::Error> {
+    page["fills"]
+        .as_array()?
+        .iter()
+        .filter_map(|fill| fill.get("commission"))
+        .find_map(|commission| deserialize_decimal_or_zero(commission).err())
 }
 
 fn validate_order_page(page: &Value) -> Result<()> {

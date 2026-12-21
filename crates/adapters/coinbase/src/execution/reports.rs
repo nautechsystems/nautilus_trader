@@ -28,11 +28,12 @@ use nautilus_common::{
 };
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
-    identifiers::{InstrumentId, Symbol},
+    identifiers::{InstrumentId, Symbol, VenueOrderId},
     instruments::InstrumentAny,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
+use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::CoinbaseExecutionClient;
@@ -42,8 +43,8 @@ use crate::{
         enums::{CoinbaseOrderStatus, CoinbaseProductType},
     },
     http::{
-        error::Error as CoinbaseHttpError,
-        models::{CfmPosition, Order as CoinbaseOrder},
+        error::{Error as CoinbaseHttpError, FillPageError},
+        models::{CfmPosition, Fill as CoinbaseFill, Order as CoinbaseOrder},
         parse::{
             CoinbaseFillCommissionError, parse_cfm_position_status_report, parse_fill_report,
             parse_order_status_report, parse_rfc3339_timestamp,
@@ -125,22 +126,27 @@ impl CoinbaseExecutionClient {
     pub(super) async fn collect_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
-        startup_scope: Option<&AHashSet<InstrumentId>>,
-    ) -> anyhow::Result<(Vec<OrderStatusReport>, bool)> {
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
         if self.skip_report_target(cmd.instrument_id, "order") {
-            return Ok((Vec::new(), true));
+            return Ok(Vec::new());
         }
 
-        let (orders, history_count) = self
-            .fetch_orders_for_reports(cmd)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))?;
+        let orders = self.fetch_orders_for_reports(cmd, false).await?;
+        let (reports, _) = self.order_status_reports(cmd, orders, None, None).await?;
+        Ok(reports)
+    }
 
+    async fn order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        (orders, history_count, mut complete): (Vec<CoinbaseOrder>, usize, bool),
+        startup_scope: Option<&AHashSet<InstrumentId>>,
+        fills: Option<&mut Vec<FillReport>>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, bool)> {
         let instruments = self.instruments_cache.load();
         let ts_init = self.clock.get_time_ns();
         let mut reports = Vec::with_capacity(orders.len());
         let mut report_indices = AHashMap::new();
-        let mut complete = true;
 
         for (index, order) in orders.iter().enumerate() {
             if cmd
@@ -172,20 +178,35 @@ impl CoinbaseExecutionClient {
                 &mut reports,
                 &mut report_indices,
                 order.order_id.as_str(),
-                report,
-                within_window,
+                OrderReportEntry {
+                    report,
+                    include_closed: within_window,
+                    fills_required: order.number_of_fills,
+                    fill_qty_remaining: None,
+                },
             );
+        }
+
+        if let Some(fills) = fills {
+            self.collect_fill_order_reports(fills, &mut reports, &mut report_indices, cmd)
+                .await?;
+            complete &= retain_bounded_fills(fills, &mut reports, &report_indices);
         }
 
         let reports: Vec<_> = reports
             .into_iter()
-            .filter_map(|(report, within_window)| {
-                complete &= report.is_some() || !within_window;
+            .filter_map(|entry| {
+                let OrderReportEntry {
+                    report,
+                    include_closed,
+                    ..
+                } = entry;
+                complete &= report.is_some() || !include_closed;
                 let report = report?;
                 let include = if cmd.open_only {
                     report.order_status.is_open() || report.order_status.is_inflight()
                 } else {
-                    !report.order_status.is_closed() || within_window
+                    !report.order_status.is_closed() || include_closed
                 };
 
                 include.then_some(report)
@@ -202,7 +223,8 @@ impl CoinbaseExecutionClient {
     async fn fetch_orders_for_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
-    ) -> Result<(Vec<CoinbaseOrder>, usize), CoinbaseHttpError> {
+        allow_partial_history: bool,
+    ) -> anyhow::Result<(Vec<CoinbaseOrder>, usize, bool)> {
         let history_query = OrderListQuery {
             product_id: cmd.instrument_id.map(|id| id.symbol.to_string()),
             start: cmd.start.map(|ts| ts.to_datetime_utc()),
@@ -211,39 +233,53 @@ impl CoinbaseExecutionClient {
         };
 
         let http = &self.http_client.inner;
-        let history = http.fetch_orders_for_reconciliation(&history_query, None);
+        let mut orders = Vec::new();
+
+        let history = async {
+            let result = http
+                .collect_order_pages(&history_query, None, true, &mut orders)
+                .await;
+            history_source_complete("orders", result, allow_partial_history)
+        };
+
         if !cmd.open_only && cmd.start.is_none() && cmd.end.is_none() {
-            let orders = history.await?;
+            let complete = history.await?;
             let history_count = orders.len();
-            return Ok((orders, history_count));
+            return Ok((orders, history_count, complete));
         }
 
-        // Coinbase rejects combinations of active status selectors. Creation-time bounds
-        // would exclude older working orders, so each active status gets a date-free query.
+        // Creation-time bounds would exclude older working orders, and Coinbase rejects
+        // combinations of active selectors. Each active status gets a date-free query.
         let active_query = OrderListQuery {
             product_id: history_query.product_id.clone(),
             ..Default::default()
         };
 
-        let active_queries = ORDER_STATUSES_ACTIVE
-            .into_iter()
-            .map(|status| http.fetch_orders_for_reconciliation(&active_query, Some(status)));
-        let active = try_join_all(active_queries);
+        let active =
+            async {
+                try_join_all(ORDER_STATUSES_ACTIVE.into_iter().map(|status| {
+                    http.fetch_orders_for_reconciliation(&active_query, Some(status))
+                }))
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))
+            };
+
         if cmd.open_only {
             let orders = active.await?.into_iter().flatten().collect();
-            return Ok((orders, 0));
+            return Ok((orders, 0, true));
         }
 
-        let (mut orders, active_orders) = tokio::try_join!(history, active)?;
+        let (complete, active_orders) = tokio::try_join!(history, active)?;
         let history_count = orders.len();
         orders.extend(active_orders.into_iter().flatten());
-        Ok((orders, history_count))
+        Ok((orders, history_count, complete))
     }
 
     pub(super) async fn collect_fill_reports(
         &self,
         cmd: &GenerateFillReports,
         startup_scope: Option<&AHashSet<InstrumentId>>,
+        allow_partial_history: bool,
     ) -> anyhow::Result<(Vec<FillReport>, bool)> {
         if self.skip_report_target(cmd.instrument_id, "fill") {
             return Ok((Vec::new(), true));
@@ -257,18 +293,42 @@ impl CoinbaseExecutionClient {
             ..Default::default()
         };
 
-        let fills = self
+        let mut fills = Vec::new();
+        let result = self
             .http_client
             .inner
-            .fetch_fills_by_product_type(&query, Some(self.report_product_type()))
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch fills: {e}"))?;
+            .collect_fill_pages(
+                &query,
+                Some(self.report_product_type()),
+                allow_partial_history,
+                &mut fills,
+            )
+            .await;
+
+        let (result, unreported_fills) = match result {
+            Ok(()) => (Ok(()), Vec::new()),
+            Err(FillPageError::Source(source_error)) => (Err(source_error), Vec::new()),
+            Err(FillPageError::Malformed { error, fills }) => {
+                (Err(CoinbaseHttpError::Serde(error)), fills)
+            }
+            Err(error @ FillPageError::Commission(_)) => return Err(error.into()),
+        };
+
+        let mut complete = history_source_complete("fills", result, allow_partial_history)?;
         let instruments = self.instruments_cache.load();
         let ts_init = self.clock.get_time_ns();
-        let mut reports = Vec::with_capacity(fills.len());
-        let mut complete = true;
+        let mut reports: Vec<FillReport> = Vec::with_capacity(fills.len());
+        let bounded_start = cmd.start.filter(|_| allow_partial_history);
+        let mut execution_indices = AHashMap::new();
+        let mut report_count = 0;
 
-        for fill in &fills {
+        // Validate decodable rows from a failed page without adding them to the result.
+        let fill_rows = fills
+            .iter()
+            .map(|fill| (fill, true))
+            .chain(unreported_fills.iter().map(|fill| (fill, false)));
+
+        for (fill, reportable) in fill_rows {
             let instrument = instruments.get(fill.product_id.as_str());
 
             if self.skip_report_product(
@@ -281,32 +341,67 @@ impl CoinbaseExecutionClient {
                 continue;
             }
 
+            if bounded_start.is_some_and(|start| {
+                parse_rfc3339_timestamp(&fill.trade_time).is_ok_and(|trade_time| trade_time < start)
+            }) {
+                continue;
+            }
+
             let Some(instrument) = instrument else {
                 log::warn!("Coinbase fill instrument {} is not loaded", fill.product_id);
                 complete = false;
                 continue;
             };
 
-            match parse_fill_report(fill, instrument, self.core.account_id, ts_init) {
-                Ok(report) => reports.push(report),
-                Err(e) if e.is::<CoinbaseFillCommissionError>() => {
-                    let context = format!(
-                        "Failed to report Coinbase fill {} for {}: {e:#}",
-                        fill.trade_id, fill.product_id,
-                    );
-                    return Err(e.context(context));
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to parse Coinbase fill {} for {}: {e}",
-                        fill.trade_id,
-                        fill.product_id
-                    );
-                    complete = false;
+            let mut report =
+                match parse_fill_report(fill, instrument, self.core.account_id, ts_init) {
+                    Ok(report) => report,
+                    Err(e) if e.is::<CoinbaseFillCommissionError>() => {
+                        let context = format!(
+                            "Failed to report Coinbase fill {} for {}: {e:#}",
+                            fill.trade_id, fill.product_id,
+                        );
+                        return Err(e.context(context));
+                    }
+                    Err(e) if reportable => {
+                        log::warn!(
+                            "Failed to parse Coinbase fill {} for {}: {e}",
+                            fill.trade_id,
+                            fill.product_id
+                        );
+                        complete = false;
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+
+            if bounded_start.is_some() {
+                match execution_indices.entry((report.venue_order_id, report.trade_id)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((reports.len(), fill, None));
+                    }
+                    Entry::Occupied(entry) => {
+                        let (index, previous_fill, size_in_other_unit) = entry.into_mut();
+                        let previous = &reports[*index];
+                        report.report_id = previous.report_id;
+                        report.ts_init = previous.ts_init;
+                        anyhow::ensure!(
+                            report == *previous
+                                && fill_amounts_match(fill, previous_fill, size_in_other_unit)?,
+                            "Conflicting Coinbase fill {} for order {}",
+                            report.trade_id,
+                            report.venue_order_id,
+                        );
+                        continue;
+                    }
                 }
             }
+
+            reports.push(report);
+            report_count += usize::from(reportable);
         }
 
+        reports.truncate(report_count);
         Ok((reports, complete))
     }
 
@@ -399,12 +494,17 @@ impl CoinbaseExecutionClient {
             (!instrument_ids.is_empty()).then(|| instrument_ids.iter().copied().collect());
         let startup_scope = startup_scope.as_ref();
 
-        let ((order_reports, orders_complete), (fill_reports, fills_complete), position_reports) =
-            tokio::try_join!(
-                self.collect_order_status_reports(&order_cmd, startup_scope),
-                self.collect_fill_reports(&fill_cmd, startup_scope),
-                self.collect_position_status_reports(&position_cmd, startup_scope),
-            )?;
+        let bounded = start.is_some();
+        let (orders, (mut fill_reports, fills_complete), position_reports) = tokio::try_join!(
+            self.fetch_orders_for_reports(&order_cmd, bounded),
+            self.collect_fill_reports(&fill_cmd, startup_scope, bounded),
+            self.collect_position_status_reports(&position_cmd, startup_scope),
+        )?;
+
+        let companion_fills = bounded.then_some(&mut fill_reports);
+        let (order_reports, orders_complete) = self
+            .order_status_reports(&order_cmd, orders, startup_scope, companion_fills)
+            .await?;
 
         log::info!("Received {} FillReports", fill_reports.len());
         log::info!("Received {} PositionReports", position_reports.len());
@@ -417,9 +517,9 @@ impl CoinbaseExecutionClient {
             None,
         );
 
-        // The order query bounds creation time, which cannot certify a complete report window
-        if !orders_complete || !fills_complete {
-            mass_status.set_report_window(start, false);
+        let complete = orders_complete && fills_complete;
+        if bounded || !complete {
+            mass_status.set_report_window(start, complete);
         }
 
         mass_status.add_order_reports(order_reports);
@@ -427,6 +527,112 @@ impl CoinbaseExecutionClient {
         mass_status.add_position_reports(position_reports);
 
         Ok(Some(mass_status))
+    }
+
+    async fn collect_fill_order_reports(
+        &self,
+        fills: &[FillReport],
+        reports: &mut Vec<OrderReportEntry>,
+        indices: &mut AHashMap<&str, usize>,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<()> {
+        let mut requested = AHashSet::new();
+        let instruments = self.instruments_cache.load();
+        let fill_products: AHashSet<_> = fills
+            .iter()
+            .map(|fill| (fill.venue_order_id, fill.instrument_id.symbol.inner()))
+            .collect();
+
+        for fill in fills {
+            let order_id = fill.venue_order_id;
+            let id = order_id.inner().as_str();
+            let listed = indices.get(id).map(|index| &reports[*index]);
+            let listed_report = listed.and_then(|entry| entry.report.as_ref());
+            if listed_report.is_some_and(|report| {
+                report.order_side.is_some() || report.instrument_id != fill.instrument_id
+            }) || !requested.insert(order_id)
+            {
+                continue;
+            }
+
+            let terminal_seen = listed.is_some_and(|entry| {
+                entry
+                    .report
+                    .as_ref()
+                    .is_none_or(|report| report.order_status.is_closed())
+            });
+
+            let listed_product = listed_report.map(|report| report.instrument_id.symbol.inner());
+
+            let Some(companion) = self
+                .fetch_fill_order_report(
+                    order_id,
+                    &fill_products,
+                    listed_product,
+                    terminal_seen,
+                    &instruments,
+                    cmd,
+                )
+                .await?
+            else {
+                continue;
+            };
+
+            merge_fill_order_report(reports, indices, id, companion);
+        }
+
+        Ok(())
+    }
+
+    async fn fetch_fill_order_report(
+        &self,
+        order_id: VenueOrderId,
+        fill_products: &AHashSet<(VenueOrderId, Ustr)>,
+        listed_product: Option<Ustr>,
+        terminal_seen: bool,
+        instruments: &AHashMap<String, InstrumentAny>,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Option<OrderReportEntry>> {
+        let order = match self.http_client.fetch_order(order_id).await {
+            Ok(order) => order,
+            Err(e) => {
+                log::warn!("Failed to fetch Coinbase order {order_id} for a reported fill: {e:#}");
+                return Ok(None);
+            }
+        };
+
+        if order.order_id != order_id.as_str()
+            || listed_product.is_some_and(|product| product != order.product_id)
+            || !fill_products.contains(&(order_id, order.product_id))
+        {
+            log::warn!("Coinbase Get Order response did not match order {order_id} and its fill");
+            return Ok(None);
+        }
+
+        if order.status == CoinbaseOrderStatus::Unknown {
+            log::warn!("Coinbase Get Order response for {order_id} has unknown status");
+            return Ok(None);
+        }
+
+        if terminal_seen && listed_product.is_none() && !order.status.is_terminal() {
+            return Ok(None);
+        }
+
+        let report = match self.order_report(&order, instruments, self.clock.get_time_ns(), None) {
+            Err(e) if terminal_seen || order.status.is_terminal() => {
+                log::warn!("{e:#}");
+                return Ok(None);
+            }
+            report => report?,
+        };
+
+        let within_window = order_within_report_window(&order, cmd, false);
+        Ok(report.map(|report| OrderReportEntry {
+            include_closed: within_window,
+            fills_required: order.number_of_fills,
+            fill_qty_remaining: None,
+            report: Some(report),
+        }))
     }
 
     fn targeted_order_report(
@@ -577,6 +783,46 @@ impl CoinbaseExecutionClient {
     }
 }
 
+struct OrderReportEntry {
+    report: Option<OrderStatusReport>,
+    include_closed: bool,
+    fills_required: u64,
+    fill_qty_remaining: Option<Decimal>,
+}
+
+fn fill_amounts_match<'a>(
+    fill: &'a CoinbaseFill,
+    previous: &CoinbaseFill,
+    size_in_other_unit: &mut Option<&'a str>,
+) -> anyhow::Result<bool> {
+    let previous_size = if fill.size_in_quote == previous.size_in_quote {
+        previous.size.as_str()
+    } else {
+        *size_in_other_unit.get_or_insert(fill.size.as_str())
+    };
+
+    Ok(fill.commission == previous.commission
+        && (fill.price == previous.price
+            || fill.price.parse::<Decimal>()? == previous.price.parse::<Decimal>()?)
+        && (fill.size == previous_size
+            || fill.size.parse::<Decimal>()? == previous_size.parse::<Decimal>()?))
+}
+
+fn history_source_complete(
+    kind: &str,
+    result: Result<(), CoinbaseHttpError>,
+    allow_partial_history: bool,
+) -> anyhow::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if allow_partial_history => {
+            log::warn!("Failed to fetch Coinbase historical {kind}: {e}");
+            Ok(false)
+        }
+        Err(e) => anyhow::bail!("Failed to fetch {kind}: {e}"),
+    }
+}
+
 fn order_within_report_window(
     order: &CoinbaseOrder,
     cmd: &GenerateOrderStatusReports,
@@ -592,20 +838,19 @@ fn order_within_report_window(
 }
 
 fn merge_order_report<'a>(
-    reports: &mut Vec<(Option<OrderStatusReport>, bool)>,
+    reports: &mut Vec<OrderReportEntry>,
     indices: &mut AHashMap<&'a str, usize>,
     order_id: &'a str,
-    report: Option<OrderStatusReport>,
-    within_window: bool,
+    incoming: OrderReportEntry,
 ) {
     match indices.entry(order_id) {
         Entry::Occupied(entry) => {
-            let (previous, previous_within_window) = &mut reports[*entry.get()];
-            // Either snapshot can establish the order's creation time.
-            *previous_within_window |= within_window;
+            let previous = &mut reports[*entry.get()];
+            previous.include_closed |= incoming.include_closed;
+            previous.fills_required = previous.fills_required.max(incoming.fills_required);
 
             // An absent report records a decoded terminal status whose row could not map.
-            let replace = match (previous.as_ref(), report.as_ref()) {
+            let replace = match (previous.report.as_ref(), incoming.report.as_ref()) {
                 (Some(previous), Some(report)) => {
                     order_report_progress(report) > order_report_progress(previous)
                 }
@@ -615,14 +860,101 @@ fn merge_order_report<'a>(
             };
 
             if replace {
-                *previous = report;
+                previous.report = incoming.report;
             }
         }
         Entry::Vacant(entry) => {
             entry.insert(reports.len());
-            reports.push((report, within_window));
+            reports.push(incoming);
         }
     }
+}
+
+fn merge_fill_order_report<'a>(
+    reports: &mut Vec<OrderReportEntry>,
+    indices: &mut AHashMap<&'a str, usize>,
+    order_id: &'a str,
+    companion: OrderReportEntry,
+) {
+    let side = companion
+        .report
+        .as_ref()
+        .and_then(|report| report.order_side);
+    merge_order_report(reports, indices, order_id, companion);
+
+    if let Some(report) = &mut reports[indices[order_id]].report {
+        report.order_side = report.order_side.or(side);
+    }
+}
+
+fn retain_bounded_fills(
+    fills: &mut Vec<FillReport>,
+    reports: &mut [OrderReportEntry],
+    indices: &AHashMap<&str, usize>,
+) -> bool {
+    // Before linking fills, inclusion records whether a snapshot places creation inside the window.
+    for entry in reports.iter_mut() {
+        if !entry.include_closed {
+            entry.fills_required = 0;
+        } else if entry.fills_required > 0
+            && let Some(report) = &entry.report
+            && report.order_status.is_closed()
+        {
+            entry.fill_qty_remaining = Some(report.filled_qty.as_decimal());
+        }
+    }
+
+    let mut complete = true;
+    fills.retain(|fill| {
+        let entry = indices
+            .get(fill.venue_order_id.as_str())
+            .map(|index| &mut reports[*index]);
+
+        if entry
+            .as_ref()
+            .and_then(|entry| entry.report.as_ref())
+            .is_some_and(|report| {
+                report.instrument_id != fill.instrument_id
+                    || report
+                        .order_side
+                        .is_some_and(|side| side != fill.order_side)
+            })
+        {
+            log::warn!(
+                "Coinbase fill {} does not match order {}",
+                fill.trade_id,
+                fill.venue_order_id
+            );
+            complete = false;
+            return false;
+        }
+
+        let Some(entry) = entry else {
+            complete = false;
+            return true;
+        };
+
+        let has_side = entry
+            .report
+            .as_ref()
+            .is_some_and(|report| report.order_side.is_some());
+        let usable = !fill.last_qty.is_zero() && has_side;
+        if usable {
+            entry.fills_required = entry.fills_required.saturating_sub(1);
+            entry.fill_qty_remaining = entry
+                .fill_qty_remaining
+                .map(|remaining| (remaining - fill.last_qty.as_decimal()).max(Decimal::ZERO));
+        }
+
+        entry.include_closed |= has_side;
+        complete &= usable;
+        true
+    });
+
+    complete
+        && reports.iter().all(|entry| {
+            entry.fills_required == 0 && entry.fill_qty_remaining.is_none_or(|qty| qty.is_zero())
+        })
 }
 
 fn order_report_progress(report: &OrderStatusReport) -> (bool, Quantity, Option<UnixNanos>, bool) {

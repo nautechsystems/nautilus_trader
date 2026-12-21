@@ -17,6 +17,7 @@ use std::{cell::RefCell, error::Error as _, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::AHashMap;
 use axum::http::{StatusCode, Uri};
+use jiff::tz::Offset;
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -36,6 +37,7 @@ use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
+use url::form_urlencoded;
 
 use crate::{
     CoinbaseExecutionClient, CoinbaseExecutionClientConfig,
@@ -44,7 +46,7 @@ use crate::{
         testing::load_test_fixture,
     },
     http::{
-        error::Error as CoinbaseHttpError,
+        error::{Error as CoinbaseHttpError, FillPageError},
         parse::{CoinbaseFillCommissionError, parse_instrument, parse_rfc3339_timestamp},
         query::FillListQuery,
     },
@@ -144,6 +146,16 @@ impl ReportsVenue {
 
     fn load_spot(&mut self) {
         let product = serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
+        self.client
+            .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
+    }
+
+    fn load_eth_spot(&mut self) {
+        let mut product: Value =
+            serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
+        product["product_id"] = json!("ETH-USD");
+        product["base_currency_id"] = json!("ETH");
+        let product = serde_json::from_value(product).unwrap();
         self.client
             .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
     }
@@ -866,9 +878,17 @@ async fn test_bounded_mass_status_carries_historical_incompleteness(
     #[case] historical_fill_product: &str,
 ) {
     let mut fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    fills["fills"][0]["order_id"] = json!(ORDER_ID);
+    fills["fills"][1]["order_id"] = json!(ORDER_ID);
+    fills["fills"][1]["side"] = json!("BUY");
     fills["fills"][1]["product_id"] = json!(historical_fill_product);
     let mut historical = order(historical_order_product, "SPOT", "FILLED", "historical");
     let now = get_atomic_clock_realtime().get_time_ns();
+
+    for fill in fills["fills"].as_array_mut().unwrap() {
+        fill["trade_time"] = json!(now.to_datetime_utc().to_string());
+    }
+
     historical["created_time"] = json!(now.to_datetime_utc().to_string());
 
     let mut venue = ReportsVenue::new(
@@ -942,19 +962,981 @@ async fn test_bounded_mass_status_carries_historical_incompleteness(
 }
 
 #[rstest]
+#[case::lookup(false, false, None, false)]
+#[case::listed_terminal(true, false, None, false)]
+#[case::startup(false, true, None, false)]
+#[case::recover_listed_side(true, false, Some("OPEN"), false)]
+#[case::recover_terminal_side_from_stale_working(true, false, Some("FILLED"), false)]
+#[case::withhold_contradictory_fill(false, false, None, true)]
 #[tokio::test]
-async fn test_bounded_mass_status_marks_unmapped_terminal_overlap_incomplete() {
-    let mut open = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+async fn test_bounded_mass_status_links_recent_fills_to_older_closed_order(
+    #[case] listed_terminal: bool,
+    #[case] startup: bool,
+    #[case] listed_without_side: Option<&str>,
+    #[case] side_conflict: bool,
+) {
+    let older_id = "older-closed";
+    let lookup = "/orders/historical/older-closed";
     let now = get_atomic_clock_realtime().get_time_ns();
-    open["created_time"] = json!(now.to_datetime_utc().to_string());
+    let now_rfc3339 = now.to_datetime_utc().to_string();
+    let mut fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut covered = fills["fills"][0].clone();
+    covered["order_id"] = json!(ORDER_ID);
+    covered["trade_id"] = json!("covered-trade");
+    covered["trade_time"] = json!(now_rfc3339);
+
+    for fill in fills["fills"].as_array_mut().unwrap() {
+        fill["order_id"] = json!(older_id);
+        fill["product_id"] = json!(CASH_PRODUCT);
+        fill["side"] = json!("BUY");
+        fill["trade_time"] = json!(now_rfc3339);
+    }
+
+    let fills = fills["fills"].as_array_mut().unwrap();
+    let mut older_fill = fills[0].clone();
+    older_fill["trade_id"] = json!("before-cutoff");
+    older_fill["product_id"] = json!("ETH-USD");
+    older_fill["trade_time"] = json!(
+        now.saturating_sub(DurationNanos::from_mins(120))
+            .to_datetime_utc()
+            .to_string()
+    );
+    fills.push(older_fill);
+
+    if startup {
+        let mut excluded = covered.clone();
+        excluded["order_id"] = json!("excluded");
+        excluded["product_id"] = json!("ETH-USD");
+        fills.push(excluded);
+    }
+
+    fills.push(covered);
+    if side_conflict {
+        let mut wrong_side = fills[0].clone();
+        wrong_side["trade_id"] = json!("wrong-side");
+        wrong_side["side"] = json!("SELL");
+        let mut wrong_product = fills[0].clone();
+        wrong_product["trade_id"] = json!("wrong-product");
+        wrong_product["product_id"] = json!("ETH-USD");
+        fills.insert(0, wrong_side);
+        fills.insert(0, wrong_product);
+    }
+
+    let mut closed = order(CASH_PRODUCT, "SPOT", "FILLED", older_id);
+    closed["filled_size"] = json!("0.04");
+    closed["order_configuration"]["limit_limit_gtc"]["base_size"] = json!("0.04");
+    closed["number_of_fills"] = json!("3");
+    closed["last_fill_time"] = json!(now_rfc3339);
+    let mut working = closed.clone();
+    working["status"] = json!("OPEN");
+    working["filled_size"] = json!("0.01");
+    let (mut listed, lookup_order) = match listed_without_side {
+        Some("OPEN") => (working, closed),
+        Some(_) => (closed, working),
+        None => (closed.clone(), closed),
+    };
+
+    if listed_without_side.is_some() {
+        listed["side"] = json!("UNKNOWN_ORDER_SIDE");
+    }
+
+    let mut active = active_order_pages(json!({"orders": [
+        order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID)
+    ]}));
+
+    if listed_terminal {
+        active[2].1 = json!({"orders": [listed]});
+    }
+
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", json!({"fills": fills})),
+        (lookup, json!({"order": lookup_order})),
+    ]
+    .into_iter()
+    .chain(active);
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+    if side_conflict {
+        venue.load_eth_spot();
+    }
+
+    let instrument = instrument_id(CASH_PRODUCT);
+
+    let status = if startup {
+        venue
+            .client
+            .generate_startup_mass_status(Some(60), &[instrument])
+            .await
+    } else {
+        venue.client.generate_mass_status(Some(60)).await
+    }
+    .unwrap()
+    .unwrap();
+
+    let start = status.ts_init.saturating_sub(DurationNanos::from_mins(60));
+    assert_eq!(status.lookback_start(), Some(start));
+    assert_eq!(status.reports_complete(), !side_conflict);
+
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let older_id = VenueOrderId::from(older_id);
+    let covered_id = VenueOrderId::from(ORDER_ID);
+    assert_eq!(
+        orders.keys().copied().collect::<Vec<_>>(),
+        [covered_id, older_id]
+    );
+    assert_eq!(orders[&covered_id].order_status, OrderStatus::Accepted);
+    let order = &orders[&older_id];
+    assert_eq!(order.account_id, venue.client.account_id());
+    assert_eq!(order.instrument_id, instrument);
+    assert_eq!(
+        order.client_order_id,
+        Some(ClientOrderId::from(CLIENT_ORDER_ID))
+    );
+    assert_eq!(order.order_side, Some(OrderSide::Buy));
+    assert_eq!(order.order_status, OrderStatus::Filled);
+    assert_eq!(order.filled_qty, Quantity::from("0.04"));
+    assert_eq!(
+        order.ts_accepted,
+        parse_rfc3339_timestamp("2021-05-31T09:59:59Z").unwrap()
+    );
+    assert_eq!(order.ts_last, now);
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[&covered_id][0].trade_id.as_str(), "covered-trade");
+    assert_eq!(
+        fills[&older_id]
+            .iter()
+            .map(|fill| (fill.trade_id.as_str(), fill.last_qty, fill.ts_event))
+            .collect::<Vec<_>>(),
+        [
+            ("1111-11111-111111", Quantity::from("0.005"), now),
+            ("1111-11111-111112", Quantity::from("0.0325"), now),
+        ]
+    );
+
+    let requests = venue.requests.lock();
+    let lookups: Vec<_> = requests
+        .iter()
+        .filter(|request| !request.contains('?'))
+        .map(String::as_str)
+        .collect();
+
+    let expected_lookups = if !listed_terminal || listed_without_side.is_some() {
+        vec![lookup]
+    } else {
+        vec![]
+    };
+
+    assert_eq!(lookups, expected_lookups);
+
+    for (path, parameter) in [
+        ("/orders/historical/batch?", "start_date"),
+        ("/orders/historical/fills?", "start_sequence_timestamp"),
+    ] {
+        let query_start = requests
+            .iter()
+            .filter_map(|request| request.strip_prefix(path))
+            .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
+            .find(|(key, _)| key == parameter)
+            .unwrap()
+            .1;
+        assert_eq!(parse_rfc3339_timestamp(&query_start).unwrap(), start);
+    }
+}
+
+#[rstest]
+#[case::missing(None, false)]
+#[case::malformed(Some(json!({})), false)]
+#[case::wrong_id(Some(json!({"order": order(CASH_PRODUCT, "SPOT", "FILLED", "different-order")})), false)]
+#[case::wrong_product(Some(json!({"order": order("ETH-USD", "SPOT", "FILLED", ORDER_ID)})), false)]
+#[case::unmappable_terminal({
+    let mut closed = order(CASH_PRODUCT, "SPOT", "FILLED", ORDER_ID);
+    closed["filled_size"] = json!("invalid");
+    Some(json!({"order": closed}))
+}, false)]
+#[case::unknown_status(Some(json!({"order": order(CASH_PRODUCT, "SPOT", "UNKNOWN_ORDER_STATUS", ORDER_ID)})), false)]
+#[case::conflicting_listed_order(None, true)]
+#[tokio::test]
+async fn test_bounded_mass_status_keeps_fills_with_unresolved_order(
+    #[case] lookup: Option<Value>,
+    #[case] conflicting_order: bool,
+) {
+    let path = "/orders/historical/venue-order-1";
+    let mut fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    for fill in fills["fills"].as_array_mut().unwrap() {
+        fill["order_id"] = json!(ORDER_ID);
+        fill["trade_time"] = json!(
+            get_atomic_clock_realtime()
+                .get_time_ns()
+                .to_datetime_utc()
+                .to_string()
+        );
+        fill["side"] = json!("BUY");
+        fill["product_id"] = json!(CASH_PRODUCT);
+    }
+
+    let listed_id = if conflicting_order {
+        ORDER_ID
+    } else {
+        "working"
+    };
+
+    let listed_product = if conflicting_order {
+        "ETH-USD"
+    } else {
+        CASH_PRODUCT
+    };
+
+    let mut venue = ReportsVenue::new(
+        AccountType::Cash,
+        [
+            ("/orders/historical/batch", json!({"orders": []})),
+            ("/orders/historical/fills", fills),
+        ]
+        .into_iter()
+        .chain(active_order_pages(json!({"orders": [
+            order(listed_product, "SPOT", "OPEN", listed_id)
+        ]})))
+        .chain(lookup.map(|body| (path, body))),
+    )
+    .await;
+
+    venue.load_spot();
+    if conflicting_order {
+        venue.load_eth_spot();
+    }
+
+    let status = venue
+        .client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!status.reports_complete());
+    assert_eq!(
+        status.lookback_start(),
+        Some(status.ts_init.saturating_sub(DurationNanos::from_mins(60)))
+    );
+    let orders = status.order_reports();
+    assert_eq!(orders.len(), 1);
+    let listed = &orders[&VenueOrderId::from(listed_id)];
+    assert_eq!(listed.order_status, OrderStatus::Accepted);
+    assert_eq!(listed.instrument_id, instrument_id(listed_product));
+    let reports = status.fill_reports();
+
+    if conflicting_order {
+        assert!(reports.is_empty());
+    } else {
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[&VenueOrderId::from(ORDER_ID)]
+                .iter()
+                .map(|fill| fill.trade_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1111-11111-111111", "1111-11111-111112"]
+        );
+    }
+
+    assert_eq!(
+        venue
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| *request == path)
+            .count(),
+        usize::from(!conflicting_order)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bounded_mass_status_rejects_unmappable_active_companion() {
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fixture["fills"][0].clone();
+    fill["order_id"] = json!(ORDER_ID);
+    fill["trade_time"] = json!(
+        get_atomic_clock_realtime()
+            .get_time_ns()
+            .to_datetime_utc()
+            .to_string()
+    );
+    let mut order = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+    order["filled_size"] = json!("invalid");
+
+    let mut venue = ReportsVenue::new(
+        AccountType::Cash,
+        [
+            ("/orders/historical/batch", json!({"orders": []})),
+            ("/orders/historical/fills", json!({"fills": [fill]})),
+            ("/orders/historical/venue-order-1", json!({"order": order})),
+        ]
+        .into_iter()
+        .chain(active_order_pages(json!({"orders": []}))),
+    )
+    .await;
+
+    venue.load_spot();
+
+    let status = venue.client.generate_mass_status(Some(60)).await;
+
+    assert_eq!(
+        status.unwrap_err().to_string(),
+        "Failed to parse Coinbase order venue-order-1 for BTC-USD"
+    );
+}
+
+#[rstest]
+#[case::historical_orders("/orders/historical/batch", true)]
+#[case::historical_fills("/orders/historical/fills", false)]
+#[tokio::test]
+async fn test_bounded_mass_status_keeps_successful_legs_after_history_failure(
+    #[case] failed_path: &str,
+    #[case] fills_succeed: bool,
+) {
+    let mut historical = order(CFM_PRODUCT, "FUTURE", "FILLED", "historical");
+    historical["created_time"] = json!(
+        get_atomic_clock_realtime()
+            .get_time_ns()
+            .to_datetime_utc()
+            .to_string()
+    );
+    let fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fills["fills"][0].clone();
+    fill["order_id"] = json!("historical");
+    fill["trade_time"] = json!(
+        get_atomic_clock_realtime()
+            .get_time_ns()
+            .to_datetime_utc()
+            .to_string()
+    );
+    fill["product_id"] = json!(CFM_PRODUCT);
+    fill["size"] = json!("3");
+    let responses = [
+        (
+            "/orders/historical/batch",
+            json!({"orders": [historical.clone()]}),
+        ),
+        ("/orders/historical/fills", json!({"fills": [fill]})),
+        (
+            "/orders/historical/historical",
+            json!({"order": historical}),
+        ),
+        (
+            "/cfm/positions",
+            json!({"positions": [position(CFM_PRODUCT)]}),
+        ),
+    ]
+    .into_iter()
+    .filter(|(path, _)| *path != failed_path)
+    .chain(active_order_pages(json!({"orders": [
+        order(CFM_PRODUCT, "FUTURE", "OPEN", ORDER_ID)
+    ]})));
+    let mut venue = ReportsVenue::new(AccountType::Margin, responses).await;
+    let products: Value =
+        serde_json::from_str(&load_test_fixture("http_products_future.json")).unwrap();
+    let product = serde_json::from_value(products["products"][0].clone()).unwrap();
+    venue
+        .client
+        .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
+
+    let status = venue
+        .client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!status.reports_complete());
+    assert_eq!(
+        status.lookback_start(),
+        Some(status.ts_init.saturating_sub(DurationNanos::from_mins(60)))
+    );
+    let orders = status.order_reports();
+    assert_eq!(orders.len(), 2);
+    assert_eq!(
+        orders[&VenueOrderId::from(ORDER_ID)].order_status,
+        OrderStatus::Accepted
+    );
+    assert_eq!(
+        orders[&VenueOrderId::from("historical")].order_status,
+        OrderStatus::Filled
+    );
+    let positions = status.position_reports();
+    assert_eq!(positions.len(), 1);
+    let positions = &positions[&instrument_id(CFM_PRODUCT)];
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].position_side, PositionSide::Short);
+    assert_eq!(positions[0].quantity, Quantity::from("3"));
+    let fills = status.fill_reports();
+
+    if fills_succeed {
+        assert_eq!(fills.len(), 1);
+        let fills = &fills[&VenueOrderId::from("historical")];
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].last_qty, Quantity::from("3"));
+    } else {
+        assert!(fills.is_empty());
+    }
+
+    assert_eq!(
+        venue
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| *request == "/orders/historical/historical")
+            .count(),
+        usize::from(fills_succeed)
+    );
+}
+
+#[rstest]
+#[case::active_orders(
+    true,
+    "Failed to fetch orders: decode error: Coinbase order list requires a proof token"
+)]
+#[case::positions(false, "Failed to request CFM positions")]
+#[tokio::test]
+async fn test_bounded_mass_status_requires_active_and_position_coverage(
+    #[case] active_error: bool,
+    #[case] expected: &str,
+) {
+    let mut active = active_order_pages(json!({"orders": []}));
+    if active_error {
+        active[2].1 = json!({"orders": [], "proof_token_required": true});
+    }
+
+    let venue = ReportsVenue::new(
+        AccountType::Margin,
+        [
+            ("/orders/historical/batch", json!({"orders": []})),
+            ("/orders/historical/fills", json!({"fills": []})),
+        ]
+        .into_iter()
+        .chain(active)
+        .chain(active_error.then(|| ("/cfm/positions", json!({"positions": []})))),
+    )
+    .await;
+
+    let status = venue.client.generate_mass_status(Some(60)).await;
+
+    assert_eq!(status.unwrap_err().to_string(), expected);
+}
+
+#[rstest]
+#[case::repeated_cursor(false, false, false)]
+#[case::proof_token_required(true, false, false)]
+#[case::commission_failure_on_first_page(false, true, false)]
+#[case::commission_decode_failure_on_second_page(false, false, true)]
+#[tokio::test]
+async fn test_bounded_mass_status_retains_fill_evidence_when_pagination_fails(
+    #[case] proof_token: bool,
+    #[case] bad_commission: bool,
+    #[case] bad_wire_commission: bool,
+) {
+    // This lookback saturates at the epoch, giving the venue a fixed query for page routing
+    let lookback = 50_000_000;
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("product_types", "SPOT")
+        .append_pair(
+            "start_sequence_timestamp",
+            &UnixNanos::default()
+                .to_datetime_utc()
+                .display_with_offset(Offset::UTC)
+                .to_string(),
+        )
+        .finish();
+    let second_page = format!("/orders/historical/fills?{query}&cursor=second");
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fixture["fills"][0].clone();
+    fill["order_id"] = json!(ORDER_ID);
+    if bad_commission {
+        fill["commission"] = json!("9999999999999999999999999999");
+    }
+
+    let first_response = json!({"fills": [fill.clone()], "cursor": "second"});
+
+    let second_response = if proof_token {
+        json!({"fills": [], "proof_token_required": true})
+    } else {
+        let mut next_fill = fill.clone();
+        next_fill["trade_id"] = json!("second-page-trade");
+        if bad_wire_commission {
+            next_fill["commission"] = json!("79228162514264337593543950336");
+        }
+
+        json!({"fills": [fill, next_fill], "cursor": "second"})
+    };
+
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", first_response),
+        (second_page.as_str(), second_response),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": [
+        order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID)
+    ]})));
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        venue.client.generate_mass_status(Some(lookback)),
+    )
+    .await
+    .unwrap();
+
+    if bad_wire_commission {
+        let error = status.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FillPageError>(),
+            Some(FillPageError::Commission(_))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "failed to decode Coinbase fill commission"
+        );
+    } else if bad_commission {
+        let error = status.unwrap_err();
+        let cause = error.downcast_ref::<CoinbaseFillCommissionError>().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to report Coinbase fill 1111-11111-111111 for BTC-USD: {cause}: {}",
+                cause.source().unwrap()
+            )
+        );
+    } else {
+        let status = status.unwrap().unwrap();
+        assert_eq!(status.lookback_start(), Some(UnixNanos::default()));
+        assert!(!status.reports_complete());
+        let fills = status.fill_reports();
+        assert_eq!(fills.len(), 1);
+        let fills = &fills[&VenueOrderId::from(ORDER_ID)];
+        let trade_ids = fills
+            .iter()
+            .map(|fill| fill.trade_id.as_str())
+            .collect::<Vec<_>>();
+
+        let expected = if proof_token {
+            vec!["1111-11111-111111"]
+        } else {
+            vec!["1111-11111-111111", "second-page-trade"]
+        };
+
+        assert_eq!(trade_ids, expected);
+    }
+
+    assert_eq!(
+        venue
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| *request == &second_page)
+            .count(),
+        1
+    );
+}
+
+#[rstest]
+#[case::cfm_commission(AccountType::Margin, Some(("commission", "1.15")), None)]
+#[case::cfm_equivalent(AccountType::Margin, None, None)]
+#[case::spot_commission(AccountType::Cash, Some(("commission", "1.15")), None)]
+#[case::spot_price(AccountType::Cash, Some(("price", "45124.45")), None)]
+#[case::spot_quantity(AccountType::Cash, Some(("size", "0.006")), None)]
+#[case::spot_equivalent(AccountType::Cash, None, None)]
+#[case::cfm_subcent_commission(AccountType::Margin, Some(("commission", "1.141")), None)]
+#[case::spot_subtick_price(AccountType::Cash, Some(("price", "45123.451")), None)]
+#[case::spot_subincrement_quantity(AccountType::Cash, Some(("size", "0.005000001")), None)]
+#[case::mixed_quote_sizes(AccountType::Cash, Some(("size", "225.617251")), Some(true))]
+#[case::mixed_base_sizes(AccountType::Cash, Some(("size", "0.005000001")), Some(false))]
+#[case::equivalent_mixed_units(AccountType::Cash, None, Some(true))]
+#[tokio::test]
+async fn test_bounded_mass_status_validates_execution_copies(
+    #[case] account_type: AccountType,
+    #[case] conflict: Option<(&str, &str)>,
+    #[case] alternate_in_quote: Option<bool>,
+) {
+    let now = get_atomic_clock_realtime()
+        .get_time_ns()
+        .to_datetime_utc()
+        .to_string();
+    let margin = account_type == AccountType::Margin;
+    let (product, product_type, size, price) = if margin {
+        (CFM_PRODUCT, "FUTURE", "1", "51000")
+    } else {
+        (CASH_PRODUCT, "SPOT", "0.005", "45123.45")
+    };
+
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fixture["fills"][0].clone();
+    fill["order_id"] = json!(ORDER_ID);
+    fill["product_id"] = json!(product);
+    fill["trade_time"] = json!(now);
+    fill["size"] = json!(size);
+    fill["price"] = json!(price);
+    let mut duplicate = fill.clone();
+    duplicate["entry_id"] = json!("other-entry");
+    duplicate["commission"] = json!("1.140");
+    duplicate["price"] = json!(if margin { "51000.000" } else { "45123.450" });
+    duplicate["size"] = json!(if margin { "1.000" } else { "0.0050" });
+
+    let alternate = alternate_in_quote.map(|quote| {
+        let mut alternate = fill.clone();
+
+        let (first_size, alternate_size) = if quote {
+            (size, "225.61725")
+        } else {
+            ("225.61725", size)
+        };
+
+        fill["size_in_quote"] = json!(!quote);
+        fill["size"] = json!(first_size);
+        alternate["size_in_quote"] = json!(quote);
+        alternate["size"] = json!(alternate_size);
+        duplicate["size_in_quote"] = json!(quote);
+        duplicate["size"] = json!(format!("{alternate_size}0"));
+        alternate
+    });
+
+    if let Some((field, value)) = conflict {
+        duplicate[field] = json!(value);
+    }
+
+    let mut surviving = fill.clone();
+    surviving["order_id"] = json!("other-order");
+    if conflict.is_some() {
+        surviving["trade_id"] = json!("other-trade");
+    }
+
+    let trade = fill["trade_id"].as_str().unwrap();
+    let mut rows = vec![fill.clone()];
+    rows.extend(alternate);
+    rows.extend([duplicate, surviving]);
+
+    let mut closed = order(product, product_type, "FILLED", ORDER_ID);
+    closed["created_time"] = json!(now);
+    closed["last_fill_time"] = json!(now);
+    closed["number_of_fills"] = json!("1");
+    closed["filled_size"] = json!(size);
+    closed["average_filled_price"] = json!(price);
+    closed["order_configuration"]["limit_limit_gtc"]["base_size"] = json!(size);
+    let mut surviving_order = closed.clone();
+    surviving_order["order_id"] = json!("other-order");
+    surviving_order["client_order_id"] = json!("other-client-order");
+
+    let mut position = position(product);
+    position["side"] = json!("LONG");
+    position["number_of_contracts"] = json!("2");
+    let responses = [
+        (
+            "/orders/historical/batch",
+            json!({"orders": [closed, surviving_order]}),
+        ),
+        ("/orders/historical/fills", json!({"fills": rows})),
+        ("/cfm/positions", json!({"positions": [position]})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": []})));
+    let mut venue = ReportsVenue::new(account_type, responses).await;
+
+    if margin {
+        let products: Value =
+            serde_json::from_str(&load_test_fixture("http_products_future.json")).unwrap();
+        let product = serde_json::from_value(products["products"][0].clone()).unwrap();
+        venue
+            .client
+            .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
+    } else {
+        venue.load_spot();
+    }
+
+    let instrument = instrument_id(product);
+
+    let result = if margin {
+        venue
+            .client
+            .generate_startup_mass_status(Some(60), &[instrument])
+            .await
+    } else {
+        venue.client.generate_mass_status(Some(60)).await
+    };
+
+    if conflict.is_some() {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Conflicting Coinbase fill {trade} for order {ORDER_ID}")
+        );
+        return;
+    }
+
+    let status = result.unwrap().unwrap();
+    assert!(status.reports_complete());
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let positions = status.position_reports();
+    assert_eq!(orders.len(), 2);
+    assert_eq!(fills.len(), 2);
+
+    for id in [
+        VenueOrderId::from(ORDER_ID),
+        VenueOrderId::from("other-order"),
+    ] {
+        assert_eq!(orders[&id].order_status, OrderStatus::Filled);
+        assert_eq!(orders[&id].filled_qty, Quantity::from(size));
+        assert_eq!(fills[&id].len(), 1);
+        assert_eq!(fills[&id][0].trade_id.as_str(), trade);
+        assert_eq!(fills[&id][0].last_qty, Quantity::from(size));
+        assert_eq!(fills[&id][0].last_px, Price::from(price));
+        assert_eq!(fills[&id][0].commission, Money::from("1.14 USD"));
+    }
+
+    if margin {
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[&instrument].len(), 1);
+        assert_eq!(positions[&instrument][0].position_side, PositionSide::Long);
+        assert_eq!(positions[&instrument][0].quantity, Quantity::from("2"));
+    } else {
+        assert!(positions.is_empty());
+    }
+}
+
+#[rstest]
+#[case::direct(true)]
+#[case::unbounded(false)]
+#[tokio::test]
+async fn test_fill_reports_preserve_trade_copies_outside_bounded_mass_status(#[case] direct: bool) {
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let fill = fixture["fills"][0].clone();
+    let mut copy = fill.clone();
+    copy["commission"] = json!("1.15");
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", json!({"fills": [fill, copy]})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": []})));
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+
+    let fills = if direct {
+        let cmd = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .start(Some(
+                parse_rfc3339_timestamp("2024-01-01T00:00:00Z").unwrap(),
+            ))
+            .build()
+            .unwrap();
+        venue.client.generate_fill_reports(cmd).await.unwrap()
+    } else {
+        let status = venue
+            .client
+            .generate_mass_status(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.lookback_start(), None);
+        status.fill_reports().into_values().flatten().collect()
+    };
+
+    assert_eq!(
+        fills
+            .iter()
+            .map(|fill| (fill.trade_id.as_str(), fill.commission))
+            .collect::<Vec<_>>(),
+        [
+            ("1111-11111-111111", Money::from("1.14 USD")),
+            ("1111-11111-111111", Money::from("1.15 USD")),
+        ],
+    );
+}
+
+#[rstest]
+#[case::missing_trade(false, false, None)]
+#[case::newer_count_without_creation_time(true, false, None)]
+#[case::zero_quantity(false, true, None)]
+#[case::missing_quantity(false, false, Some("0.006"))]
+#[tokio::test]
+async fn test_bounded_mass_status_marks_missing_trades_for_in_window_order(
+    #[case] newer_count: bool,
+    #[case] zero_quantity: bool,
+    #[case] filled_qty: Option<&str>,
+) {
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fixture["fills"][0].clone();
+    fill["order_id"] = json!(ORDER_ID);
+    fill["trade_time"] = json!(now.to_datetime_utc().to_string());
+    if zero_quantity {
+        fill["size"] = json!("0");
+    }
+
+    let mut closed = order(CASH_PRODUCT, "SPOT", "FILLED", ORDER_ID);
+    closed["created_time"] = json!(now.to_datetime_utc().to_string());
+    closed["number_of_fills"] = json!(if zero_quantity || filled_qty.is_some() {
+        "1"
+    } else {
+        "2"
+    });
+
+    if let Some(filled_qty) = filled_qty {
+        closed["filled_size"] = json!(filled_qty);
+        closed["order_configuration"]["limit_limit_gtc"]["base_size"] = json!(filled_qty);
+    }
+
+    let mut listed = closed.clone();
+    if newer_count {
+        listed["status"] = json!("OPEN");
+        listed["side"] = json!("UNKNOWN_ORDER_SIDE");
+        listed["number_of_fills"] = json!("1");
+        closed.as_object_mut().unwrap().remove("created_time");
+    }
+
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": [listed]})),
+        ("/orders/historical/venue-order-1", json!({"order": closed})),
+        (
+            "/orders/historical/fills",
+            json!({"fills": [fill.clone(), fill]}),
+        ),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": []})));
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+
+    let status = venue
+        .client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!status.reports_complete());
+    let orders = status.order_reports();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders[&VenueOrderId::from(ORDER_ID)].order_status,
+        OrderStatus::Filled
+    );
+    assert_eq!(
+        orders[&VenueOrderId::from(ORDER_ID)].filled_qty,
+        Quantity::from(filled_qty.unwrap_or("0.001"))
+    );
+    let fills = status.fill_reports();
+    let reported_trades = fills[&VenueOrderId::from(ORDER_ID)]
+        .iter()
+        .map(|fill| fill.trade_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(reported_trades, ["1111-11111-111111"]);
+    assert_eq!(
+        fills[&VenueOrderId::from(ORDER_ID)][0].last_qty,
+        Quantity::from(if zero_quantity { "0" } else { "0.005" }),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bounded_mass_status_keeps_orders_from_completed_history_page() {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair(
+            "start_date",
+            &UnixNanos::default()
+                .to_datetime_utc()
+                .display_with_offset(Offset::UTC)
+                .to_string(),
+        )
+        .finish();
+    let second_page = format!("/orders/historical/batch?{query}&cursor=second");
+    let responses = [
+        (
+            "/orders/historical/batch",
+            json!({
+                "orders": [order(CASH_PRODUCT, "SPOT", "FILLED", ORDER_ID)],
+                "has_next": true,
+                "cursor": "second"
+            }),
+        ),
+        (second_page.as_str(), Value::Null),
+        ("/orders/historical/fills", json!({"fills": []})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": []})));
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+
+    let status = venue
+        .client
+        .generate_mass_status(Some(50_000_000))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(status.lookback_start(), Some(UnixNanos::default()));
+    assert!(!status.reports_complete());
+    let orders = status.order_reports();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders[&VenueOrderId::from(ORDER_ID)].order_status,
+        OrderStatus::Filled
+    );
+    assert_eq!(
+        venue
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| *request == &second_page)
+            .count(),
+        1
+    );
+}
+
+#[rstest]
+#[case::in_window(true, false)]
+#[case::stale_working_companion(false, false)]
+#[case::stale_unmapped_working_companion(false, true)]
+#[tokio::test]
+async fn test_bounded_mass_status_marks_unmapped_terminal_overlap_incomplete(
+    #[case] within_window: bool,
+    #[case] malformed_companion: bool,
+) {
+    let mut open = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+    let path = "/orders/historical/venue-order-1";
+    let mut fills = Vec::new();
+
+    if within_window {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        open["created_time"] = json!(now.to_datetime_utc().to_string());
+    } else {
+        let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+        let mut fill = fixture["fills"][0].clone();
+        fill["order_id"] = json!(ORDER_ID);
+        fill["trade_time"] = json!(
+            get_atomic_clock_realtime()
+                .get_time_ns()
+                .to_datetime_utc()
+                .to_string()
+        );
+        fills.push(fill);
+    }
+
     let mut closed = order(CASH_PRODUCT, "SPOT", "CANCELLED", ORDER_ID);
     closed.as_object_mut().unwrap().remove("created_time");
     closed["filled_size"] = json!("invalid");
-    let mut active = active_order_pages(json!({"orders": []}));
+    let mut active = active_order_pages(json!({"orders": [open.clone()]}));
     active[3].1 = json!({"orders": [closed]});
+
+    if malformed_companion {
+        open["filled_size"] = json!("invalid");
+    }
+
     let responses = [
-        ("/orders/historical/batch", json!({"orders": [open]})),
-        ("/orders/historical/fills", json!({"fills": []})),
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", json!({"fills": fills})),
+        (path, json!({"order": open})),
     ]
     .into_iter()
     .chain(active);
@@ -973,6 +1955,16 @@ async fn test_bounded_mass_status_marks_unmapped_terminal_overlap_incomplete() {
     assert_eq!(
         status.lookback_start(),
         Some(status.ts_init.saturating_sub(DurationNanos::from_mins(60)))
+    );
+    assert_eq!(status.fill_reports().len(), usize::from(!within_window));
+    assert_eq!(
+        venue
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| *request == path)
+            .count(),
+        usize::from(!within_window)
     );
 }
 
@@ -1010,7 +2002,11 @@ async fn test_fill_scope_repeats_on_every_page() {
         .build()
         .unwrap();
 
-    let (reports, complete) = venue.client.collect_fill_reports(&cmd, None).await.unwrap();
+    let (reports, complete) = venue
+        .client
+        .collect_fill_reports(&cmd, None, false)
+        .await
+        .unwrap();
 
     assert!(complete);
     assert_eq!(reports.len(), 1);
@@ -1207,6 +2203,12 @@ async fn test_unscoped_fill_reports_keep_loaded_history_after_a_miss() {
 async fn test_fill_commission_failure_rejects_direct_and_mass_reports() {
     let fills: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
     let mut fill = fills["fills"][0].clone();
+    fill["trade_time"] = json!(
+        get_atomic_clock_realtime()
+            .get_time_ns()
+            .to_datetime_utc()
+            .to_string()
+    );
     fill["commission"] = json!("9999999999999999999999999999");
 
     let mut venue = ReportsVenue::new(
@@ -1217,7 +2219,9 @@ async fn test_fill_commission_failure_rejects_direct_and_mass_reports() {
                 "/orders/historical/fills",
                 json!({"fills": [fill], "cursor": ""}),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(active_order_pages(json!({"orders": []}))),
     )
     .await;
 
@@ -1238,6 +2242,65 @@ async fn test_fill_commission_failure_rejects_direct_and_mass_reports() {
                 "Failed to report Coinbase fill 1111-11111-111111 for BTC-USD: {cause}: {detail}"
             )
         );
+    }
+}
+
+#[rstest]
+#[case::incomplete_page("1.14", None, false)]
+#[case::fatal_commission("9999999999999999999999999999", None, true)]
+#[case::conflicting_commission("1.14", Some("1.141"), true)]
+#[tokio::test]
+async fn test_bounded_mass_status_validates_fills_on_malformed_page(
+    #[case] commission: &str,
+    #[case] copy_commission: Option<&str>,
+    #[case] fatal: bool,
+) {
+    let fixture: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    let mut fill = fixture["fills"][0].clone();
+    fill["trade_time"] = json!(
+        get_atomic_clock_realtime()
+            .get_time_ns()
+            .to_datetime_utc()
+            .to_string()
+    );
+    fill["commission"] = json!(commission);
+    let mut malformed = fixture["fills"][1].clone();
+    malformed.as_object_mut().unwrap().remove("trade_time");
+    let mut rows = vec![malformed];
+
+    if let Some(commission) = copy_commission {
+        let mut copy = fill.clone();
+        copy["commission"] = json!(commission);
+        rows.push(copy);
+    }
+
+    rows.push(fill);
+
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", json!({"fills": rows})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": []})));
+    let mut venue = ReportsVenue::new(AccountType::Cash, responses).await;
+    venue.load_spot();
+
+    let result = venue.client.generate_mass_status(Some(60)).await;
+    if fatal {
+        let error = result.unwrap_err();
+
+        if copy_commission.is_some() {
+            assert_eq!(
+                error.to_string(),
+                "Conflicting Coinbase fill 1111-11111-111111 for order 0000-000000-000000",
+            );
+        } else {
+            assert!(error.is::<CoinbaseFillCommissionError>());
+        }
+    } else {
+        let status = result.unwrap().unwrap();
+        assert!(!status.reports_complete());
+        assert!(status.fill_reports().is_empty());
     }
 }
 

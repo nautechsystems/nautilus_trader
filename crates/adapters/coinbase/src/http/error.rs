@@ -145,6 +145,30 @@ impl Error {
 /// Result type alias for Coinbase operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Error)]
+pub(crate) enum FillPageError {
+    #[error(transparent)]
+    Source(#[from] Error),
+    #[error("failed to decode Coinbase fill commission")]
+    Commission(#[source] serde_json::Error),
+    #[error("failed to decode Coinbase fill page")]
+    Malformed {
+        #[source]
+        error: serde_json::Error,
+        fills: Vec<super::models::Fill>,
+    },
+}
+
+impl From<FillPageError> for Error {
+    fn from(value: FillPageError) -> Self {
+        match value {
+            FillPageError::Source(error) => error,
+            FillPageError::Commission(error) => Self::Serde(error),
+            FillPageError::Malformed { error, .. } => Self::Serde(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;

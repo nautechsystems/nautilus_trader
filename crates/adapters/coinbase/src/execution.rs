@@ -835,15 +835,14 @@ impl ExecutionClient for CoinbaseExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let (reports, _) = self.collect_order_status_reports(cmd, None).await?;
-        Ok(reports)
+        self.collect_order_status_reports(cmd).await
     }
 
     async fn generate_fill_reports(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let (reports, complete) = self.collect_fill_reports(&cmd, None).await?;
+        let (reports, complete) = self.collect_fill_reports(&cmd, None, false).await?;
         let targeted = cmd.instrument_id.is_some() || cmd.venue_order_id.is_some();
         anyhow::ensure!(
             !targeted || complete,

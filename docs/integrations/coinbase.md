@@ -565,8 +565,10 @@ for the underlying venue specification.
 Bulk order reports include working and in-flight orders regardless of when they were created.
 The creation-time window applies only to closed orders. For open-only and time-bounded checks,
 the client queries each active status separately because Coinbase rejects combined active status
-filters. An order that changes status during the scan can fall between those requests. A failed
-or incomplete order query fails the report request.
+filters. An order that changes status during the scan can fall between those requests.
+
+Direct bulk reports and unbounded mass status fail when a required order request or its pagination
+fails. See [Bounded mass status](#bounded-mass-status) for how reconciliation handles partial history.
 
 ### Spot trading limitations
 
@@ -721,6 +723,33 @@ partial fills when a user-channel update combines executions or several orders f
 Live recovery publishes each fill separately after order context is established. Known-order recovery
 uses fill reports and native lifecycle events without replaying REST price or trigger terms or treating
 a lower cumulative fill total as a fill correction.
+
+### Bounded mass status
+
+The historical List Orders and List Fills queries share the declared `lookback_start`. List Orders
+filters by order creation time and List Fills by trade time. The [active-order queries](#order-querying)
+omit date filters.
+
+- A recent fill brings its matching older closed order into the report. If the order report is
+  missing, or if a matching order report lacks a side, the client attempts one Get Order lookup per
+  venue order ID per batch. Lookups follow the client's retry policy and count toward the startup
+  reconciliation timeout.
+- A failed or incomplete history query or a required historical record that cannot be mapped makes
+  the window incomplete. The client keeps available reports.
+- A fill makes the window incomplete if its quantity is zero, it lacks a matching order with a
+  known side, or it contradicts the order's instrument or side. The client withholds fills in the
+  last case. For orders created within the window, a venue fill count above the number of distinct
+  nonzero fills makes the window incomplete. When a terminal order in that window reports a fill
+  count, a shortfall in its reported filled quantity also makes the window incomplete.
+- For the same venue order ID and trade ID, equivalent copies count once within a batch. The client
+  compares decoded prices, commissions, and sizes in the same units before rounding, along with
+  parsed fill reports. It ignores generated report IDs and initialization timestamps. Conflicting
+  copies fail the request.
+- Errors in active-order coverage, position collection, or fill commission decoding or construction
+  also fail the request. A failed mass-status request prevents startup from completing.
+
+See [Bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety)
+for how reconciliation applies these reports.
 
 ### Position reconciliation
 
