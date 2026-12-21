@@ -39,6 +39,10 @@ use nautilus_binance::{
             BatchCancelItem, BatchModifyItem, BinanceAlgoOrderQueryParams, BinanceCancelOrderParams,
         },
     },
+    papi::http::{
+        BinanceRawPapiHttpClient,
+        models::{BinancePapiCmPositionRisk, BinancePapiUmPositionRisk},
+    },
     spot::{
         enums::BinanceSpotOrderType,
         http::{client::BinanceRawSpotHttpClient, error::BinanceSpotHttpError},
@@ -47,6 +51,10 @@ use nautilus_binance::{
 use nautilus_model::{identifiers::ClientOrderId, instruments::Instrument, types::Price};
 use parking_lot::Mutex;
 use rstest::rstest;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::de::DeserializeOwned;
+use ustr::Ustr;
 
 #[rstest]
 #[case::spot(BinanceProductType::Spot)]
@@ -149,6 +157,133 @@ async fn test_signed_query_assembly(
             _ => unreachable!(),
         }
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_position_risk() {
+    let positions: Vec<BinancePapiUmPositionRisk> = get_papi_position_risk(
+        "/papi/v1/um/positionRisk",
+        include_str!("../../test_data/papi/http_json/um_position_risk_response.json"),
+    )
+    .await;
+
+    assert_eq!(
+        positions,
+        [BinancePapiUmPositionRisk {
+            symbol: Ustr::from("ETHUSDT"),
+            position_side: Ustr::from("BOTH"),
+            position_amt: Some(dec!(-1.250000000000000001)),
+            entry_price: Some(dec!(1731.125)),
+            mark_price: Some(dec!(1728.000000000000000003)),
+            unrealized_profit: Some(dec!(3.90625)),
+            liquidation_price: Some(dec!(1856.275)),
+            leverage: Some(dec!(8)),
+            notional: Some(dec!(-2160.000000000000001)),
+            max_notional_value: Some(dec!(47500)),
+            update_time: Some(1_730_712_345_678),
+        }]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_position_risk() {
+    let positions: Vec<BinancePapiCmPositionRisk> = get_papi_position_risk(
+        "/papi/v1/cm/positionRisk",
+        include_str!("../../test_data/papi/http_json/cm_position_risk_response.json"),
+    )
+    .await;
+
+    assert_eq!(
+        positions,
+        [
+            BinancePapiCmPositionRisk {
+                symbol: Ustr::from("ETHUSD_PERP"),
+                position_side: Ustr::from("LONG"),
+                position_amt: Some(dec!(17)),
+                entry_price: Some(dec!(1852.0625)),
+                mark_price: Some(dec!(1778.125)),
+                unrealized_profit: Some(dec!(-0.006781234567890123)),
+                liquidation_price: Some(dec!(1514.75)),
+                leverage: Some(dec!(12)),
+                notional_value: Some(dec!(0.095606231987654321)),
+                max_qty: Some(dec!(125.5)),
+                update_time: Some(1_730_723_456_789),
+            },
+            BinancePapiCmPositionRisk {
+                symbol: Ustr::from("ETHUSD_PERP"),
+                position_side: Ustr::from("SHORT"),
+                position_amt: Some(dec!(-9)),
+                entry_price: Some(dec!(1761.375)),
+                mark_price: Some(dec!(1778.125)),
+                unrealized_profit: Some(dec!(-0.0004765)),
+                liquidation_price: Some(Decimal::ZERO),
+                leverage: Some(dec!(12)),
+                notional_value: Some(dec!(-0.050614284)),
+                max_qty: Some(dec!(125.5)),
+                update_time: Some(1_730_734_567_890),
+            },
+        ]
+    );
+}
+
+async fn get_papi_position_risk<T: DeserializeOwned>(path: &str, body: &'static str) -> Vec<T> {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let requests = captured.clone();
+
+    let app = Router::new().route(
+        path,
+        get(move |uri: Uri, headers: HeaderMap| async move {
+            requests.lock().push((uri, headers));
+            ([("content-type", "application/json")], body)
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Use the mock server as an explicit proxy to keep requests on loopback
+    let client = BinanceRawPapiHttpClient::new(
+        BinanceEnvironment::Live,
+        Some("papi-position-risk-key".to_string()),
+        Some("papi-position-risk-secret".to_string()),
+        Some(url.clone()),
+        Some(4321),
+        None,
+        Some(url),
+    )
+    .unwrap();
+
+    let result = client.get(path, None::<&()>, true, false).await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let requests = captured.lock();
+    assert_eq!(requests.len(), 1);
+    let (uri, headers) = &requests[0];
+    assert_eq!(uri.path(), path);
+    assert_eq!(
+        headers.get("X-MBX-APIKEY").unwrap(),
+        "papi-position-risk-key"
+    );
+    let (signed, signature) = uri.query().unwrap().split_once("&signature=").unwrap();
+    signed
+        .strip_prefix("timestamp=")
+        .unwrap()
+        .strip_suffix("&recvWindow=4321")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+
+    let credential = SigningCredential::new(
+        "papi-position-risk-key".to_string(),
+        "papi-position-risk-secret".to_string(),
+    );
+
+    assert_eq!(signature, credential.sign(signed));
+    result.unwrap()
 }
 
 #[rstest]

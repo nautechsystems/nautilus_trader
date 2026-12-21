@@ -49,6 +49,11 @@ for cases where a docs example is missing or stale.
   response schemas and examples. They cover exact decimal values, missing/empty/zero fields, and
   both balance response shapes; they are not documentation or live captures.
 
+- The PAPI position-risk fixtures follow the account response schemas, cross-checked against the
+  official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel.
+  - `papi/http_json/um_position_risk_response.json` covers the one-way response from Query UM Position Information.
+  - `papi/http_json/cm_position_risk_response.json` covers the hedge response from Query CM Position Information.
+
 - The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
   of the 12 Portfolio Margin private event families. They cover partial updates and both
   open-order loss formats described in the [PAPI change log](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/change-log).

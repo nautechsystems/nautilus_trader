@@ -23,6 +23,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use ustr::Ustr;
 
+use crate::papi::serialization::deserialize_optional_exact_decimal;
+
 /// Response from `GET /papi/v1/balance`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -301,12 +303,180 @@ pub struct BinancePapiCmPosition {
     pub update_time: Option<i64>,
 }
 
+/// USD-M position risk row from the array returned by `GET /papi/v1/um/positionRisk`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiUmPositionRisk {
+    /// USD-M symbol, such as `ETHUSDT`.
+    pub symbol: Ustr,
+    /// Venue side, such as `BOTH`, `LONG`, or `SHORT`.
+    pub position_side: Ustr,
+    /// Signed position amount.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub position_amt: Option<Decimal>,
+    /// Average entry price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub entry_price: Option<Decimal>,
+    /// Mark price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub mark_price: Option<Decimal>,
+    /// Unrealized profit or loss.
+    #[serde(
+        rename = "unRealizedProfit",
+        default,
+        deserialize_with = "deserialize_optional_exact_decimal"
+    )]
+    pub unrealized_profit: Option<Decimal>,
+    /// Liquidation price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub liquidation_price: Option<Decimal>,
+    /// Current initial leverage.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub leverage: Option<Decimal>,
+    /// Position notional with the venue's original sign.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub notional: Option<Decimal>,
+    /// Maximum notional with the current leverage.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub max_notional_value: Option<Decimal>,
+    /// Last update time in milliseconds.
+    #[serde(default)]
+    pub update_time: Option<i64>,
+}
+
+/// COIN-M position risk row from the array returned by `GET /papi/v1/cm/positionRisk`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiCmPositionRisk {
+    /// COIN-M symbol, such as `ETHUSD_PERP`.
+    pub symbol: Ustr,
+    /// Venue side, such as `BOTH`, `LONG`, or `SHORT`.
+    pub position_side: Ustr,
+    /// Signed position amount.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub position_amt: Option<Decimal>,
+    /// Average entry price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub entry_price: Option<Decimal>,
+    /// Mark price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub mark_price: Option<Decimal>,
+    /// Unrealized profit or loss.
+    #[serde(
+        rename = "unRealizedProfit",
+        default,
+        deserialize_with = "deserialize_optional_exact_decimal"
+    )]
+    pub unrealized_profit: Option<Decimal>,
+    /// Liquidation price.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub liquidation_price: Option<Decimal>,
+    /// Current initial leverage.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub leverage: Option<Decimal>,
+    /// Position notional with the venue's original sign.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub notional_value: Option<Decimal>,
+    /// Maximum quantity of the base asset.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub max_qty: Option<Decimal>,
+    /// Last update time in milliseconds.
+    #[serde(default)]
+    pub update_time: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
     use rust_decimal_macros::dec;
+    use serde_json::{Map, Value};
 
     use super::*;
+
+    #[fixture]
+    fn position_risk_edge_cases() -> Map<String, Value> {
+        serde_json::from_str(include_str!(
+            "../../../test_data/papi/http_json/position_risk_edge_cases.json"
+        ))
+        .unwrap()
+    }
+
+    #[rstest]
+    fn test_position_risk_preserves_zero_and_absent_values(
+        mut position_risk_edge_cases: Map<String, Value>,
+    ) {
+        let body = position_risk_edge_cases.remove("zero_and_absent").unwrap();
+
+        let um: Vec<BinancePapiUmPositionRisk> = serde_json::from_value(body.clone()).unwrap();
+        let cm: Vec<BinancePapiCmPositionRisk> = serde_json::from_value(body).unwrap();
+
+        assert_eq!(
+            um,
+            [BinancePapiUmPositionRisk {
+                symbol: Ustr::from("ETHUSDT"),
+                position_side: Ustr::from("BOTH"),
+                position_amt: Some(Decimal::ZERO),
+                entry_price: None,
+                mark_price: None,
+                unrealized_profit: None,
+                liquidation_price: None,
+                leverage: None,
+                notional: None,
+                max_notional_value: None,
+                update_time: Some(0),
+            }]
+        );
+        assert_eq!(
+            cm,
+            [BinancePapiCmPositionRisk {
+                symbol: Ustr::from("ETHUSDT"),
+                position_side: Ustr::from("BOTH"),
+                position_amt: Some(Decimal::ZERO),
+                entry_price: None,
+                mark_price: None,
+                unrealized_profit: None,
+                liquidation_price: None,
+                leverage: None,
+                notional_value: None,
+                max_qty: None,
+                update_time: Some(0),
+            }]
+        );
+    }
+
+    #[rstest]
+    fn test_position_risk_accepts_empty_arrays(mut position_risk_edge_cases: Map<String, Value>) {
+        let body = position_risk_edge_cases.remove("empty").unwrap();
+
+        let um: Vec<BinancePapiUmPositionRisk> = serde_json::from_value(body.clone()).unwrap();
+        let cm: Vec<BinancePapiCmPositionRisk> = serde_json::from_value(body).unwrap();
+
+        assert_eq!(um, []);
+        assert_eq!(cm, []);
+    }
+
+    #[rstest]
+    #[case::object("object", "expected a sequence")]
+    #[case::missing_symbol("missing_symbol", "missing field `symbol`")]
+    #[case::missing_side("missing_side", "missing field `positionSide`")]
+    #[case::invalid_decimal("invalid_decimal", "Invalid decimal")]
+    #[case::numeric_decimal("numeric_decimal", "expected a string")]
+    #[case::excess_precision("excess_precision", "high precision")]
+    #[case::invalid_time("invalid_time", "expected i64")]
+    fn test_position_risk_rejects_malformed_response(
+        mut position_risk_edge_cases: Map<String, Value>,
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        let body = position_risk_edge_cases.remove(name).unwrap();
+
+        let um_err =
+            serde_json::from_value::<Vec<BinancePapiUmPositionRisk>>(body.clone()).unwrap_err();
+        let cm_err = serde_json::from_value::<Vec<BinancePapiCmPositionRisk>>(body).unwrap_err();
+
+        assert!(um_err.to_string().contains(expected), "{um_err}");
+        assert!(cm_err.to_string().contains(expected), "{cm_err}");
+    }
 
     #[rstest]
     fn test_balance_list_response_decodes_all_fields() {

@@ -1,0 +1,28 @@
+[
+  {
+    "symbol": "ETHUSD_PERP",
+    "positionSide": "LONG",
+    "positionAmt": "17",
+    "entryPrice": "1852.0625",
+    "markPrice": "1778.125",
+    "unRealizedProfit": "-0.006781234567890123",
+    "liquidationPrice": "1514.75",
+    "leverage": "12",
+    "notionalValue": "0.095606231987654321",
+    "maxQty": "125.5",
+    "updateTime": 1730723456789
+  },
+  {
+    "symbol": "ETHUSD_PERP",
+    "positionSide": "SHORT",
+    "positionAmt": "-9",
+    "entryPrice": "1761.375",
+    "markPrice": "1778.125",
+    "unRealizedProfit": "-0.0004765",
+    "liquidationPrice": "0",
+    "leverage": "12",
+    "notionalValue": "-0.050614284",
+    "maxQty": "125.5",
+    "updateTime": 1730734567890
+  }
+]
