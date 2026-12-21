@@ -1754,21 +1754,27 @@ impl PyStrategy {
             .map_err(to_pyruntime_err)
     }
 
-    /// Modifies an order with the supplied values.
+    /// Modifies an order.
     ///
-    /// A supplied quantity counts as an update while the order is pending update, even when the
-    /// quantity is unchanged. For a closed or pending-cancel order, an otherwise valid
-    /// modification logs a warning and sends no command.
+    /// For algorithm orders, the native strategy uses the cached execution client when
+    /// `client_id` is omitted. After dispatch, modifications go through risk even if the
+    /// execution client has yet to acknowledge the order.
+    ///
+    /// A supplied `quantity`, `price`, or `trigger_price` counts as an update if it differs from
+    /// the order's current value. A supplied quantity also counts while the order is pending
+    /// update, even when it is unchanged.
+    ///
+    /// The strategy checks for an update before the closed and pending-cancel checks. For a
+    /// closed or pending-cancel order, an otherwise valid modification logs a warning and
+    /// returns successfully without sending a command.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The strategy is not registered, or the order is absent from the cache.
+    ///
+    /// - The strategy is not registered or the order is absent from the cache.
     /// - The order type does not support a supplied limit or trigger price.
-    /// - No supplied value counts as an update, because each of `quantity`, `price`, and
-    ///   `trigger_price` is either absent or unchanged. This validation runs before the closed
-    ///   and pending-cancel checks, so compare the intended values with the order to avoid a
-    ///   redundant request.
+    /// - No supplied value counts as an update.
     /// - Order modification fails.
     #[pyo3(name = "modify_order")]
     #[pyo3(signature = (client_order_id, quantity=None, price=None, trigger_price=None, client_id=None, params=None))]
