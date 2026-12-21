@@ -51,7 +51,8 @@ use nautilus_binance::{
             BinancePapiAccountInfo, BinancePapiBalanceResponse, BinancePapiCmAccount,
             BinancePapiCmAccountTrade, BinancePapiCmOrder, BinancePapiCmPositionRisk,
             BinancePapiFuturesAlgoOrder, BinancePapiMarginAccountOrder,
-            BinancePapiMarginAccountTrade, BinancePapiUmAccount, BinancePapiUmAccountTrade,
+            BinancePapiMarginAccountTrade, BinancePapiMarginForceOrder,
+            BinancePapiMarginForceOrdersResponse, BinancePapiUmAccount, BinancePapiUmAccountTrade,
             BinancePapiUmAccountV2, BinancePapiUmOrder, BinancePapiUmPositionRisk,
         },
     },
@@ -797,6 +798,321 @@ fn expected_papi_cm_algo_order() -> BinancePapiFuturesAlgoOrder {
         trigger_time: 1_783_299_174_127,
         good_till_date: Some(0),
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_force_orders() {
+    let orders: Vec<BinancePapiUmOrder> = get_signed_papi(
+        "/papi/v1/um/forceOrders",
+        Some(&[
+            ("symbol", "ETHUSDT"),
+            ("autoCloseType", "LIQUIDATION"),
+            ("startTime", "1790810400000"),
+            ("endTime", "1790810800000"),
+            ("limit", "17"),
+        ]),
+        include_str!("../../test_data/papi/http_json/um_force_orders_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        orders,
+        [BinancePapiUmOrder {
+            symbol: Ustr::from("ETHUSDT"),
+            order_id: 9_007_199_254_741_117,
+            client_order_id: "autoclose-1790810400123000023".to_string(),
+            orig_qty: dec!(0.081),
+            executed_qty: dec!(0.034),
+            cum_quote: dec!(123.241500000000000019),
+            price: dec!(3625.50),
+            avg_price: dec!(3624.75),
+            side: BinanceSide::Buy,
+            position_side: Ustr::from("BOTH"),
+            status: Ustr::from("EXPIRED"),
+            time_in_force: Ustr::from("IOC"),
+            order_type: Ustr::from("LIMIT"),
+            orig_type: Ustr::from("LIMIT"),
+            reduce_only: true,
+            self_trade_prevention_mode: None,
+            good_till_date: None,
+            price_match: None,
+            time: 1_790_810_400_126,
+            update_time: 1_790_810_400_158,
+        }],
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_force_orders() {
+    let orders: Vec<BinancePapiCmOrder> = get_signed_papi(
+        "/papi/v1/cm/forceOrders",
+        Some(&[
+            ("symbol", "ETHUSD_PERP"),
+            ("startTime", "1790810405000"),
+            ("endTime", "1790810850000"),
+            ("limit", "29"),
+        ]),
+        include_str!("../../test_data/papi/http_json/cm_force_orders_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        orders,
+        [BinancePapiCmOrder {
+            symbol: Ustr::from("ETHUSD_PERP"),
+            order_id: 9_007_199_254_741_129,
+            client_order_id: "autoclose-1790810460226000037".to_string(),
+            pair: Ustr::from("ETHUSD"),
+            orig_qty: dec!(11),
+            executed_qty: dec!(5),
+            cum_base: dec!(0.013840830449826989),
+            price: dec!(3611.25),
+            avg_price: dec!(3612.50),
+            side: BinanceSide::Sell,
+            position_side: Ustr::from("LONG"),
+            status: Ustr::from("EXPIRED"),
+            time_in_force: Ustr::from("IOC"),
+            order_type: Ustr::from("LIMIT"),
+            orig_type: Ustr::from("LIMIT"),
+            reduce_only: false,
+            time: 1_790_810_460_229,
+            update_time: 1_790_810_460_271,
+        }],
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_margin_force_orders() {
+    let page: BinancePapiMarginForceOrdersResponse = get_signed_papi(
+        "/papi/v1/margin/forceOrders",
+        Some(&[
+            ("startTime", "1790810450000"),
+            ("endTime", "1790810900000"),
+            ("current", "3"),
+            ("size", "23"),
+        ]),
+        include_str!("../../test_data/papi/http_json/margin_force_orders_response.json"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        page,
+        BinancePapiMarginForceOrdersResponse {
+            rows: vec![BinancePapiMarginForceOrder {
+                symbol: Some(Ustr::from("LTCETH")),
+                order_id: Some(9_007_199_254_741_151),
+                qty: dec!(3.625),
+                executed_qty: dec!(2.375000000000000019),
+                price: dec!(0.01843009),
+                avg_price: dec!(0.01844237),
+                side: BinanceSide::Sell,
+                time_in_force: Ustr::from("GTC"),
+                updated_time: 1_790_810_654_137,
+            }],
+            total: 47,
+        },
+    );
+}
+
+#[fixture]
+fn force_order_edge_cases() -> HashMap<&'static str, &'static RawValue> {
+    serde_json::from_str(include_str!(
+        "../../test_data/papi/http_json/force_order_edge_cases.json"
+    ))
+    .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_force_orders_empty(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let orders: Vec<BinancePapiUmOrder> = get_signed_papi(
+        "/papi/v1/um/forceOrders",
+        None,
+        force_order_edge_cases["empty_futures"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(orders, []);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_force_orders_empty(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let orders: Vec<BinancePapiCmOrder> = get_signed_papi(
+        "/papi/v1/cm/forceOrders",
+        Some(&[("autoCloseType", "ADL")]),
+        force_order_edge_cases["empty_futures"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(orders, []);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_margin_force_orders_empty(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let page: BinancePapiMarginForceOrdersResponse = get_signed_papi(
+        "/papi/v1/margin/forceOrders",
+        None,
+        force_order_edge_cases["empty_margin"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        page,
+        BinancePapiMarginForceOrdersResponse {
+            rows: Vec::new(),
+            total: 0,
+        },
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_margin_force_orders_preserves_optional_identities(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let page: BinancePapiMarginForceOrdersResponse = get_signed_papi(
+        "/papi/v1/margin/forceOrders",
+        Some(&[("current", "2"), ("size", "4")]),
+        force_order_edge_cases["margin_optional_identities"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        page,
+        BinancePapiMarginForceOrdersResponse {
+            rows: vec![
+                BinancePapiMarginForceOrder {
+                    symbol: None,
+                    order_id: None,
+                    qty: dec!(6.375),
+                    executed_qty: dec!(4.125),
+                    price: dec!(0.026250),
+                    avg_price: dec!(0.026275),
+                    side: BinanceSide::Sell,
+                    time_in_force: Ustr::from("GTC"),
+                    updated_time: 1_790_810_658_231,
+                },
+                BinancePapiMarginForceOrder {
+                    symbol: None,
+                    order_id: None,
+                    qty: dec!(8.875),
+                    executed_qty: dec!(7.625),
+                    price: dec!(0.016810),
+                    avg_price: dec!(0.016782),
+                    side: BinanceSide::Buy,
+                    time_in_force: Ustr::from("IOC"),
+                    updated_time: 1_790_810_682_019,
+                },
+                BinancePapiMarginForceOrder {
+                    symbol: Some(Ustr::from("")),
+                    order_id: Some(9_007_199_254_741_171),
+                    qty: dec!(5.375),
+                    executed_qty: dec!(3.125),
+                    price: dec!(0.028402),
+                    avg_price: dec!(0.028411),
+                    side: BinanceSide::Sell,
+                    time_in_force: Ustr::from("IOC"),
+                    updated_time: 1_790_810_691_273,
+                },
+                BinancePapiMarginForceOrder {
+                    symbol: Some(Ustr::from("   ")),
+                    order_id: Some(9_007_199_254_741_173),
+                    qty: dec!(2.125),
+                    executed_qty: dec!(1.875),
+                    price: dec!(0.021571),
+                    avg_price: dec!(0.021534),
+                    side: BinanceSide::Buy,
+                    time_in_force: Ustr::from("GTC"),
+                    updated_time: 1_790_810_693_127,
+                },
+            ],
+            total: 53,
+        },
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_force_orders_rejects_object(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let e = get_signed_papi::<Vec<BinancePapiUmOrder>>(
+        "/papi/v1/um/forceOrders",
+        None,
+        force_order_edge_cases["um_wrong_envelope"].get(),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains("expected a sequence"), "{message}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_force_orders_requires_cum_base(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    let e = get_signed_papi::<Vec<BinancePapiCmOrder>>(
+        "/papi/v1/cm/forceOrders",
+        None,
+        force_order_edge_cases["cm_wrong_cumulative_field"].get(),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains("missing field `cumBase`"), "{message}");
+}
+
+#[rstest]
+#[case::missing_total("margin_missing_total", "missing field `total`")]
+#[case::timestamp("margin_wrong_timestamp_field", "missing field `updatedTime`")]
+#[case::numeric_qty("margin_numeric_qty", "expected a string")]
+#[case::inexact_qty("margin_inexact_qty", "high precision")]
+#[tokio::test]
+async fn test_signed_papi_margin_force_orders_rejects_malformed_response(
+    force_order_edge_cases: HashMap<&'static str, &'static RawValue>,
+    #[case] fixture_key: &str,
+    #[case] expected_error: &str,
+) {
+    let e = get_signed_papi::<BinancePapiMarginForceOrdersResponse>(
+        "/papi/v1/margin/forceOrders",
+        None,
+        force_order_edge_cases[fixture_key].get(),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains(expected_error), "{message}");
 }
 
 #[rstest]

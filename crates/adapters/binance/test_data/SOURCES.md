@@ -83,6 +83,14 @@ for cases where a docs example is missing or stale.
 - The `papi/http_json/algo_order_query_edge_cases.json` fixture covers empty lists and malformed
   responses.
 
+- The `papi/http_json/*_force_orders_response.json` fixtures follow the published [USD-M][papi-force-um],
+  [COIN-M][papi-force-cm], and [Cross-Margin][papi-force-margin] forced order examples. The official
+  `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel confirms the row fields.
+
+- The `papi/http_json/force_order_edge_cases.json` fixture covers empty results, omitted and null
+  Cross-Margin identities, and malformed responses. Synthetic empty and whitespace-only `symbol`
+  values check that decoding preserves reported strings.
+
 - The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
   of the 12 Portfolio Margin private event families. They cover partial updates and both
   open-order loss formats described in the [PAPI change log](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/change-log).
@@ -133,3 +141,6 @@ for cases where a docs example is missing or stale.
 [papi-query-um-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-um-order
 [papi-query-cm-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-cm-order
 [papi-query-margin-account-order]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-margin-account-order
+[papi-force-um]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-users-um-force-orders
+[papi-force-cm]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-users-cm-force-orders
+[papi-force-margin]: https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-users-margin-force-orders

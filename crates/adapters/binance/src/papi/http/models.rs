@@ -398,7 +398,9 @@ pub struct BinancePapiCmPositionRisk {
     pub update_time: Option<i64>,
 }
 
-/// USD-M order from `GET /papi/v1/um/order`.
+/// USD-M order returned by `GET /papi/v1/um/order`.
+///
+/// `GET /papi/v1/um/forceOrders` returns an array of these orders.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinancePapiUmOrder {
@@ -453,7 +455,9 @@ pub struct BinancePapiUmOrder {
     pub update_time: i64,
 }
 
-/// COIN-M order from `GET /papi/v1/cm/order`.
+/// COIN-M order returned by `GET /papi/v1/cm/order`.
+///
+/// `GET /papi/v1/cm/forceOrders` returns an array of these orders.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinancePapiCmOrder {
@@ -628,6 +632,45 @@ pub struct BinancePapiMarginAccountOrder {
     pub time: i64,
     /// Last update time in milliseconds.
     pub update_time: i64,
+}
+
+/// Page of Cross-Margin forced orders from `GET /papi/v1/margin/forceOrders`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiMarginForceOrdersResponse {
+    /// Orders on this page.
+    pub rows: Vec<BinancePapiMarginForceOrder>,
+    /// Total number of matching orders across pages, as reported by Binance.
+    pub total: i64,
+}
+
+/// Cross-Margin forced order row in [`BinancePapiMarginForceOrdersResponse`].
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiMarginForceOrder {
+    /// Trading pair symbol as reported, including empty and whitespace-only strings.
+    /// An omitted field or JSON `null` decodes to `None`.
+    pub symbol: Option<Ustr>,
+    /// Venue order ID, if reported.
+    pub order_id: Option<i64>,
+    /// Order quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub qty: Decimal,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub executed_qty: Decimal,
+    /// Order price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Average execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub avg_price: Decimal,
+    /// Order side.
+    pub side: BinanceSide,
+    /// Venue time in force.
+    pub time_in_force: Ustr,
+    /// Last update time in milliseconds.
+    pub updated_time: i64,
 }
 
 /// USD-M trade from the array returned by `GET /papi/v1/um/userTrades`.

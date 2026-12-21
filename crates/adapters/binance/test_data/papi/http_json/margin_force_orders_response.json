@@ -1,0 +1,16 @@
+{
+  "rows": [
+    {
+      "avgPrice": "0.01844237",
+      "executedQty": "2.375000000000000019",
+      "orderId": 9007199254741151,
+      "price": "0.01843009",
+      "qty": "3.625",
+      "side": "SELL",
+      "symbol": "LTCETH",
+      "timeInForce": "GTC",
+      "updatedTime": 1790810654137
+    }
+  ],
+  "total": 47
+}

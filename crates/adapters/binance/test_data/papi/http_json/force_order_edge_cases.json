@@ -1,0 +1,131 @@
+{
+  "empty_futures": [],
+  "empty_margin": {
+    "rows": [],
+    "total": 0
+  },
+  "margin_optional_identities": {
+    "rows": [
+      {
+        "avgPrice": "0.026275",
+        "executedQty": "4.125",
+        "price": "0.026250",
+        "qty": "6.375",
+        "side": "SELL",
+        "timeInForce": "GTC",
+        "updatedTime": 1790810658231
+      },
+      {
+        "avgPrice": "0.016782",
+        "executedQty": "7.625",
+        "orderId": null,
+        "price": "0.016810",
+        "qty": "8.875",
+        "side": "BUY",
+        "symbol": null,
+        "timeInForce": "IOC",
+        "updatedTime": 1790810682019
+      },
+      {
+        "avgPrice": "0.028411",
+        "executedQty": "3.125",
+        "orderId": 9007199254741171,
+        "price": "0.028402",
+        "qty": "5.375",
+        "side": "SELL",
+        "symbol": "",
+        "timeInForce": "IOC",
+        "updatedTime": 1790810691273
+      },
+      {
+        "avgPrice": "0.021534",
+        "executedQty": "1.875",
+        "orderId": 9007199254741173,
+        "price": "0.021571",
+        "qty": "2.125",
+        "side": "BUY",
+        "symbol": "   ",
+        "timeInForce": "GTC",
+        "updatedTime": 1790810693127
+      }
+    ],
+    "total": 53
+  },
+  "um_wrong_envelope": {
+    "rows": [],
+    "total": 0
+  },
+  "cm_wrong_cumulative_field": [
+    {
+      "orderId": 9007199254741153,
+      "symbol": "ETHUSD_PERP",
+      "pair": "ETHUSD",
+      "status": "EXPIRED",
+      "clientOrderId": "autoclose-1790810719867000047",
+      "price": "3632.81",
+      "avgPrice": "3631.50",
+      "origQty": "9",
+      "executedQty": "3",
+      "cumQuote": "300",
+      "timeInForce": "IOC",
+      "type": "LIMIT",
+      "reduceOnly": false,
+      "side": "BUY",
+      "positionSide": "SHORT",
+      "origType": "LIMIT",
+      "time": 1790810719871,
+      "updateTime": 1790810719913
+    }
+  ],
+  "margin_missing_total": {
+    "rows": []
+  },
+  "margin_wrong_timestamp_field": {
+    "rows": [
+      {
+        "avgPrice": "0.01984233",
+        "executedQty": "2.625",
+        "orderId": 9007199254741183,
+        "price": "0.01982017",
+        "qty": "3.875",
+        "side": "SELL",
+        "symbol": "LTCETH",
+        "timeInForce": "GTC",
+        "updateTime": 1790810750193
+      }
+    ],
+    "total": 37
+  },
+  "margin_numeric_qty": {
+    "rows": [
+      {
+        "avgPrice": "0.01993337",
+        "executedQty": "1.375",
+        "orderId": 9007199254741187,
+        "price": "0.01992513",
+        "qty": 2.875,
+        "side": "SELL",
+        "symbol": "LTCETH",
+        "timeInForce": "GTC",
+        "updatedTime": 1790810756307
+      }
+    ],
+    "total": 29
+  },
+  "margin_inexact_qty": {
+    "rows": [
+      {
+        "avgPrice": "0.01974137",
+        "executedQty": "1.625",
+        "orderId": 9007199254741189,
+        "price": "0.01972031",
+        "qty": "2.37500000000000000000000000001",
+        "side": "SELL",
+        "symbol": "LTCETH",
+        "timeInForce": "GTC",
+        "updatedTime": 1790810764281
+      }
+    ],
+    "total": 19
+  }
+}
