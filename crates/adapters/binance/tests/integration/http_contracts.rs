@@ -30,7 +30,11 @@ use nautilus_binance::{
         consts::{BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NAUTILUS_SPOT_BROKER_ID},
         credential::SigningCredential,
         encoder::encode_broker_id,
-        enums::{BinanceEnvironment, BinanceProductType, BinanceSide, BinanceTimeInForce},
+        enums::{
+            BinanceAlgoStatus, BinanceAlgoType, BinanceEnvironment, BinanceFuturesOrderType,
+            BinancePositionSide, BinancePriceMatch, BinanceProductType,
+            BinanceSelfTradePreventionMode, BinanceSide, BinanceTimeInForce, BinanceWorkingType,
+        },
     },
     futures::http::{
         client::{BinanceFuturesHttpClient, BinanceRawFuturesHttpClient},
@@ -44,8 +48,9 @@ use nautilus_binance::{
         BinancePapiHttpError, BinancePapiHttpResult, BinanceRawPapiHttpClient,
         models::{
             BinancePapiCmAccountTrade, BinancePapiCmOrder, BinancePapiCmPositionRisk,
-            BinancePapiMarginAccountOrder, BinancePapiMarginAccountTrade,
-            BinancePapiUmAccountTrade, BinancePapiUmOrder, BinancePapiUmPositionRisk,
+            BinancePapiFuturesAlgoOrder, BinancePapiMarginAccountOrder,
+            BinancePapiMarginAccountTrade, BinancePapiUmAccountTrade, BinancePapiUmOrder,
+            BinancePapiUmPositionRisk,
         },
     },
     spot::{
@@ -435,6 +440,230 @@ async fn test_signed_papi_margin_account_order_rejects_malformed_response(
     };
 
     assert!(message.contains(expected), "{message}");
+}
+
+#[rstest]
+#[case::um(
+    "/papi/v1/um/algo/algoOrder",
+    ("algoId", "9007199254740997"),
+    include_str!("../../test_data/papi/http_json/um_algo_order_response.json"),
+    expected_papi_um_algo_order(),
+)]
+#[case::cm(
+    "/papi/v1/cm/algo/algoOrder",
+    ("clientAlgoId", "btc-perp-trigger-67"),
+    include_str!("../../test_data/papi/http_json/cm_algo_order_response.json"),
+    expected_papi_cm_algo_order(),
+)]
+#[tokio::test]
+async fn test_signed_papi_algo_order(
+    #[case] path: &str,
+    #[case] param: (&str, &str),
+    #[case] body: &'static str,
+    #[case] expected: BinancePapiFuturesAlgoOrder,
+) {
+    let order: BinancePapiFuturesAlgoOrder =
+        get_signed_papi(path, Some(&[param]), body).await.unwrap();
+
+    assert_eq!(order, expected);
+}
+
+#[rstest]
+#[case::um_open(
+    "/papi/v1/um/algo/openAlgoOrders",
+    include_str!("../../test_data/papi/http_json/um_open_algo_orders_response.json"),
+    BinancePapiFuturesAlgoOrder {
+        algo_status: BinanceAlgoStatus::New,
+        actual_price: None,
+        self_trade_prevention_mode: None,
+        price_match: None,
+        update_time: 1_783_123_101_007,
+        ..expected_papi_um_algo_order()
+    },
+)]
+#[case::cm_open(
+    "/papi/v1/cm/algo/openAlgoOrders",
+    include_str!("../../test_data/papi/http_json/cm_open_algo_orders_response.json"),
+    BinancePapiFuturesAlgoOrder {
+        algo_status: BinanceAlgoStatus::New,
+        actual_order_id: None,
+        actual_price: None,
+        update_time: 1_783_299_101_009,
+        trigger_time: 0,
+        good_till_date: None,
+        ..expected_papi_cm_algo_order()
+    },
+)]
+#[case::um_history(
+    "/papi/v1/um/algo/allAlgoOrders",
+    include_str!("../../test_data/papi/http_json/um_all_algo_orders_response.json"),
+    BinancePapiFuturesAlgoOrder {
+        algo_id: 9_007_199_254_741_001,
+        client_algo_id: "eth-close-304".to_string(),
+        order_type: BinanceFuturesOrderType::StopMarket,
+        position_side: BinancePositionSide::Both,
+        time_in_force: BinanceTimeInForce::Gtc,
+        quantity: Decimal::ZERO,
+        price: Decimal::ZERO,
+        close_position: true,
+        create_time: 1_783_123_103_011,
+        update_time: 1_783_123_104_670,
+        good_till_date: Some(0),
+        ..expected_papi_um_algo_order()
+    },
+)]
+#[case::cm_history(
+    "/papi/v1/cm/algo/allAlgoOrders",
+    include_str!("../../test_data/papi/http_json/cm_all_algo_orders_response.json"),
+    BinancePapiFuturesAlgoOrder {
+        algo_status: BinanceAlgoStatus::Finished,
+        update_time: 1_783_299_194_123,
+        ..expected_papi_cm_algo_order()
+    },
+)]
+#[tokio::test]
+async fn test_signed_papi_algo_order_list(
+    #[case] path: &str,
+    #[case] body: &'static str,
+    #[case] expected: BinancePapiFuturesAlgoOrder,
+) {
+    let params = [("symbol", expected.symbol.as_str())];
+    let orders: Vec<BinancePapiFuturesAlgoOrder> =
+        get_signed_papi(path, Some(&params), body).await.unwrap();
+
+    assert_eq!(orders, [expected]);
+}
+
+#[fixture]
+fn algo_order_query_edge_cases() -> HashMap<&'static str, &'static RawValue> {
+    serde_json::from_str(include_str!(
+        "../../test_data/papi/http_json/algo_order_query_edge_cases.json"
+    ))
+    .unwrap()
+}
+
+#[rstest]
+#[case::um_open("/papi/v1/um/algo/openAlgoOrders", "ETHUSDT")]
+#[case::cm_open("/papi/v1/cm/algo/openAlgoOrders", "BTCUSD_PERP")]
+#[case::um_history("/papi/v1/um/algo/allAlgoOrders", "ETHUSDT")]
+#[case::cm_history("/papi/v1/cm/algo/allAlgoOrders", "BTCUSD_PERP")]
+#[tokio::test]
+async fn test_signed_papi_algo_order_list_accepts_empty_response(
+    algo_order_query_edge_cases: HashMap<&'static str, &'static RawValue>,
+    #[case] path: &str,
+    #[case] symbol: &str,
+) {
+    let orders: Vec<BinancePapiFuturesAlgoOrder> = get_signed_papi(
+        path,
+        Some(&[("symbol", symbol)]),
+        algo_order_query_edge_cases["empty"].get(),
+    )
+    .await
+    .unwrap();
+
+    assert!(orders.is_empty());
+}
+
+#[rstest]
+#[case::array("empty", "invalid length 0")]
+#[case::missing_algo_id("missing_algo_id", "missing field `algoId`")]
+#[case::numeric_quantity("numeric_quantity", "expected a string")]
+#[case::inexact_actual_price("inexact_actual_price", "high precision")]
+#[case::invalid_child_id("invalid_child_id", "Invalid PAPI child order ID")]
+#[tokio::test]
+async fn test_signed_papi_algo_order_rejects_malformed_response(
+    algo_order_query_edge_cases: HashMap<&'static str, &'static RawValue>,
+    #[case] name: &str,
+    #[case] expected: &str,
+) {
+    let e = get_signed_papi::<BinancePapiFuturesAlgoOrder>(
+        "/papi/v1/um/algo/algoOrder",
+        Some(&[("algoId", "9007199254740997")]),
+        algo_order_query_edge_cases[name].get(),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains(expected), "{message}");
+}
+
+#[tokio::test]
+async fn test_signed_papi_algo_order_list_rejects_object_response() {
+    let e = get_signed_papi::<Vec<BinancePapiFuturesAlgoOrder>>(
+        "/papi/v1/cm/algo/allAlgoOrders",
+        Some(&[("symbol", "BTCUSD_PERP")]),
+        include_str!("../../test_data/papi/http_json/cm_algo_order_response.json"),
+    )
+    .await
+    .unwrap_err();
+
+    let BinancePapiHttpError::JsonError(message) = e else {
+        panic!("Expected JSON error, received {e:?}");
+    };
+
+    assert!(message.contains("expected a sequence"), "{message}");
+}
+
+fn expected_papi_um_algo_order() -> BinancePapiFuturesAlgoOrder {
+    BinancePapiFuturesAlgoOrder {
+        algo_id: 9_007_199_254_740_997,
+        client_algo_id: "eth-stop-271".to_string(),
+        algo_type: BinanceAlgoType::Conditional,
+        order_type: BinanceFuturesOrderType::Stop,
+        symbol: Ustr::from("ETHUSDT"),
+        side: BinanceSide::Buy,
+        position_side: BinancePositionSide::Short,
+        time_in_force: BinanceTimeInForce::Gtd,
+        quantity: dec!(0.072),
+        algo_status: BinanceAlgoStatus::Canceled,
+        actual_order_id: None,
+        actual_price: Some(Decimal::ZERO),
+        trigger_price: dec!(2175.12),
+        price: dec!(2175.17),
+        self_trade_prevention_mode: Some(BinanceSelfTradePreventionMode::ExpireBoth),
+        working_type: BinanceWorkingType::MarkPrice,
+        price_match: Some(BinancePriceMatch::None),
+        close_position: false,
+        price_protect: true,
+        reduce_only: false,
+        create_time: 1_783_123_101_007,
+        update_time: 1_783_123_102_781,
+        trigger_time: 0,
+        good_till_date: Some(1_783_124_101_000),
+    }
+}
+
+fn expected_papi_cm_algo_order() -> BinancePapiFuturesAlgoOrder {
+    BinancePapiFuturesAlgoOrder {
+        algo_id: 9_007_199_254_741_153,
+        client_algo_id: "btc-perp-trigger-67".to_string(),
+        algo_type: BinanceAlgoType::Conditional,
+        order_type: BinanceFuturesOrderType::TakeProfit,
+        symbol: Ustr::from("BTCUSD_PERP"),
+        side: BinanceSide::Sell,
+        position_side: BinancePositionSide::Both,
+        time_in_force: BinanceTimeInForce::Gtc,
+        quantity: dec!(17),
+        algo_status: BinanceAlgoStatus::Triggered,
+        actual_order_id: Some(9_007_199_254_741_197),
+        actual_price: Some(dec!(61948.123456789012345678)),
+        trigger_price: dec!(61942.7),
+        price: Decimal::ZERO,
+        self_trade_prevention_mode: Some(BinanceSelfTradePreventionMode::ExpireTaker),
+        working_type: BinanceWorkingType::ContractPrice,
+        price_match: Some(BinancePriceMatch::Opponent5),
+        close_position: false,
+        price_protect: false,
+        reduce_only: true,
+        create_time: 1_783_299_101_009,
+        update_time: 1_783_299_174_141,
+        trigger_time: 1_783_299_174_127,
+        good_till_date: Some(0),
+    }
 }
 
 #[rstest]

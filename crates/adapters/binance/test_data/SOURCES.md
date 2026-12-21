@@ -69,6 +69,14 @@ for cases where a docs example is missing or stale.
 - The `papi/http_json/order_query_edge_cases.json` fixture covers missing metadata, JSON `null`
   and string `"null"` prevention fields, unavailable historical quote quantity, and malformed responses.
 
+- The `papi/http_json/*algo_order*_response.json` fixtures follow the UM and CM algo order query
+  examples for individual orders, open lists, and history. The official
+  `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel confirms their field types and
+  response shapes. [PAPI trade docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade)
+
+- The `papi/http_json/algo_order_query_edge_cases.json` fixture covers empty lists and malformed
+  responses.
+
 - The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
   of the 12 Portfolio Margin private event families. They cover partial updates and both
   open-order loss formats described in the [PAPI change log](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/change-log).

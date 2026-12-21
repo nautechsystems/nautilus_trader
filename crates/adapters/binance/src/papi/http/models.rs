@@ -26,9 +26,13 @@ use serde::Deserialize;
 use ustr::Ustr;
 
 use crate::{
-    common::enums::BinanceSide,
+    common::enums::{
+        BinanceAlgoStatus, BinanceAlgoType, BinanceFuturesOrderType, BinancePositionSide,
+        BinancePriceMatch, BinanceSelfTradePreventionMode, BinanceSide, BinanceTimeInForce,
+        BinanceWorkingType,
+    },
     papi::serialization::{
-        deserialize_exact_decimal, deserialize_optional_exact_decimal,
+        deserialize_child_order_id, deserialize_exact_decimal, deserialize_optional_exact_decimal,
         deserialize_optional_prevented_match_id, deserialize_optional_prevented_qty,
     },
 };
@@ -494,6 +498,68 @@ pub struct BinancePapiCmOrder {
     pub time: i64,
     /// Last update time in milliseconds.
     pub update_time: i64,
+}
+
+/// USD-M or COIN-M Portfolio Margin Futures algo order.
+///
+/// For `GET /papi/v1/{um,cm}/algo/` queries, `algoOrder` returns an object.
+/// `openAlgoOrders` and `allAlgoOrders` return arrays of objects.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiFuturesAlgoOrder {
+    /// Venue algo order ID.
+    pub algo_id: i64,
+    /// Client algo order ID.
+    pub client_algo_id: String,
+    /// Algo service order category, such as `CONDITIONAL`.
+    pub algo_type: BinanceAlgoType,
+    /// Conditional order type, such as `STOP`.
+    pub order_type: BinanceFuturesOrderType,
+    /// Contract symbol.
+    pub symbol: Ustr,
+    /// Order side.
+    pub side: BinanceSide,
+    /// Venue position side. [`BinancePositionSide::Both`] denotes One-way Mode.
+    pub position_side: BinancePositionSide,
+    /// Venue time in force.
+    pub time_in_force: BinanceTimeInForce,
+    /// Order quantity in the base asset (USD-M) or in contracts (COIN-M).
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub quantity: Decimal,
+    /// Algo order lifecycle status.
+    pub algo_status: BinanceAlgoStatus,
+    /// Matching-engine child order ID. Missing, null, and empty IDs deserialize to `None`.
+    #[serde(default, deserialize_with = "deserialize_child_order_id")]
+    pub actual_order_id: Option<i64>,
+    /// Child order price reported by the algo service.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub actual_price: Option<Decimal>,
+    /// Trigger price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub trigger_price: Decimal,
+    /// Order price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Venue self-trade prevention mode, if reported.
+    pub self_trade_prevention_mode: Option<BinanceSelfTradePreventionMode>,
+    /// Trigger price reference.
+    pub working_type: BinanceWorkingType,
+    /// Venue price match mode, if reported.
+    pub price_match: Option<BinancePriceMatch>,
+    /// Whether the order closes the entire position.
+    pub close_position: bool,
+    /// Whether price protection is enabled.
+    pub price_protect: bool,
+    /// Whether the order can only reduce the position.
+    pub reduce_only: bool,
+    /// Order creation time in milliseconds.
+    pub create_time: i64,
+    /// Last update time in milliseconds.
+    pub update_time: i64,
+    /// Trigger time in milliseconds.
+    pub trigger_time: i64,
+    /// Good-till-date expiry in milliseconds. Preserves a reported `0`, including for GTC orders.
+    pub good_till_date: Option<i64>,
 }
 
 /// Margin order from `GET /papi/v1/margin/order`.

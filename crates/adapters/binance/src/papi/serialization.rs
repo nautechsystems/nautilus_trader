@@ -37,6 +37,21 @@ where
     parse_optional_exact_decimal(Option::<StringToken<'_>>::deserialize(deserializer)?)
 }
 
+pub(super) fn deserialize_child_order_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<StringToken<'_>>::deserialize(deserializer)?
+        .filter(|value| !value.0.is_empty())
+        .map(|value| {
+            value
+                .0
+                .parse()
+                .map_err(|_| de::Error::custom("Invalid PAPI child order ID"))
+        })
+        .transpose()
+}
+
 pub(super) fn deserialize_optional_prevented_match_id<'de, D>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error>

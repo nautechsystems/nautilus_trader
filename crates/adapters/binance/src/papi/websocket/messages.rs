@@ -18,7 +18,7 @@
 //! <https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/user-data-streams>
 
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use ustr::Ustr;
 
 use crate::{
@@ -30,7 +30,9 @@ use crate::{
     futures::websocket::streams::messages::{
         AccountUpdateReason, BinanceExecutionType, LeverageConfig,
     },
-    papi::serialization::{deserialize_exact_decimal, deserialize_optional_exact_decimal},
+    papi::serialization::{
+        deserialize_child_order_id, deserialize_exact_decimal, deserialize_optional_exact_decimal,
+    },
     spot::{enums::BinanceSpotOrderType, websocket::trading::user_data::BinanceSpotExecutionType},
 };
 
@@ -1106,20 +1108,6 @@ pub struct BinancePapiAlgoOrderData {
         deserialize_with = "deserialize_optional_exact_decimal"
     )]
     pub activation_price: Option<Decimal>,
-}
-
-fn deserialize_child_order_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)?
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| de::Error::custom("Invalid PAPI child order ID"))
-        })
-        .transpose()
 }
 
 #[cfg(test)]
