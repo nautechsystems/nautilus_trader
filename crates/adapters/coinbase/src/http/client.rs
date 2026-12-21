@@ -20,7 +20,7 @@
 //! - [`CoinbaseHttpClient`]: domain wrapper with instrument caching and Nautilus type conversions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU32,
     sync::{Arc, LazyLock},
 };
@@ -65,8 +65,8 @@ use crate::{
         },
         credential::CoinbaseCredential,
         enums::{
-            CoinbaseEnvironment, CoinbaseMarginType, CoinbaseOrderSide, CoinbaseProductType,
-            CoinbaseStopDirection,
+            CoinbaseEnvironment, CoinbaseMarginType, CoinbaseOrderSide, CoinbaseOrderStatus,
+            CoinbaseProductType, CoinbaseStopDirection,
         },
         parse::format_rfc3339_from_nanos,
         urls,
@@ -623,48 +623,57 @@ impl CoinbaseRawHttpClient {
     /// filter applied to each page (the venue endpoint does not accept that
     /// parameter directly). Stops once the configured `limit` is reached.
     pub async fn fetch_all_orders(&self, query: &OrderListQuery) -> Result<Vec<Order>> {
+        let status = query.open_only.then_some(ORDER_STATUS_OPEN);
+        self.fetch_orders(query, status, false).await
+    }
+
+    pub(crate) async fn fetch_orders_for_reconciliation(
+        &self,
+        query: &OrderListQuery,
+        status: Option<CoinbaseOrderStatus>,
+    ) -> Result<Vec<Order>> {
+        let status = status.as_ref().map(AsRef::as_ref);
+        self.fetch_orders(query, status, true).await
+    }
+
+    async fn fetch_orders(
+        &self,
+        query: &OrderListQuery,
+        status: Option<&str>,
+        require_complete: bool,
+    ) -> Result<Vec<Order>> {
         let mut collected: Vec<Order> = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let start = query
+            .start
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let end = query
+            .end
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let limit = query.limit.map(|limit| limit.to_string());
+
+        let filters = [
+            (QUERY_KEY_PRODUCT_IDS, query.product_id.as_deref()),
+            (QUERY_KEY_ORDER_STATUS, status),
+            (QUERY_KEY_START_DATE, start.as_deref()),
+            (QUERY_KEY_END_DATE, end.as_deref()),
+            (QUERY_KEY_LIMIT, limit.as_deref()),
+        ];
 
         loop {
-            let start_str = query
-                .start
-                .map(|s| s.display_with_offset(Offset::UTC).to_string());
-            let end_str = query
-                .end
-                .map(|e| e.display_with_offset(Offset::UTC).to_string());
-            let limit_str = query.limit.map(|l| l.to_string());
-
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-
-            // Coinbase accepts `product_ids` as a repeated array parameter on
-            // `/orders/historical/batch`; the singular form is silently ignored.
-            if let Some(pid) = query.product_id.as_deref() {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, pid));
-            }
-
-            if query.open_only {
-                pairs.push((QUERY_KEY_ORDER_STATUS, ORDER_STATUS_OPEN));
-            }
-
-            if let Some(s) = start_str.as_deref() {
-                pairs.push((QUERY_KEY_START_DATE, s));
-            }
-
-            if let Some(e) = end_str.as_deref() {
-                pairs.push((QUERY_KEY_END_DATE, e));
-            }
-
-            if let Some(l) = limit_str.as_deref() {
-                pairs.push((QUERY_KEY_LIMIT, l));
-            }
-
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
-                pairs.push((QUERY_KEY_CURSOR, c));
-            }
-
+            let cursor_filter = (!cursor.is_empty()).then_some(cursor.as_str());
+            let pairs: Vec<_> = filters
+                .into_iter()
+                .chain([(QUERY_KEY_CURSOR, cursor_filter)])
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_orders(&query_str).await?;
+            if require_complete {
+                validate_order_page(&json)?;
+            }
+
             let response: OrdersListResponse =
                 serde_json::from_value(json).map_err(Error::Serde)?;
 
@@ -684,10 +693,21 @@ impl CoinbaseRawHttpClient {
                 break;
             }
 
-            if !response.has_next || response.cursor.is_empty() {
+            if !response.has_next {
                 break;
             }
-            cursor = Some(response.cursor);
+
+            if require_complete
+                && (response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()))
+            {
+                return Err(Error::decode("Coinbase order list cursor did not advance"));
+            }
+
+            if response.cursor.is_empty() {
+                break;
+            }
+
+            cursor = response.cursor;
         }
 
         Ok(collected)
@@ -813,6 +833,24 @@ impl CoinbaseRawHttpClient {
         let json = self.post("/orders/edit", &body).await?;
         serde_json::from_value(json).map_err(Error::Serde)
     }
+}
+
+fn validate_order_page(page: &Value) -> Result<()> {
+    if page["proof_token_required"] == true {
+        return Err(Error::decode("Coinbase order list requires a proof token"));
+    }
+
+    if page.get("has_next").is_none()
+        && page["cursor"]
+            .as_str()
+            .is_some_and(|cursor| !cursor.is_empty())
+    {
+        return Err(Error::decode(
+            "Coinbase order list returned a cursor without has_next",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Provides a domain-level HTTP client for the Coinbase Advanced Trade API.

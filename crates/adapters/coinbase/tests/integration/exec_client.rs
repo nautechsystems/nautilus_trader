@@ -2153,11 +2153,22 @@ async fn test_exec_client_position_reports_margin_single_propagates_http_failure
 #[tokio::test]
 async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
     let state = TestState::default();
-    // Mass status also fetches orders/fills; enqueue empty pages.
-    state.enqueue(
-        "/orders/historical/batch",
-        json!({"orders": [], "sequence": "0", "has_next": false, "cursor": ""}),
-    );
+
+    let active_filters = [
+        "order_status=CANCEL_QUEUED",
+        "order_status=EDIT_QUEUED",
+        "order_status=OPEN",
+        "order_status=PENDING",
+        "order_status=QUEUED",
+    ];
+
+    for _ in 0..=active_filters.len() {
+        state.enqueue(
+            "/orders/historical/batch",
+            json!({"orders": [], "sequence": "0", "has_next": false, "cursor": ""}),
+        );
+    }
+
     state.enqueue(
         "/orders/historical/fills",
         json!({"fills": [], "cursor": ""}),
@@ -2186,6 +2197,12 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
             .requests_for("/market/products/BIP-20DEC30-CDE")
             .is_empty()
     );
+    let orders = state.requests_for("/orders/historical/batch");
+    let mut queries: Vec<_> = orders.iter().map(|req| req.raw_query.as_str()).collect();
+    queries.sort_unstable();
+    let history_query = queries.pop().unwrap();
+    assert!(history_query.starts_with("start_date="));
+    assert_eq!(queries, active_filters);
 }
 
 #[rstest]

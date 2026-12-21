@@ -562,6 +562,12 @@ for the underlying venue specification.
 | Order status updates | ✓    | ✓         | ✓      | Real-time state changes via `user` channel. |
 | Trade history        | ✓    | ✓         | ✓      | Execution and fill reports.                 |
 
+Bulk order reports include working and in-flight orders regardless of when they were created.
+The creation-time window applies only to closed orders. For open-only and time-bounded checks,
+the client queries each active status separately because Coinbase rejects combined active status
+filters. An order that changes status during the scan can fall between those requests. A failed
+or incomplete order query fails the report request.
+
 ### Spot trading limitations
 
 - MARKET FOK is not accepted on spot. Coinbase documents `market_market_fok` as perpetuals-only and rejects it
