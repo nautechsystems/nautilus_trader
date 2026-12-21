@@ -797,36 +797,17 @@ impl BybitExecutionClient {
         })
     }
 
+    fn report_product_types(&self, instrument_id: Option<InstrumentId>) -> Vec<BybitProductType> {
+        instrument_id.map_or_else(
+            || self.product_types(),
+            |id| vec![self.get_product_type_for_instrument(id)],
+        )
+    }
+
     const fn provides_bulk_position_coverage_for_product_type(
         product_type: BybitProductType,
     ) -> bool {
         !matches!(product_type, BybitProductType::Spot)
-    }
-
-    async fn generate_bulk_position_status_reports(
-        &self,
-        product_types: Vec<BybitProductType>,
-    ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        let mut reports = Vec::new();
-
-        for product_type in product_types {
-            if !Self::provides_bulk_position_coverage_for_product_type(product_type) {
-                continue;
-            }
-
-            let mut fetched = self
-                .http_client
-                .request_position_status_reports_scoped(
-                    self.core.account_id,
-                    product_type,
-                    None,
-                    self.config.load_ids.as_deref(),
-                )
-                .await?;
-            reports.append(&mut fetched);
-        }
-
-        Ok(reports)
     }
 
     fn resolve_position_idx(
@@ -1740,6 +1721,58 @@ impl ExecutionClient for BybitExecutionClient {
         ))
     }
 
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        let http_client = self.http_client.clone();
+        let account_id = self.core.account_id;
+        let product_types = self.report_product_types(cmd.instrument_id);
+        let load_ids = self.config.load_ids.clone();
+        let command = cmd.clone();
+
+        Some(ExecutionReportTask::new(
+            async move {
+                collect_fill_reports(
+                    &http_client,
+                    account_id,
+                    product_types,
+                    &command,
+                    load_ids.as_deref(),
+                    false,
+                )
+                .await?
+                .into_reports()
+            },
+            Ok,
+        ))
+    }
+
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        let http_client = self.http_client.clone();
+        let account_id = self.core.account_id;
+        let instrument_id = cmd.instrument_id;
+        let product_types = self.report_product_types(instrument_id);
+        let load_ids = self.config.load_ids.clone();
+
+        Some(ExecutionReportTask::new(
+            async move {
+                collect_position_status_reports(
+                    &http_client,
+                    account_id,
+                    product_types,
+                    instrument_id,
+                    load_ids.as_deref(),
+                )
+                .await
+            },
+            Ok,
+        ))
+    }
+
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
@@ -1769,10 +1802,7 @@ impl ExecutionClient for BybitExecutionClient {
         collect_fill_reports(
             &self.http_client,
             self.core.account_id,
-            cmd.instrument_id.map_or_else(
-                || self.product_types(),
-                |id| vec![self.get_product_type_for_instrument(id)],
-            ),
+            self.report_product_types(cmd.instrument_id),
             &cmd,
             self.config.load_ids.as_deref(),
             false,
@@ -1785,20 +1815,14 @@ impl ExecutionClient for BybitExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        if let Some(instrument_id) = cmd.instrument_id {
-            let product_type = self.get_product_type_for_instrument(instrument_id);
-            self.http_client
-                .request_position_status_reports_scoped(
-                    self.core.account_id,
-                    product_type,
-                    Some(instrument_id),
-                    self.config.load_ids.as_deref(),
-                )
-                .await
-        } else {
-            self.generate_bulk_position_status_reports(self.product_types())
-                .await
-        }
+        collect_position_status_reports(
+            &self.http_client,
+            self.core.account_id,
+            self.report_product_types(cmd.instrument_id),
+            cmd.instrument_id,
+            self.config.load_ids.as_deref(),
+        )
+        .await
     }
 
     async fn generate_mass_status(
@@ -1841,8 +1865,14 @@ impl ExecutionClient for BybitExecutionClient {
                 );
             }
 
-            self.generate_bulk_position_status_reports(product_types)
-                .await
+            collect_position_status_reports(
+                &self.http_client,
+                self.core.account_id,
+                product_types,
+                None,
+                self.config.load_ids.as_deref(),
+            )
+            .await
         };
 
         let option_history_scoped = self
@@ -3632,6 +3662,37 @@ async fn collect_fill_reports(
     Ok(read)
 }
 
+async fn collect_position_status_reports(
+    http_client: &BybitHttpClient,
+    account_id: AccountId,
+    product_types: Vec<BybitProductType>,
+    instrument_id: Option<InstrumentId>,
+    load_ids: Option<&[InstrumentId]>,
+) -> anyhow::Result<Vec<PositionStatusReport>> {
+    let mut reports = Vec::new();
+
+    for product_type in product_types {
+        if instrument_id.is_none()
+            && !BybitExecutionClient::provides_bulk_position_coverage_for_product_type(product_type)
+        {
+            continue;
+        }
+
+        reports.extend(
+            http_client
+                .request_position_status_reports_scoped(
+                    account_id,
+                    product_type,
+                    instrument_id,
+                    load_ids,
+                )
+                .await?,
+        );
+    }
+
+    Ok(reports)
+}
+
 async fn collect_quote_market_executions(
     http_client: &BybitHttpClient,
     state: &WsDispatchState,
@@ -4044,6 +4105,7 @@ mod tests {
     use axum::{
         Json, Router,
         extract::Query,
+        http::Uri,
         routing::{MethodRouter, get, post},
     };
     use nautilus_common::{
@@ -4054,7 +4116,8 @@ mod tests {
             ExecutionEvent,
             execution::{
                 BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
-                ExecutionReport, ModifyOrder, SubmitOrder, SubmitOrderList,
+                ExecutionReport, GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder,
+                SubmitOrderList,
             },
         },
         testing::{wait_until, wait_until_async},
@@ -7245,27 +7308,36 @@ mod tests {
             None,
         )
         .unwrap();
+        client.config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
         client.config.load_ids = scope.map(|id| vec![InstrumentId::from(id)]);
+        client.http_client.set_use_spot_position_reports(true);
 
-        let result = client
-            .generate_bulk_position_status_reports(vec![BybitProductType::Linear])
-            .await;
+        let command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let inline = client.generate_position_status_reports(&command).await;
+        let task = client
+            .generate_position_status_reports_task(&command)
+            .unwrap();
+
+        tokio::spawn(task.collection).await.unwrap();
+        let owned = (task.finish)();
 
         if succeeds {
-            assert_eq!(result.unwrap(), vec![]);
+            assert_eq!(inline.unwrap(), vec![]);
+            assert_eq!(owned.unwrap(), vec![]);
         } else {
-            let error = result.unwrap_err();
-            assert!(
-                error.to_string().contains(if symbol.is_empty() {
-                    "Position symbol is empty"
-                } else {
-                    "not found in cache"
-                }),
-                "{error}"
-            );
+            let message = if symbol.is_empty() {
+                "Position symbol is empty, category=Linear, symbol=None, settle_coin=Some(\"USDT\")"
+            } else {
+                "Instrument BTCUSDT-LINEAR not found in cache, ensure instruments loaded first"
+            };
+
+            assert_eq!(inline.unwrap_err().to_string(), message);
+            assert_eq!(owned.unwrap_err().to_string(), message);
         }
 
-        client.http_client.set_use_spot_position_reports(true);
         let error = client
             .http_client
             .request_position_status_reports(
@@ -9866,17 +9938,13 @@ mod tests {
         assert!(!client.dispatch_state.order_identities.contains_key(&cid));
     }
 
-    async fn fill_report_client(
-        response: serde_json::Value,
+    async fn granular_report_client(
+        router: Router,
     ) -> (
         BybitExecutionClient,
         Rc<RefCell<Cache>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let router = Router::new().route(
-            "/v5/execution/list",
-            get(move || std::future::ready(Json(response.clone()))),
-        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -9885,7 +9953,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            10,
             0,
             10,
             10,
@@ -9897,6 +9965,24 @@ mod tests {
         instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
         client.http_client.cache_instrument(instrument.into());
         (client, cache, server)
+    }
+
+    fn gated_report_response(
+        response: serde_json::Value,
+        requests: tokio::sync::mpsc::UnboundedSender<Uri>,
+        release: Arc<tokio::sync::Semaphore>,
+    ) -> MethodRouter {
+        get(move |uri: Uri| {
+            let response = response.clone();
+            let requests = requests.clone();
+            let release = Arc::clone(&release);
+
+            async move {
+                requests.send(uri).unwrap();
+                release.acquire().await.unwrap().forget();
+                Json(response)
+            }
+        })
     }
 
     async fn mass_status_client(
@@ -10003,7 +10089,7 @@ mod tests {
         (client, cache, server)
     }
 
-    fn assert_websocket_fill_after_rest(
+    fn assert_websocket_fill_delivery(
         client: &BybitExecutionClient,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         client_order_id: ClientOrderId,
@@ -10134,7 +10220,7 @@ mod tests {
                 .order_identities
                 .contains_key(&client_order_id)
         );
-        assert_websocket_fill_after_rest(
+        assert_websocket_fill_delivery(
             &client,
             &mut rx,
             client_order_id,
@@ -10144,15 +10230,346 @@ mod tests {
         server.abort();
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_generate_fill_reports_does_not_suppress_websocket_fill() {
+    async fn test_option_fill_report_task_preserves_order_filter_and_pagination_error() {
+        let symbol = "BTC-26JUN26-100000-C";
+        let instrument_id = InstrumentId::from("BTC-26JUN26-100000-C-OPTION.BYBIT");
+        let order_id = VenueOrderId::from("option-order");
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
+        response["result"]["category"] = serde_json::json!("option");
+        response["result"]["nextPageCursor"] = serde_json::json!("page-2");
+        response["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        response["result"]["list"][0]["symbol"] = serde_json::json!(symbol);
+        response["result"]["list"][0]["orderId"] = serde_json::json!(order_id.as_str());
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/v5/execution/list",
+            gated_report_response(response, requests, Arc::new(tokio::sync::Semaphore::new(4))),
+        );
+        let (client, _, server) = granular_report_client(router).await;
+        let command = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .venue_order_id(Some(order_id))
+            .build()
+            .unwrap();
+
+        let inline = client
+            .generate_fill_reports(command.clone())
+            .await
+            .unwrap_err();
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        let owned = (task.finish)().unwrap_err();
+
+        let expected = r#"/v5/execution/list pagination cursor did not advance from "page-2""#;
+        assert_eq!(inline.to_string(), expected);
+        assert_eq!(owned.to_string(), expected);
+
+        for cursor in [None, Some("page-2"), None, Some("page-2")] {
+            let request = observed.try_recv().unwrap();
+            let query: AHashMap<String, String> =
+                serde_urlencoded::from_str(request.query().unwrap()).unwrap();
+            assert_eq!(query.get("category").map(String::as_str), Some("option"));
+            assert_eq!(query.get("symbol").map(String::as_str), Some(symbol));
+            assert_eq!(
+                query.get("orderId").map(String::as_str),
+                Some(order_id.as_str())
+            );
+            assert_eq!(query.get("cursor").map(String::as_str), cursor);
+        }
+
+        assert!(observed.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_granular_report_tasks_see_instrument_update_during_reads() {
+        let mut fills: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
+        fills["result"]["nextPageCursor"] = serde_json::json!("");
+        fills["result"]["list"][1]["execPrice"] = serde_json::json!("3000.1234");
+        fills["result"]["list"][1]["execQty"] = serde_json::json!("0.51234");
+        let mut positions: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_positions.json")).unwrap();
+        let mut position = positions["result"]["list"][1].take();
+        position["size"] = serde_json::json!("5.01234");
+        positions["result"]["list"] = serde_json::json!([position]);
+        positions["result"]["nextPageCursor"] = serde_json::json!("");
+
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                gated_report_response(fills, requests.clone(), Arc::clone(&release)),
+            )
+            .route(
+                "/v5/position/list",
+                gated_report_response(positions, requests, Arc::clone(&release)),
+            );
+        let (mut client, _, server) = granular_report_client(router).await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let order_id = VenueOrderId::from("7b954230-6a41-3ba8-bc20-26d20ab44b83");
+        let ts_event = UnixNanos::from(1_672_282_822_529_000_000);
+        let fill_command = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .venue_order_id(Some(order_id))
+            .start(Some(ts_event))
+            .end(Some(ts_event))
+            .build()
+            .unwrap();
+        let position_command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .build()
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+        let core_thread = thread::current().id();
+
+        let fill_worker = tokio::spawn(async move {
+            fill.collection.await;
+            thread::current().id()
+        });
+
+        let position_worker = tokio::spawn(async move {
+            position.collection.await;
+            thread::current().id()
+        });
+
+        let mut in_flight = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                observed.recv().await.unwrap(),
+                observed.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+
+        let mut update = crypto_perpetual_ethusdt();
+        update.id = instrument_id;
+        update.price_precision = 4;
+        update.price_increment = Price::from("0.0001");
+        update.size_precision = 5;
+        update.size_increment = Quantity::from("0.00001");
+        client.on_instrument(update.into());
+        release.add_permits(2);
+        assert_ne!(fill_worker.await.unwrap(), core_thread);
+        assert_ne!(position_worker.await.unwrap(), core_thread);
+        let in_flight_fills = (fill.finish)().unwrap();
+        let in_flight_positions = (position.finish)().unwrap();
+
+        release.add_permits(4);
+        let inline_fills = client
+            .generate_fill_reports(fill_command.clone())
+            .await
+            .unwrap();
+        let inline_positions = client
+            .generate_position_status_reports(&position_command)
+            .await
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+
+        tokio::spawn(fill.collection).await.unwrap();
+
+        tokio::spawn(position.collection).await.unwrap();
+
+        in_flight.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        assert_eq!(
+            in_flight.each_ref().map(Uri::path),
+            ["/v5/execution/list", "/v5/position/list"]
+        );
+        let fill_query: AHashMap<String, String> =
+            serde_urlencoded::from_str(in_flight[0].query().unwrap()).unwrap();
+        let position_query: AHashMap<String, String> =
+            serde_urlencoded::from_str(in_flight[1].query().unwrap()).unwrap();
+
+        let expected_fill_query = [
+            ("category", "linear"),
+            ("symbol", "ETHUSDT"),
+            ("startTime", "1672282822529"),
+            ("endTime", "1672282822529"),
+            ("limit", "100"),
+        ];
+
+        let expected_position_query = [
+            ("category", "linear"),
+            ("symbol", "ETHUSDT"),
+            ("limit", "200"),
+        ];
+
+        assert_eq!(
+            fill_query,
+            expected_fill_query
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        );
+        assert_eq!(
+            position_query,
+            expected_position_query
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        );
+        assert_eq!(inline_fills.len(), 1);
+        assert_eq!(inline_positions.len(), 1);
+
+        for mut reports in [in_flight_fills, (fill.finish)().unwrap()] {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].last_px.as_decimal(), dec!(3000.1234));
+            assert_eq!(reports[0].last_px.precision, 4);
+            assert_eq!(reports[0].last_qty.as_decimal(), dec!(0.51234));
+            assert_eq!(reports[0].last_qty.precision, 5);
+            reports[0].report_id = inline_fills[0].report_id;
+            reports[0].ts_init = inline_fills[0].ts_init;
+            assert_eq!(reports, inline_fills);
+        }
+
+        for mut reports in [in_flight_positions, (position.finish)().unwrap()] {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].quantity.as_decimal(), dec!(5.01234));
+            assert_eq!(reports[0].quantity.precision, 5);
+            reports[0].report_id = inline_positions[0].report_id;
+            reports[0].ts_init = inline_positions[0].ts_init;
+            assert_eq!(reports, inline_positions);
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::aborted(false)]
+    #[case::stopped(true)]
+    #[tokio::test]
+    async fn test_granular_report_tasks_stop_with_pending_http_reads(#[case] stop: bool) {
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                gated_report_response(
+                    serde_json::Value::Null,
+                    requests.clone(),
+                    Arc::clone(&release),
+                ),
+            )
+            .route(
+                "/v5/position/list",
+                gated_report_response(serde_json::Value::Null, requests, Arc::clone(&release)),
+            );
+        let (mut client, _, server) = granular_report_client(router).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let fill_command = GenerateFillReportsBuilder::default()
+            .instrument_id(Some(instrument_id))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let position_command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .build()
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+
+        let fill_worker = tokio::spawn(fill.collection);
+
+        let position_worker = tokio::spawn(position.collection);
+
+        let mut in_flight = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                observed.recv().await.unwrap(),
+                observed.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+
+        if stop {
+            client.stop().unwrap();
+        } else {
+            fill_worker.abort();
+            position_worker.abort();
+        }
+
+        let (fill_result, position_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(fill_worker, position_worker)
+        })
+        .await
+        .unwrap();
+
+        release.add_permits(2);
+
+        in_flight.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        assert_eq!(
+            in_flight.each_ref().map(Uri::path),
+            ["/v5/execution/list", "/v5/position/list"]
+        );
+
+        if stop {
+            fill_result.unwrap();
+            position_result.unwrap();
+
+            for error in [
+                (fill.finish)().unwrap_err(),
+                (position.finish)().unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error.downcast_ref::<BybitHttpError>(),
+                    Some(BybitHttpError::Canceled(_))
+                ));
+            }
+        } else {
+            assert!(fill_result.unwrap_err().is_cancelled());
+            assert!(position_result.unwrap_err().is_cancelled());
+            drop(fill.finish);
+            drop(position.finish);
+        }
+
+        assert!(observed.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::concurrent_accepted(true, true)]
+    #[case::concurrent_discarded(true, false)]
+    #[case::after_acceptance(false, true)]
+    #[case::after_discard(false, false)]
+    #[tokio::test]
+    async fn test_generate_fill_reports_does_not_suppress_websocket_fill(
+        #[case] concurrent: bool,
+        #[case] accepted: bool,
+    ) {
         let mut response: serde_json::Value = serde_json::from_str(
             &crate::common::testing::load_test_json("http_get_executions.json"),
         )
         .unwrap();
         response["result"]["nextPageCursor"] = serde_json::json!("");
-        let (mut client, _cache, server) = fill_report_client(response).await;
+        response["result"]["list"][0]["symbol"] = serde_json::json!("ETHUSDT");
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(1));
+        let router = Router::new().route(
+            "/v5/execution/list",
+            gated_report_response(response, requests, Arc::clone(&release)),
+        );
+        let (mut client, _cache, server) = granular_report_client(router).await;
         Arc::get_mut(&mut client.dispatch_state)
             .unwrap()
             .fast_execution = true;
@@ -10190,22 +10607,55 @@ mod tests {
         client.emitter.set_sender(tx);
 
         let reports = client.generate_fill_reports(command.clone()).await.unwrap();
+        let inline_request = observed.try_recv().unwrap();
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        let worker = tokio::spawn(task.collection);
+        let owned_request = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(reports.len(), 1);
-        assert!(client.generate_fill_reports_task(&command).is_none());
+        assert_eq!(owned_request, inline_request);
         assert!(
             client
                 .dispatch_state
                 .order_identities
                 .contains_key(&client_order_id)
         );
-        assert_websocket_fill_after_rest(
-            &client,
-            &mut rx,
-            client_order_id,
-            instrument_id,
-            venue_order_id,
-        );
+
+        let assert_delivery = |events: &mut _| {
+            assert_websocket_fill_delivery(
+                &client,
+                events,
+                client_order_id,
+                instrument_id,
+                venue_order_id,
+            );
+        };
+
+        if concurrent {
+            assert_delivery(&mut rx);
+        }
+
+        release.add_permits(1);
+        worker.await.unwrap();
+
+        if accepted {
+            let mut owned = (task.finish)().unwrap();
+            assert_eq!(owned.len(), 1);
+            owned[0].report_id = reports[0].report_id;
+            owned[0].ts_init = reports[0].ts_init;
+            assert_eq!(owned, reports);
+        } else {
+            drop(task.finish);
+        }
+
+        if !concurrent {
+            assert_delivery(&mut rx);
+        }
+
+        assert!(rx.try_recv().is_err());
         server.abort();
     }
 

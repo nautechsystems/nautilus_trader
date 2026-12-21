@@ -456,10 +456,12 @@ See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for 
 
 ### Reconciliation reports
 
-With `LiveNode`, open-order and targeted order checks collect order reports on a runtime worker. The
-node accepts the reports before finalization updates order identities on the core thread. Expired or
-canceled collections retain the identities needed for pending cancel and amend rejections. Startup
-mass status and direct asynchronous report methods still collect and finalize in one call.
+With `LiveNode`, a runtime worker collects order reports for open-order and targeted order checks,
+position reports for position checks, and fill reports when targeted order or position checks need
+them. The node accepts an order collection before finalization updates order identities on the core
+thread. If an order collection expires or is canceled, Bybit retains the existing identities
+needed for pending cancel and amend rejections. Startup mass status and direct asynchronous order
+report methods collect and finalize in one call.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than

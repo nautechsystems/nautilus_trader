@@ -49,8 +49,8 @@ use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     data::CustomData,
     enums::{
-        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
-        TrailingOffsetType, TriggerType,
+        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
         AccountState, OrderCanceled, OrderDenied, OrderEventAny,
@@ -66,7 +66,7 @@ use nautilus_model::{
         StopMarketOrder, TrailingStopMarketOrder, builder::OrderTestBuilder,
         stubs::TestOrderEventStubs,
     },
-    reports::FillReport,
+    reports::{FillReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
@@ -174,12 +174,11 @@ fn create_test_execution_client_with_config(
 }
 
 #[rstest]
-#[case(true, 1)]
-#[case(false, 0)]
+#[case(true)]
+#[case(false)]
 #[tokio::test]
 async fn test_exec_client_scoped_spot_position_reports_follow_config(
     #[case] use_spot_position_reports: bool,
-    #[case] expected_reports: usize,
 ) {
     let (addr, _state) = start_test_server().await.unwrap();
     let mut config = create_test_exec_config(addr);
@@ -189,22 +188,51 @@ async fn test_exec_client_scoped_spot_position_reports_follow_config(
     add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
     client.connect().await.unwrap();
 
-    let reports = client
-        .generate_position_status_reports(&GeneratePositionStatusReports::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(InstrumentId::from("ETHUSDT-SPOT.BYBIT")),
-            None,
-            None,
-            None,
-            None,
-        ))
+    let instrument_id = InstrumentId::from("ETHUSDT-SPOT.BYBIT");
+
+    let command = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(instrument_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let inline = client
+        .generate_position_status_reports(&command)
         .await
         .unwrap();
+    let task = client
+        .generate_position_status_reports_task(&command)
+        .unwrap();
 
-    assert_eq!(reports.len(), expected_reports);
-    if use_spot_position_reports {
-        assert_eq!(reports[0].instrument_id, "ETHUSDT-SPOT.BYBIT".into());
+    tokio::spawn(task.collection).await.unwrap();
+
+    for reports in [inline, (task.finish)().unwrap()] {
+        if use_spot_position_reports {
+            let [report] = reports.as_slice() else {
+                panic!("Expected one Spot position report, found {reports:?}");
+            };
+
+            assert_eq!(
+                *report,
+                PositionStatusReport::new(
+                    AccountId::from("BYBIT-001"),
+                    instrument_id,
+                    PositionSide::Short,
+                    Quantity::from("0.06142"),
+                    report.ts_init,
+                    report.ts_init,
+                    Some(report.report_id),
+                    None,
+                    None,
+                ),
+            );
+        } else {
+            assert_eq!(reports, vec![]);
+        }
     }
 
     client.disconnect().await.unwrap();
@@ -343,6 +371,7 @@ async fn test_reconciliation_instrument_miss_log_level(
     #[case] scoped: bool,
     #[case] level: log::Level,
     #[case] message: &str,
+    #[values(false, true)] owned: bool,
 ) {
     let _capture = client_logging::capture_logs().await;
     let (addr, state) = start_test_server().await.unwrap();
@@ -374,7 +403,13 @@ async fn test_reconciliation_instrument_miss_log_level(
         None,
     );
 
-    let result = client.generate_fill_reports(command).await;
+    let result = if owned {
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        (task.finish)()
+    } else {
+        client.generate_fill_reports(command).await
+    };
 
     if scoped {
         assert_eq!(result.unwrap(), vec![]);
@@ -430,6 +465,13 @@ async fn test_exec_client_commission_failure_and_recovery(#[case] mass_status: b
         e.to_string()
             .contains("Failed to create commission from execFee=")
     );
+
+    if !mass_status {
+        let task = client.generate_fill_reports_task(&cmd).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        let owned_error = (task.finish)().unwrap_err();
+        assert_eq!(format!("{owned_error:#}"), format!("{e:#}"));
+    }
 
     response["result"]["list"][1]["execFee"] = json!("0.01234567");
     *state.execution_response.lock().await = Some(response);
