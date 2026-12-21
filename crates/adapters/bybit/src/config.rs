@@ -106,7 +106,7 @@ pub struct BybitDataClientConfig {
     /// snapshot in seconds. Set to 0 to disable.
     #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
     pub book_snapshot_timeout_secs: u64,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
     /// Whether bar timestamps use the close time instead of the open time.
@@ -361,7 +361,7 @@ pub struct BybitExecutionClientConfig {
     /// overrides it, and leaving both unset omits the field so the venue default applies.
     #[serde(deserialize_with = "deserialize_optional_smp_type")]
     pub smp_type: Option<BybitOrderSmpType>,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
     /// Instruments included in reconciliation. `None` or empty includes all configured product types.
