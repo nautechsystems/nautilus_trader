@@ -541,7 +541,7 @@ repository release profile.
 - [The properties of crash-only software](https://brooker.co.za/blog/2012/01/22/crash-only.html):
   Marc Brooker.
 - [Crash-only software: More than meets the eye](https://lwn.net/Articles/191059/): LWN.net.
-- [Recovery-Oriented Computing (ROC) Project](http://roc.cs.berkeley.edu/): UC Berkeley and
+- [Recovery-Oriented Computing (ROC) Project](https://armandofox.com/research/roc): UC Berkeley and
   Stanford.
 
 ## Framework organization

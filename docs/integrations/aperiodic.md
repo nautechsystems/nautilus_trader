@@ -46,7 +46,7 @@ requires Desk or Institutional for history and Institutional for live data. A ke
 can receive HTTP 403 over REST or `not_entitled` over WebSocket.
 Published history varies by dataset, clock, symbol, date, and plan. Use
 [`loader.describe()`](#discover-datasets-and-inspect-listings) to check which files are available
-for a series. See the [wire evidence](../../crates/adapters/aperiodic/test_data/README.md).
+for a series. See the [wire evidence](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/aperiodic/test_data/README.md).
 
 Use a native adapter for native bars, ticks, order books, or trading. Aperiodic serves aggregate
 data through this client. Its WebSocket supports closed live rows, snapshots, and retained replay
@@ -296,7 +296,7 @@ are parsed directly from JSON number tokens as decimals.
 In `AperiodicFlow`, taker and size-bucket volumes use USDT notionals. `volume_delta` is in BTC and
 `volume_delta_notional` is in USDT. Counts are integers, percentage fields are fractions, and a
 missing toxicity score stays null. See [flow metrics] and the
-[checked Parquet schema](../../crates/adapters/aperiodic/test_data/parquet_schema.json).
+[checked Parquet schema](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/aperiodic/test_data/parquet_schema.json).
 
 ## Live subscriptions and gaps
 
@@ -433,7 +433,7 @@ WebSocket connections require a literal loopback IP, such as `127.0.0.1` or `[::
 The data client and loader validate the REST base at construction. The WebSocket client validates
 its endpoint when it first connects. Set `base_url_http_binance` only when Aperiodic owns the
 instrument definition (`publish_instrument` is `true`). See [configuration](../concepts/configuration.md)
-for node options and the [crate README](../../crates/adapters/aperiodic/README.md) for build flags.
+for node options and the [crate README](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/aperiodic/README.md) for build flags.
 
 ## Aperiodic documentation
 

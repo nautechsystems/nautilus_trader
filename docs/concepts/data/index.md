@@ -636,7 +636,7 @@ writing them to a catalog. The conversion path depends on the source:
 ### Data loaders
 
 Data loaders are specific to a source format: Binance order book CSV data differs from
-[Databento Binary Encoding (DBN)](https://databento.com/docs/knowledge-base/new-users/dbn-encoding/getting-started-with-dbn).
+[Databento Binary Encoding (DBN)](https://databento.com/docs/conventions/databento-binary-encoding).
 
 `load_binance_order_book_deltas(...)` reads Binance depth CSV files into a normalized
 DataFrame. Convert those rows into `OrderBookDelta` objects with the instrument's price and size

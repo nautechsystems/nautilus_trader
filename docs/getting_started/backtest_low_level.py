@@ -292,7 +292,8 @@ engine.reset()
 # %% [markdown]
 # Clear and add components (actors, strategies, execution algorithms) as required.
 #
-# See the [BacktestEngine](../api_reference/backtest.md) API reference for the add and clear methods.
+# See the [BacktestEngine](/docs/python-api-latest/backtest.html#nautilus_trader.backtest.BacktestEngine)
+# API reference for the add and clear methods.
 #
 
 # %%

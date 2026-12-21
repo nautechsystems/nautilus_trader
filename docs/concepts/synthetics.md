@@ -276,7 +276,7 @@ Compilation rejects unknown symbols, ambiguous aliases, type errors, and formula
 See [Quote prices](#quote-prices) for when Nautilus skips a quote.
 
 See the
-[`SyntheticInstrument` API Reference](/docs/python-api-latest/model/instruments.html#nautilus_trader.model.SyntheticInstrument)
+[`SyntheticInstrument` API Reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.SyntheticInstrument)
 for input requirements and exceptions.
 
 ## Related guides

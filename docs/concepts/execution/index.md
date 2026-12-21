@@ -346,7 +346,7 @@ the [reduce-only send-or-reject contract](../adapters.md#reduce-only-execution-c
 :::
 
 See the
-[`RiskEngineConfig` API reference](/docs/python-api-latest/config.html#nautilus_trader.risk.RiskEngineConfig)
+[`RiskEngineConfig` API reference](/docs/python-api-latest/config.html#nautilus_trader.config.RiskEngineConfig)
 for configuration details.
 
 ## Execution algorithms

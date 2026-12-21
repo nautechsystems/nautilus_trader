@@ -379,10 +379,10 @@ use `panic = "abort"` and are built via `[profile.release]`).
 
 ## Templates
 
-Starter files live in [`docs/dev_templates/`](../dev_templates/):
+Starter files live in [`docs/dev_templates/`](https://github.com/nautechsystems/nautilus_trader/tree/develop/docs/dev_templates):
 
-- **Criterion**: [`criterion_template.rs`](../dev_templates/criterion_template.rs)
-- **iai**: [`iai_template.rs`](../dev_templates/iai_template.rs)
+- **Criterion**: [`criterion_template.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/dev_templates/criterion_template.rs)
+- **iai**: [`iai_template.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/dev_templates/iai_template.rs)
 
 Copy the template into the target crate's `benches/`, adjust imports and
 group names, register in `Cargo.toml`, and start measuring.

@@ -605,7 +605,7 @@ Local reconciliation timeouts do not cancel queued commands; see
 
 OKX is consolidating USD and USDC spot books. This is a breaking venue change. Affected
 `Crypto-USD` instruments are replaced by `Crypto-USDC` instruments. See the
-[OKX changelog](https://www.okx.com/docs-v5/log_en/#upcoming-changes-okx-to-migrate-usd-spot-trading-pairs).
+[OKX changelog](https://www.okx.com/docs-v5/log_en/#2026-09-30-usd-spot-trading-pair-migration).
 
 | Event                  | Time                            |
 | ---------------------- | ------------------------------- |
@@ -711,7 +711,7 @@ OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails
 update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
 from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
 reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades) include OKX fee
+[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
 data.
 
 Supported spread order instructions:
@@ -1273,7 +1273,7 @@ untracked at dispatch time, this path does not emit strategy-owned order events 
 Upstream references:
 
 - [Order channel and `category` field](https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel)
-- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-liquidation-warning-channel)
+- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-position-risk-warning)
 - [Auto-Deleveraging mechanism](https://www.okx.com/help/okx-contract-auto-deleveraging-adl)
 - [Liquidation mechanism](https://www.okx.com/help/introduction-to-liquidation)
 
@@ -1760,7 +1760,7 @@ Order operation buckets mirror OKX's published limits where available.
 | `algo-cancel`  | 1               | OKX 20 orders / 2 seconds, rounded down for full batches.  |
 
 :::info
-See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#rest-api-rate-limit).
+See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#overview-rate-limits).
 :::
 
 ## Reconciliation

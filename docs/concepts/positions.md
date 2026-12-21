@@ -481,7 +481,7 @@ stays cumulative when an unsplit fill reverses one position.
 
 :::info
 For complete type information and detailed property documentation, see the Position
-[API Reference](/docs/python-api-latest/model/position.html#nautilus_trader.model.Position).
+[API Reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.Position).
 :::
 
 ## Events and tracking

@@ -2112,7 +2112,7 @@ new key.
 ## Vault trading
 
 Hyperliquid supports
-[vault trading](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/vaults), where a wallet
+[vault trading](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#subaccounts-and-vaults), where a wallet
 operates on behalf of a vault (sub-account). Orders are signed with the wallet's private key
 but include the vault address in the signature payload.
 

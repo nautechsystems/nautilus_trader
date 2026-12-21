@@ -205,7 +205,7 @@ live market data, full market lifecycle tracking, and limit/market order executi
 - `CancelAllOrders` cancels cached open orders across strategies on the client's account, preserving each
   order's strategy and filtering by instrument and optional `order_side`. It uses per-order cancellations in
   batches of up to 15. The adapter's native cancel-all schema is account-wide. Lighter's
-  [newer signer](https://apidocs.lighter.xyz/docs/wasm-signer#signcancelallorders) adds a market filter but no
+  [newer signer](https://docs.lighter.xyz/developers/reference/wasm-signer#signcancelallorders) adds a market filter but no
   side filter.
 - `query_account` and position reports replay the latest cached private WebSocket state.
 - Unscoped order reconciliation covers only configured or observed active markets to avoid venue-wide
@@ -387,15 +387,13 @@ repository or share it in logs.
 ## Integrator attribution
 
 The execution client attributes create and modify transactions to NautilusTrader's
-[Lighter Mainnet integrator account](https://apidocs.lighter.xyz/docs/partner-integration) (`723813`) or
-[Robinhood Mainnet integrator account](https://apidocs.rh.lighter.xyz/docs/partner-attribution) (`17725`).
+[integrator accounts](https://docs.lighter.xyz/developers/integration-guides/partner-attribution):
+`723813` on Lighter Mainnet and `17725` on Robinhood Mainnet.
 This covers every tier, including Standard, and every order in a list. Maker and taker integrator fees are zero.
 
 On both mainnets, non-maker-only keys submit `ApproveIntegrator` at startup with an L2 signature and
-zero maximum fees. No L1 signature is required. Official
-[Lighter](https://apidocs.lighter.xyz/docs/partner-integration#requirements) and
-[Robinhood](https://apidocs.rh.lighter.xyz/docs/partner-attribution#requirements) rules allow zero-fee
-attribution on Standard accounts; only nonzero integrator fees require Plus or Premium.
+zero maximum fees. No L1 signature is required. The [partner attribution requirements](https://docs.lighter.xyz/developers/integration-guides/partner-attribution#requirements)
+allow zero-fee attribution on Standard accounts on both mainnets. Nonzero integrator fees require Plus or Advanced.
 
 Both testnets send no integrator attributes and skip `ApproveIntegrator` at startup.
 
@@ -477,7 +475,7 @@ advances. Reconnect and unsubscribe clear the in-progress cache.
 
 REST and WebSocket support `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `12h`, and `1d`. For weekly bars, aggregate
 shorter periods: subscriptions reject `1w` locally. REST requests accept it, but Lighter Mainnet returns
-`20001 invalid param`, and the [REST schema](https://apidocs.lighter.xyz/reference/candles) omits it.
+`20001 invalid param`, and the [REST schema](https://docs.lighter.xyz/api/candlesticks/candles) omits it.
 
 REST history skips gap rows with missing, null, or nonpositive OHLC values: they cannot form valid
 Nautilus bars. Later valid rows still load.
@@ -528,7 +526,7 @@ Each incremental update's `begin_nonce` must match the previous book's `nonce`. 
 book output and starts an unsubscribe/subscribe replacement.
 
 The venue's `offset` is not a continuity counter: it can skip values and change across servers on
-reconnect. See the [Lighter order book contract](https://apidocs.lighter.xyz/docs/websocket-reference#order-book).
+reconnect. See the [Lighter order book contract](https://docs.lighter.xyz/api/websocket#order-book).
 
 ### Snapshot requirements
 
@@ -670,7 +668,7 @@ local denial before signing or dispatch. An absent override uses the config valu
 | `CreateGroupedOrders`    | ✓          | -    | One signed transaction and nonce for every leg in a group. |
 
 Use `submit_order_list` for native groups. Lighter's
-[`CreateGroupedOrders`](https://apidocs.lighter.xyz/docs/trading#stop-loss-and-take-profit)
+[`CreateGroupedOrders`](https://docs.lighter.xyz/developers/integration-guides/signing-transactions#stop-loss-and-take-profit)
 relationships map to Nautilus as follows:
 
 | Lighter grouping | Venue code | Nautilus parent | Nautilus children or siblings                                      |
@@ -892,7 +890,7 @@ are not exposed. Ordinary transaction batches execute each child independently.
 
 ### Account-wide cancellation
 
-Lighter's [`CancelAllOrders`](https://apidocs.lighter.xyz/docs/wasm-signer#signcancelallorders) transaction
+Lighter's [`CancelAllOrders`](https://docs.lighter.xyz/developers/reference/wasm-signer#signcancelallorders) transaction
 type 16 supports immediate and scheduled account-wide cancellation. The Rust execution client exposes
 `LighterExecutionClient::cancel_all_orders_account()` for immediate cancellation and
 `LighterExecutionClient::schedule_cancel(time)` to arm, replace, or revoke a schedule.
@@ -1023,14 +1021,13 @@ venue [active-order limits](#active-and-pending-order-limits).
 A contingent list requires exactly one supported group of two or three perpetual orders, sharing one
 `CreateGroupedOrders` transaction and nonce. Any invalid leg denies the entire group.
 
-Lighter's [trading guide](https://apidocs.lighter.xyz/docs/trading#batch) gives a maximum of 50, while its
-[WebSocket reference](https://apidocs.lighter.xyz/docs/websocket-reference#send-batch-tx) states 15.
-The adapter uses the lower documented limit.
+The adapter sends at most 15 transactions per batch. Lighter's
+[WebSocket reference](https://docs.lighter.xyz/api/websocket#send-batch-tx) allows up to 50 per message.
 
 #### Nonce allocation and transaction admission
 
 Each batch uses one account, one API key, and consecutive nonces. Lighter's
-[nonce contract](https://apidocs.lighter.xyz/docs/core-concepts#nonce) requires nonce order with `skip_nonce=0`.
+[nonce contract](https://docs.lighter.xyz/developers/getting-started/core-concepts#nonce) requires nonce order with `skip_nonce=0`.
 
 The local window permits 16 unconfirmed allocations per key, never out-of-order venue transactions.
 Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
@@ -1047,7 +1044,7 @@ Acknowledgement confirms transaction admission, not order acceptance, modificati
 - After admission, transactions can succeed or fail independently. Application failures consume the nonce;
   sequencer rejection before application can leave it unconsumed, invalidating later nonces on that key.
 
-See [nonce consumption](https://apidocs.lighter.xyz/docs/core-concepts#when-a-rejected-transaction-consumes-its-nonce).
+See [nonce consumption](https://docs.lighter.xyz/developers/getting-started/core-concepts#when-a-rejected-transaction-consumes-its-nonce).
 
 On ambiguous delivery, the adapter retains pending state for reconciliation and does not resend the batch.
 A later cancellation replaces an earlier recovery probe after transport accepts its frame or delivery
@@ -1326,7 +1323,7 @@ History failure alone does not veto available active orders or explicit position
 Bounded historical fills without an in-scope position report follow the engine's
 [order-only projection](../concepts/execution/reconciliation.md#order-only-fill-projection) rules.
 
-The [`trades` reference](https://apidocs.lighter.xyz/reference/trades) does not guarantee history depth.
+The [`trades` reference](https://docs.lighter.xyz/api/orders/trades) does not guarantee history depth.
 Pagination walks back from the newest trade; only a trade older than the lookback start proves coverage:
 
 - Trade older than the lookback start: the report set stays complete.
@@ -1336,7 +1333,7 @@ Pagination walks back from the newest trade; only a trade older than the lookbac
 Cursor exhaustion cannot distinguish truncation from no older trades. Young accounts can report incomplete
 with nothing missing. Choose a lookback the venue can serve.
 
-For older fills, the venue's [historical data exports](https://apidocs.lighter.xyz/docs/historical-data)
+For older fills, the venue's [historical data exports](https://docs.lighter.xyz/developers/integration-guides/historical-data)
 provide [all available account trade history](https://t.me/lighter_api_updates/190) when you omit
 `start_timestamp` and `end_timestamp`. The adapter does not read the `export` endpoint.
 
@@ -1468,14 +1465,14 @@ Robinhood; the spot-margin row describes an adapter gap.
 `PositionStatusReport.liquidation_price` preserves the venue's decimal value, including zero.
 Synthetic flat reports leave it unset.
 
-For the public [trade stream](https://apidocs.lighter.xyz/docs/websocket-reference#trade), the adapter
+For the public [trade stream](https://docs.lighter.xyz/api/websocket#trade), the adapter
 merges `trades` and `liquidation_trades` into `TradeTick` values. Strategies cannot distinguish
 liquidations from ordinary trades in these ticks.
 
 Account liquidation and deleverage trades use the normal fill path: `OrderFilled` for tracked orders
 or `FillReport` for reconciliation. Neither type preserves the venue's trade classification.
 The adapter does not subscribe to the authenticated
-[`notification` stream](https://apidocs.lighter.xyz/docs/websocket-reference#notification) for liquidation
+[`notification` stream](https://docs.lighter.xyz/api/websocket#notification) for liquidation
 and deleverage alerts.
 
 ## Funding rates
@@ -1519,8 +1516,8 @@ Quotas never rise automatically, and local overrides do not grant higher venue l
 
 ### Lighter Mainnet
 
-[Lighter account types](https://apidocs.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.lighter.xyz/docs/rate-limits) describe the tier rules.
+[Lighter account types](https://docs.lighter.xyz/developers/reference/account-types) and
+[rate limits](https://docs.lighter.xyz/developers/reference/rate-limits) describe the tier rules.
 Plus charges 0.5 bps on both sides before the
 [December 13, 2026 upgrade at 13:00 UTC](https://t.me/lighter_announcements/505).
 The table shows the [Plus fee schedule after the upgrade](https://t.me/lighter_api_updates/211).
@@ -1637,7 +1634,7 @@ available in the venue's rolling minute (Lighter Core, per
 [`sendTx`](https://docs.lighter.xyz/api/transactions/sendtx)). Premium accounts return it; the adapter does
 not use it for pacing, which still uses `sendtx_quota_per_min`.
 
-The tier limits below apply to [Lighter Mainnet](https://apidocs.lighter.xyz/docs/rate-limits).
+The tier limits below apply to [Lighter Mainnet](https://docs.lighter.xyz/developers/reference/rate-limits).
 For Robinhood quotas, use its [account-tier table](#robinhood-mainnet).
 
 | Scope                                | Venue limit              | Adapter behavior                                     |
@@ -1656,7 +1653,7 @@ For Robinhood quotas, use its [account-tier table](#robinhood-mainnet).
 
 Order limits apply per account and per market within that account.
 
-**Lighter Mainnet** ([source](https://apidocs.lighter.xyz/docs/rate-limits#orders)):
+**Lighter Mainnet** ([source](https://docs.lighter.xyz/developers/reference/rate-limits#orders)):
 
 | Account tier | Active per account | Active per market | Pending per account | Pending per market |
 | ------------ | ------------------ | ----------------- | ------------------- | ------------------ |
@@ -1664,7 +1661,7 @@ Order limits apply per account and per market within that account.
 | Plus         | 750                | 250               | 500                 | 100                |
 | Premium      | 1,500              | 1,000             | 1,000               | 100                |
 
-**Robinhood Mainnet** ([source](https://apidocs.rh.lighter.xyz/docs/rate-limits#orders)):
+**Robinhood Mainnet** ([source](https://docs.lighter.xyz/developers/reference/rate-limits#orders-1)):
 
 | Account tier | Active per account | Active per market | Pending per account | Pending per market |
 | ------------ | ------------------ | ----------------- | ------------------- | ------------------ |
@@ -1692,10 +1689,8 @@ Common REST weights differ by deployment. The adapter charges one REST token per
 | `recentTrades`                                                  | 600             | 600               |
 | Endpoints without an explicit venue weight                      | 300             | 300               |
 
-Check the [Lighter](https://apidocs.lighter.xyz/docs/rate-limits#weights) or
-[Robinhood](https://apidocs.rh.lighter.xyz/docs/rate-limits#weights) reference for other named endpoints.
-The general Lighter RH overview lists different active-order lookup weights; this table uses
-Robinhood's dedicated rate-limit reference.
+Check the [Lighter](https://docs.lighter.xyz/developers/reference/rate-limits#weights) or
+[Robinhood](https://docs.lighter.xyz/developers/reference/rate-limits#weights-2) reference for other named endpoints.
 
 ### Transport limits
 
@@ -1757,7 +1752,7 @@ option trade pagination returns `LighterHttpError::Parse`; the data client logs 
 
 ## Volume quota and no-fill quoting
 
-Separate from transport limits, [volume quota](https://apidocs.lighter.xyz/docs/volume-quota-program)
+Separate from transport limits, [volume quota](https://docs.lighter.xyz/developers/reference/volume-quota)
 applies only to Plus and Premium accounts, shared across sub-accounts under one L1 address:
 
 - `L2CreateOrder`, `L2CancelAllOrders`, `L2ModifyOrder`, and `L2CreateGroupedOrders` spend it. Each eligible
@@ -1985,20 +1980,20 @@ inactive-order and fill replay.
 
 ## Official documentation
 
-- [Get started](https://apidocs.lighter.xyz/docs/get-started)
-- [Trading and signing](https://apidocs.lighter.xyz/docs/trading)
-- [Core concepts and nonces](https://apidocs.lighter.xyz/docs/core-concepts)
+- [Get started](https://docs.lighter.xyz/developers/readme)
+- [Trading and signing](https://docs.lighter.xyz/developers/integration-guides/signing-transactions)
+- [Core concepts and nonces](https://docs.lighter.xyz/developers/getting-started/core-concepts)
 - [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)
-- [Lighter on Robinhood Chain](https://apidocs.lighter.xyz/docs/lighter-rh)
+- [Lighter on Robinhood Chain](https://docs.lighter.xyz/developers/robinhood-chain/overview)
 - [API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys)
 - [ECDSA API keys](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys)
-- [Account types](https://apidocs.lighter.xyz/docs/account-types)
-- [Rate limits](https://apidocs.lighter.xyz/docs/rate-limits)
-- [Volume quota](https://apidocs.lighter.xyz/docs/volume-quota-program)
-- [Historical data and exports](https://apidocs.lighter.xyz/docs/historical-data)
-- [Data structures, constants, and errors](https://apidocs.lighter.xyz/docs/data-structures-constants-and-errors)
+- [Account types](https://docs.lighter.xyz/developers/reference/account-types)
+- [Rate limits](https://docs.lighter.xyz/developers/reference/rate-limits)
+- [Volume quota](https://docs.lighter.xyz/developers/reference/volume-quota)
+- [Historical data and exports](https://docs.lighter.xyz/developers/integration-guides/historical-data)
+- [Data structures, constants, and errors](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors)
 - [REST OpenAPI](https://raw.githubusercontent.com/elliottech/lighter-python/main/openapi.json)
-- [WebSocket reference](https://apidocs.lighter.xyz/docs/websocket-reference)
+- [WebSocket reference](https://docs.lighter.xyz/api/websocket)
 
 ## Contributing
 

@@ -403,7 +403,7 @@ report is still the quantity target.
 :::
 
 For all live trading options, see the `LiveExecutionEngineConfig`
-[API reference](/docs/python-api-latest/config.html#nautilus_trader.live.LiveExecutionEngineConfig).
+[API reference](/docs/python-api-latest/config.html#nautilus_trader.config.LiveExecutionEngineConfig).
 
 ### Order ownership and tags
 

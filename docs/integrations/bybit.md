@@ -1032,7 +1032,7 @@ class MyStrategy(Strategy):
 ## Funding rates
 
 The adapter receives funding rate data from the
-[Linear Ticker](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker#linear-inverse-perpetual-response)
+[Linear Ticker](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker#response-parameters)
 WebSocket stream. Bybit provides the `fundingIntervalHour` field in ticker updates,
 which the adapter uses to populate the `interval` field on `FundingRateUpdate`.
 

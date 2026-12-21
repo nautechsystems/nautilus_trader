@@ -72,7 +72,7 @@ order: StopLimitOrder = self.order_factory.stop_limit(
 ```
 
 See the
-[`StopLimitOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.StopLimitOrder)
+[`StopLimitOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.StopLimitOrder)
 for further details.
 
 ## Related guides
