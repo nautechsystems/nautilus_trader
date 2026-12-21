@@ -2678,6 +2678,127 @@ async fn test_local_submit_validation_failure_returns_error() {
 }
 
 #[rstest]
+#[case::inverse_option_quote(
+    DeribitProductType::Option,
+    "BTC-27DEC24-100000-C.DERIBIT",
+    true,
+    None,
+    "UNSUPPORTED_QUOTE_QUANTITY"
+)]
+#[case::inverse_perpetual_display(
+    DeribitProductType::Future,
+    "BTC-PERPETUAL.DERIBIT",
+    false,
+    Some("10"),
+    "VALIDATION_FAILED: Deribit does not support display_qty"
+)]
+#[tokio::test]
+async fn test_unsupported_submit_sizing_denies_before_sending(
+    #[case] product_type: DeribitProductType,
+    #[case] instrument_id: &str,
+    #[case] quote_qty: bool,
+    #[case] display_qty: Option<&str>,
+    #[case] reason: &str,
+    #[values(false, true)] batch: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![product_type];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, client.account_id());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from(instrument_id);
+
+    let order = |id, quote_qty, display_qty: Option<&str>| {
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(id)
+            .quantity(Quantity::from("20"))
+            .price(Price::from("0.04"))
+            .quote_quantity(quote_qty);
+
+        if let Some(qty) = display_qty {
+            builder.display_qty(Quantity::from(qty));
+        }
+
+        let order = builder.build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        order
+    };
+
+    let invalid_id = ClientOrderId::from("invalid-sizing");
+    let invalid = order(invalid_id, quote_qty, display_qty);
+    let mut expected = Vec::new();
+
+    if batch {
+        let valid_id = ClientOrderId::from("valid-sizing");
+        let valid = order(valid_id, false, None);
+
+        let order_list = OrderList::new(
+            OrderListId::from("sizing-list"),
+            instrument_id,
+            test_strategy_id(),
+            vec![valid_id, invalid_id],
+            UnixNanos::default(),
+        );
+
+        client
+            .submit_order_list(SubmitOrderList::new(
+                test_trader_id(),
+                Some(*DERIBIT_CLIENT_ID),
+                test_strategy_id(),
+                order_list,
+                vec![valid.init_event().clone(), invalid.init_event().clone()],
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        expected.push((valid_id, Ustr::from("ORDER_LIST_DENIED: sizing-list")));
+    } else {
+        client.submit_order(submit_order_command(&invalid)).unwrap();
+    }
+
+    expected.push((invalid_id, Ustr::from(reason)));
+    let mut denials = Vec::with_capacity(expected.len());
+
+    for _ in &expected {
+        let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+            panic!("Expected locally denied order, was {event:?}");
+        };
+
+        assert_eq!(denied.instrument_id, instrument_id);
+        denials.push((denied.client_order_id, denied.reason));
+    }
+
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(denials, expected);
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, ExecutionEvent::Order(_)))
+    );
+    assert_eq!(state.command_request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_submit_order_list_sends_all_valid_orders() {
     let (addr, state) = start_test_server().await.unwrap();
@@ -2853,22 +2974,41 @@ async fn test_limit_submit_sends_time_in_force() {
 }
 
 #[rstest]
+#[case::inverse_native(DeribitProductType::Future, "BTC-PERPETUAL.DERIBIT", "10", false)]
+#[case::inverse_quote(DeribitProductType::Future, "BTC-PERPETUAL.DERIBIT", "10", true)]
+#[case::spot_native(DeribitProductType::Spot, "BTC_USDC.DERIBIT", "0.0042", false)]
 #[tokio::test]
-async fn test_limit_submit_sends_exact_number_tokens() {
+async fn test_limit_submit_sends_exact_number_tokens(
+    #[case] product_type: DeribitProductType,
+    #[case] instrument_id: &str,
+    #[case] amount: &str,
+    #[case] quote_qty: bool,
+) {
     let (addr, state) = start_test_server().await.unwrap();
     let request_count = state.command_request_count.clone();
     let command_request_texts = state.command_request_texts.clone();
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![product_type];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
     add_test_account_to_cache(&cache, AccountId::from("DERIBIT-001"));
     client.connect().await.unwrap();
 
+    let instrument_id = InstrumentId::from(instrument_id);
     let client_order_id = ClientOrderId::new("limit-submit-exact-test-001");
-    let order_any = add_sized_limit_order_to_cache(
-        &cache,
-        client_order_id,
-        Quantity::from("10"),
-        Price::from("65000.50"),
-    );
+    let order_any = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(amount))
+        .price(Price::from("65000.50"))
+        .quote_quantity(quote_qty)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order_any.clone(), None, None, false)
+        .unwrap();
 
     client
         .submit_order(submit_order_command(&order_any))
@@ -2885,8 +3025,12 @@ async fn test_limit_submit_sends_exact_number_tokens() {
         "65000.5"
     };
 
+    assert_eq!(
+        request.params.instrument_name,
+        instrument_id.symbol.as_str()
+    );
     assert_eq!(request.params.label, client_order_id.as_str());
-    assert_eq!(request.params.amount.get(), "10");
+    assert_eq!(request.params.amount.get(), amount);
     assert_eq!(
         request.params.price.map(|price| price.get().to_string()),
         Some(expected_price.to_string())
@@ -3607,6 +3751,7 @@ struct RawOrderRequest<'a> {
 
 #[derive(Deserialize)]
 struct RawOrderParams<'a> {
+    instrument_name: &'a str,
     label: &'a str,
     #[serde(borrow)]
     amount: &'a RawValue,
@@ -3658,7 +3803,7 @@ fn submit_order_command(order: &OrderAny) -> SubmitOrder {
         test_trader_id(),
         Some(*DERIBIT_CLIENT_ID),
         test_strategy_id(),
-        test_instrument_id(),
+        order.instrument_id(),
         order.client_order_id(),
         order.init_event().clone(),
         None,

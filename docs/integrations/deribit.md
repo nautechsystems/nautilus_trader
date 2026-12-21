@@ -82,10 +82,11 @@ All instrument IDs should include the `.DERIBIT` suffix when referencing them
 
 ### Quantity units
 
-Nautilus quantities map to Deribit's `amount` field, not the optional `contracts` field. Deribit reports
-perpetual and inverse futures amounts in USD units, and reports options and linear futures amounts in the
-underlying base currency. The Deribit `contract_size` field converts between `amount` and contract count. The
-adapter does not apply it again as the Nautilus multiplier.
+Nautilus quantities map directly to Deribit's `amount` field. Inverse futures, including perpetuals
+and futures spreads, use USD. Spot, linear derivatives, options, and option spreads use the base
+currency. For inverse USD amounts, the adapter sends the same quantity with either value of
+`quote_quantity`. Deribit's `contract_size` converts between `amount` and the optional `contracts` field.
+The Nautilus multiplier is one.
 
 ### Perpetual futures
 
@@ -157,7 +158,7 @@ The adapter rejects these features locally for routed pairs:
 - Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
 - Time in force other than `GTC`, `IOC`, and `FOK`.
 - Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
-- Reduce-only, iceberg, and contingent orders, including brackets.
+- Reduce-only and contingent orders, including brackets.
 - Public trade and bar history requests and subscriptions.
 
 Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
@@ -627,17 +628,20 @@ self.subscribe_data(
 
 An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
-For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
-and returns `Ok(())` without sending the order. If any other validation fails or the adapter
-cannot queue an event, it returns an error without sending the order. The execution engine
-handles that error as `OrderDenied`.
+For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` without sending the order.
+
+- `UNSUPPORTED_ORDER_TYPE` for an unsupported order type.
+- `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
+- `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
+
+For other validation or event-queue failures, the adapter returns an error without sending the order.
+The execution engine handles that error as `OrderDenied`.
 
 For order lists, the adapter skips closed members. It validates the remaining members and queues
 all `OrderSubmitted` events before sending any member. A validation or queuing failure prevents
-all venue requests for that list. If the first validation failure is an unsupported order type,
-the adapter queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials
-are queued. The offending member receives `UNSUPPORTED_ORDER_TYPE` and the other members receive
-`ORDER_LIST_DENIED`.
+all venue requests for that list. If the first failure matches one of the cases above, the adapter
+queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
+The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
 Below are the order types, execution instructions, and time-in-force options supported on Deribit.
 Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
@@ -659,10 +663,12 @@ under [Spot](#spot).
 
 ### Execution instructions
 
-| Instruction   | Supported | Notes                                                                            |
-| ------------- | --------- | -------------------------------------------------------------------------------- |
-| `post_only`   | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`. |
-| `reduce_only` | ✓         | Order can only reduce an existing position.                                      |
+| Instruction      | Supported | Notes                                                                                   |
+| ---------------- | --------- | --------------------------------------------------------------------------------------- |
+| `post_only`      | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`.        |
+| `reduce_only`    | ✓         | Order can only reduce an existing position.                                             |
+| `quote_quantity` | ✓         | USD-quoted inverse perpetuals, inverse dated futures, and inverse futures spreads only. |
+| `display_qty`    | -         | *Not currently implemented*. The adapter denies iceberg and other display instructions. |
 
 ### Time in force
 
