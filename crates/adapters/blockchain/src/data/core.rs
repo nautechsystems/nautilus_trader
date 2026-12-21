@@ -1972,7 +1972,7 @@ impl BlockchainDataClientCore {
                     let validation = if comparison.is_valid_for_snapshot() {
                         if !comparison.is_exact_match() {
                             log::warn!(
-                                "Pool profiler snapshot has a non-structural mismatch (sqrt ratio, fee protocol, or protocol fees); accepting snapshot"
+                                "Pool profiler snapshot has a non-structural mismatch, accepting snapshot"
                             );
                         }
                         SnapshotValidation::OnChain

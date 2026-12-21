@@ -23,14 +23,16 @@ use crate::defi::pool_analysis::snapshot::PoolSnapshot;
 pub enum PoolProfilerComparison {
     /// All compared fields match.
     Match,
-    /// Only the sqrt price differs; structural pool state still matches.
+    /// The sqrt price differs.
     SqrtPriceMismatch,
-    /// Only the fee protocol differs; structural pool state still matches.
+    /// The fee protocol differs.
     FeeProtocolMismatch,
-    /// Only the accrued protocol-fee balances differ; structural pool state still matches.
+    /// The accrued protocol-fee balances differ.
     ProtocolFeesMismatch,
     /// One or more structural fields differ.
     Mismatch,
+    /// Fee growth or position tokens owed differ.
+    FeeAccountingMismatch,
 }
 
 impl PoolProfilerComparison {
@@ -49,29 +51,19 @@ impl PoolProfilerComparison {
                 | Self::SqrtPriceMismatch
                 | Self::FeeProtocolMismatch
                 | Self::ProtocolFeesMismatch
+                | Self::FeeAccountingMismatch
         )
     }
 }
 
-/// Compares a pool profiler's internal state with on-chain state to verify consistency.
+/// Returns whether all compared pool, tick, and position fields match.
 ///
-/// This function validates that the profiler's tracked state matches the actual on-chain
-/// pool state by comparing global pool parameters, tick data, and position data.
-/// Structural mismatches are logged as errors, sqrt price mismatches are logged as warnings,
-/// and matches are logged as info.
-///
-/// # Arguments
-///
-/// - `profiler` - The pool profiler whose state should be compared
-/// - `snapshot` - The on-chain snapshot to compare against
+/// Logs matching checks at info level, structural mismatches as errors, and non-structural
+/// classifications as warnings. Individual fee accounting differences appear in debug logs.
 ///
 /// # Panics
 ///
 /// Panics if the profiler has not been initialized.
-///
-/// # Returns
-///
-/// Returns `true` if all compared values match, `false` if any mismatches are detected.
 #[must_use]
 pub fn compare_pool_profiler(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
     compare_pool_profiler_detailed(profiler, snapshot).is_exact_match()
@@ -79,11 +71,16 @@ pub fn compare_pool_profiler(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -
 
 /// Compares a pool profiler's internal state with on-chain state and classifies mismatches.
 ///
-/// Sqrt price can differ when replay is event-scoped but the RPC snapshot is block-scoped. Fee
-/// protocol can differ until `SetFeeProtocol` events are indexed and applied during replay, leaving
-/// the profiler value lagging the on-chain one. Accrued protocol-fee balances can differ when
-/// per-step rounding during replay accrual diverges from the on-chain accumulator. These mismatches
-/// are non-blocking when tick, liquidity, ticks, and positions all match.
+/// Structural mismatches take priority, followed by sqrt price, fee protocol, accrued protocol-fee
+/// balances, and fee accounting. Returns [`PoolProfilerComparison::Match`] when all compared fields
+/// agree.
+///
+/// Snapshot validity requires matching current tick, active liquidity, and the presence and
+/// liquidity of supplied ticks and positions. All other differences are non-blocking.
+///
+/// The RPC snapshot can include pool updates after the last replayed event in the block.
+/// Fee differences can also arise from missing `SetFeeProtocol` events or differences in
+/// per-step fee rounding.
 ///
 /// # Panics
 ///
@@ -96,11 +93,18 @@ pub fn compare_pool_profiler_detailed(
     assert!(profiler.is_initialized, "Profiler is not initialized");
 
     let comparison = compare_pool_state(profiler, snapshot);
-    let ticks_match = compare_ticks(profiler, snapshot);
-    let positions_match = compare_positions(profiler, snapshot);
+    let (ticks_match, tick_fees_match) = compare_ticks(profiler, snapshot);
+    let (positions_match, position_fees_match) = compare_positions(profiler, snapshot);
     if !ticks_match || !positions_match {
         return PoolProfilerComparison::Mismatch;
     }
+
+    let comparison = match comparison {
+        PoolProfilerComparison::Match if !tick_fees_match || !position_fees_match => {
+            PoolProfilerComparison::FeeAccountingMismatch
+        }
+        comparison => comparison,
+    };
 
     match comparison {
         PoolProfilerComparison::SqrtPriceMismatch => {
@@ -111,6 +115,9 @@ pub fn compare_pool_profiler_detailed(
         }
         PoolProfilerComparison::ProtocolFeesMismatch => {
             log::warn!("Pool profiler protocol fees differ, but all structural state matches");
+        }
+        PoolProfilerComparison::FeeAccountingMismatch => {
+            log::warn!("Pool profiler fee accounting differs, but all structural state matches");
         }
         PoolProfilerComparison::Match | PoolProfilerComparison::Mismatch => {}
     }
@@ -162,7 +169,26 @@ fn compare_pool_state(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> PoolP
         structural_match = false;
     }
 
-    // TODO add growth fee checking
+    let fee_growth = (
+        profiler.state.fee_growth_global_0,
+        profiler.state.fee_growth_global_1,
+    );
+
+    let snapshot_fee_growth = (
+        snapshot.state.fee_growth_global_0,
+        snapshot.state.fee_growth_global_1,
+    );
+
+    let fee_growth_matches = fee_growth == snapshot_fee_growth;
+    if !fee_growth_matches {
+        log::debug!(
+            "Global fee growth differs: profiler=(token0={}, token1={}), compared=(token0={}, token1={})",
+            fee_growth.0,
+            fee_growth.1,
+            snapshot_fee_growth.0,
+            snapshot_fee_growth.1,
+        );
+    }
 
     if !structural_match {
         PoolProfilerComparison::Mismatch
@@ -172,6 +198,8 @@ fn compare_pool_state(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> PoolP
         PoolProfilerComparison::FeeProtocolMismatch
     } else if !protocol_fees_match {
         PoolProfilerComparison::ProtocolFeesMismatch
+    } else if !fee_growth_matches {
+        PoolProfilerComparison::FeeAccountingMismatch
     } else {
         PoolProfilerComparison::Match
     }
@@ -225,9 +253,10 @@ fn compare_protocol_fees(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bo
     }
 }
 
-fn compare_ticks(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
+fn compare_ticks(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> (bool, bool) {
     let total_ticks = snapshot.ticks.len();
     let mut ticks_match = true;
+    let mut tick_fees_match = true;
     let mut tick_mismatches = 0;
 
     for tick in &snapshot.ticks {
@@ -261,7 +290,24 @@ fn compare_ticks(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
             );
             all_tick_fields_matching = false;
         }
-        // TODO add fees checking per tick
+
+        let fee_growth_outside = (
+            profiler_tick.fee_growth_outside_0,
+            profiler_tick.fee_growth_outside_1,
+        );
+
+        let snapshot_fee_growth_outside = (tick.fee_growth_outside_0, tick.fee_growth_outside_1);
+        if fee_growth_outside != snapshot_fee_growth_outside {
+            log::debug!(
+                "Tick {} fee growth outside differs: profiler=(token0={}, token1={}), compared=(token0={}, token1={})",
+                tick.value,
+                fee_growth_outside.0,
+                fee_growth_outside.1,
+                snapshot_fee_growth_outside.0,
+                snapshot_fee_growth_outside.1,
+            );
+            tick_fees_match = false;
+        }
 
         if !all_tick_fields_matching {
             tick_mismatches += 1;
@@ -273,12 +319,13 @@ fn compare_ticks(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
         log::info!("✓ Provided {total_ticks} ticks with liquidity net and gross are matching");
     }
 
-    ticks_match
+    (ticks_match, tick_fees_match)
 }
 
-fn compare_positions(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
+fn compare_positions(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> (bool, bool) {
     let total_positions = snapshot.positions.len();
     let mut positions_match = true;
+    let mut position_fees_match = true;
     let mut position_mismatches = 0;
 
     for position in &snapshot.positions {
@@ -308,7 +355,35 @@ fn compare_positions(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
             );
             position_mismatches += 1;
         }
-        // TODO add fees and tokens owned checking
+
+        let fees = (
+            profiler_position.fee_growth_inside_0_last,
+            profiler_position.fee_growth_inside_1_last,
+            profiler_position.tokens_owed_0,
+            profiler_position.tokens_owed_1,
+        );
+
+        let snapshot_fees = (
+            position.fee_growth_inside_0_last,
+            position.fee_growth_inside_1_last,
+            position.tokens_owed_0,
+            position.tokens_owed_1,
+        );
+
+        if fees != snapshot_fees {
+            log::debug!(
+                "Position '{position_key}' fee accounting differs: profiler=(inside0_last={}, inside1_last={}, owed0={}, owed1={}), compared=(inside0_last={}, inside1_last={}, owed0={}, owed1={})",
+                fees.0,
+                fees.1,
+                fees.2,
+                fees.3,
+                snapshot_fees.0,
+                snapshot_fees.1,
+                snapshot_fees.2,
+                snapshot_fees.3,
+            );
+            position_fees_match = false;
+        }
     }
 
     if position_mismatches == 0 {
@@ -317,5 +392,5 @@ fn compare_positions(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> bool {
         positions_match = false;
     }
 
-    positions_match
+    (positions_match, position_fees_match)
 }

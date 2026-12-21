@@ -41,6 +41,7 @@ Released on TBD (UTC).
 - Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
 - Changed `PriceType` to include `Index`. Handle the variant in exhaustive matches
 - Changed `LogEvent` to include `SetTraderId`. Handle the variant in exhaustive matches
+- Changed `PoolProfilerComparison` for fee growth and tokens owed. Handle `FeeAccountingMismatch` in exhaustive matches
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
