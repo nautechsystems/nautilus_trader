@@ -82,6 +82,3 @@ pub(crate) mod collateral;
 
 #[cfg(feature = "python")]
 pub mod python;
-
-#[cfg(test)]
-mod tests;

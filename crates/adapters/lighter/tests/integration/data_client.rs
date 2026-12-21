@@ -90,13 +90,13 @@ use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnec
 use nautilus_model::{
     data::{BarSpecification, BarType, Data, OrderBookDeltas},
     enums::{
-        AccountType, AggregationSource, BarAggregation, BookAction, BookType, InstrumentCloseType,
-        MarketStatusAction, OmsType, PriceType, RecordFlag,
+        AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
+        InstrumentCloseType, MarketStatusAction, OmsType, PriceType, RecordFlag,
     },
     identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, analysis::book_check_integrity},
-    types::Price,
+    types::{Price, Quantity},
 };
 use rstest::rstest;
 use rust_decimal_macros::dec;
@@ -155,6 +155,7 @@ struct TestServerState {
     drop_after_next_subscribe: Arc<AtomicBool>,
     funding_cap: Arc<AtomicBool>,
     funding_calls: Arc<AtomicUsize>,
+    funding_queries: Arc<tokio::sync::Mutex<Vec<LighterFundingsQuery>>>,
     events_calls: Arc<AtomicUsize>,
     events_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     events_responses: Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>,
@@ -162,7 +163,9 @@ struct TestServerState {
     trades_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     trades_responses: Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>,
     recent_trades_calls: Arc<AtomicUsize>,
+    recent_trades_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     recent_trades_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    order_book_details_calls: Arc<AtomicUsize>,
     order_book_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
@@ -182,6 +185,7 @@ impl Default for TestServerState {
             drop_after_next_subscribe: Arc::default(),
             funding_cap: Arc::default(),
             funding_calls: Arc::default(),
+            funding_queries: Arc::default(),
             events_calls: Arc::default(),
             events_queries: Arc::default(),
             events_responses: Arc::default(),
@@ -189,7 +193,9 @@ impl Default for TestServerState {
             trades_queries: Arc::default(),
             trades_responses: Arc::default(),
             recent_trades_calls: Arc::default(),
+            recent_trades_queries: Arc::default(),
             recent_trades_response: Arc::default(),
+            order_book_details_calls: Arc::default(),
             order_book_orders_response: Arc::default(),
         }
     }
@@ -256,7 +262,10 @@ impl TestServerState {
     }
 }
 
-async fn order_book_details() -> Response {
+async fn order_book_details(State(state): State<Arc<TestServerState>>) -> Response {
+    state
+        .order_book_details_calls
+        .fetch_add(1, Ordering::SeqCst);
     (
         StatusCode::OK,
         std::fs::read_to_string(data_path().join("http_order_book_details.json")).unwrap(),
@@ -276,8 +285,12 @@ async fn order_book_orders(State(state): State<Arc<TestServerState>>) -> Respons
         .into_response()
 }
 
-async fn recent_trades(State(state): State<Arc<TestServerState>>) -> Response {
+async fn recent_trades(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     state.recent_trades_calls.fetch_add(1, Ordering::SeqCst);
+    state.recent_trades_queries.lock().await.push(query);
 
     if let Some(custom) = state.recent_trades_response.lock().await.clone() {
         return (StatusCode::OK, custom.to_string()).into_response();
@@ -308,6 +321,8 @@ async fn fundings(
     State(state): State<Arc<TestServerState>>,
     Query(query): Query<LighterFundingsQuery>,
 ) -> Response {
+    state.funding_queries.lock().await.push(query.clone());
+
     if state.funding_cap.load(Ordering::SeqCst) {
         assert_eq!(query.resolution, LighterFundingResolution::OneHour,);
         assert_eq!(query.count_back, i64::from(LIGHTER_FUNDINGS_MAX_LIMIT));
@@ -2112,7 +2127,7 @@ async fn test_request_bars_emits_response() {
 #[rstest]
 #[tokio::test]
 async fn test_request_funding_rates_emits_response() {
-    let (addr, _state) = start_server().await;
+    let (addr, state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
     client.connect().await.expect("connect");
@@ -2140,10 +2155,29 @@ async fn test_request_funding_rates_emits_response() {
     .await
     .expect("expected FundingRates response");
 
-    if let DataEvent::Response(DataResponse::FundingRates(response)) = event {
-        assert_eq!(response.instrument_id, eth_perp_id());
-        assert_eq!(response.data.len(), 2);
-    }
+    let DataEvent::Response(DataResponse::FundingRates(response)) = event else {
+        panic!("expected FundingRates response");
+    };
+
+    assert_eq!(response.instrument_id, eth_perp_id());
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(response.data[0].rate, dec!(0.000012));
+    assert_eq!(response.data[0].interval, Some(60));
+    assert_eq!(
+        response.data[0].ts_event,
+        UnixNanos::from(1_778_702_400_000_000_000)
+    );
+    assert_eq!(response.data[1].rate, dec!(-0.000002));
+    assert_eq!(response.data[1].interval, Some(60));
+
+    let queries = state.funding_queries.lock().await;
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].market_id, 0);
+    assert_eq!(queries[0].resolution, LighterFundingResolution::OneHour);
+    assert_eq!(queries[0].start_timestamp, 1_778_702_400_000);
+    assert_eq!(queries[0].end_timestamp, 1_778_706_000_000);
+    assert_eq!(queries[0].count_back, 100);
+    drop(queries);
 
     client.disconnect().await.expect("disconnect");
 }
@@ -2233,6 +2267,12 @@ async fn test_request_trades_emits_response() {
     if let DataEvent::Response(DataResponse::Trades(response)) = event {
         assert_eq!(response.instrument_ids, vec![eth_perp_id()]);
         assert_eq!(response.data.len(), 1);
+        let tick = &response.data[0];
+        assert_eq!(tick.instrument_id, eth_perp_id());
+        assert_eq!(tick.price, Price::from("2361.31"));
+        assert_eq!(tick.size, Quantity::from("0.0005"));
+        assert_eq!(tick.aggressor_side, AggressorSide::Sell);
+        assert_eq!(tick.trade_id.to_string(), "19211490282");
     }
 
     client.disconnect().await.expect("disconnect");
@@ -4529,6 +4569,503 @@ async fn test_binary_option_settlement_retry_does_not_block_unrelated_market_rec
 
     assert_eq!(close_a.instrument_id, bo_a);
     assert_eq!(close_a.close_price, Price::from("1.000"));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_subscribe_instrument_status_fetches_when_uncached() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+
+    client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            eth_perp_id(),
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe_instrument_status");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentStatus(_)))
+    })
+    .await
+    .expect("expected InstrumentStatus event");
+
+    let DataEvent::Data(Data::InstrumentStatus(status)) = event else {
+        panic!("expected InstrumentStatus");
+    };
+
+    assert_eq!(status.instrument_id, eth_perp_id());
+    assert_eq!(status.action, MarketStatusAction::Trading);
+    assert_eq!(status.is_trading, Some(true));
+    assert_eq!(state.order_book_details_calls.load(Ordering::SeqCst), 1);
+
+    // Second subscribe replays from the populated status cache without refetching /orderBookDetails
+    client
+        .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+            eth_perp_id(),
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("cached subscribe_instrument_status");
+
+    let replay = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::InstrumentStatus(_)))
+    })
+    .await
+    .expect("expected cached InstrumentStatus replay");
+
+    assert!(matches!(
+        replay,
+        DataEvent::Data(Data::InstrumentStatus(s))
+            if s.instrument_id == eth_perp_id() && s.action == MarketStatusAction::Trading
+    ));
+
+    // A follow-up trade request without connect() proves the instrument cache was populated too
+    client
+        .request_trades(RequestTrades::new(
+            eth_perp_id(),
+            None,
+            None,
+            NonZeroUsize::new(10),
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades using cached instrument");
+
+    let trades_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("expected TradesResponse from cached instrument");
+
+    assert!(matches!(
+        trades_event,
+        DataEvent::Response(DataResponse::Trades(resp)) if resp.instrument_ids == vec![eth_perp_id()]
+    ));
+    assert_eq!(state.order_book_details_calls.load(Ordering::SeqCst), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_trades_clamps_limit_handles_null_and_sorts_range() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    // 1. Requested limit above venue cap clamps to 100 and null trades emit empty response
+    *state.recent_trades_response.lock().await = Some(load_json("http_recent_trades_null.json"));
+    client
+        .request_trades(RequestTrades::new(
+            eth_perp_id(),
+            None,
+            None,
+            NonZeroUsize::new(101),
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades null");
+
+    let null_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("null trades response");
+
+    let DataEvent::Response(DataResponse::Trades(null_resp)) = null_event else {
+        panic!("expected TradesResponse");
+    };
+
+    assert_eq!(null_resp.instrument_ids, vec![eth_perp_id()]);
+    assert!(null_resp.data.is_empty());
+
+    let queries = state.recent_trades_queries.lock().await;
+    assert_eq!(queries[0].get("market_id").map(String::as_str), Some("0"));
+    assert_eq!(queries[0].get("limit").map(String::as_str), Some("100"));
+    drop(queries);
+
+    // 2. Unordered recent trades are filtered to the requested range and sorted ascending
+    *state.recent_trades_response.lock().await =
+        Some(load_json("http_recent_trades_unordered.json"));
+    let start = Timestamp::from_millisecond(1_777_945_103_092).unwrap();
+    let end = Timestamp::from_millisecond(1_777_945_103_094).unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            eth_perp_id(),
+            Some(start),
+            Some(end),
+            NonZeroUsize::new(50),
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades unordered");
+
+    let sorted_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("sorted trades response");
+
+    let DataEvent::Response(DataResponse::Trades(sorted_resp)) = sorted_event else {
+        panic!("expected TradesResponse");
+    };
+
+    assert_eq!(
+        sorted_resp
+            .data
+            .iter()
+            .map(|trade| trade.trade_id.to_string())
+            .collect::<Vec<_>>(),
+        vec!["19211490282", "19211490283", "19211490284"],
+    );
+    assert_eq!(
+        sorted_resp
+            .data
+            .iter()
+            .map(|trade| trade.ts_event.as_u64())
+            .collect::<Vec<_>>(),
+        vec![
+            1_777_945_103_092_000_000,
+            1_777_945_103_093_000_000,
+            1_777_945_103_094_000_000,
+        ],
+    );
+
+    let queries = state.recent_trades_queries.lock().await;
+    assert_eq!(queries[1].get("market_id").map(String::as_str), Some("0"));
+    assert_eq!(queries[1].get("limit").map(String::as_str), Some("50"));
+    drop(queries);
+
+    // 3. Upper-bound (end-only) requests exclude trades after end
+    let partial_end = Timestamp::from_millisecond(1_777_945_103_093).unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            eth_perp_id(),
+            None,
+            Some(partial_end),
+            NonZeroUsize::new(50),
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades end-filtered");
+
+    let partial_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("end-filtered trades response");
+
+    let DataEvent::Response(DataResponse::Trades(partial_resp)) = partial_event else {
+        panic!("expected TradesResponse");
+    };
+
+    assert_eq!(
+        partial_resp
+            .data
+            .iter()
+            .map(|trade| trade.trade_id.to_string())
+            .collect::<Vec<_>>(),
+        vec!["19211490282", "19211490283"],
+    );
+
+    let before_all = Timestamp::from_millisecond(1_777_945_103_091).unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            eth_perp_id(),
+            None,
+            Some(before_all),
+            NonZeroUsize::new(50),
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_trades before-all end");
+
+    let empty_end_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("empty end-filtered trades response");
+
+    let DataEvent::Response(DataResponse::Trades(empty_end_resp)) = empty_end_event else {
+        panic!("expected TradesResponse");
+    };
+
+    assert!(empty_end_resp.data.is_empty());
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_binary_option_trades_pagination_trim_and_cursor_checks() {
+    let (addr, state) = start_server().await;
+    *state.events_default_response.lock().await = Some(load_json("http_binary_option_events.json"));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+
+    let bo_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    client
+        .request_instrument(RequestInstrument::new(
+            bo_id,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("recover BO instrument");
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instrument(_)))
+    })
+    .await
+    .expect("BO instrument response");
+
+    // 1. Two-page bounded historical trades preserve ts_init == ts_event and survive trim_to_bounds
+    {
+        let mut trades_q = state.trades_responses.lock().await;
+        trades_q.push_back(json!({
+            "code": 200,
+            "next_cursor": "cursor-older",
+            "trades": [{
+                "trade_id": 302,
+                "tx_hash": "0x02",
+                "type": "trade",
+                "market_id": 4331,
+                "size": "2.000",
+                "price": "0.620",
+                "usd_amount": "1.240",
+                "ask_id": 10,
+                "bid_id": 11,
+                "ask_client_id": 0,
+                "bid_client_id": 0,
+                "ask_account_id": 1,
+                "bid_account_id": 2,
+                "is_maker_ask": false,
+                "block_height": 102,
+                "timestamp": 4_000,
+                "transaction_time": 4_000_000
+            }]
+        }));
+        trades_q.push_back(json!({
+            "code": 200,
+            "next_cursor": "",
+            "trades": [{
+                "trade_id": 301,
+                "tx_hash": "0x01",
+                "type": "trade",
+                "market_id": 4331,
+                "size": "1.000",
+                "price": "0.510",
+                "usd_amount": "0.510",
+                "ask_id": 10,
+                "bid_id": 11,
+                "ask_client_id": 0,
+                "bid_client_id": 0,
+                "ask_account_id": 1,
+                "bid_account_id": 2,
+                "is_maker_ask": true,
+                "block_height": 101,
+                "timestamp": 2_000,
+                "transaction_time": 2_000_000
+            }]
+        }));
+    }
+
+    let start = Timestamp::from_millisecond(1_500).unwrap();
+    let end = Timestamp::from_millisecond(4_500).unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            bo_id,
+            Some(start),
+            Some(end),
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("bounded BO trades");
+
+    let bounded_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("bounded BO trades response");
+
+    let DataEvent::Response(mut response) = bounded_event else {
+        panic!("expected DataResponse::Trades");
+    };
+
+    response.trim_to_bounds();
+
+    let DataResponse::Trades(trimmed) = response else {
+        unreachable!()
+    };
+
+    assert_eq!(trimmed.data.len(), 2);
+    assert_eq!(trimmed.data[0].trade_id.as_str(), "301");
+    assert_eq!(trimmed.data[1].trade_id.as_str(), "302");
+    assert_eq!(trimmed.data[0].ts_event, UnixNanos::from_millis(2_000));
+    assert_eq!(trimmed.data[1].ts_event, UnixNanos::from_millis(4_000));
+    assert!(trimmed.data[0].ts_event < trimmed.data[1].ts_event);
+    assert_eq!(trimmed.data[0].ts_init, trimmed.data[0].ts_event);
+    assert_eq!(trimmed.data[1].ts_init, trimmed.data[1].ts_event);
+
+    // 2. Empty page with a new cursor continues to the next page
+    {
+        let mut trades_q = state.trades_responses.lock().await;
+        trades_q.push_back(json!({
+            "code": 200,
+            "next_cursor": "cursor-page-2",
+            "trades": []
+        }));
+        trades_q.push_back(json!({
+            "code": 200,
+            "next_cursor": "",
+            "trades": [{
+                "trade_id": 201,
+                "tx_hash": "0x02",
+                "type": "trade",
+                "market_id": 4331,
+                "size": "2.000",
+                "price": "0.610",
+                "usd_amount": "1.220",
+                "ask_id": 10,
+                "bid_id": 11,
+                "ask_client_id": 0,
+                "bid_client_id": 0,
+                "ask_account_id": 1,
+                "bid_account_id": 2,
+                "is_maker_ask": false,
+                "block_height": 101,
+                "timestamp": 4_000,
+                "transaction_time": 4_000_000
+            }]
+        }));
+    }
+
+    client
+        .request_trades(RequestTrades::new(
+            bo_id,
+            None,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("empty-page-then-trades");
+
+    let empty_then_trade = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Trades(_)))
+    })
+    .await
+    .expect("empty page followed by trade response");
+
+    let DataEvent::Response(DataResponse::Trades(resp)) = empty_then_trade else {
+        panic!("expected TradesResponse");
+    };
+
+    assert_eq!(resp.data.len(), 1);
+    assert_eq!(resp.data[0].trade_id.as_str(), "201");
+
+    // 3. Repeated non-empty cursor (on non-empty and empty pages) emits RequestFailed
+    for (cursor, trades) in [
+        (
+            "cursor-stuck",
+            json!([{
+                "trade_id": 103,
+                "tx_hash": "0x01",
+                "type": "trade",
+                "market_id": 4331,
+                "size": "1.000",
+                "price": "0.530",
+                "usd_amount": "0.530",
+                "ask_id": 10,
+                "bid_id": 11,
+                "ask_client_id": 0,
+                "bid_client_id": 0,
+                "ask_account_id": 1,
+                "bid_account_id": 2,
+                "is_maker_ask": true,
+                "block_height": 100,
+                "timestamp": 3_500,
+                "transaction_time": 3_500_000
+            }]),
+        ),
+        ("cursor-empty-loop", json!([])),
+    ] {
+        {
+            let mut trades_q = state.trades_responses.lock().await;
+            for _ in 0..2 {
+                trades_q.push_back(json!({
+                    "code": 200,
+                    "next_cursor": cursor,
+                    "trades": trades,
+                }));
+            }
+        }
+
+        let request_id = UUID4::new();
+        client
+            .request_trades(RequestTrades::new(
+                bo_id,
+                None,
+                None,
+                None,
+                Some(client_id()),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .expect("repeated cursor request");
+
+        let failed = next_event_matching(
+            &mut rx,
+            Duration::from_secs(2),
+            |event| matches!(event, DataEvent::RequestFailed(f) if f.request_id == request_id),
+        )
+        .await
+        .expect("expected RequestFailed on repeated cursor");
+
+        let DataEvent::RequestFailed(failure) = failed else {
+            panic!("expected RequestFailed");
+        };
+
+        assert!(
+            failure
+                .reason
+                .contains(&format!("repeated cursor `{cursor}`")),
+            "expected repeated cursor reason, was: {}",
+            failure.reason,
+        );
+    }
 
     client.disconnect().await.expect("disconnect");
 }

@@ -16,8 +16,6 @@
 //! Wire frames and handler-output message types for Lighter streams.
 
 use ahash::AHashMap;
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     serialization::{
         deserialize_decimal, deserialize_decimal_from_str, deserialize_decimal_native,
@@ -1227,6 +1225,7 @@ where
 mod tests {
     use std::str::FromStr;
 
+    use nautilus_core::string::secret::REDACTED;
     use rstest::rstest;
     use rust_decimal_macros::dec;
     use serde_json::Value;

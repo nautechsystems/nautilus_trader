@@ -3407,14 +3407,6 @@ fn validate_l2_mbp_book_type(book_type: BookType, label: &str) -> anyhow::Result
 mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
-    use axum::{
-        Router,
-        extract::Query,
-        http::StatusCode,
-        response::{IntoResponse, Response},
-        routing::get,
-    };
-    use jiff::Timestamp;
     use nautilus_common::live::runner::replace_data_event_sender;
     use nautilus_core::UUID4;
     use nautilus_model::{
@@ -3435,13 +3427,7 @@ mod tests {
         market_stats::{MarketStatsFlags, MarketStatsSubscription},
         *,
     };
-    use crate::{
-        common::{
-            consts::LIGHTER_VENUE,
-            enums::{LighterFundingResolution, LighterProductType},
-        },
-        http::query::{LighterFundingsQuery, LighterRecentTradesQuery},
-    };
+    use crate::common::{consts::LIGHTER_VENUE, enums::LighterProductType};
 
     struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -3453,14 +3439,6 @@ mod tests {
         }
     }
 
-    const HTTP_ORDER_BOOK_DETAILS: &str =
-        include_str!("../../test_data/http_order_book_details.json");
-    const HTTP_FUNDINGS: &str = include_str!("../../test_data/http_fundings.json");
-    const HTTP_RECENT_TRADES: &str = include_str!("../../test_data/http_recent_trades.json");
-    const HTTP_RECENT_TRADES_NULL: &str =
-        include_str!("../../test_data/http_recent_trades_null.json");
-    const HTTP_RECENT_TRADES_UNORDERED: &str =
-        include_str!("../../test_data/http_recent_trades_unordered.json");
     const PRIVATE_KEY_HEX: &str =
         "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001";
 
@@ -3627,57 +3605,6 @@ mod tests {
             }
             event => panic!("expected instrument status, was {event:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn test_subscribe_instrument_status_fetches_when_cache_is_empty() {
-        let base_url = spawn_order_book_details_server().await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (mut client, mut receiver) =
-            create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = client.registry.insert(0, "ETH", LighterProductType::Perp);
-
-        DataClient::subscribe_instrument_status(
-            &mut client,
-            SubscribeInstrumentStatus::new(
-                instrument_id,
-                Some(ClientId::new("LIGHTER")),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ),
-        )
-        .unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("instrument status response")
-            .expect("instrument status event");
-
-        match event {
-            DataEvent::Data(Data::InstrumentStatus(status)) => {
-                assert_eq!(status.instrument_id, instrument_id);
-                assert_eq!(status.action, MarketStatusAction::Trading);
-                assert_eq!(status.is_trading, Some(true));
-            }
-            event => panic!("expected instrument status, was {event:?}"),
-        }
-
-        assert!(client.instruments.get_cloned(&instrument_id).is_some());
-        assert_eq!(
-            client
-                .instrument_statuses
-                .get(&instrument_id)
-                .map(|status| *status),
-            Some(LighterMarketStatus::Active),
-        );
     }
 
     #[tokio::test]
@@ -4002,30 +3929,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_subscribe_bars_accepts_ws_streamable_resolution() {
-        let mut client = create_data_client_for_test();
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-
-        let bar_type = BarType::new(
-            instrument_id,
-            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
-            AggregationSource::External,
-        );
-
-        let subscription = SubscribeBars::new(
-            bar_type,
-            Some(ClientId::new("LIGHTER")),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
-
-        DataClient::subscribe_bars(&mut client, subscription).unwrap();
-    }
-
-    #[rstest]
     fn test_subscribe_bars_missing_cached_instrument_returns_lookup_error() {
         let mut client = create_data_client_for_test();
         let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
@@ -4085,23 +3988,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_unsubscribe_bars_returns_ok_for_unsupported_bar_type() {
-        let mut client = create_data_client_for_test();
-
-        let unsubscription = UnsubscribeBars::new(
-            unsupported_three_minute_bar_type(),
-            Some(ClientId::new("LIGHTER")),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
-
-        DataClient::unsubscribe_bars(&mut client, &unsubscription).unwrap();
-    }
-
-    #[rstest]
     fn test_subscribe_book_depth_rejects_unsupported_book_type() {
         let mut client = create_data_client_for_test();
         let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
@@ -4122,55 +4008,6 @@ mod tests {
         let err = DataClient::subscribe_book_depth(&mut client, subscription).unwrap_err();
 
         assert!(err.to_string().contains("L2_MBP"));
-    }
-
-    #[rstest]
-    fn test_request_quotes_rejects_unsupported_rest_quotes() {
-        let client = create_data_client_for_test();
-        let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
-
-        let request = RequestQuotes::new(
-            instrument_id,
-            None,
-            None,
-            None,
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        let err = DataClient::request_quotes(&client, request).unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("does not support historical quote requests"),
-        );
-    }
-
-    #[rstest]
-    fn test_request_book_depth_rejects_unsupported_rest_depth() {
-        let client = create_data_client_for_test();
-        let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
-
-        let request = RequestBookDepth::new(
-            instrument_id,
-            None,
-            None,
-            None,
-            NonZeroUsize::new(10),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        let err = DataClient::request_book_depth(&client, request).unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("does not support historical order book depth requests"),
-        );
     }
 
     #[rstest]
@@ -4195,281 +4032,6 @@ mod tests {
             err.to_string()
                 .contains("funding-rate requests require a perpetual instrument"),
         );
-    }
-
-    #[tokio::test]
-    async fn test_request_funding_rates_emits_response() {
-        let base_url = spawn_fundings_server().await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-        let start = Timestamp::from_second(1_778_702_400).unwrap();
-        let end = Timestamp::from_second(1_778_706_000).unwrap();
-
-        let request = RequestFundingRates::new(
-            instrument_id,
-            Some(start),
-            Some(end),
-            NonZeroUsize::new(2),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_funding_rates(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("funding rates response")
-            .expect("funding rates event");
-
-        match event {
-            DataEvent::Response(DataResponse::FundingRates(response)) => {
-                assert_eq!(response.instrument_id, instrument_id);
-                assert_eq!(response.data.len(), 2);
-                assert_eq!(response.data[0].rate, Decimal::new(12, 6));
-                assert_eq!(response.data[0].interval, Some(60));
-                assert_eq!(
-                    response.data[0].ts_event,
-                    UnixNanos::from(1_778_702_400_000_000_000)
-                );
-                assert_eq!(response.data[1].rate, Decimal::new(-2, 6));
-                assert_eq!(response.data[1].interval, Some(60));
-            }
-            event => panic!("expected funding rates response, was {event:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_request_trades_uses_recent_trades_endpoint() {
-        let base_url = spawn_trades_server().await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-        let start = Timestamp::from_second(1_700_000_000).unwrap();
-
-        let request = RequestTrades::new(
-            instrument_id,
-            Some(start),
-            None,
-            NonZeroUsize::new(50),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_trades(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("trades response")
-            .expect("trades event");
-
-        match event {
-            DataEvent::Response(DataResponse::Trades(response)) => {
-                assert_eq!(response.instrument_ids, vec![instrument_id]);
-                assert_eq!(response.data.len(), 1);
-                let tick = &response.data[0];
-                assert_eq!(tick.instrument_id, instrument_id);
-                assert_eq!(tick.price, Price::from("2361.31"));
-                assert_eq!(tick.size, Quantity::from("0.0005"));
-                assert_eq!(tick.aggressor_side, AggressorSide::Sell);
-                assert_eq!(tick.trade_id.to_string(), "19211490282");
-            }
-            event => panic!("expected trades response, was {event:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_request_trades_clamps_limit_to_venue_cap() {
-        let base_url = spawn_trades_server_with_response_and_limit(
-            HTTP_RECENT_TRADES,
-            LIGHTER_RECENT_TRADES_MAX_LIMIT,
-        )
-        .await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-
-        let request = RequestTrades::new(
-            instrument_id,
-            None,
-            None,
-            NonZeroUsize::new(usize::from(LIGHTER_RECENT_TRADES_MAX_LIMIT) + 1),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_trades(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("trades response")
-            .expect("trades event");
-
-        assert!(
-            matches!(event, DataEvent::Response(DataResponse::Trades(_))),
-            "expected trades response, was {event:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn test_request_trades_emits_empty_response_for_null_recent_trades() {
-        let base_url = spawn_trades_server_with_response(HTTP_RECENT_TRADES_NULL).await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-        let start = Timestamp::from_second(1_700_000_000).unwrap();
-
-        let request = RequestTrades::new(
-            instrument_id,
-            Some(start),
-            None,
-            NonZeroUsize::new(50),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_trades(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("trades response")
-            .expect("trades event");
-
-        match event {
-            DataEvent::Response(DataResponse::Trades(response)) => {
-                assert_eq!(response.instrument_ids, vec![instrument_id]);
-                assert!(response.data.is_empty());
-            }
-            event => panic!("expected trades response, was {event:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_request_trades_filters_recent_trades_to_requested_range() {
-        let base_url = spawn_trades_server().await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-        let end = Timestamp::from_second(1_700_000_000).unwrap();
-
-        let request = RequestTrades::new(
-            instrument_id,
-            None,
-            Some(end),
-            NonZeroUsize::new(50),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_trades(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("trades response")
-            .expect("trades event");
-
-        match event {
-            DataEvent::Response(DataResponse::Trades(response)) => {
-                assert_eq!(response.instrument_ids, vec![instrument_id]);
-                assert!(response.data.is_empty());
-            }
-            event => panic!("expected trades response, was {event:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_request_trades_returns_recent_trades_in_timestamp_order() {
-        let base_url = spawn_trades_server_with_response(HTTP_RECENT_TRADES_UNORDERED).await;
-
-        let config = LighterDataClientConfig {
-            base_url_http: Some(base_url),
-            ..Default::default()
-        };
-
-        let (client, mut receiver) = create_data_client_with_receiver_and_config_for_test(config);
-        let instrument_id = cache_test_instrument(&client, 0, "ETH", LighterProductType::Perp);
-        let start = Timestamp::from_millisecond(1_777_945_103_092).unwrap();
-        let end = Timestamp::from_millisecond(1_777_945_103_094).unwrap();
-
-        let request = RequestTrades::new(
-            instrument_id,
-            Some(start),
-            Some(end),
-            NonZeroUsize::new(50),
-            Some(ClientId::new("LIGHTER")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        DataClient::request_trades(&client, request).unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("trades response")
-            .expect("trades event");
-
-        match event {
-            DataEvent::Response(DataResponse::Trades(response)) => {
-                assert_eq!(response.instrument_ids, vec![instrument_id]);
-                assert_eq!(
-                    response
-                        .data
-                        .iter()
-                        .map(|trade| trade.trade_id.to_string())
-                        .collect::<Vec<_>>(),
-                    vec!["19211490282", "19211490283", "19211490284"],
-                );
-                assert_eq!(
-                    response
-                        .data
-                        .iter()
-                        .map(|trade| trade.ts_event.as_u64())
-                        .collect::<Vec<_>>(),
-                    vec![
-                        1_777_945_103_092_000_000,
-                        1_777_945_103_093_000_000,
-                        1_777_945_103_094_000_000,
-                    ],
-                );
-            }
-            event => panic!("expected trades response, was {event:?}"),
-        }
     }
 
     #[rstest]
@@ -4790,84 +4352,6 @@ mod tests {
         replace_data_event_sender(sender);
         let client = LighterDataClient::new(ClientId::new("LIGHTER"), config).unwrap();
         (client, receiver)
-    }
-
-    async fn spawn_order_book_details_server() -> String {
-        let app = Router::new().route("/api/v1/orderBookDetails", get(order_book_details));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        format!("http://{addr}")
-    }
-
-    async fn spawn_fundings_server() -> String {
-        let app = Router::new().route("/api/v1/fundings", get(fundings));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        format!("http://{addr}")
-    }
-
-    async fn spawn_trades_server() -> String {
-        spawn_trades_server_with_response(HTTP_RECENT_TRADES).await
-    }
-
-    async fn spawn_trades_server_with_response(response_body: &'static str) -> String {
-        spawn_trades_server_with_response_and_limit(response_body, 50).await
-    }
-
-    async fn spawn_trades_server_with_response_and_limit(
-        response_body: &'static str,
-        expected_limit: u16,
-    ) -> String {
-        let app = Router::new().route(
-            "/api/v1/recentTrades",
-            get(
-                move |Query(query): Query<LighterRecentTradesQuery>| async move {
-                    recent_trades_response(&query, response_body, expected_limit)
-                },
-            ),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        format!("http://{addr}")
-    }
-
-    async fn order_book_details() -> Response {
-        (StatusCode::OK, HTTP_ORDER_BOOK_DETAILS).into_response()
-    }
-
-    async fn fundings(Query(query): Query<LighterFundingsQuery>) -> Response {
-        assert_eq!(query.market_id, 0);
-        assert_eq!(query.resolution, LighterFundingResolution::OneHour);
-        assert_eq!(query.start_timestamp, 1_778_702_400_000);
-        assert_eq!(query.end_timestamp, 1_778_706_000_000);
-        assert_eq!(
-            query.count_back,
-            i64::from(crate::http::client::LIGHTER_FUNDINGS_MAX_LIMIT)
-        );
-        (StatusCode::OK, HTTP_FUNDINGS).into_response()
-    }
-
-    fn recent_trades_response(
-        query: &LighterRecentTradesQuery,
-        response_body: &'static str,
-        expected_limit: u16,
-    ) -> Response {
-        assert_eq!(query.market_id, 0);
-        assert_eq!(query.limit, expected_limit);
-        (StatusCode::OK, response_body).into_response()
     }
 
     fn cache_test_instrument(

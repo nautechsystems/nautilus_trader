@@ -1845,17 +1845,6 @@ impl WsDispatchState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_acked_delayed_tx(
-        &self,
-        pending: PendingSendTx,
-        exec_until_ms: i64,
-        now_ms: i64,
-    ) {
-        let mut txs = self.acked_delayed_txs.lock();
-        self.insert_acked_delayed_tx_locked(&mut txs, pending, exec_until_ms, now_ms);
-    }
-
     fn insert_acked_delayed_tx_locked(
         &self,
         txs: &mut Vec<AckedDelayedTx>,
@@ -2010,19 +1999,6 @@ impl WsDispatchState {
             | PendingSendTxKind::Cancel { .. }
             | PendingSendTxKind::Other => true,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remove_pending_sendtx_by_nonce(
-        &self,
-        connection_epoch: u64,
-        nonce: i64,
-    ) -> Option<PendingSendTx> {
-        let mut q = self.pending_sendtx.lock();
-        let pos = q
-            .iter()
-            .position(|p| p.connection_epoch == connection_epoch && p.nonce == nonce)?;
-        q.remove(pos)
     }
 
     /// Remove a pending entry by its signed transaction hash
@@ -6791,7 +6767,17 @@ mod tests {
             tx_hash: "mod-hash-20".to_string(),
         };
 
-        dispatch.record_acked_delayed_tx(modify_tx, start_ms + 1_000, start_ms);
+        dispatch.enqueue_pending_sendtx(modify_tx);
+        dispatch
+            .ack_pending_sendtx_with_delay(
+                None,
+                0,
+                Some("mod-hash-20"),
+                Some(start_ms + 1_000),
+                UnixNanos::from_millis(start_ms as u64),
+                15_000,
+            )
+            .unwrap();
         assert!(dispatch.has_active_delayed_nonce_hold(0, 20, start_ms));
 
         // First modify resolves and a second modify starts on the same cloid with nonce 21
@@ -6822,7 +6808,17 @@ mod tests {
             tx_hash: "mod-hash-21".to_string(),
         };
 
-        dispatch.record_acked_delayed_tx(modify_tx_2, start_ms + 1_100, start_ms + 100);
+        dispatch.enqueue_pending_sendtx(modify_tx_2);
+        dispatch
+            .ack_pending_sendtx_with_delay(
+                None,
+                0,
+                Some("mod-hash-21"),
+                Some(start_ms + 1_100),
+                UnixNanos::from_millis((start_ms + 100) as u64),
+                15_000,
+            )
+            .unwrap();
         assert!(dispatch.clear_unconfirmed_modify_if_nonce(&cloid, 0, 21));
         assert!(dispatch.has_active_delayed_nonce_hold(0, 21, start_ms + 100));
         dispatch.release_acked_delayed_nonce(0, 21, "mod-hash-21");
@@ -7162,26 +7158,6 @@ mod tests {
         );
         let head = state.pop_pending_sendtx_head().expect("stale at head");
         assert_eq!(pending_cloid(&head), Some(cloid("stale")));
-    }
-
-    #[rstest]
-    fn remove_pending_by_nonce_targets_the_matching_entry() {
-        // Nonce-based removal works regardless of kind (cancel/modify have
-        // no cloid to remove by; only the captured nonce is unique).
-        let state = WsDispatchState::new();
-        let now = UnixNanos::from(1_000_000_000);
-        state.enqueue_pending_sendtx(stub_pending_create("A", 10, now.as_u64()));
-        state.enqueue_pending_sendtx(stub_pending_other(11, now.as_u64() + 1));
-
-        let removed = state
-            .remove_pending_sendtx_by_nonce(0, 11)
-            .expect("nonce 11 removed");
-        assert!(matches!(removed.kind, PendingSendTxKind::Other));
-        assert_eq!(removed.nonce, 11);
-        assert_eq!(state.pending_sendtx_len(), 1);
-
-        let head = state.pop_pending_sendtx_head().expect("A still queued");
-        assert_eq!(pending_cloid(&head), Some(cloid("A")));
     }
 
     #[rstest]

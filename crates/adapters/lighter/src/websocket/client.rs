@@ -28,11 +28,7 @@ use std::{
 use ahash::AHashSet;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
-#[cfg(test)]
-use nautilus_common::live::get_runtime;
 use nautilus_core::string::secret::{SecretString, redact_option};
-#[cfg(test)]
-use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_live::{
     SocketControl,
     task::{SharedTaskSlot, TaskJoinOutcome, TaskSlot, finish_task},
@@ -1484,8 +1480,9 @@ fn send_command(
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
-    use nautilus_common::testing::wait_until_async;
+    use nautilus_common::{live::get_runtime, testing::wait_until_async};
     use nautilus_core::{UnixNanos, string::secret::REDACTED};
+    use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
     use nautilus_model::{
         data::TradeTick,
         enums::AggressorSide,
