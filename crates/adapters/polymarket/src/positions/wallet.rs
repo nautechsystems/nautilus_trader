@@ -18,7 +18,7 @@
 use std::{collections::HashMap, fmt::Debug};
 
 use alloy::{sol, sol_types::SolCall};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use nautilus_core::string::secret::REDACTED;
 use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
@@ -148,7 +148,7 @@ impl WalletVerifier {
             ));
         }
 
-        if block.timestamp <= deadline {
+        if U256::from(block.timestamp) <= deadline {
             return Ok(false);
         }
 
@@ -158,7 +158,9 @@ impl WalletVerifier {
                 json!({"blockHash": format!("{:#x}", block.hash), "requireCanonical": true}),
             )
             .await?;
-        Ok(finalized_nonce == nonce)
+
+        // Read the latest nonce last: a session-key change can consume it during the reads above
+        Ok(finalized_nonce == nonce && self.nonce_at(wallet, json!("latest")).await? == nonce)
     }
 
     pub(super) async fn verify_v2_split(&self, owner: Address, amount: U256) -> Result<()> {
@@ -345,7 +347,7 @@ impl Debug for WalletVerifier {
 #[derive(Deserialize)]
 struct RpcBlock {
     hash: B256,
-    timestamp: U256,
+    timestamp: U64,
 }
 
 #[derive(Deserialize)]

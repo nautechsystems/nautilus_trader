@@ -787,7 +787,8 @@ When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_
 nonce has not advanced, the client automatically runs this check on the next operation using
 `eth_getBlockByNumber("finalized", false)` and a canonical `eth_call` pinned to that finalized block hash.
 It releases the expired reservation only when both conditions hold and fails closed on RPC errors or a
-changed nonce. Manual verification remains necessary across process restarts or for unverified contracts.
+changed nonce, including one that changes during the check. Manual verification remains necessary across
+process restarts or for unverified contracts.
 Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
 the deployed contracts and the [JSON-RPC reference](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 for block-specific calls.

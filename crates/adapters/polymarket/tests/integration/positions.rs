@@ -167,6 +167,7 @@ struct TestServerState {
     rpc_identity: Arc<tokio::sync::Mutex<Option<Value>>>,
     finalized_block: Arc<tokio::sync::Mutex<Value>>,
     finalized_nonce: Arc<tokio::sync::Mutex<Option<Value>>>,
+    nonce_after_finalized: Arc<tokio::sync::Mutex<Option<Value>>>,
     legacy_wallet: Arc<tokio::sync::Mutex<Option<String>>>,
     submit_empty_body: Arc<tokio::sync::Mutex<bool>>,
     last_submit: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -208,6 +209,7 @@ impl Default for TestServerState {
                 "timestamp": "0x0"
             }))),
             finalized_nonce: Arc::new(tokio::sync::Mutex::new(None)),
+            nonce_after_finalized: Arc::new(tokio::sync::Mutex::new(None)),
             legacy_wallet: Arc::new(tokio::sync::Mutex::new(None)),
             submit_empty_body: Arc::new(tokio::sync::Mutex::new(false)),
             last_submit: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1157,6 +1159,10 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
             if body["params"][1].get("blockHash").is_some()
                 && let Some(response) = state.finalized_nonce.lock().await.clone()
             {
+                if let Some(nonce) = state.nonce_after_finalized.lock().await.take() {
+                    *state.nonce.lock().await = nonce;
+                }
+
                 return Json(response);
             }
 
@@ -1457,6 +1463,7 @@ async fn test_expired_non_advancing_submission_releases_reservation(
 #[rstest]
 #[case("unknown_finalized_nonce_advanced", "submit outcome is unknown")]
 #[case("unknown_latest_nonce_advanced", "submit outcome is unknown")]
+#[case("unknown_nonce_advanced_during_check", "submit outcome is unknown")]
 #[case("unknown_latest_nonce_regressed", "submit outcome is unknown")]
 #[case("failed_finalized_nonce_advanced", "nonce has not advanced")]
 #[case("failed_latest_nonce_regressed", "nonce has not advanced")]
@@ -1464,6 +1471,7 @@ async fn test_expired_non_advancing_submission_releases_reservation(
 #[case("pending_past_deadline", "is still pending")]
 #[case("null_finalized_block", "omitted its result")]
 #[case("zero_finalized_hash", "zero finalized block hash")]
+#[case("oversized_finalized_timestamp", "invalid response")]
 #[case("pinned_nonce_rpc_error", "eth_call failed (code -32000)")]
 #[tokio::test]
 async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected_err: &str) {
@@ -1497,6 +1505,16 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
             true
         }
         "confirmed_nonce_not_advanced" | "pending_past_deadline" => true,
+        "unknown_nonce_advanced_during_check" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce_after_finalized.lock().await = Some(json!({"nonce": "8"}));
+            false
+        }
+        "oversized_finalized_timestamp" => {
+            *state.finalized_block.lock().await =
+                json!({"hash": HASH, "timestamp": "0x10000000000000000"});
+            false
+        }
         "null_finalized_block" => {
             *state.finalized_block.lock().await = Value::Null;
             false
@@ -1536,7 +1554,7 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
                 .iter()
                 .any(|r| r["method"] == "eth_getBlockByNumber")
         );
-    } else if scenario == "pinned_nonce_rpc_error" {
+    } else {
         *state.finalized_block.lock().await =
             json!({"hash": HASH, "timestamp": format!("{deadline:#x}")});
         let retry = position_client(&addr)
@@ -1544,7 +1562,7 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
             .await
             .unwrap_err();
         assert!(
-            retry.to_string().contains("nonce has not advanced"),
+            retry.to_string().contains("before further operations"),
             "{retry}"
         );
         assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
