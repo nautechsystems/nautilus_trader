@@ -1966,7 +1966,7 @@ impl DeribitWsFeedHandler {
                                                     })
                                                     .map_err(|e| {
                                                         log::warn!(
-                                                            "Failed to parse external edit response: {e}"
+                                                            "Failed to parse external edit response for order {venue_order_id} on {instrument_name_ustr}: {e:#}"
                                                         );
                                                     })
                                                     .ok();
@@ -2084,7 +2084,8 @@ impl DeribitWsFeedHandler {
                                                     }
                                                     Err(e) => {
                                                         log::warn!(
-                                                            "Failed to parse get_order_state response to report: {e}"
+                                                            "Failed to parse order state for {} on {instrument_name_ustr}: {e:#}",
+                                                            order_msg.order_id
                                                         );
                                                     }
                                                 }
@@ -2567,7 +2568,7 @@ impl DeribitWsFeedHandler {
                                                     ]),
                                                 ),
                                                 Err(e) => log::warn!(
-                                                    "Failed to parse external order update: {e}"
+                                                    "Failed to parse external order {venue_order_id} on {instrument_name}: {e:#}"
                                                 ),
                                             }
                                             continue;
@@ -6269,8 +6270,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::mapped("open", Some(OrderStatus::Accepted))]
+    #[case::unmapped("future_state", None)]
     #[tokio::test]
-    async fn edit_response_without_tracked_context_uses_report_path() {
+    async fn edit_response_without_tracked_context_uses_report_path(
+        #[case] state: &str,
+        #[case] expected_status: Option<OrderStatus>,
+    ) {
         let mut handler = routing_test_handler();
         handler.pending_requests.insert(
             42,
@@ -6286,22 +6292,72 @@ mod tests {
         let response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
-            "result": { "order": order_data("open", true), "trades": [trade_data()] }
+            "result": { "order": order_data(state, true), "trades": [trade_data()] }
         });
 
         let message = handler.process_raw_message(&response.to_string()).await;
         let fill = handler.pending_outgoing.pop_front().unwrap();
 
-        assert!(matches!(
-            message,
-            Some(NautilusWsMessage::OrderStatusReports(reports)) if reports.len() == 1
-        ));
-        assert!(matches!(
-            fill,
-            NautilusWsMessage::FillReports(reports) if reports.len() == 1
-        ));
+        match (expected_status, message) {
+            (Some(expected), Some(NautilusWsMessage::OrderStatusReports(reports))) => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].order_status, expected);
+                assert_eq!(
+                    reports[0].venue_order_id,
+                    VenueOrderId::from("ETH-584830574")
+                );
+            }
+            (None, None) => {}
+            (_, other) => panic!("Unexpected order status outcome: {other:?}"),
+        }
+
+        let NautilusWsMessage::FillReports(reports) = fill else {
+            panic!("Expected the bundled fill report");
+        };
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].venue_order_id,
+            VenueOrderId::from("ETH-584830574")
+        );
+        assert_eq!(reports[0].trade_id, TradeId::from("ETH-2696068"));
+        assert_eq!(reports[0].last_qty, Quantity::from("2"));
+        assert_eq!(reports[0].last_px, Price::from("203.8"));
+        assert_eq!(reports[0].commission, Money::from("0.00073602 USDT"));
         assert!(handler.order_contexts.is_empty());
         assert!(handler.pending_outgoing.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn unmappable_external_order_preserves_sibling_report() {
+        let mut handler = routing_test_handler();
+        let mut unmappable = order_data("open", false);
+        unmappable["order_type"] = "trailing_stop".into();
+        let mut sibling = order_data("filled", false);
+        sibling["order_id"] = "ETH-584830575".into();
+        let notification = subscription(
+            "user.orders.any.any.raw",
+            &serde_json::json!([unmappable, sibling]),
+        );
+
+        let first = handler.process_raw_message(&notification).await;
+        let messages: Vec<_> = first
+            .into_iter()
+            .chain(handler.pending_outgoing.drain(..))
+            .collect();
+
+        let [NautilusWsMessage::OrderStatusReports(reports)] = messages.as_slice() else {
+            panic!("Expected only the sibling order report, received {messages:?}");
+        };
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].venue_order_id,
+            VenueOrderId::from("ETH-584830575")
+        );
+        assert_eq!(reports[0].order_status, OrderStatus::Filled);
+        assert_eq!(reports[0].order_type, OrderType::Market);
     }
 
     #[rstest]

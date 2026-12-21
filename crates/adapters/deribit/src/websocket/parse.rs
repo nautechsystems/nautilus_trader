@@ -757,7 +757,8 @@ pub fn parse_user_order_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
     let instrument_id = instrument.id();
-    let venue_order_id = VenueOrderId::new(&msg.order_id);
+    let venue_order_id =
+        VenueOrderId::new_checked(&msg.order_id).context("invalid Deribit order_id")?;
 
     let order_side = match msg.direction.as_str() {
         "buy" => OrderSide::Buy,
@@ -765,39 +766,18 @@ pub fn parse_user_order_msg(
         _ => anyhow::bail!("Unknown order direction: {}", msg.direction),
     };
 
-    // Map Deribit order type to Nautilus
-    let order_type = parse_deribit_order_type(&msg.order_type);
+    let order_type = parse_deribit_supported_order_type(&msg.order_type)
+        .with_context(|| format!("Unsupported Deribit order_type '{}'", msg.order_type))?;
 
-    // Deribit supports: good_til_cancelled, good_til_day, fill_or_kill, immediate_or_cancel
     let time_in_force = match msg.time_in_force.as_str() {
         "good_til_cancelled" => TimeInForce::Gtc,
         "good_til_day" => TimeInForce::Gtd,
         "fill_or_kill" => TimeInForce::Fok,
         "immediate_or_cancel" => TimeInForce::Ioc,
-        other => {
-            log::warn!("Unknown time_in_force '{other}', defaulting to GTC");
-            TimeInForce::Gtc
-        }
+        other => anyhow::bail!("Unknown Deribit time_in_force '{other}'"),
     };
 
-    // Map Deribit order state to Nautilus status
-    let order_status = match msg.order_state.as_str() {
-        "open" => {
-            if msg.filled_amount.is_zero() {
-                OrderStatus::Accepted
-            } else {
-                OrderStatus::PartiallyFilled
-            }
-        }
-        "filled" => OrderStatus::Filled,
-        "rejected" => OrderStatus::Rejected,
-        "cancelled" => OrderStatus::Canceled,
-        "untriggered" => OrderStatus::Accepted, // Pending trigger
-        other => {
-            log::warn!("Unknown Deribit order_state '{other}', defaulting to Accepted");
-            OrderStatus::Accepted
-        }
-    };
+    let order_status = parse_deribit_order_status(msg)?;
 
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -805,8 +785,16 @@ pub fn parse_user_order_msg(
     let quantity = Quantity::from_decimal_dp(msg.amount, size_precision)?;
     let filled_qty = Quantity::from_decimal_dp(msg.filled_amount, size_precision)?;
 
-    let ts_accepted = UnixNanos::new(msg.creation_timestamp * NANOSECONDS_IN_MILLISECOND);
-    let ts_last = UnixNanos::new(msg.last_update_timestamp * NANOSECONDS_IN_MILLISECOND);
+    let ts_accepted = msg
+        .creation_timestamp
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::new)
+        .context("Deribit order creation_timestamp overflows nanoseconds")?;
+    let ts_last = msg
+        .last_update_timestamp
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::new)
+        .context("Deribit order last_update_timestamp overflows nanoseconds")?;
 
     let mut report = OrderStatusReport::new(
         account_id,
@@ -829,7 +817,9 @@ pub fn parse_user_order_msg(
     if let Some(ref label) = msg.label
         && !label.is_empty()
     {
-        report = report.with_client_order_id(ClientOrderId::new(label));
+        let client_order_id =
+            ClientOrderId::new_checked(label).context("invalid Deribit order label")?;
+        report = report.with_client_order_id(client_order_id);
     }
 
     // Add price for limit orders
@@ -880,17 +870,41 @@ pub fn parse_user_order_msg(
 
 #[must_use]
 pub(crate) fn parse_deribit_order_type(order_type: &str) -> OrderType {
-    match order_type {
+    parse_deribit_supported_order_type(order_type).unwrap_or_else(|| {
+        log::warn!("Unknown Deribit order_type '{order_type}', defaulting to Limit");
+        OrderType::Limit
+    })
+}
+
+fn parse_deribit_supported_order_type(order_type: &str) -> Option<OrderType> {
+    Some(match order_type {
         "limit" => OrderType::Limit,
         "market" => OrderType::Market,
         "stop_limit" => OrderType::StopLimit,
         "stop_market" => OrderType::StopMarket,
         "take_limit" => OrderType::LimitIfTouched,
         "take_market" => OrderType::MarketIfTouched,
-        other => {
-            log::warn!("Unknown Deribit order_type '{other}', defaulting to Limit");
-            OrderType::Limit
-        }
+        _ => return None,
+    })
+}
+
+fn parse_deribit_order_status(msg: &DeribitOrderMsg) -> anyhow::Result<OrderStatus> {
+    match msg.order_state.as_str() {
+        "open" if !msg.filled_amount.is_zero() => Ok(OrderStatus::PartiallyFilled),
+        "open" | "untriggered" => Ok(OrderStatus::Accepted),
+        "triggered" => Ok(OrderStatus::Triggered),
+        other => parse_deribit_closed_order_status(other)
+            .with_context(|| format!("Unknown Deribit order_state '{other}'")),
+    }
+}
+
+pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStatus> {
+    match state {
+        "filled" => Some(OrderStatus::Filled),
+        "rejected" => Some(OrderStatus::Rejected),
+        "cancelled" | "canceled" => Some(OrderStatus::Canceled),
+        "expired" => Some(OrderStatus::Expired),
+        _ => None,
     }
 }
 
@@ -2622,6 +2636,154 @@ mod tests {
         assert_eq!(report.filled_qty.as_f64(), 0.0);
         assert!(report.post_only);
         assert!(!report.reduce_only);
+    }
+
+    #[rstest]
+    #[case(
+        "open",
+        7,
+        "limit",
+        "good_til_cancelled",
+        OrderStatus::PartiallyFilled,
+        OrderType::Limit,
+        TimeInForce::Gtc
+    )]
+    #[case(
+        "filled",
+        12,
+        "market",
+        "immediate_or_cancel",
+        OrderStatus::Filled,
+        OrderType::Market,
+        TimeInForce::Ioc
+    )]
+    #[case(
+        "rejected",
+        0,
+        "limit",
+        "fill_or_kill",
+        OrderStatus::Rejected,
+        OrderType::Limit,
+        TimeInForce::Fok
+    )]
+    #[case(
+        "cancelled",
+        3,
+        "limit",
+        "immediate_or_cancel",
+        OrderStatus::Canceled,
+        OrderType::Limit,
+        TimeInForce::Ioc
+    )]
+    #[case(
+        "canceled",
+        0,
+        "take_limit",
+        "good_til_cancelled",
+        OrderStatus::Canceled,
+        OrderType::LimitIfTouched,
+        TimeInForce::Gtc
+    )]
+    #[case(
+        "expired",
+        0,
+        "take_market",
+        "good_til_day",
+        OrderStatus::Expired,
+        OrderType::MarketIfTouched,
+        TimeInForce::Gtd
+    )]
+    #[case(
+        "untriggered",
+        0,
+        "stop_limit",
+        "good_til_cancelled",
+        OrderStatus::Accepted,
+        OrderType::StopLimit,
+        TimeInForce::Gtc
+    )]
+    #[case(
+        "triggered",
+        0,
+        "stop_market",
+        "good_til_cancelled",
+        OrderStatus::Triggered,
+        OrderType::StopMarket,
+        TimeInForce::Gtc
+    )]
+    fn test_parse_user_order_msg_classifications(
+        #[case] state: &str,
+        #[case] filled_amount: u64,
+        #[case] order_type: &str,
+        #[case] time_in_force: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_type: OrderType,
+        #[case] expected_time_in_force: TimeInForce,
+    ) {
+        let json = load_test_json("ws_order_buy_response.json");
+        let mut response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = &mut response["result"]["order"];
+        row["order_state"] = state.into();
+        row["amount"] = 12.into();
+        row["filled_amount"] = filled_amount.into();
+        row["order_type"] = order_type.into();
+        row["time_in_force"] = time_in_force.into();
+        let order = serde_json::from_str(&row.to_string()).unwrap();
+
+        let report = parse_user_order_msg(
+            &order,
+            &test_perpetual_instrument(),
+            AccountId::new("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.order_type, expected_type);
+        assert_eq!(report.time_in_force, expected_time_in_force);
+    }
+
+    #[rstest]
+    #[case(
+        "order_state",
+        "future_state",
+        "Unknown Deribit order_state 'future_state'"
+    )]
+    #[case(
+        "order_type",
+        "future_type",
+        "Unsupported Deribit order_type 'future_type'"
+    )]
+    #[case(
+        "order_type",
+        "trailing_stop",
+        "Unsupported Deribit order_type 'trailing_stop'"
+    )]
+    #[case(
+        "time_in_force",
+        "future_tif",
+        "Unknown Deribit time_in_force 'future_tif'"
+    )]
+    fn test_parse_user_order_msg_rejects_unmapped_classifications(
+        #[case] field: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let json = load_test_json("ws_order_buy_response.json");
+        let mut response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = &mut response["result"]["order"];
+        row[field] = value.into();
+        let order = serde_json::from_str(&row.to_string()).unwrap();
+
+        let e = parse_user_order_msg(
+            &order,
+            &test_perpetual_instrument(),
+            AccountId::new("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(e.to_string(), expected);
     }
 
     #[rstest]

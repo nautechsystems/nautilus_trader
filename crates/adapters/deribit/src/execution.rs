@@ -1282,6 +1282,7 @@ impl ExecutionClient for DeribitExecutionClient {
             self.http_client.request_order_status_reports_in_scope(
                 self.core.account_id,
                 None,
+                None,
                 start,
                 None,
                 false,
@@ -1304,6 +1305,13 @@ impl ExecutionClient for DeribitExecutionClient {
         let historical_incomplete = order_read.historical_incomplete()
             || fill_read.historical_incomplete()
             || position_read.historical_incomplete();
+
+        if start.is_none()
+            && let Some(e) = order_read.historical_parse_error
+        {
+            return Err(e);
+        }
+
         let order_reports = order_read.reports;
         let fill_reports = fill_read.reports;
         let mut position_reports = position_read.reports;
@@ -1981,20 +1989,24 @@ async fn collect_order_status_report(
 
         parse_user_order_msg(&order, &instrument, account_id, ts_init)?
     } else if let Some(client_order_id) = &cmd.client_order_id {
-        let reports = http_client
+        let read = http_client
             .request_order_status_reports_in_scope(
                 account_id,
                 cmd.instrument_id,
+                Some(*client_order_id),
                 None,
                 None,
                 false, // Search all orders, not just open
                 scope,
             )
-            .await?
-            .reports;
+            .await?;
+
+        if let Some(e) = read.historical_parse_error {
+            return Err(e);
+        }
 
         // Bulk reports can omit orders outside the cached products or venue history window
-        reports
+        read.reports
             .into_iter()
             .find(|report| report.client_order_id == Some(*client_order_id))
             .context("order lookup by client order ID was inconclusive")?
@@ -2032,6 +2044,7 @@ async fn collect_order_status_reports(
         .request_order_status_reports_in_scope(
             account_id,
             cmd.instrument_id,
+            None,
             cmd.start,
             cmd.end,
             cmd.open_only,

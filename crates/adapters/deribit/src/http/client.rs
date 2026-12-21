@@ -39,7 +39,7 @@ use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, TradeTick},
     enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
     events::AccountState,
-    identifiers::{AccountId, InstrumentId, Symbol, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery},
@@ -1765,21 +1765,16 @@ impl DeribitHttpClient {
 
     /// Requests order status reports for reconciliation.
     ///
-    /// Fetches order statuses from Deribit and converts them to Nautilus [`OrderStatusReport`].
-    /// Every instrument is in scope. An unresolved open order fails the request. An unresolved
-    /// closed order inside the request window also fails the request.
-    ///
-    /// # Strategy
-    /// - Uses `/private/get_open_orders` for all open orders (single efficient API call)
-    /// - Uses `/private/get_open_orders_by_instrument` when specific instrument is provided
-    /// - For historical orders (when `open_only=false`), iterates over currencies
+    /// With an instrument filter, fetches that instrument's open orders and history.
+    /// Otherwise, fetches all open orders and reads history by currency. When `open_only`
+    /// is true, the client skips history.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The request fails.
-    /// - An in-scope open order cannot be resolved.
-    /// - An in-scope closed order inside the request window cannot be resolved.
+    /// Returns an error if a request fails, an in-scope order that may be active cannot be resolved
+    /// or parsed, or an in-scope order from an open orders endpoint cannot be parsed.
+    /// For in-scope closed orders inside the request window, a missing instrument or history parse
+    /// error also fails the read.
     pub async fn request_order_status_reports(
         &self,
         account_id: AccountId,
@@ -1792,6 +1787,7 @@ impl DeribitHttpClient {
             .request_order_status_reports_in_scope(
                 account_id,
                 instrument_id,
+                None,
                 start,
                 end,
                 open_only,
@@ -1802,34 +1798,45 @@ impl DeribitHttpClient {
         read.into_reports()
     }
 
-    /// Requests order status reports and reports in-window historical instrument misses.
+    /// Requests scoped order status reports and retains evidence of incomplete history.
     ///
-    /// Records outside `scope` are omitted. An in-scope open order whose instrument is not cached
-    /// fails the read. An in-scope closed order inside the request window whose instrument is not
-    /// cached is omitted and recorded on [`ReportRead::historical_misses`]. This method does not
-    /// request the missing instrument from the venue.
+    /// For in-scope closed orders inside the request window, records each missing instrument ID
+    /// once and retains the first parse error from a history order. This read uses cached
+    /// instruments.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or an in-scope open order cannot be resolved. No
-    /// reports are returned in that case. A cached order that cannot be parsed is omitted.
+    /// Returns an error if a request fails, an in-scope order that may be active cannot be resolved
+    /// or parsed, or an in-scope order from an open orders endpoint cannot be parsed.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn request_order_status_reports_in_scope(
         &self,
         account_id: AccountId,
         instrument_id: Option<InstrumentId>,
+        client_order_id: Option<ClientOrderId>,
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
         open_only: bool,
         scope: ReconciliationScope,
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let ts_init = self.generate_ts_init();
-        let mut reports = Vec::new();
-        let mut seen_order_ids = AHashSet::new();
-        let mut historical_misses = Vec::new();
 
-        let mut parse_and_add = |order: &DeribitOrderMsg| -> anyhow::Result<()> {
+        let mut read = ReportRead {
+            reports: Vec::new(),
+            historical_misses: Vec::new(),
+            historical_parse_error: None,
+        };
+
+        let mut seen_order_ids = AHashSet::new();
+
+        let mut parse_and_add = |order: &DeribitOrderMsg, from_history| {
+            if client_order_id.is_some_and(|id| order.label.as_deref() != Some(id.as_str())) {
+                return Ok(());
+            }
+
             self.accept_order_report(
                 order,
+                from_history,
                 account_id,
                 instrument_id,
                 start,
@@ -1837,8 +1844,7 @@ impl DeribitHttpClient {
                 ts_init,
                 &scope,
                 &mut seen_order_ids,
-                &mut reports,
-                &mut historical_misses,
+                &mut read,
             )
         };
 
@@ -1850,17 +1856,15 @@ impl DeribitHttpClient {
                 .await?;
         }
 
-        log::debug!("Generated {} order status reports", reports.len());
-        Ok(ReportRead {
-            reports,
-            historical_misses,
-        })
+        log::debug!("Generated {} order status reports", read.reports.len());
+        Ok(read)
     }
 
     #[expect(clippy::too_many_arguments)]
     fn accept_order_report(
         &self,
         order: &DeribitOrderMsg,
+        from_history: bool,
         account_id: AccountId,
         instrument_id: Option<InstrumentId>,
         start: Option<UnixNanos>,
@@ -1868,8 +1872,7 @@ impl DeribitHttpClient {
         ts_init: UnixNanos,
         scope: &ReconciliationScope,
         seen_order_ids: &mut AHashSet<String>,
-        reports: &mut Vec<OrderStatusReport>,
-        historical_misses: &mut Vec<InstrumentId>,
+        read: &mut ReportRead<OrderStatusReport>,
     ) -> anyhow::Result<()> {
         let record_id = instrument_id_from_name(order.instrument_name);
 
@@ -1891,27 +1894,37 @@ impl DeribitHttpClient {
             }
 
             if millis_in_window(order.last_update_timestamp, start, end) {
-                record_historical_miss(historical_misses, record_id);
+                record_historical_miss(&mut read.historical_misses, record_id);
             }
 
             return Ok(());
         };
 
-        match parse_user_order_msg(order, &instrument, account_id, ts_init) {
-            Ok(report) if timestamp_in_window(report.ts_last, start, end) => {
-                if seen_order_ids.insert(order.order_id.clone()) {
-                    reports.push(report);
+        let report =
+            parse_user_order_msg(order, &instrument, account_id, ts_init).with_context(|| {
+                format!(
+                    "failed to parse Deribit order {} for {record_id}",
+                    order.order_id
+                )
+            });
+
+        let report = match report {
+            Ok(report) => report,
+            Err(e) if from_history && is_historical_order_state(order.order_state.as_str()) => {
+                if millis_in_window(order.last_update_timestamp, start, end) {
+                    log::warn!("{e:#}");
+                    read.historical_parse_error.get_or_insert(e);
                 }
+
+                return Ok(());
             }
-            Ok(_) => {}
-            Err(e) => {
-                log::warn!(
-                    "Failed to parse order {} for {}: {}",
-                    order.order_id,
-                    order.instrument_name,
-                    e
-                );
-            }
+            Err(e) => return Err(e),
+        };
+
+        if timestamp_in_window(report.ts_last, start, end)
+            && seen_order_ids.insert(order.order_id.clone())
+        {
+            read.reports.push(report);
         }
 
         Ok(())
@@ -1921,7 +1934,7 @@ impl DeribitHttpClient {
         &self,
         instrument_id: InstrumentId,
         open_only: bool,
-        parse_and_add: &mut impl FnMut(&DeribitOrderMsg) -> anyhow::Result<()>,
+        parse_and_add: &mut impl FnMut(&DeribitOrderMsg, bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let instrument_name = instrument_id.symbol.to_string();
 
@@ -1937,7 +1950,7 @@ impl DeribitHttpClient {
             .result
         {
             for order in &orders {
-                parse_and_add(order)?;
+                parse_and_add(order, false)?;
             }
         }
 
@@ -1963,8 +1976,9 @@ impl DeribitHttpClient {
                 .result
                 .unwrap_or_default();
             let count = orders.len() as u32;
+
             for order in &orders {
-                parse_and_add(order)?;
+                parse_and_add(order, true)?;
             }
 
             if count < ORDER_HISTORY_PAGE_SIZE {
@@ -1980,7 +1994,7 @@ impl DeribitHttpClient {
     async fn collect_account_order_reports(
         &self,
         open_only: bool,
-        parse_and_add: &mut impl FnMut(&DeribitOrderMsg) -> anyhow::Result<()>,
+        parse_and_add: &mut impl FnMut(&DeribitOrderMsg, bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(orders) = self
             .inner
@@ -1989,7 +2003,7 @@ impl DeribitHttpClient {
             .result
         {
             for order in &orders {
-                parse_and_add(order)?;
+                parse_and_add(order, false)?;
             }
         }
 
@@ -2018,8 +2032,9 @@ impl DeribitHttpClient {
                     .result
                     .unwrap_or_default();
                 let count = orders.len() as u32;
+
                 for order in &orders {
-                    parse_and_add(order)?;
+                    parse_and_add(order, true)?;
                 }
 
                 if count < ORDER_HISTORY_PAGE_SIZE {
@@ -2142,6 +2157,7 @@ impl DeribitHttpClient {
         Ok(ReportRead {
             reports,
             historical_misses,
+            historical_parse_error: None,
         })
     }
 
@@ -2467,6 +2483,7 @@ impl DeribitHttpClient {
         Ok(ReportRead {
             reports,
             historical_misses: Vec::new(),
+            historical_parse_error: None,
         })
     }
 

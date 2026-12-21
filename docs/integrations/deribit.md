@@ -1155,14 +1155,20 @@ are logged and the WebSocket subscribe is skipped.
 `Sockudo` when the `transport-sockudo` Cargo feature is enabled, as in published Python wheels. A Rust build
 without that feature defaults to `Tungstenite`.
 
-Set the same `load_ids` on the data and execution clients. A non-empty set is the only reconciliation
-scope: records for other instruments are omitted, including instruments `product_types` already loaded.
-With `load_ids` unset or empty, an unresolved open order or non-flat position fails the report request.
-An unresolved closed order or fill inside the request window fails a direct report request. A bounded
-mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
-`reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
-position as flat.
+Set the same `load_ids` on the data and execution clients. A non-empty set limits reconciliation to
+those instruments, including when `product_types` loads other instruments. With `load_ids` unset or
+empty, every instrument is in scope. Set `reconciliation_instrument_ids` to the same set, or a
+continuous position check can treat an omitted position as flat.
+
+Report requests fail when the adapter cannot resolve the instrument for an in-scope order that may
+be active or an in-scope non-flat position. Bulk order reads also fail when the adapter cannot parse
+an in-scope order from an open orders endpoint or an in-scope history order that may be active.
+
+For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
+or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
+status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
+logs missing historical instruments and fails on closed history parse errors.
+See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
 account to appear in the engine cache. Connect fails if the account is still missing.

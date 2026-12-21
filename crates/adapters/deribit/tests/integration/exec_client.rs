@@ -1885,6 +1885,12 @@ async fn test_exec_registration_timeout_allows_retry(#[case] after_reset: bool) 
 #[case::venue_missing_result("missing_result", true, true, Some("neither result nor error"))]
 #[case::venue_uncached("uncached", true, true, Some("not found"))]
 #[case::venue_parse_failure("parse", true, true, Some("Unknown order direction"))]
+#[case::venue_classification_failure(
+    "classification",
+    true,
+    true,
+    Some("order_type 'trailing_stop'")
+)]
 #[case::venue_wrong_id("wrong_venue", true, true, Some("venue_order_id=DERIBIT-OTHER"))]
 #[case::venue_wrong_label("wrong_client", true, true, Some("client_order_id=Some(\"O-OTHER\")"))]
 #[case::venue_wrong_instrument(
@@ -1898,9 +1904,15 @@ async fn test_exec_registration_timeout_allows_retry(#[case] after_reset: bool) 
 #[case::client_unscoped("valid", false, false, None)]
 #[case::client_empty("empty", false, true, Some("inconclusive"))]
 #[case::client_uncached("uncached", false, true, Some("inconclusive"))]
-#[case::client_parse_failure("parse", false, true, Some("inconclusive"))]
+#[case::client_parse_failure("parse", false, true, Some("Unknown order direction"))]
 #[case::client_unscoped_uncached("uncached", false, false, Some("unresolved instrument"))]
-#[case::client_unscoped_parse_failure("parse", false, false, Some("inconclusive"))]
+#[case::client_unscoped_parse_failure("parse", false, false, Some("Unknown order direction"))]
+#[case::client_historical_classification_failure(
+    "history_classification",
+    false,
+    true,
+    Some("time_in_force 'future_tif'")
+)]
 #[case::client_auth_failure("auth", false, true, Some("13004"))]
 #[case::client_absence_error("absent", false, true, Some("10004"))]
 #[case::client_malformed("malformed", false, true, Some("JSON error"))]
@@ -1928,7 +1940,7 @@ async fn test_generate_order_status_report(
         (false, false) => "private/get_open_orders",
     };
 
-    let method = if scenario == "closed" {
+    let method = if matches!(scenario, "closed" | "history_classification") {
         "private/get_order_history_by_instrument"
     } else {
         first_method
@@ -1969,7 +1981,7 @@ async fn test_generate_order_status_report(
     let expected_requests = if scenario == "unavailable" { 2 } else { 1 };
 
     if let Some(message) = error {
-        assert!(result.unwrap_err().to_string().contains(message));
+        assert!(format!("{:#}", result.unwrap_err()).contains(message));
     } else if scenario == "absent" {
         assert_eq!(result.unwrap(), None);
     } else {
@@ -2014,6 +2026,58 @@ async fn test_generate_order_status_report(
     }
 }
 
+#[rstest]
+#[case::unrelated_history("O-OTHER", None)]
+#[case::matching_history("O-LOOKUP-17", Some("time_in_force 'future_tif'"))]
+#[tokio::test]
+async fn test_order_lookup_by_client_id_filters_history(
+    #[case] history_label: &str,
+    #[case] error: Option<&str>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
+    let client_order_id = ClientOrderId::from("O-LOOKUP-17");
+    let mut history = order_lookup_response(
+        "history_classification",
+        false,
+        ClientOrderId::from(history_label),
+    );
+    history["result"][0]["order_id"] = json!("BTC-HISTORY-UNMAPPABLE");
+    let open = order_lookup_response("valid", false, client_order_id);
+    state.order_lookup_responses.lock().await.extend([
+        (
+            "private/get_open_orders_by_instrument".to_owned(),
+            (StatusCode::OK, open),
+        ),
+        (
+            "private/get_order_history_by_instrument".to_owned(),
+            (StatusCode::OK, history),
+        ),
+    ]);
+
+    let command = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(test_instrument_id()),
+        Some(client_order_id),
+        None,
+        None,
+        None,
+    );
+
+    let result = client.generate_order_status_report(&command).await;
+    client.disconnect().await.unwrap();
+
+    if let Some(reason) = error {
+        assert!(format!("{:#}", result.unwrap_err()).contains(reason));
+    } else {
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, VenueOrderId::from("DERIBIT-ORDER-1"));
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+    }
+}
+
 fn order_lookup_response(scenario: &str, venue_id: bool, client_order_id: ClientOrderId) -> Value {
     let mut order = order_message_result(
         &json!({"params": {"label": client_order_id, "amount": 12, "price": 54321.5}}),
@@ -2023,6 +2087,11 @@ fn order_lookup_response(scenario: &str, venue_id: bool, client_order_id: Client
     match scenario {
         "uncached" => order["instrument_name"] = json!("BTC-UNKNOWN"),
         "parse" => order["direction"] = json!("invalid"),
+        "classification" => order["order_type"] = json!("trailing_stop"),
+        "history_classification" => {
+            order["order_state"] = json!("cancelled");
+            order["time_in_force"] = json!("future_tif");
+        }
         "wrong_venue" => order["order_id"] = json!("DERIBIT-OTHER"),
         "wrong_client" => order["label"] = json!("O-OTHER"),
         "missing_label" => order["label"] = Value::Null,
@@ -4468,11 +4537,13 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
 async fn test_explicit_scope_omits_cached_out_of_scope_orders() {
     let (addr, state) = start_test_server().await.unwrap();
     let ts_ms = now_millis();
+    let mut outside_scope = reconciliation_order("BTC-DATED", "BTC-27DEC24", "open", ts_ms);
+    outside_scope["order_state"] = json!("future_state");
     set_open_orders(
         &state,
         &[
             reconciliation_order("BTC-OPEN", "BTC-PERPETUAL", "open", ts_ms),
-            reconciliation_order("BTC-DATED", "BTC-27DEC24", "open", ts_ms),
+            outside_scope,
         ],
     )
     .await;
@@ -4490,6 +4561,178 @@ async fn test_explicit_scope_omits_cached_out_of_scope_orders() {
         InstrumentId::from("BTC-PERPETUAL.DERIBIT")
     );
     assert_eq!(orders[0].venue_order_id, VenueOrderId::from("BTC-OPEN"));
+}
+
+#[rstest]
+#[case::open_endpoint("private/get_open_orders", "open", "order_type", "trailing_stop", true)]
+#[case::open_endpoint_full_history(
+    "private/get_open_orders",
+    "open",
+    "time_in_force",
+    "future_tif",
+    false
+)]
+#[case::history_endpoint(
+    "private/get_order_history_by_currency",
+    "triggered",
+    "order_type",
+    "trailing_stop",
+    false
+)]
+#[case::unknown_state_in_history(
+    "private/get_order_history_by_currency",
+    "open",
+    "order_state",
+    "future_state",
+    false
+)]
+#[tokio::test]
+async fn test_unmappable_required_order_fails_periodic_and_startup_reads(
+    #[case] method: &str,
+    #[case] order_state: &str,
+    #[case] field: &str,
+    #[case] value: &str,
+    #[case] open_only: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
+    let now = now_millis();
+    let mut bad = reconciliation_order(
+        "BTC-UNMAPPABLE",
+        "BTC-PERPETUAL",
+        order_state,
+        now - 7_200_000,
+    );
+    bad[field] = value.into();
+    state.order_lookup_responses.lock().await.insert(
+        method.to_owned(),
+        (StatusCode::OK, json!({"result": [bad]})),
+    );
+    let mut command = order_reports_command(open_only);
+    command.start = Some(UnixNanos::from_millis(now - 3_600_000));
+
+    let periodic = client
+        .generate_order_status_reports(&command)
+        .await
+        .unwrap_err();
+    let startup = client.generate_mass_status(Some(60)).await.unwrap_err();
+    client.disconnect().await.unwrap();
+
+    for e in [periodic, startup] {
+        assert_eq!(
+            e.to_string(),
+            "failed to parse Deribit order BTC-UNMAPPABLE for BTC-PERPETUAL.DERIBIT"
+        );
+        assert!(format!("{e:#}").contains(&format!("{field} '{value}'")));
+    }
+}
+
+#[rstest]
+#[case::in_window(Some(0), "Unknown Deribit time_in_force 'future_tif'", true)]
+#[case::out_of_window(Some(7_200_000), "Unknown Deribit time_in_force 'future_tif'", false)]
+#[case::unrepresentable_timestamp(
+    None,
+    "Deribit order last_update_timestamp overflows nanoseconds",
+    true
+)]
+#[tokio::test]
+async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
+    #[case] age_ms: Option<u64>,
+    #[case] reason: &str,
+    #[case] incomplete: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
+    let now = now_millis();
+    let mut bad = reconciliation_order("BTC-HISTORY-BAD", "BTC-PERPETUAL", "cancelled", now);
+    if let Some(age_ms) = age_ms {
+        bad["time_in_force"] = json!("future_tif");
+        bad["last_update_timestamp"] = json!(now - age_ms);
+    } else {
+        bad["last_update_timestamp"] = json!(u64::MAX);
+    }
+
+    let mut good = reconciliation_order("BTC-ORDER-VALID", "BTC-PERPETUAL", "filled", now);
+    good["filled_amount"] = json!(10);
+    let mut trade = valid_btc_trade();
+    trade["timestamp"] = json!(now);
+    *state.user_trades_result.lock().await = trades_result(&[trade]);
+    state.order_lookup_responses.lock().await.insert(
+        "private/get_order_history_by_currency".to_owned(),
+        (StatusCode::OK, json!({"result": [bad, good]})),
+    );
+
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let direct = client
+        .generate_order_status_reports(&order_reports_command(false))
+        .await
+        .unwrap_err();
+    let unbounded = client.generate_mass_status(None).await.unwrap_err();
+    client.disconnect().await.unwrap();
+
+    let orders = mass.order_reports();
+    assert_eq!(orders.len(), 1);
+    let report = &orders[&VenueOrderId::from("BTC-ORDER-VALID")];
+    assert_eq!(report.instrument_id, test_instrument_id());
+    assert_eq!(report.order_status, OrderStatus::Filled);
+    assert_eq!(report.order_type, OrderType::Limit);
+    assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.filled_qty, Quantity::from("10"));
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), 1);
+    let reports = &fills[&VenueOrderId::from("BTC-ORDER-VALID")];
+    assert_eq!(reports.len(), 1);
+    assert_valid_fill(&reports[0]);
+    assert_eq!(mass.reports_complete(), !incomplete);
+    assert_eq!(
+        mass.lookback_start(),
+        incomplete.then(|| mass.ts_init.saturating_sub(DurationNanos::from_mins(60))),
+    );
+
+    for e in [direct, unbounded] {
+        assert_eq!(
+            e.to_string(),
+            "failed to parse Deribit order BTC-HISTORY-BAD for BTC-PERPETUAL.DERIBIT"
+        );
+        assert!(format!("{e:#}").contains(reason));
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_report_instrument_filter_omits_unmappable_history_row() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let client = cached_http_client(addr).await;
+    let now = now_millis();
+    let bad = reconciliation_order("BTC-DATED", "BTC-27DEC24", "future_state", now);
+    let good = reconciliation_order("BTC-HISTORY-VALID", "BTC-PERPETUAL", "cancelled", now);
+    state.order_lookup_responses.lock().await.insert(
+        "private/get_order_history_by_instrument".to_owned(),
+        (StatusCode::OK, json!({"result": [bad, good]})),
+    );
+
+    let reports = client
+        .request_order_status_reports(
+            AccountId::from("DERIBIT-001"),
+            Some(test_instrument_id()),
+            Some(UnixNanos::from_millis(now)),
+            Some(UnixNanos::from_millis(now)),
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].venue_order_id,
+        VenueOrderId::from("BTC-HISTORY-VALID")
+    );
+    assert_eq!(reports[0].instrument_id, test_instrument_id());
+    assert_eq!(reports[0].order_status, OrderStatus::Canceled);
 }
 
 #[rstest]
