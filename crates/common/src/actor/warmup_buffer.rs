@@ -413,12 +413,11 @@ impl BarWarmupBuffer {
         Some((bar.bar, bar.lifecycle == state.lifecycle))
     }
 
-    // Ends the delivery of the bar, which its hooks can have dropped already
+    // Ends the delivery of the front bar. Only a clear in its hooks removes that bar first, and the
+    // clear leaves no bar to pop
     pub(crate) fn finish_replay(&self, replay: &BarReplay) {
         let mut state = self.0.borrow_mut();
-        if state.released.front().is_some_and(|bar| bar.delivering) {
-            state.released.pop_front();
-        }
+        state.released.pop_front();
 
         if state
             .released
@@ -449,7 +448,8 @@ impl BarWarmupBuffer {
         ))
     }
 
-    /// Drops the bars held or awaiting replay for `bar_type`, and keeps holding.
+    /// Drops the bars held or awaiting replay for `bar_type`, and keeps holding. A bar in delivery
+    /// stays until its delivery ends, so the replay stays queued through the rest of its hooks.
     pub(super) fn drop_held(&self, bar_type: BarType) {
         let mut state = self.0.borrow_mut();
         let state = &mut *state;
@@ -460,7 +460,7 @@ impl BarWarmupBuffer {
         }
         state
             .released
-            .retain(|released| released.bar.bar_type != bar_type);
+            .retain(|released| released.delivering || released.bar.bar_type != bar_type);
     }
 
     /// Records a lifecycle transition of the actor.

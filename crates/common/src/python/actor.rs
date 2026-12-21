@@ -10427,6 +10427,7 @@ def released(first, last):
     #[rstest]
     fn test_python_update_subscriptions_bar_join_from_last_replayed_bar_notifies_after_it(
         #[values(false, true)] queued: bool,
+        #[values(false, true)] unsubscribes: bool,
         clock: Rc<RefCell<VirtualClock>>,
         cache: Rc<RefCell<Cache>>,
         trader_id: TraderId,
@@ -10442,6 +10443,12 @@ def released(first, last):
             let hook_events = events.clone().unbind();
             let join_from_bar = PyCFunction::new_closure(py, None, None, move |args, _| {
                 let events = hook_events.bind(args.py());
+
+                if unsubscribes {
+                    hook_actor
+                        .bind(args.py())
+                        .call_method1("unsubscribe_bars", (bar_type,))?;
+                }
                 join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
                 events.call_method1("append", (("on_bar_end", 4),))?;
                 PyResult::Ok(())
@@ -10458,6 +10465,65 @@ def released(first, last):
                 msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
             });
 
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \
+                 ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_bar_at_callback_capacity(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        // The documented limit on pending callbacks, which counts the running callback
+        const PENDING_CALLBACKS: usize = 65_536;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            actor
+                .bind(py)
+                .call_method1("subscribe_signal", ("filler",))
+                .unwrap();
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_bar = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+                let actor = hook_actor.bind(args.py());
+
+                // The running replay and the group step waiting for it hold the other two slots
+                for _ in 2..PENDING_CALLBACKS {
+                    actor.call_method1("publish_signal", ("filler", "queued"))?;
+                }
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("on_bar_end", 4),))?;
+                PyResult::Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_LIVE")
+                .unwrap()
+                .call_method1("append", (join_from_bar,))
+                .unwrap();
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            let drained = drain_callbacks(3);
+            let failure = callback_failure();
+            clear_callbacks().unwrap();
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(true));
+            assert_eq!(failure, None);
             assert_eq!(
                 events.repr().unwrap().to_string(),
                 "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \

@@ -9601,6 +9601,7 @@ struct BarWarmupActor {
     record_running: bool,
     // Requests a group of this request from `on_bar`, then records the end of `on_bar`
     group_on_bar: Option<UUID4>,
+    // Unsubscribes this bar type from `on_bar`, before any group it requests
     unsubscribe_on_bar: Option<BarType>,
 }
 
@@ -9618,15 +9619,15 @@ impl DataActor for BarWarmupActor {
             publish_warmup_bar(bar.bar_type, minute);
         }
 
+        if let Some(bar_type) = self.unsubscribe_on_bar.take() {
+            self.unsubscribe_bars(bar_type, None, None);
+        }
+
         if let Some(request_id) = self.group_on_bar.take() {
             self.request_group(vec![request_id], None)?;
             self.log
                 .borrow_mut()
                 .push(Warmup::OnBarEnd(warmup_minute(bar.ts_event)));
-        }
-
-        if let Some(bar_type) = self.unsubscribe_on_bar.take() {
-            self.unsubscribe_bars(bar_type, None, None);
         }
         Ok(())
     }
@@ -10242,6 +10243,7 @@ fn test_update_subscriptions_bar_group_notifies_after_held_bars(
 #[rstest]
 fn test_update_subscriptions_bar_group_from_last_replayed_bar_notifies_after_it(
     #[values(false, true)] queued: bool,
+    #[values(false, true)] unsubscribes: bool,
 ) {
     let bar_type = warmup_time_bar_type();
     let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
@@ -10249,6 +10251,7 @@ fn test_update_subscriptions_bar_group_from_last_replayed_bar_notifies_after_it(
     let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
     actor.request_group(vec![child], None).unwrap();
     actor.group_on_bar = Some(child);
+    actor.unsubscribe_on_bar = unsubscribes.then_some(bar_type);
     drop(actor);
     let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
 
