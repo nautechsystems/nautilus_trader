@@ -2682,7 +2682,18 @@ mod tests {
 
         let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), || {}).await;
         let lookback = (!exposure.is_zero() || two_fills).then_some(60);
-        let mass = client.generate_mass_status(lookback).await;
+        let mass = if expected_exposure.is_some() {
+            with_clock_hold("startup mass status", client.generate_mass_status(lookback)).await
+        } else {
+            tokio::time::resume();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                client.generate_mass_status(lookback),
+            )
+            .await
+            .expect("startup mass status did not complete")
+        };
+
         server.abort();
         let _ = server.await;
 
@@ -3241,7 +3252,7 @@ mod tests {
         BeforeCutoff,
         PendingWithoutRest,
         DuplicateRestReports,
-        StalledHistory,
+        DelayedHistory,
         Working,
     }
 
@@ -3257,7 +3268,8 @@ mod tests {
     #[case::older_venue_timestamp(false, true, (false, false), StartupFillEvidence::BeforeCutoff)]
     #[case::pending_without_rest(true, true, (true, false), StartupFillEvidence::PendingWithoutRest)]
     #[case::duplicate_rest_reports(false, true, (true, false), StartupFillEvidence::DuplicateRestReports)]
-    #[case::stalled_history(false, false, (false, false), StartupFillEvidence::StalledHistory)]
+    #[case::stalled_history(false, false, (false, false), StartupFillEvidence::DelayedHistory)]
+    #[case::history_before_deadline(false, true, (false, false), StartupFillEvidence::DelayedHistory)]
     #[case::working(false, true, (false, false), StartupFillEvidence::Working)]
     #[case::working_missing_history(false, false, (false, false), StartupFillEvidence::Working)]
     #[case::working_stale_rest(false, true, (true, false), StartupFillEvidence::Working)]
@@ -3350,6 +3362,7 @@ mod tests {
         client.dispatch.note_active_market(terminal.market_index);
         let reads = Arc::new(AtomicUsize::new(0));
         let history_requested = Arc::new(tokio::sync::Notify::new());
+        let history_ready = Arc::new(tokio::sync::Notify::new());
         let app = startup_older_order_routes(
             &rig,
             terminal,
@@ -3359,24 +3372,34 @@ mod tests {
             rest_state,
             evidence,
             reads.clone(),
-            history_requested.clone(),
+            (history_requested.clone(), history_ready.clone()),
             ts_fill,
         );
         let server = serve_child_reports(&mut client, app).await;
         let scope = [instrument_id];
-        let mass = if evidence == StartupFillEvidence::StalledHistory {
-            with_clock_hold("stalled startup history deadline", async {
+
+        let mass = if evidence == StartupFillEvidence::DelayedHistory {
+            with_clock_hold("startup history deadline", async {
                 let start = tokio::time::Instant::now();
                 let mut request = std::pin::pin!(client.generate_startup_mass_status(Some(60), &scope));
                 tokio::select! {
-                    result = &mut request => panic!("request returned before stalled history: {result:?}"),
+                    result = &mut request => panic!("request returned before requesting scoped history: {result:?}"),
                     () = history_requested.notified() => {}
                 }
-                tokio::time::advance(TERMINAL_FILL_DELAY.checked_sub(Duration::from_millis(1)).unwrap()).await;
+                let before_deadline = TERMINAL_FILL_DELAY.checked_sub(Duration::from_millis(1)).unwrap();
+                tokio::time::advance(before_deadline).await;
                 assert!(futures_util::poll!(&mut request).is_pending());
-                tokio::time::advance(Duration::from_millis(1)).await;
+
+                let expected_elapsed = if history_available {
+                    history_ready.notify_one();
+                    before_deadline
+                } else {
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    TERMINAL_FILL_DELAY
+                };
+
                 let mass = request.await;
-                assert_eq!(start.elapsed(), TERMINAL_FILL_DELAY);
+                assert_eq!(start.elapsed(), expected_elapsed);
                 mass
             }).await
         } else if evidence == StartupFillEvidence::DuringWait {
@@ -3443,7 +3466,7 @@ mod tests {
         rest_state: (bool, bool),
         evidence: StartupFillEvidence,
         reads: Arc<AtomicUsize>,
-        history_requested: Arc<tokio::sync::Notify>,
+        history: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
         ts_fill: UnixNanos,
     ) -> Router {
         let order_index = terminal.order_id.clone();
@@ -3451,6 +3474,7 @@ mod tests {
         let registry = rig.registry.clone();
         let emitter = rig.emitter.clone();
         let queued = trade.clone();
+        let (history_requested, history_ready) = history;
         let (stale_rest_order, bulk_query_fails) = rest_state;
         let instrument_id = rig.instrument_id;
         let mut stale = terminal.clone();
@@ -3479,6 +3503,7 @@ mod tests {
                     let order_index = order_index.clone();
                     let reads = reads.clone();
                     let history_requested = history_requested.clone();
+                    let history_ready = history_ready.clone();
                     let earlier = earlier.clone();
                     let trade = trade.clone();
 
@@ -3487,9 +3512,9 @@ mod tests {
                             assert_eq!(target, &order_index);
                             reads.fetch_add(1, Ordering::Relaxed);
 
-                            if evidence == StartupFillEvidence::StalledHistory {
+                            if evidence == StartupFillEvidence::DelayedHistory {
                                 history_requested.notify_one();
-                                std::future::pending::<()>().await;
+                                history_ready.notified().await;
                             }
 
                             let mut trades = vec![trade];

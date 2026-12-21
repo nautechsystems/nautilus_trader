@@ -1422,6 +1422,39 @@ mod tests {
 
     #[rstest]
     #[tokio::test(start_paused = true)]
+    async fn test_rate_limit_block_delays_command_dispatch(
+        #[values("limit", "market", "batch", "cancel", "cancel_market", "cancel_batch")] kind: &str,
+    ) {
+        let signer = format!("dispatch-block-{kind}");
+
+        let submitter = submission_test_client_with_retry(
+            "invalid-url".to_string(),
+            signer.clone(),
+            Arc::new(SettlementRegistry::new(AccountId::from("POLYMARKET-001"))),
+            RetryConfig {
+                max_retries: 0,
+                max_elapsed_ms: Some(180_000),
+                ..RetryConfig::default()
+            },
+        );
+
+        block_trading_bucket(&signer, kind, "120").await;
+        with_clock_hold("command rate-limit boundary", async {
+            let mut submission = Box::pin(send_command(&submitter, kind));
+            assert!(futures_util::poll!(&mut submission).is_pending());
+
+            tokio::time::advance(Duration::from_millis(119_999)).await;
+            assert!(futures_util::poll!(&mut submission).is_pending());
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let error = submission.await.unwrap_err();
+            assert!(format!("{error:#}").contains("URL parse error: relative URL without a base"));
+        })
+        .await;
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limit_block_longer_than_request_timeouts_still_sends(
         #[values("limit", "market", "batch", "cancel", "cancel_market", "cancel_batch")] kind: &str,
     ) {
@@ -1445,10 +1478,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let mut submission = Box::pin(send_command(&submitter, kind));
             assert!(futures_util::poll!(&mut submission).is_pending());
-            tokio::time::advance(Duration::from_millis(119_999)).await;
-            assert!(futures_util::poll!(&mut submission).is_pending());
-            assert!(bodies.lock().is_empty());
-            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::time::advance(Duration::from_secs(120)).await;
             let result = submission.await;
             assert_eq!(started.elapsed(), Duration::from_secs(120));
             result

@@ -11145,6 +11145,7 @@ mod rust_tests {
 
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(999)).await;
+        tokio::task::yield_now().await;
         assert_eq!(
             writer_rx.try_recv().unwrap_err(),
             tokio::sync::mpsc::error::TryRecvError::Empty

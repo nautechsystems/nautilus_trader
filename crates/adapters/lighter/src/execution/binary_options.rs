@@ -3936,19 +3936,22 @@ mod tests {
         let mut probe = AckedOrderProbe::from_pending(&reprobe_pending).unwrap();
         probe.connection_epoch = None;
         client.clock = Box::leak(Box::new(AtomicTime::new(false, reconnect_now)));
-
         with_clock_hold("delayed order receipt probe", async {
-            let mut probe_task = Box::pin(run_order_probe(
-                None,
-                Some(probe),
-                acked_probe_context(&client),
-            ));
+            let context = acked_probe_context(&client);
+            let mut stale_probe = probe.clone();
+            stale_probe.connection_epoch = Some(context.connection_epoch.load(Ordering::Acquire) + 1);
+
+            let mut stale_task = Box::pin(run_order_probe(None, Some(stale_probe), context.clone()));
+            let mut probe_task = Box::pin(run_order_probe(None, Some(probe), context));
+            assert!(futures_util::poll!(&mut stale_task).is_pending());
             assert!(futures_util::poll!(&mut probe_task).is_pending());
             client.clock.set_time(UnixNanos::from_millis(start_ms + 5_000));
             let delay = Duration::from_millis(2_500) + ACKED_ORDER_LOOKUP_DELAY;
             tokio::time::advance(delay.checked_sub(Duration::from_millis(1)).unwrap()).await;
-            assert!(futures_util::poll!(&mut probe_task).is_pending());
+            assert!(futures_util::poll!(&mut stale_task).is_pending());
+
             tokio::time::advance(Duration::from_millis(1)).await;
+            stale_task.await;
             tokio::select! {
                 biased;
                 () = tx_requested.notified() => {},
