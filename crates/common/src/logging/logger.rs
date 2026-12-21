@@ -326,6 +326,8 @@ pub enum LogEvent {
     Flush,
     /// A command to flush and sync file logs to disk, then acknowledge completion.
     Sync(std::sync::mpsc::Sender<anyhow::Result<()>>),
+    /// A command to apply a trader ID to subsequent log records.
+    SetTraderId(TraderId),
     /// A command to close the logger.
     Close,
 }
@@ -934,9 +936,16 @@ impl Logger {
 
     /// Initializes the logger with the given configuration.
     ///
+    /// Calls made while the logger is running retain its configuration and any open file.
+    /// Default file names continue to use the original trader ID.
+    ///
+    /// When a native writer is running and all prior guards have dropped, initialization queues
+    /// the new trader ID behind existing records. Overlapping guards keep the current trader ID.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the logger cannot open the log file, start its thread, or register.
+    /// Returns an error if the logger cannot open the log file, start its thread, register,
+    /// or queue a trader ID change.
     /// Returns an error after shutdown, when the logging thread belongs to another process,
     /// or when the guard limit is reached.
     #[cfg_attr(
@@ -953,13 +962,7 @@ impl Logger {
 
         let mut lifecycle = LOGGER_LIFECYCLE.lock();
         match *lifecycle {
-            LoggerLifecycle::Running => {
-                return LogGuard::new_locked().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Logging already initialized but new guard could not be created"
-                    )
-                });
-            }
+            LoggerLifecycle::Running => return Self::reacquire_guard_locked(trader_id),
             LoggerLifecycle::Terminated => {
                 anyhow::bail!("Logging has been shut down and cannot be re-initialized");
             }
@@ -995,7 +998,7 @@ impl Logger {
                 .spawn({
                     let config = config.clone();
                     move || {
-                        Self::handle_messages(trader_id.to_string(), config, file_writer_opt, rx);
+                        Self::handle_messages(trader_id, config, file_writer_opt, rx);
                     }
                 })
                 .inspect_err(|_| LOGGER_WRITER_PID.store(0, Ordering::Release))?;
@@ -1079,10 +1082,28 @@ impl Logger {
             .ok_or_else(|| anyhow::anyhow!("Failed to create LogGuard from global sender"))
     }
 
+    fn reacquire_guard_locked(trader_id: TraderId) -> anyhow::Result<LogGuard> {
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        if LOGGING_GUARDS_ACTIVE.load(Ordering::Relaxed) == 0
+            && LOGGER_WRITER_PID.load(Ordering::Relaxed) != 0
+            && let Some(tx) = LOGGER_TX.get()
+        {
+            tx.send(LogEvent::SetTraderId(trader_id))
+                .map_err(|e| anyhow::anyhow!("failed to set logging trader ID: {e}"))?;
+        }
+
+        #[cfg(all(feature = "simulation", madsim))]
+        let _ = trader_id;
+
+        LogGuard::new_locked().ok_or_else(|| {
+            anyhow::anyhow!("Logging already initialized but new guard could not be created")
+        })
+    }
+
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[expect(clippy::needless_pass_by_value)]
     fn handle_messages(
-        trader_id: String,
+        trader_id: TraderId,
         config: LoggerConfig,
         mut file_writer_opt: Option<FileWriter>,
         rx: std::sync::mpsc::Receiver<LogEvent>,
@@ -1103,19 +1124,19 @@ impl Logger {
             buffered_stdout,
         } = config;
 
-        let trader_id_cache = Ustr::from(&trader_id);
+        let mut trader_id = trader_id.inner();
 
         // Set up std I/O buffers
         let mut stdout_writer = StdoutWriter::new(stdout_level, is_colored, buffered_stdout);
         let mut stderr_writer = StderrWriter::new(is_colored);
 
-        let process_event = |event: LogEvent,
-                             stdout_writer: &mut StdoutWriter,
-                             stderr_writer: &mut StderrWriter,
-                             file_writer_opt: &mut Option<FileWriter>| {
+        let mut process = |event: LogEvent,
+                           stdout_writer: &mut StdoutWriter,
+                           stderr_writer: &mut StderrWriter,
+                           file_writer_opt: &mut Option<FileWriter>| {
             match event {
                 LogEvent::Log(line) => {
-                    let mut wrapper = LogLineWrapper::new(line, trader_id_cache);
+                    let mut wrapper = LogLineWrapper::new(line, trader_id);
                     if stderr_writer.enabled(&wrapper.line) {
                         if is_colored {
                             stderr_writer.write(wrapper.get_colored());
@@ -1162,6 +1183,7 @@ impl Logger {
 
                     let _ = done.send(result);
                 }
+                LogEvent::SetTraderId(next) => trader_id = next.inner(),
                 LogEvent::Close => {
                     // Close handled in the main loop; ignore here.
                 }
@@ -1185,7 +1207,10 @@ impl Logger {
             };
 
             match event {
-                LogEvent::Log(_) | LogEvent::Flush | LogEvent::Sync(_) => process_event(
+                LogEvent::Log(_)
+                | LogEvent::Flush
+                | LogEvent::Sync(_)
+                | LogEvent::SetTraderId(_) => process(
                     event,
                     &mut stdout_writer,
                     &mut stderr_writer,
@@ -1205,7 +1230,7 @@ impl Logger {
                     while let Ok(evt) = rx.try_recv() {
                         match evt {
                             LogEvent::Close => (), // ignore extra Close events
-                            _ => process_event(
+                            _ => process(
                                 evt,
                                 &mut stdout_writer,
                                 &mut stderr_writer,
@@ -3101,6 +3126,7 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     mod lifecycle_tests {
         use std::{
+            path::Path,
             process::Command,
             sync::{Arc, Barrier},
         };
@@ -3135,6 +3161,14 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
+        }
+
+        fn read_messages(path: &Path) -> Vec<String> {
+            let contents = std::fs::read_to_string(path).expect("log file must be readable");
+            contents
+                .lines()
+                .map(|line| line.split_once(" [INFO] ").unwrap().1.to_owned())
+                .collect()
         }
 
         #[rstest]
@@ -3264,8 +3298,11 @@ mod tests {
 
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
+                file_name: Some("original".to_string()),
                 ..Default::default()
             };
+
+            let log_path = temp_dir.path().join("original.log");
 
             let first_guard = Logger::init_with_config(
                 TraderId::from("TRADER-SEQUENTIAL"),
@@ -3274,31 +3311,65 @@ mod tests {
                 file_config,
             )
             .expect("first initialization must succeed");
-            log::info!(component = "LifecycleTest"; "lifecycle marker A");
+            log::info!(component = "LifecycleTest"; "First session");
+
+            let alternate_config = LoggerConfig {
+                stdout_level: LevelFilter::Off,
+                fileout_level: LevelFilter::Off,
+                ..Default::default()
+            };
+
+            let alternate_file = FileWriterConfig {
+                directory: Some(temp_dir.path().to_str().unwrap().to_string()),
+                file_name: Some("alternate".to_string()),
+                ..Default::default()
+            };
+
+            let overlapping_guard = Logger::init_with_config(
+                TraderId::from("TRADER-OVERLAPPING"),
+                UUID4::new(),
+                alternate_config.clone(),
+                alternate_file.clone(),
+            )
+            .expect("overlapping initialization must return a live guard");
+            log::info!(component = "LifecycleTest"; "Overlapping guard");
             drop(first_guard);
+            log::info!(component = "LifecycleTest"; "Remaining guard");
+            drop(overlapping_guard);
 
             assert!(logging_is_initialized());
             assert!(is_running());
 
+            let first_messages = [
+                "TRADER-SEQUENTIAL.LifecycleTest: First session",
+                "TRADER-SEQUENTIAL.LifecycleTest: Overlapping guard",
+                "TRADER-SEQUENTIAL.LifecycleTest: Remaining guard",
+            ];
+
+            assert_eq!(read_messages(&log_path), first_messages);
+
+            log::info!(component = "LifecycleTest"; "Between sessions");
             let second_guard = Logger::init_with_config(
-                TraderId::from("TRADER-IGNORED"),
+                TraderId::from("TRADER-NEXT"),
                 UUID4::new(),
-                LoggerConfig::default(),
-                FileWriterConfig::default(),
+                alternate_config,
+                alternate_file,
             )
             .expect("second initialization must return a live guard");
-            log::info!(component = "LifecycleTest"; "lifecycle marker B");
+            log::info!(component = "LifecycleTest"; "Second session");
             logging_sync_to_disk().expect("logging sync must succeed after re-acquisition");
 
-            let log_path = std::fs::read_dir(&temp_dir)
-                .expect("log directory must be readable")
-                .filter_map(Result::ok)
-                .find(|entry| entry.path().is_file())
-                .expect("original logger must create a log file")
-                .path();
-            let contents = std::fs::read_to_string(log_path).expect("log file must be readable");
-            assert!(contents.contains("lifecycle marker A"));
-            assert!(contents.contains("lifecycle marker B"));
+            assert_eq!(
+                read_messages(&log_path),
+                [
+                    first_messages[0],
+                    first_messages[1],
+                    first_messages[2],
+                    "TRADER-SEQUENTIAL.LifecycleTest: Between sessions",
+                    "TRADER-NEXT.LifecycleTest: Second session",
+                ],
+            );
+            assert!(!temp_dir.path().join("alternate.log").exists());
 
             drop(second_guard);
             logging_shutdown();
@@ -3313,6 +3384,61 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "Logging has been shut down and cannot be re-initialized"
+            );
+        }
+
+        #[rstest]
+        fn test_writer_preserves_attribution_across_a_queued_trader_change() {
+            let directory = tempdir().unwrap();
+
+            let config = LoggerConfig {
+                stdout_level: LevelFilter::Off,
+                fileout_level: LevelFilter::Info,
+                ..Default::default()
+            };
+
+            let file_config = FileWriterConfig {
+                directory: Some(directory.path().to_str().unwrap().to_string()),
+                file_name: Some("queued".to_string()),
+                ..Default::default()
+            };
+
+            let previous = TraderId::from("TRADER-PREVIOUS");
+            let next = TraderId::from("TRADER-NEXT");
+            let file_writer = FileWriter::new(
+                previous.to_string(),
+                UUID4::new().to_string(),
+                file_config,
+                config.fileout_level,
+                config.clear_log_file,
+                config.fileout_sync_on_flush,
+            )
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+
+            let log = |message: &str| {
+                LogEvent::Log(LogLine {
+                    timestamp: UnixNanos::from(1),
+                    level: Level::Info,
+                    color: LogColor::Normal,
+                    component: Ustr::from("LifecycleTest"),
+                    message: message.to_string(),
+                    fields: LogFields::new(),
+                })
+            };
+
+            tx.send(log("Before queued change")).unwrap();
+            tx.send(LogEvent::SetTraderId(next)).unwrap();
+            tx.send(log("After queued change")).unwrap();
+            tx.send(LogEvent::Close).unwrap();
+            Logger::handle_messages(previous, config, Some(file_writer), rx);
+
+            assert_eq!(
+                read_messages(&directory.path().join("queued.log")),
+                [
+                    "TRADER-PREVIOUS.LifecycleTest: Before queued change",
+                    "TRADER-NEXT.LifecycleTest: After queued change",
+                ]
             );
         }
 

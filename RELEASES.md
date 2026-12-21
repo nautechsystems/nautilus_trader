@@ -40,6 +40,7 @@ Released on TBD (UTC).
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
 - Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
 - Changed `PriceType` to include `Index`. Handle the variant in exhaustive matches
+- Changed `LogEvent` to include `SetTraderId`. Handle the variant in exhaustive matches
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
@@ -63,6 +64,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed stale trader IDs in logs from sequential node sessions in the same process
 - Fixed `DataTester` ignoring `request_book_deltas` on startup
 - Fixed execution algorithms silently dropping commands during strategy startup and shutdown
 - Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
