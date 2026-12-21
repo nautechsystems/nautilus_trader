@@ -50,6 +50,12 @@ for cases where a docs example is missing or stale.
   response schemas and examples. They cover exact decimal values, missing/empty/zero fields, and
   both balance response shapes; they are not documentation or live captures.
 
+- The official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel confirms both balance
+  response shapes. It confirms decimal field types for balance and account information, as well as
+  USD-M V1, USD-M V2, and COIN-M account details.
+  `papi/http_json/account_decimal_edge_cases.json` covers sparse USD-M V2 asset and position rows.
+  It tests rejection of JSON numbers and inexact decimal strings across the account routes.
+
 - The PAPI position-risk fixtures follow the account response schemas, cross-checked against the
   official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel.
   - `papi/http_json/um_position_risk_response.json` covers the one-way response from Query UM Position Information.

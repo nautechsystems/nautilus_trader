@@ -15,12 +15,13 @@
 
 //! Binance Portfolio Margin (PAPI) HTTP response models.
 //!
-//! Position risk, trade, and order decimal fields reject JSON numbers and inexact decimal strings.
+//! Decimal values require JSON strings that parse exactly as [`Decimal`]. Trailing fractional
+//! zeros count toward [`Decimal::MAX_SCALE`].
 //!
-//! Optional decimal fields distinguish missing, `null`, and empty inputs, which deserialize to
-//! `None`, from an explicit `"0"` input, which deserializes to `Some(Decimal::ZERO)`.
+//! Optional decimal fields deserialize to `None` when omitted or set to JSON `null` or `""`.
+//! Margin order `preventedQuantity` also maps the string `"null"` to `None`.
+//! An explicit `"0"` deserializes to `Some(Decimal::ZERO)`.
 
-use nautilus_core::serialization::deserialize_optional_decimal_from_str;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use ustr::Ustr;
@@ -54,48 +55,48 @@ pub struct BinancePapiBalance {
     /// Asset code.
     pub asset: Ustr,
     /// Total wallet balance.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub total_wallet_balance: Option<Decimal>,
     /// Cross-Margin assets, equal to free plus locked.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_margin_asset: Option<Decimal>,
     /// Borrowed principal.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_margin_borrowed: Option<Decimal>,
     /// Free cross-Margin wallet amount.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_margin_free: Option<Decimal>,
     /// Cross-Margin interest.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_margin_interest: Option<Decimal>,
     /// Locked cross-Margin wallet amount.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_margin_locked: Option<Decimal>,
     /// USD-M wallet component.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub um_wallet_balance: Option<Decimal>,
     /// USD-M unrealized PnL.
     #[serde(
         rename = "umUnrealizedPNL",
         default,
-        deserialize_with = "deserialize_optional_decimal_from_str"
+        deserialize_with = "deserialize_optional_exact_decimal"
     )]
     pub um_unrealized_pnl: Option<Decimal>,
     /// COIN-M wallet component.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cm_wallet_balance: Option<Decimal>,
     /// COIN-M unrealized PnL.
     #[serde(
         rename = "cmUnrealizedPNL",
         default,
-        deserialize_with = "deserialize_optional_decimal_from_str"
+        deserialize_with = "deserialize_optional_exact_decimal"
     )]
     pub cm_unrealized_pnl: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
     pub update_time: Option<i64>,
     /// Reported negative balance.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub negative_balance: Option<Decimal>,
 }
 
@@ -107,32 +108,32 @@ pub struct BinancePapiAccountInfo {
     #[serde(
         rename = "uniMMR",
         default,
-        deserialize_with = "deserialize_optional_decimal_from_str"
+        deserialize_with = "deserialize_optional_exact_decimal"
     )]
     pub uni_mmr: Option<Decimal>,
     /// Account equity in USD.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub account_equity: Option<Decimal>,
     /// Account equity without collateral rate in USD.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub actual_equity: Option<Decimal>,
     /// Account-level initial margin requirement.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub account_initial_margin: Option<Decimal>,
     /// Account-level maintenance margin requirement in USD.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub account_maint_margin: Option<Decimal>,
     /// Reported account status.
     #[serde(default)]
     pub account_status: Option<Ustr>,
     /// Maximum transfer-out capacity in USD.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub virtual_max_withdraw_amount: Option<Decimal>,
     /// Reported total available balance.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub total_available_balance: Option<Decimal>,
     /// Reported total Margin open-order loss in USD.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub total_margin_open_loss: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
@@ -146,22 +147,22 @@ pub struct BinancePapiFuturesAsset {
     /// Asset code.
     pub asset: Ustr,
     /// Cross wallet balance.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_wallet_balance: Option<Decimal>,
     /// Cross unrealized PnL.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub cross_un_pnl: Option<Decimal>,
     /// Maintenance margin requirement.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub maint_margin: Option<Decimal>,
     /// Total initial margin requirement with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub initial_margin: Option<Decimal>,
     /// Initial margin requirement for positions with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_initial_margin: Option<Decimal>,
     /// Initial margin requirement for open orders with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub open_order_initial_margin: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
@@ -208,39 +209,39 @@ pub struct BinancePapiUmPosition {
     /// Symbol name.
     pub symbol: Ustr,
     /// Total initial margin requirement with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub initial_margin: Option<Decimal>,
     /// Maintenance margin requirement.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub maint_margin: Option<Decimal>,
     /// Unrealized profit.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub unrealized_profit: Option<Decimal>,
     /// Initial margin requirement for the position with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_initial_margin: Option<Decimal>,
     /// Initial margin requirement for open orders with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub open_order_initial_margin: Option<Decimal>,
     /// Current initial leverage.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub leverage: Option<Decimal>,
     /// Average entry price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub entry_price: Option<Decimal>,
     /// Maximum available notional with the current leverage.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub max_notional: Option<Decimal>,
     /// Bid notional; Binance documents this as ignore.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub bid_notional: Option<Decimal>,
     /// Ask notional; Binance documents this as ignore.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub ask_notional: Option<Decimal>,
     /// Position side reported by the venue.
     pub position_side: Ustr,
     /// Signed position amount.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_amt: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
@@ -254,24 +255,24 @@ pub struct BinancePapiUmPositionV2 {
     /// Symbol name.
     pub symbol: Ustr,
     /// Total initial margin requirement with the current mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub initial_margin: Option<Decimal>,
     /// Maintenance margin requirement.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub maint_margin: Option<Decimal>,
     /// Unrealized profit.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub unrealized_profit: Option<Decimal>,
     /// Position side reported by the venue.
     pub position_side: Ustr,
     /// Signed position amount.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_amt: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
     pub update_time: Option<i64>,
     /// Position notional.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub notional: Option<Decimal>,
 }
 
@@ -282,33 +283,33 @@ pub struct BinancePapiCmPosition {
     /// Symbol name.
     pub symbol: Ustr,
     /// Signed position amount.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_amt: Option<Decimal>,
     /// Total initial margin requirement with the latest mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub initial_margin: Option<Decimal>,
     /// Maintenance margin requirement.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub maint_margin: Option<Decimal>,
     /// Unrealized profit or loss.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub unrealized_profit: Option<Decimal>,
     /// Initial margin requirement for the position with the latest mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub position_initial_margin: Option<Decimal>,
     /// Initial margin requirement for open orders with the latest mark price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub open_order_initial_margin: Option<Decimal>,
     /// Current initial leverage.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub leverage: Option<Decimal>,
     /// Position side reported by the venue.
     pub position_side: Ustr,
     /// Average entry price.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub entry_price: Option<Decimal>,
     /// Maximum quantity of the base asset.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
     pub max_qty: Option<Decimal>,
     /// Last update time in milliseconds.
     #[serde(default)]
@@ -1099,6 +1100,42 @@ mod tests {
         assert_eq!(position.position_amt, Some(dec!(1.5)));
         assert_eq!(position.update_time, Some(1_700_000_003_001));
         assert_eq!(position.notional, Some(dec!(7500.25)));
+    }
+
+    #[rstest]
+    fn test_um_account_v2_preserves_sparse_decimals() {
+        let mut cases: Map<String, Value> = serde_json::from_str(include_str!(
+            "../../../test_data/papi/http_json/account_decimal_edge_cases.json"
+        ))
+        .unwrap();
+        let body = cases.remove("um_account_v2_sparse").unwrap();
+        let account: BinancePapiUmAccountV2 = serde_json::from_value(body).unwrap();
+
+        assert_eq!(
+            account,
+            BinancePapiUmAccountV2 {
+                assets: Some(vec![BinancePapiFuturesAsset {
+                    asset: Ustr::from("USDT"),
+                    cross_wallet_balance: Some(dec!(0.0000000000000000000000000001)),
+                    cross_un_pnl: Some(dec!(-0.05)),
+                    maint_margin: None,
+                    initial_margin: None,
+                    position_initial_margin: Some(Decimal::ZERO),
+                    open_order_initial_margin: None,
+                    update_time: Some(1_700_000_005_678),
+                }]),
+                positions: Some(vec![BinancePapiUmPositionV2 {
+                    symbol: Ustr::from("ETHUSDT"),
+                    initial_margin: Some(Decimal::ZERO),
+                    maint_margin: None,
+                    unrealized_profit: None,
+                    position_side: Ustr::from("LONG"),
+                    position_amt: None,
+                    update_time: Some(1_700_000_005_679),
+                    notional: Some(dec!(42.125)),
+                }]),
+            }
+        );
     }
 
     #[rstest]

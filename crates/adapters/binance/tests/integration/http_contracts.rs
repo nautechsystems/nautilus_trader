@@ -15,6 +15,7 @@
 
 use std::{
     collections::HashMap,
+    fmt::Debug,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,10 +48,11 @@ use nautilus_binance::{
     papi::http::{
         BinancePapiHttpError, BinancePapiHttpResult, BinanceRawPapiHttpClient,
         models::{
+            BinancePapiAccountInfo, BinancePapiBalanceResponse, BinancePapiCmAccount,
             BinancePapiCmAccountTrade, BinancePapiCmOrder, BinancePapiCmPositionRisk,
             BinancePapiFuturesAlgoOrder, BinancePapiMarginAccountOrder,
-            BinancePapiMarginAccountTrade, BinancePapiUmAccountTrade, BinancePapiUmOrder,
-            BinancePapiUmPositionRisk,
+            BinancePapiMarginAccountTrade, BinancePapiUmAccount, BinancePapiUmAccountTrade,
+            BinancePapiUmAccountV2, BinancePapiUmOrder, BinancePapiUmPositionRisk,
         },
     },
     spot::{
@@ -66,6 +68,8 @@ use rust_decimal_macros::dec;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use ustr::Ustr;
+
+const PAPI_ACCOUNT_DECIMAL_ERRORS: [&str; 2] = ["high precision", "expected a string"];
 
 #[rstest]
 #[case::spot(BinanceProductType::Spot)]
@@ -168,6 +172,135 @@ async fn test_signed_query_assembly(
             _ => unreachable!(),
         }
     );
+}
+
+#[fixture]
+fn account_decimal_edge_cases() -> HashMap<&'static str, &'static RawValue> {
+    serde_json::from_str(include_str!(
+        "../../test_data/papi/http_json/account_decimal_edge_cases.json"
+    ))
+    .unwrap()
+}
+
+#[rstest]
+#[case::list(
+    None,
+    include_str!("../../test_data/papi/http_json/balance_list_response.json"),
+    "balance_list"
+)]
+#[case::single(
+    Some(&[("asset", "USDT")] as &[_]),
+    include_str!("../../test_data/papi/http_json/balance_single_response.json"),
+    "balance_single"
+)]
+#[tokio::test]
+async fn test_signed_papi_balance(
+    #[case] params: Option<&[(&str, &str)]>,
+    #[case] body: &'static str,
+    #[case] fixture: &str,
+    account_decimal_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    assert_signed_papi_account_response::<BinancePapiBalanceResponse>(
+        "/papi/v1/balance",
+        params,
+        body,
+        &account_decimal_edge_cases,
+        &[fixture],
+        ["did not match any variant"; 2],
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_account_information(
+    account_decimal_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    assert_signed_papi_account_response::<BinancePapiAccountInfo>(
+        "/papi/v1/account",
+        None,
+        include_str!("../../test_data/papi/http_json/account_information_response.json"),
+        &account_decimal_edge_cases,
+        &["account"],
+        PAPI_ACCOUNT_DECIMAL_ERRORS,
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_account_v1(
+    account_decimal_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    assert_signed_papi_account_response::<BinancePapiUmAccount>(
+        "/papi/v1/um/account",
+        None,
+        include_str!("../../test_data/papi/http_json/um_account_detail_v1_response.json"),
+        &account_decimal_edge_cases,
+        &["futures_asset", "um_position"],
+        PAPI_ACCOUNT_DECIMAL_ERRORS,
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_um_account_v2(
+    account_decimal_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    assert_signed_papi_account_response::<BinancePapiUmAccountV2>(
+        "/papi/v2/um/account",
+        None,
+        include_str!("../../test_data/papi/http_json/um_account_detail_v2_response.json"),
+        &account_decimal_edge_cases,
+        &["futures_asset", "um_position_v2"],
+        PAPI_ACCOUNT_DECIMAL_ERRORS,
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_signed_papi_cm_account(
+    account_decimal_edge_cases: HashMap<&'static str, &'static RawValue>,
+) {
+    assert_signed_papi_account_response::<BinancePapiCmAccount>(
+        "/papi/v1/cm/account",
+        None,
+        include_str!("../../test_data/papi/http_json/cm_account_detail_response.json"),
+        &account_decimal_edge_cases,
+        &["futures_asset", "cm_position"],
+        PAPI_ACCOUNT_DECIMAL_ERRORS,
+    )
+    .await;
+}
+
+async fn assert_signed_papi_account_response<T: DeserializeOwned + Debug + PartialEq>(
+    path: &str,
+    params: Option<&[(&str, &str)]>,
+    body: &'static str,
+    fixtures: &HashMap<&str, &'static RawValue>,
+    cases: &[&str],
+    messages: [&str; 2],
+) {
+    let response = get_signed_papi::<T>(path, params, body).await.unwrap();
+    let expected: T = serde_json::from_str(body).unwrap();
+
+    assert_eq!(response, expected);
+
+    for case in cases {
+        for (suffix, message) in ["inexact", "numeric"].into_iter().zip(messages) {
+            let name = format!("{case}_{suffix}");
+            let body = fixtures[name.as_str()].get();
+            let e = get_signed_papi::<T>(path, params, body).await.unwrap_err();
+
+            let BinancePapiHttpError::JsonError(actual) = e else {
+                panic!("Expected JSON error for {name}, received {e:?}");
+            };
+
+            assert!(actual.contains(message), "{name}: {actual}");
+        }
+    }
 }
 
 #[rstest]
