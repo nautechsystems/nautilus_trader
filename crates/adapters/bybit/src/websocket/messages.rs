@@ -84,6 +84,8 @@ pub enum BybitWsFrame {
     Auth(BybitWsAuthResponse),
     /// Subscription acknowledgement.
     Subscription(BybitWsSubscriptionMsg),
+    /// Option subscription acknowledgement tagged `COMMAND_RESP`.
+    SubscriptionOption(BybitWsSubscriptionOptionMsg),
     /// Order operation response (create/amend/cancel) from trade WebSocket.
     OrderResponse(BybitWsOrderResponse),
     /// Error response from the venue.
@@ -510,6 +512,23 @@ pub struct BybitWsSubscriptionMsg {
     pub req_id: Option<String>,
     #[serde(default)]
     pub ret_msg: Option<String>,
+}
+
+/// Per-topic subscription results returned by the public option WebSocket.
+#[derive(Clone, Debug, Deserialize)]
+pub struct BybitWsSubscriptionOptionMsg {
+    pub success: bool,
+    pub data: BybitWsSubscriptionOptionTopics,
+    pub op: Option<BybitWsOperation>,
+    pub req_id: Option<String>,
+}
+
+/// Successful and failed topics named in one acknowledgement.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BybitWsSubscriptionOptionTopics {
+    pub success_topics: Vec<String>,
+    pub fail_topics: Vec<String>,
 }
 
 /// Generic response returned by the endpoint when subscribing or authenticating.

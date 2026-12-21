@@ -312,6 +312,10 @@ Recovering a depth-1 book also pauses quotes on the shared topic until the repla
 arrives. A venue rejection of a replacement subscription is logged, and the attempt retries once
 its snapshot deadline passes.
 
+For OPTION books, the adapter sends the replacement subscription after Bybit confirms removal. A
+rejection ends the attempt. If the removal request goes unacknowledged for 10 seconds, the adapter
+requests a reconnect.
+
 A reconnect resynchronizes every book on the reconnected product type's socket from the snapshot of its
 replayed subscription. It keeps a running recovery with its remaining budget. A recovery waiting between
 attempts after its budget retries at once on the new connection.

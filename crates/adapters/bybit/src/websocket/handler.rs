@@ -37,6 +37,7 @@ use nautilus_network::{
     retry::{RetryManager, create_websocket_retry_manager},
     websocket::{AuthTracker, SubscriptionState, WebSocketClient},
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
@@ -50,6 +51,7 @@ use super::{
         BybitSubscription, BybitWebSocketError, BybitWsFrame, BybitWsMessage, BybitWsResponse,
         BybitWsSubscriptionMsg,
     },
+    option_subscriptions::{OptionSubscriptionSession, OptionSubscriptions},
     parse::parse_bybit_ws_frame,
 };
 use crate::common::{
@@ -126,6 +128,10 @@ pub enum HandlerCommand {
     Unsubscribe {
         topics: Vec<String>,
     },
+    /// Sends the next queued operation for each listed option topic with no request in flight.
+    SendOptionSubscriptions {
+        topics: Vec<String>,
+    },
     /// Replaces a book subscription on the current connection, opening `gate` once both writes
     /// complete.
     ResubscribeBook {
@@ -146,12 +152,13 @@ pub(super) struct BybitWsFeedHandler {
     cancellation_token: CancellationToken,
     inner: Option<WebSocketClient>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
     auth_tracker: AuthTracker,
     auth_timeout: Duration,
     auth_deadline: Option<tokio::time::Instant>,
     subscriptions: SubscriptionState,
+    option_session: Option<OptionSubscriptionSession>,
     order_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     rate_limiter: BybitRateLimiter,
     recv_window_ms: Arc<AtomicU64>,
@@ -169,15 +176,19 @@ impl BybitWsFeedHandler {
     pub(super) fn new(
         cancellation_token: CancellationToken,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
         out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
         auth_tracker: AuthTracker,
         auth_timeout: Duration,
         subscriptions: SubscriptionState,
+        option_subscriptions: Option<Arc<Mutex<OptionSubscriptions>>>,
         order_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
         rate_limiter: BybitRateLimiter,
         recv_window_ms: Arc<AtomicU64>,
     ) -> Self {
+        let option_session = option_subscriptions
+            .map(|requests| OptionSubscriptionSession::new(requests, subscriptions.clone()));
+
         Self {
             cancellation_token,
             inner: None,
@@ -188,6 +199,7 @@ impl BybitWsFeedHandler {
             auth_timeout,
             auth_deadline: None,
             subscriptions,
+            option_session,
             order_instruments,
             rate_limiter,
             recv_window_ms,
@@ -472,6 +484,10 @@ impl BybitWsFeedHandler {
                 continue;
             }
 
+            let option_ack_deadline = self
+                .option_session
+                .as_ref()
+                .and_then(OptionSubscriptionSession::ack_deadline);
             tokio::select! {
                 Some(cmd) = self.cmd_rx.recv() => {
                     match cmd {
@@ -519,6 +535,13 @@ impl BybitWsFeedHandler {
                                 }
                             }
                         }
+                        HandlerCommand::SendOptionSubscriptions { topics } => {
+                            if let Some((session, ws_client)) = self.option_session() {
+                                for topic in topics {
+                                    session.send_queued(ws_client, &topic).await;
+                                }
+                            }
+                        }
                         HandlerCommand::ResubscribeBook { topic, cancel, gate, completion } => {
                             if cancel.is_cancelled() {
                                 continue;
@@ -552,6 +575,16 @@ impl BybitWsFeedHandler {
                     self.auth_tracker.fail("Authentication timed out");
                 }
 
+                () = async {
+                    if let Some(deadline) = option_ack_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if option_ack_deadline.is_some() => {
+                    if let Some((session, ws_client)) = self.option_session() {
+                        session.check_ack_deadline(ws_client);
+                    }
+                }
+
                 () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                     if self.is_stopped() {
                         log::debug!("Stop signal received during idle period");
@@ -560,8 +593,8 @@ impl BybitWsFeedHandler {
                 }
 
                 msg = self.raw_rx.recv() => {
-                    let msg = match msg {
-                        Some(msg) => msg,
+                    let (epoch, msg) = match msg {
+                        Some(frame) => frame,
                         None => {
                             log::debug!("WebSocket stream closed");
                             return None;
@@ -579,7 +612,7 @@ impl BybitWsFeedHandler {
                         continue;
                     }
 
-                    let frame = match Self::parse_raw_frame(msg) {
+                    let (frame, reply_topic) = match Self::parse_raw_frame(msg, self.option_session.is_some()) {
                         Some(frame) => frame,
                         None => continue,
                     };
@@ -591,7 +624,22 @@ impl BybitWsFeedHandler {
 
                     match frame {
                         BybitWsFrame::Subscription(ref sub_msg) => {
-                            self.handle_subscription_ack(sub_msg);
+                            if let Some((session, ws_client)) = self.option_session() {
+                                session.handle_legacy_ack(
+                                    ws_client, epoch,
+                                    &sub_msg.op,
+                                    sub_msg.req_id.as_deref(),
+                                    reply_topic.as_deref(),
+                                    sub_msg.success,
+                                ).await;
+                            } else if self.option_session.is_none() {
+                                self.handle_subscription_ack(sub_msg);
+                            }
+                        }
+                        BybitWsFrame::SubscriptionOption(response) => {
+                            if let Some((session, ws_client)) = self.option_session() {
+                                session.handle_ack(ws_client, epoch, &response).await;
+                            }
                         }
                         BybitWsFrame::Auth(auth_response) => {
                             self.auth_deadline = None;
@@ -629,7 +677,17 @@ impl BybitWsFeedHandler {
                                 if *op == BybitWsOperation::Subscribe
                                     || *op == BybitWsOperation::Unsubscribe
                                 {
-                                    self.handle_subscription_error(resp);
+                                    if let Some((session, ws_client)) = self.option_session() {
+                                        let ret_msg = resp.ret_msg.as_deref().unwrap_or_default();
+                                        let success = *op == BybitWsOperation::Subscribe
+                                            && is_already_subscribed_error(ret_msg);
+                                        session.handle_legacy_ack(
+                                            ws_client, epoch, op, resp.req_id.as_deref(),
+                                            reply_topic.as_deref(), success,
+                                        ).await;
+                                    } else if self.option_session.is_none() {
+                                        self.handle_subscription_error(resp);
+                                    }
                                 } else {
                                     let error = BybitWebSocketError::from_response(resp);
                                     return Some(BybitWsMessage::Error(error));
@@ -677,6 +735,12 @@ impl BybitWsFeedHandler {
                             return Some(BybitWsMessage::AccountPosition(msg));
                         }
                         BybitWsFrame::Reconnected => {
+                            if let Some(session) = &mut self.option_session
+                                && (self.inner.as_ref().is_some_and(|client| client.connection_epoch() != epoch)
+                                    || !session.advance_epoch(epoch))
+                            {
+                                continue;
+                            }
                             self.auth_deadline = None;
                             self.auth_tracker.invalidate();
                             return Some(BybitWsMessage::Reconnected);
@@ -729,6 +793,10 @@ impl BybitWsFeedHandler {
             remaining,
             reset_timestamp_ms,
         );
+    }
+
+    fn option_session(&mut self) -> Option<(&mut OptionSubscriptionSession, &WebSocketClient)> {
+        self.option_session.as_mut().zip(self.inner.as_ref())
     }
 
     fn handle_subscription_ack(&self, sub_msg: &BybitWsSubscriptionMsg) {
@@ -816,12 +884,15 @@ impl BybitWsFeedHandler {
         }
     }
 
-    fn parse_raw_frame(msg: Message) -> Option<BybitWsFrame> {
+    fn parse_raw_frame(
+        msg: Message,
+        option_session: bool,
+    ) -> Option<(BybitWsFrame, Option<String>)> {
         match msg {
             Message::Text(text) => {
                 if text == nautilus_network::RECONNECTED {
                     log::debug!("Received WebSocket reconnected signal");
-                    return Some(BybitWsFrame::Reconnected);
+                    return Some((BybitWsFrame::Reconnected, None));
                 }
 
                 if text.trim().eq_ignore_ascii_case("pong") {
@@ -838,15 +909,16 @@ impl BybitWsFeedHandler {
                     }
                 };
 
-                if value
-                    .get("op")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|op| op == BybitWsOperation::Pong.as_ref())
-                {
+                let op = value.get("op").and_then(Value::as_str);
+                if op == Some(BybitWsOperation::Pong.as_ref()) {
                     return None;
                 }
 
-                Some(parse_bybit_ws_frame(value))
+                let Ok(reply_topic) = option_reply_topic(&value, op, option_session) else {
+                    return Some((BybitWsFrame::Unknown(value), None));
+                };
+
+                Some((parse_bybit_ws_frame(value), reply_topic))
             }
             Message::Binary(msg) => {
                 log::debug!("Raw binary frame ({} bytes)", msg.len());
@@ -881,6 +953,22 @@ impl Drop for BybitWsFeedHandler {
                 let _ = self.out_tx.send(order_not_sent_message(command, &error));
             }
         }
+    }
+}
+
+fn option_reply_topic(
+    value: &Value,
+    op: Option<&str>,
+    option_session: bool,
+) -> Result<Option<String>, ()> {
+    if !option_session || !matches!(op, Some("subscribe" | "unsubscribe")) {
+        return Ok(None);
+    }
+
+    match value.get("topic") {
+        Some(Value::String(topic)) => Ok(Some(topic.clone())),
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => Err(()),
     }
 }
 
@@ -1246,17 +1334,23 @@ mod tests {
     use nautilus_common::testing::wait_until_async;
     use nautilus_core::string::secret::REDACTED;
     use nautilus_model::instruments::Instrument;
-    use nautilus_network::websocket::{WebSocketConfig, auth::AuthState, channel_message_handler};
+    use nautilus_network::{
+        mode::ConnectionMode,
+        websocket::{WebSocketConfig, auth::AuthState, channel_epoch_message_handler},
+    };
     use rstest::rstest;
     use ustr::Ustr;
 
     use super::*;
-    use crate::common::{
-        consts::BYBIT_WS_TOPIC_DELIMITER,
-        enums::{BybitCancelType, BybitOrderStatus},
-        parse::parse_option_instrument,
-        rate_limit::BybitRateLimiter,
-        testing::{eth_option_definition, eth_option_instrument, load_test_json},
+    use crate::{
+        common::{
+            consts::BYBIT_WS_TOPIC_DELIMITER,
+            enums::{BybitCancelType, BybitOrderStatus},
+            parse::parse_option_instrument,
+            rate_limit::BybitRateLimiter,
+            testing::{eth_option_definition, eth_option_instrument, load_test_json},
+        },
+        websocket::option_subscriptions::OptionSubscription,
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
@@ -1274,6 +1368,7 @@ mod tests {
             auth_tracker,
             Duration::from_secs(5),
             subscriptions,
+            None,
             Arc::new(AtomicMap::new()),
             BybitRateLimiter::for_websocket(
                 "wss://bybit-handler-test.invalid",
@@ -1313,7 +1408,7 @@ mod tests {
 
         let mut handler = create_test_handler();
         let tracker = handler.auth_tracker.clone();
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
         handler.raw_rx = raw_rx;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.cmd_rx = cmd_rx;
@@ -1325,9 +1420,9 @@ mod tests {
             .reconnect_jitter_ms(0)
             .build()
             .unwrap();
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .connect()
             .await
             .unwrap();
@@ -1407,7 +1502,7 @@ mod tests {
         let mut handler = create_test_handler();
         handler.auth_timeout = auth_timeout;
         let tracker = handler.auth_tracker.clone();
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
         handler.raw_rx = raw_rx;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.cmd_rx = cmd_rx;
@@ -1419,9 +1514,9 @@ mod tests {
             .reconnect_jitter_ms(0)
             .build()
             .unwrap();
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .connect()
             .await
             .unwrap();
@@ -1516,7 +1611,7 @@ mod tests {
 
         // Process the command before the frame so the frame cancels a started timeout
         let started = tokio::time::timeout(handler.auth_timeout / 2, handler.next()).await;
-        raw_tx.send(Message::Text(frame.into())).unwrap();
+        raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         handler.next().await;
         let idle = tokio::time::timeout(handler.auth_timeout * 2, handler.next()).await;
 
@@ -1550,7 +1645,7 @@ mod tests {
         });
 
         let mut handler = create_test_handler();
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
         handler.raw_rx = raw_rx;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.cmd_rx = cmd_rx;
@@ -1558,9 +1653,9 @@ mod tests {
             .url(format!("ws://{address}"))
             .build()
             .unwrap();
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .connect()
             .await
             .unwrap();
@@ -1634,6 +1729,143 @@ mod tests {
         assert!(matches!(result, Ok(Ok(()))));
         assert!(!gate.lock().is_closed());
         assert_eq!(request, subscription_request("subscribe", topic));
+        handler.inner.as_ref().unwrap().disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_from_another_epoch_cannot_consume_current_write() {
+        let (mut handler, cmd_tx, mut requests) = connect_book_handler().await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        let state = handler.subscriptions.clone();
+        let options = Arc::new(Mutex::new(OptionSubscriptions::default()));
+        let session = OptionSubscriptionSession::new(Arc::clone(&options), state.clone());
+        let epoch = handler.inner.as_ref().unwrap().connection_epoch();
+        handler.option_session = Some(session);
+        let topic = "tickers.BTC-26MAR27-45000-C-USDT";
+        state.mark_subscribe(topic);
+        options
+            .lock()
+            .enqueue(topic, OptionSubscription::Subscribe(None));
+        cmd_tx
+            .send(HandlerCommand::SendOptionSubscriptions {
+                topics: vec![topic.to_string()],
+            })
+            .unwrap();
+
+        let ack = serde_json::json!({
+            "type": "COMMAND_RESP", "success": true,
+            "data": {"successTopics": [topic], "failTopics": []},
+        });
+        let barrier = serde_json::json!({"success": false, "ret_msg": "epoch checkpoint"});
+
+        let stale_reply = async {
+            let request = next_request(&mut requests).await;
+            assert_eq!(request["op"], "subscribe");
+            assert_eq!(request["args"], serde_json::json!([topic]));
+            raw_tx
+                .send((epoch + 1, Message::text(ack.to_string())))
+                .unwrap();
+            raw_tx
+                .send((epoch, Message::text(nautilus_network::RECONNECTED)))
+                .unwrap();
+            raw_tx
+                .send((epoch, Message::text(barrier.to_string())))
+                .unwrap();
+        };
+
+        let (message, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), handler.next()),
+            stale_reply,
+        );
+        let message = message.unwrap();
+        assert!(
+            matches!(message, Some(BybitWsMessage::Error(e)) if e.message == "epoch checkpoint")
+        );
+        assert_eq!(state.len(), 0);
+        assert_eq!(state.pending_subscribe_topics(), [topic]);
+
+        raw_tx
+            .send((epoch, Message::text(ack.to_string())))
+            .unwrap();
+        raw_tx
+            .send((epoch, Message::text(barrier.to_string())))
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(message, Some(BybitWsMessage::Error(e)) if e.message == "epoch checkpoint")
+        );
+        assert_eq!(state.len(), 1);
+        assert!(state.pending_subscribe_topics().is_empty());
+        handler.inner.as_ref().unwrap().disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_before_client_publication_cannot_use_legacy_fallback() {
+        let mut handler = create_test_handler();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        let state = handler.subscriptions.clone();
+        let options = Arc::new(Mutex::new(OptionSubscriptions::default()));
+        let topic = "tickers.BTC-26MAR27-45000-C-USDT";
+        state.mark_subscribe(topic);
+        handler.option_session = Some(OptionSubscriptionSession::new(options, state.clone()));
+
+        let ack = serde_json::json!({"success": true, "op": "subscribe"});
+        raw_tx.send((0, Message::text(ack.to_string()))).unwrap();
+        let marker = serde_json::json!({"success": false, "ret_msg": "publication checkpoint"});
+        raw_tx.send((0, Message::text(marker.to_string()))).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(event, Some(BybitWsMessage::Error(e)) if e.message == "publication checkpoint")
+        );
+        assert_eq!(state.len(), 0);
+        assert_eq!(state.pending_subscribe_topics(), [topic]);
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_timeout_requests_reconnect() {
+        let (mut handler, cmd_tx, mut requests) = connect_book_handler().await;
+        let ws_client = handler.inner.as_ref().unwrap();
+        let connection_mode = ws_client.connection_mode_atomic();
+        let state = handler.subscriptions.clone();
+        let options = Arc::new(Mutex::new(OptionSubscriptions::default()));
+        let topic = "tickers.BTC-26MAR27-45000-C-USDT";
+        state.mark_subscribe(topic);
+        options
+            .lock()
+            .enqueue(topic, OptionSubscription::Subscribe(None));
+        handler.option_session = Some(OptionSubscriptionSession::new(options, state.clone()));
+        cmd_tx
+            .send(HandlerCommand::SendOptionSubscriptions {
+                topics: vec![topic.to_string()],
+            })
+            .unwrap();
+
+        let mut next = Box::pin(handler.next());
+        tokio::select! {
+            request = next_request(&mut requests) => assert_eq!(request["args"], serde_json::json!([topic])),
+            event = &mut next => panic!("Unexpected handler output: {event:?}"),
+        }
+        assert_eq!(
+            ConnectionMode::from_atomic(&connection_mode),
+            ConnectionMode::Active
+        );
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let mode = ConnectionMode::from_atomic(&connection_mode);
+        tokio::time::resume();
+        drop(next);
+
+        assert_eq!(mode, ConnectionMode::Reconnect);
+        assert_eq!(state.pending_subscribe_topics(), [topic]);
         handler.inner.as_ref().unwrap().disconnect().await;
     }
 
@@ -2346,9 +2578,9 @@ mod tests {
     #[rstest]
     fn test_parse_raw_reconnected_signal() {
         let msg = Message::Text(nautilus_network::RECONNECTED.to_string().into());
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(
-            matches!(result, Some(BybitWsFrame::Reconnected)),
+            matches!(result, Some((BybitWsFrame::Reconnected, None))),
             "Expected Some(Reconnected), was {result:?}"
         );
     }
@@ -2356,7 +2588,7 @@ mod tests {
     #[rstest]
     fn test_parse_raw_pong_text() {
         let msg = Message::Text("pong".into());
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(result.is_none(), "Expected None for pong, was {result:?}");
     }
 
@@ -2366,7 +2598,7 @@ mod tests {
             r#"{"args":["1777226678908"],"conn_id":"yzr7jz02gws1vh60mk5m-hxqdp","op":"pong"}"#
                 .into(),
         );
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(
             result.is_none(),
             "Expected None for JSON pong, was {result:?}"
@@ -2377,9 +2609,9 @@ mod tests {
     fn test_parse_raw_valid_json() {
         let json = load_test_json("ws_public_trade.json");
         let msg = Message::Text(json.into());
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(
-            matches!(result, Some(BybitWsFrame::Trade(_))),
+            matches!(result, Some((BybitWsFrame::Trade(_), None))),
             "Expected Some(Trade), was {result:?}"
         );
     }
@@ -2387,7 +2619,7 @@ mod tests {
     #[rstest]
     fn test_parse_raw_invalid_json() {
         let msg = Message::Text("not valid json".into());
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(
             result.is_none(),
             "Expected None for invalid JSON, was {result:?}"
@@ -2397,7 +2629,7 @@ mod tests {
     #[rstest]
     fn test_parse_raw_binary_message() {
         let msg = Message::Binary(vec![0x01, 0x02].into());
-        let result = BybitWsFeedHandler::parse_raw_frame(msg);
+        let result = BybitWsFeedHandler::parse_raw_frame(msg, false);
         assert!(result.is_none(), "Expected None for binary, was {result:?}");
     }
 

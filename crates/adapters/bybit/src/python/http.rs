@@ -247,7 +247,7 @@ impl BybitHttpClient {
         self.credential().map(|c| c.api_key_masked())
     }
 
-    /// Any existing instrument with the same symbol will be replaced.
+    /// Replaces the instrument with the same symbol, retaining a newer option definition.
     #[pyo3(name = "cache_instrument")]
     fn py_cache_instrument(&self, py: Python, instrument: Py<PyAny>) -> PyResult<()> {
         let inst_any = pyobject_to_instrument_any(py, instrument)?;
@@ -756,6 +756,7 @@ impl BybitHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
+    /// - The option price does not match the cached instrument's tick size.
     /// - The request fails.
     /// - The order doesn't exist.
     /// - The order is already closed.

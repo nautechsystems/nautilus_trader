@@ -46,8 +46,8 @@ use super::{
         BybitWsAccountExecution, BybitWsAccountExecutionFast, BybitWsAccountOrder,
         BybitWsAccountPosition, BybitWsAccountWallet, BybitWsAuthResponse, BybitWsFrame,
         BybitWsKline, BybitWsLiquidation, BybitWsOrderResponse, BybitWsOrderbookDepthMsg,
-        BybitWsResponse, BybitWsSubscriptionMsg, BybitWsTickerLinear, BybitWsTickerOptionMsg,
-        BybitWsTrade,
+        BybitWsResponse, BybitWsSubscriptionMsg, BybitWsSubscriptionOptionMsg, BybitWsTickerLinear,
+        BybitWsTickerOptionMsg, BybitWsTrade,
     },
 };
 use crate::{
@@ -106,15 +106,27 @@ pub fn parse_bybit_ws_frame(value: serde_json::Value) -> BybitWsFrame {
         }
     }
 
-    if let Some(success) = value.get("success").and_then(serde_json::Value::as_bool) {
-        if success {
+    match value.get("success").and_then(serde_json::Value::as_bool) {
+        Some(_)
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("COMMAND_RESP") =>
+        {
+            return serde_json::from_value::<BybitWsSubscriptionOptionMsg>(value.clone())
+                .map_or_else(
+                    |_| BybitWsFrame::Unknown(value),
+                    BybitWsFrame::SubscriptionOption,
+                );
+        }
+        Some(true) => {
             return serde_json::from_value::<BybitWsSubscriptionMsg>(value.clone())
                 .map_or_else(|_| BybitWsFrame::Unknown(value), BybitWsFrame::Subscription);
         }
-        return serde_json::from_value::<BybitWsResponse>(value.clone()).map_or_else(
-            |_| BybitWsFrame::Unknown(value),
-            BybitWsFrame::ErrorResponse,
-        );
+        Some(false) => {
+            return serde_json::from_value::<BybitWsResponse>(value.clone()).map_or_else(
+                |_| BybitWsFrame::Unknown(value),
+                BybitWsFrame::ErrorResponse,
+            );
+        }
+        None => {}
     }
 
     if let Some(topic) = value.get("topic").and_then(serde_json::Value::as_str) {
@@ -1324,6 +1336,7 @@ mod tests {
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -1345,6 +1358,48 @@ mod tests {
             BybitWsTradeMsg,
         },
     };
+
+    #[rstest]
+    #[case(true, vec!["tickers.BTC-26MAR27-45000-C-USDT"], vec![])]
+    #[case(false, vec![], vec!["tickers.ETH-26MAR27-1400-C-USDT"])]
+    #[case(true, vec!["tickers.BTC-26MAR27-45000-C-USDT"], vec!["tickers.ETH-26MAR27-1400-C-USDT"])]
+    fn option_subscription_ack_routes_topic_results(
+        #[case] success: bool,
+        #[case] success_topics: Vec<&str>,
+        #[case] fail_topics: Vec<&str>,
+    ) {
+        let value = json!({
+            "success": success,
+            "conn_id": "dckf7d5thkicd0nov6tg-vd",
+            "data": { "successTopics": success_topics, "failTopics": fail_topics },
+            "type": "COMMAND_RESP",
+        });
+
+        let BybitWsFrame::SubscriptionOption(response) = parse_bybit_ws_frame(value) else {
+            panic!("Expected an option subscription acknowledgement");
+        };
+
+        assert_eq!(response.success, success);
+        assert_eq!(response.op, None);
+        assert_eq!(response.req_id, None);
+        assert_eq!(response.data.success_topics, success_topics);
+        assert_eq!(response.data.fail_topics, fail_topics);
+    }
+
+    #[rstest]
+    fn option_subscription_ack_rejects_malformed_topic_results() {
+        let value = json!({
+            "success": true,
+            "op": "subscribe",
+            "data": { "successTopics": "tickers.BTC-26MAR27-45000-C-USDT", "failTopics": [] },
+            "type": "COMMAND_RESP",
+        });
+
+        assert!(matches!(
+            parse_bybit_ws_frame(value.clone()),
+            BybitWsFrame::Unknown(unknown) if unknown == value,
+        ));
+    }
 
     const TS: UnixNanos = UnixNanos::new(1_700_000_000_000_000_000);
 

@@ -56,9 +56,10 @@ use nautilus_network::{
     ratelimiter::{RateLimiter, clock::MonotonicClock},
     websocket::{
         AuthTracker, InitialConnectRetryPolicy, SubscriptionState, TransportBackend,
-        WebSocketClient, WebSocketConfig, channel_message_handler,
+        WebSocketClient, WebSocketConfig, channel_epoch_message_handler,
     },
 };
+use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -97,6 +98,7 @@ use crate::{
             BybitWsBatchPlaceItem, BybitWsBatchPlaceOrderArgs, BybitWsCancelOrderParams,
             BybitWsMessage, BybitWsPlaceOrderParams,
         },
+        option_subscriptions::{BookWrite, OptionSubscription, OptionSubscriptions},
     },
 };
 
@@ -123,6 +125,7 @@ pub struct BybitWebSocketClient {
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     subscriptions: SubscriptionState,
     subscription_guard: Arc<tokio::sync::Mutex<()>>,
+    option_subscriptions: Option<Arc<Mutex<OptionSubscriptions>>>,
     rate_limiter: BybitRateLimiter,
     recv_window_ms: Arc<AtomicU64>,
     account_id: Option<AccountId>,
@@ -202,6 +205,7 @@ impl Clone for BybitWebSocketClient {
             connect_lock: Arc::clone(&self.connect_lock),
             subscriptions: self.subscriptions.clone(),
             subscription_guard: Arc::clone(&self.subscription_guard),
+            option_subscriptions: self.option_subscriptions.clone(),
             rate_limiter: self.rate_limiter.clone(),
             recv_window_ms: Arc::clone(&self.recv_window_ms),
             account_id: self.account_id,
@@ -292,6 +296,8 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            option_subscriptions: (product_type == BybitProductType::Option)
+                .then(|| Arc::new(Mutex::new(OptionSubscriptions::default()))),
             rate_limiter,
             recv_window_ms: Arc::new(AtomicU64::new(5_000)),
             bar_types_cache: Arc::new(AtomicMap::new()),
@@ -392,6 +398,7 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            option_subscriptions: None,
             rate_limiter,
             recv_window_ms: Arc::new(AtomicU64::new(5_000)),
             bar_types_cache: Arc::new(AtomicMap::new()),
@@ -450,6 +457,7 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            option_subscriptions: None,
             rate_limiter,
             recv_window_ms: Arc::new(AtomicU64::new(5_000)),
             bar_types_cache: Arc::new(AtomicMap::new()),
@@ -494,7 +502,7 @@ impl BybitWebSocketClient {
         self.cancellation_token
             .store(Arc::new(cancellation_token.clone()));
 
-        let (raw_handler, raw_rx) = channel_message_handler();
+        let (raw_handler, raw_rx) = channel_epoch_message_handler();
 
         // Inbound Ping frames are answered by the transport, so no ping handler is needed;
         // the reader routes them away from the message channel and the handler never sees them.
@@ -538,9 +546,9 @@ impl BybitWebSocketClient {
         );
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([websocket_connection_key()]);
 
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config.clone())
-            .message_handler(raw_handler.clone())
+            .epoch_handler(raw_handler.clone())
             .rate_limiter(Arc::clone(&message_rate_limiter))
             .connection_rate_limiter(Arc::clone(&connection_rate_limiter))
             .connection_rate_keys(Arc::clone(&connection_rate_keys))
@@ -577,6 +585,11 @@ impl BybitWebSocketClient {
             let _guard = self.subscription_guard.lock().await;
             let mut command_sender = self.cmd_tx.write().await;
             self.subscriptions.clear();
+
+            if let Some(options) = &self.option_subscriptions {
+                options.lock().clear();
+            }
+
             *command_sender = cmd_tx.clone();
             self.connection_mode.store(connection_mode);
         }
@@ -587,6 +600,7 @@ impl BybitWebSocketClient {
         let requires_auth = self.requires_auth;
         let cmd_tx_for_reconnect = cmd_tx.clone();
         let auth_tracker = self.auth_tracker.clone();
+        let option_subscriptions = self.option_subscriptions.clone();
 
         let mut handler = BybitWsFeedHandler::new(
             cancellation_token,
@@ -596,6 +610,7 @@ impl BybitWebSocketClient {
             auth_tracker.clone(),
             self.auth_wait_timeout,
             subscriptions.clone(),
+            option_subscriptions.clone(),
             Arc::clone(self.order_instruments()),
             self.rate_limiter.clone(),
             Arc::clone(&self.recv_window_ms),
@@ -604,43 +619,6 @@ impl BybitWebSocketClient {
         let mut rollback = ConnectRollback::new(self);
 
         if let Err(e) = self.task_handle.spawn(async move {
-            // Resubscribe all tracked subscriptions after reconnection
-            let resubscribe_all = || async {
-                let topics = subscriptions.all_topics();
-
-                if topics.is_empty() {
-                    return;
-                }
-
-                log::debug!(
-                    "Resubscribing to confirmed subscriptions: count={}",
-                    topics.len()
-                );
-
-                for topic in &topics {
-                    subscriptions.mark_subscribe(topic.as_str());
-                }
-
-                let mut payloads = Vec::with_capacity(topics.len());
-                for topic in &topics {
-                    let message = BybitSubscription {
-                        op: BybitWsOperation::Subscribe,
-                        args: vec![topic.clone()],
-                        req_id: Some(topic.clone()),
-                    };
-
-                    if let Ok(payload) = serde_json::to_string(&message) {
-                        payloads.push(payload);
-                    }
-                }
-
-                let cmd = HandlerCommand::Subscribe { topics: payloads };
-
-                if let Err(e) = cmd_tx_for_reconnect.send(cmd) {
-                    log::error!("Failed to send resubscribe command: {e}");
-                }
-            };
-
             // Run message processing with reconnection handling
             loop {
                 match handler.next().await {
@@ -651,7 +629,15 @@ impl BybitWebSocketClient {
 
                         log::info!("WebSocket reconnected");
 
-                        subscriptions.reset_after_reconnect();
+                        if let Some(options) = &option_subscriptions {
+                            let topics = options.lock().reset(&subscriptions);
+                            let cmd = HandlerCommand::SendOptionSubscriptions { topics };
+                            if let Err(e) = cmd_tx_for_reconnect.send(cmd) {
+                                log::error!("Failed to queue option subscription replay: {e}");
+                            }
+                        } else {
+                            subscriptions.reset_after_reconnect();
+                        }
 
                         if requires_auth {
                             log::debug!("Re-authenticating after reconnection");
@@ -690,9 +676,9 @@ impl BybitWebSocketClient {
 
                         // Unauthenticated sessions resubscribe immediately after reconnection,
                         // authenticated sessions wait for Auth message
-                        if !requires_auth {
+                        if !requires_auth && option_subscriptions.is_none() {
                             log::debug!("No authentication required, resubscribing immediately");
-                            resubscribe_all().await;
+                            replay_subscriptions(&subscriptions, &cmd_tx_for_reconnect);
                         }
 
                         // Forward to out_tx so caller sees the Reconnected message
@@ -707,9 +693,9 @@ impl BybitWebSocketClient {
                     }
                     Some(BybitWsMessage::Auth(ref auth)) => {
                         let is_success = auth.success.unwrap_or(false) || auth.ret_code == Some(0);
-                        if is_success {
+                        if is_success && option_subscriptions.is_none() {
                             log::debug!("Authenticated, resubscribing");
-                            resubscribe_all().await;
+                            replay_subscriptions(&subscriptions, &cmd_tx_for_reconnect);
                         }
 
                         if out_tx.send(BybitWsMessage::Auth(auth.clone())).is_err() {
@@ -878,13 +864,25 @@ impl BybitWebSocketClient {
 
         log::debug!("Subscribing to topics: {topics:?}");
 
-        let payloads = self.register_subscribe(topics)?;
+        let cmd = {
+            let mut options = self.option_subscriptions.as_ref().map(|state| state.lock());
+            let topics = self.register_subscribe(topics)?;
+            if topics.is_empty() {
+                return Ok(());
+            }
 
-        if payloads.is_empty() {
-            return Ok(());
-        }
+            if let Some(options) = &mut options {
+                for topic in &topics {
+                    options.enqueue(topic, OptionSubscription::Subscribe(None));
+                }
 
-        let cmd = HandlerCommand::Subscribe { topics: payloads };
+                HandlerCommand::SendOptionSubscriptions { topics }
+            } else {
+                let topics = subscription_payloads(topics, &BybitWsOperation::Subscribe)?;
+                HandlerCommand::Subscribe { topics }
+            }
+        };
+
         self.cmd_tx
             .read()
             .await
@@ -894,7 +892,7 @@ impl BybitWebSocketClient {
         Ok(())
     }
 
-    // Adds a reference to each topic, returning subscribe payloads for topics no other
+    // Adds a reference to each topic, returning only the topics no other
     // subscription holds; the caller holds the subscription guard
     fn register_subscribe(&self, topics: Vec<String>) -> BybitWsResult<Vec<String>> {
         if self.product_type == Some(BybitProductType::Option) {
@@ -930,21 +928,7 @@ impl BybitWebSocketClient {
             }
         }
 
-        // Serialize subscription messages
-        let mut payloads = Vec::with_capacity(topics_to_send.len());
-        for topic in &topics_to_send {
-            let message = BybitSubscription {
-                op: BybitWsOperation::Subscribe,
-                args: vec![topic.clone()],
-                req_id: Some(topic.clone()),
-            };
-            let payload = serde_json::to_string(&message).map_err(|e| {
-                BybitWsError::Json(format!("Failed to serialize subscription: {e}"))
-            })?;
-            payloads.push(payload);
-        }
-
-        Ok(payloads)
+        Ok(topics_to_send)
     }
 
     /// Unsubscribe from the provided topics.
@@ -961,11 +945,36 @@ impl BybitWebSocketClient {
         }
         let _guard = self.subscription_guard.lock().await;
 
-        // Use reference counting to avoid unsubscribing while other consumers still need the topic
+        let cmd = {
+            let mut options = self.option_subscriptions.as_ref().map(|state| state.lock());
+            let topics = self.register_unsubscribe(topics);
+            if topics.is_empty() {
+                return Ok(());
+            }
+
+            if let Some(options) = &mut options {
+                for topic in &topics {
+                    options.enqueue(topic, OptionSubscription::Unsubscribe);
+                }
+
+                HandlerCommand::SendOptionSubscriptions { topics }
+            } else {
+                let topics = subscription_payloads(topics, &BybitWsOperation::Unsubscribe)?;
+                HandlerCommand::Unsubscribe { topics }
+            }
+        };
+
+        if let Err(e) = self.cmd_tx.read().await.send(cmd) {
+            log::debug!("Failed to send unsubscribe command: error={e}");
+        }
+
+        Ok(())
+    }
+
+    fn register_unsubscribe(&self, topics: Vec<String>) -> Vec<String> {
         let mut topics_to_send = Vec::new();
 
         for topic in topics {
-            // Returns true if this was the last subscription (ref count 1 -> 0)
             if self.subscriptions.remove_reference(&topic) {
                 self.subscriptions.mark_unsubscribe(&topic);
                 topics_to_send.push(topic);
@@ -974,30 +983,7 @@ impl BybitWebSocketClient {
             }
         }
 
-        if topics_to_send.is_empty() {
-            return Ok(());
-        }
-
-        // Serialize unsubscription messages
-        let mut payloads = Vec::with_capacity(topics_to_send.len());
-        for topic in &topics_to_send {
-            let message = BybitSubscription {
-                op: BybitWsOperation::Unsubscribe,
-                args: vec![topic.clone()],
-                req_id: Some(topic.clone()),
-            };
-
-            if let Ok(payload) = serde_json::to_string(&message) {
-                payloads.push(payload);
-            }
-        }
-
-        let cmd = HandlerCommand::Unsubscribe { topics: payloads };
-        if let Err(e) = self.cmd_tx.read().await.send(cmd) {
-            log::debug!("Failed to send unsubscribe command: error={e}");
-        }
-
-        Ok(())
+        topics_to_send
     }
 
     /// Returns a stream of venue-typed [`BybitWsMessage`] items.
@@ -1018,7 +1004,9 @@ impl BybitWebSocketClient {
         }
     }
 
-    /// Returns the number of currently registered subscriptions.
+    /// Returns the number of confirmed subscription topics.
+    ///
+    /// Releasing the last local reference to a topic removes it from the count.
     #[must_use]
     pub fn subscription_count(&self) -> usize {
         self.subscriptions.len()
@@ -1139,15 +1127,30 @@ impl BybitWebSocketClient {
             let _guard = self.subscription_guard.lock().await;
             let topic = orderbook_topic(instrument_id, depth);
 
-            let Some(payload) = self.register_subscribe(vec![topic])?.pop() else {
-                gate.open();
-                return Ok(());
-            };
+            let cmd = {
+                let mut options = self.option_subscriptions.as_ref().map(|state| state.lock());
 
-            let cmd = HandlerCommand::SubscribeBook {
-                payload,
-                gate,
-                completion,
+                let Some(topic) = self.register_subscribe(vec![topic])?.pop() else {
+                    gate.open();
+                    return Ok(());
+                };
+
+                if let Some(options) = &mut options {
+                    let book_write = BookWrite { gate, completion };
+                    options.enqueue(&topic, OptionSubscription::Subscribe(Some(book_write)));
+
+                    HandlerCommand::SendOptionSubscriptions {
+                        topics: vec![topic],
+                    }
+                } else {
+                    let payload = subscription_payload(topic, BybitWsOperation::Subscribe)?;
+
+                    HandlerCommand::SubscribeBook {
+                        payload,
+                        gate,
+                        completion,
+                    }
+                }
             };
 
             self.cmd_tx.read().await.send(cmd).map_err(|e| {
@@ -1158,7 +1161,7 @@ impl BybitWebSocketClient {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Ok(()),
-            result = receiver => result.map_err(|e| BybitWsError::Send(e.to_string()))?,
+            result = receiver => result.map_err(|e| self.book_completion_error(&e))?,
         }
     }
 
@@ -1181,11 +1184,31 @@ impl BybitWebSocketClient {
             ));
         }
 
-        let cmd = HandlerCommand::ResubscribeBook {
-            topic,
-            cancel,
-            gate,
-            completion,
+        let cmd = if let Some(options) = &self.option_subscriptions {
+            let mut options = options.lock();
+
+            if self.subscriptions.get_reference_count(&topic) == 0 {
+                return Err(BybitWsError::ClientError(
+                    "Book recovery topic is no longer subscribed".to_string(),
+                ));
+            }
+
+            let book_write = BookWrite { gate, completion };
+            options.enqueue(
+                &topic,
+                OptionSubscription::ReplaceBook { cancel, book_write },
+            );
+
+            HandlerCommand::SendOptionSubscriptions {
+                topics: vec![topic],
+            }
+        } else {
+            HandlerCommand::ResubscribeBook {
+                topic,
+                cancel,
+                gate,
+                completion,
+            }
         };
 
         sender
@@ -1193,9 +1216,15 @@ impl BybitWebSocketClient {
             .map_err(|e| BybitWsError::Send(format!("Failed to send resubscribe command: {e}")))?;
         drop(sender);
 
-        receiver
-            .await
-            .map_err(|e| BybitWsError::Send(e.to_string()))?
+        receiver.await.map_err(|e| self.book_completion_error(&e))?
+    }
+
+    fn book_completion_error(&self, e: &tokio::sync::oneshot::error::RecvError) -> BybitWsError {
+        if self.option_subscriptions.is_some() {
+            BybitWsError::Transport("Option book write superseded or interrupted".to_string())
+        } else {
+            BybitWsError::Send(e.to_string())
+        }
     }
 
     /// Unsubscribes from orderbook updates for a specific instrument.
@@ -2378,6 +2407,55 @@ impl Drop for BybitWebSocketClient {
     }
 }
 
+fn replay_subscriptions(
+    subscriptions: &SubscriptionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
+    let topics = subscriptions.all_topics();
+    if topics.is_empty() {
+        return;
+    }
+
+    log::debug!(
+        "Resubscribing to confirmed subscriptions: count={}",
+        topics.len()
+    );
+
+    for topic in &topics {
+        subscriptions.mark_subscribe(topic);
+    }
+
+    let mut payloads = Vec::with_capacity(topics.len());
+
+    for topic in topics {
+        if let Ok(payload) = subscription_payload(topic, BybitWsOperation::Subscribe) {
+            payloads.push(payload);
+        }
+    }
+
+    let cmd = HandlerCommand::Subscribe { topics: payloads };
+    if let Err(e) = cmd_tx.send(cmd) {
+        log::error!("Failed to send resubscribe command: {e}");
+    }
+}
+
+fn subscription_payloads(topics: Vec<String>, op: &BybitWsOperation) -> BybitWsResult<Vec<String>> {
+    topics
+        .into_iter()
+        .map(|topic| subscription_payload(topic, op.clone()))
+        .collect()
+}
+
+fn subscription_payload(topic: String, op: BybitWsOperation) -> BybitWsResult<String> {
+    let message = BybitSubscription {
+        op,
+        args: vec![topic.clone()],
+        req_id: Some(topic),
+    };
+
+    serde_json::to_string(&message).map_err(|e| BybitWsError::Json(e.to_string()))
+}
+
 fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
     let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
     format!(
@@ -2388,11 +2466,14 @@ fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, Stream, StreamExt};
     use nautilus_common::testing::wait_until_async;
     use nautilus_network::websocket::auth::AuthState;
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
+    use serde_json::json;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
     use super::*;
     use crate::{
@@ -2403,6 +2484,452 @@ mod tests {
         },
         websocket::{messages::BybitWsFrame, parse_bybit_ws_frame},
     };
+
+    const BTC_OPTION_TICKER: &str = "tickers.BTC-26MAR27-45000-C-USDT";
+    const ETH_OPTION_TICKER: &str = "tickers.ETH-26MAR27-1400-C-USDT";
+
+    async fn connect_option_client() -> (
+        BybitWebSocketClient,
+        TcpListener,
+        WebSocketStream<TcpStream>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut ws_client = BybitWebSocketClient::new_public_with(
+            BybitProductType::Option,
+            BybitEnvironment::Testnet,
+            Some(format!("ws://{address}")),
+            60,
+            TransportBackend::default(),
+            None,
+        );
+        let (connected, socket) =
+            tokio::join!(ws_client.connect(), accept_option_socket(&listener));
+        connected.unwrap();
+        (ws_client, listener, socket)
+    }
+
+    async fn accept_option_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        let (connection, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio_tungstenite::accept_async(connection).await.unwrap()
+    }
+
+    async fn receive_option_request(
+        socket: &mut WebSocketStream<TcpStream>,
+        op: &str,
+        topic: &str,
+    ) -> String {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        let req_id = request["req_id"].as_str().unwrap();
+        assert!(
+            req_id.parse::<UUID4>().is_ok(),
+            "Invalid request ID: {req_id}"
+        );
+        assert_eq!(
+            request,
+            json!({"op": op, "args": [topic], "req_id": req_id}),
+        );
+        req_id.to_string()
+    }
+
+    async fn send_option_frame(socket: &mut WebSocketStream<TcpStream>, value: Value) {
+        let frame = Message::text(value.to_string());
+        socket.send(frame).await.unwrap();
+    }
+
+    fn option_response(success_topics: &[&str], fail_topics: &[&str]) -> Value {
+        json!({
+            "success": !success_topics.is_empty(),
+            "conn_id": "test-option",
+            "data": {"successTopics": success_topics, "failTopics": fail_topics},
+            "type": "COMMAND_RESP",
+        })
+    }
+
+    async fn await_option_responses(
+        socket: &mut WebSocketStream<TcpStream>,
+        output: &mut (impl Stream<Item = BybitWsMessage> + Unpin),
+    ) {
+        let marker = json!({"success": false, "ret_msg": "option response checkpoint"});
+        send_option_frame(socket, marker).await;
+        let checkpoint = tokio::time::timeout(Duration::from_secs(5), output.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            checkpoint,
+            BybitWsMessage::Error(e) if e.message == "option response checkpoint",
+        ));
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_keeps_unmatched_topics_pending() {
+        let (mut ws_client, _listener, mut socket) = connect_option_client().await;
+        let mut output = Box::pin(ws_client.stream());
+        let topics = vec![BTC_OPTION_TICKER.to_string(), ETH_OPTION_TICKER.to_string()];
+        ws_client.subscribe(topics.clone()).await.unwrap();
+        let btc_id = receive_option_request(&mut socket, "subscribe", BTC_OPTION_TICKER).await;
+        let eth_id = receive_option_request(&mut socket, "subscribe", ETH_OPTION_TICKER).await;
+        assert_ne!(btc_id, eth_id);
+
+        let mut wrong_request = option_response(&[BTC_OPTION_TICKER], &[]);
+        wrong_request["req_id"] = json!(eth_id);
+        let mut wrong_operation = option_response(&[BTC_OPTION_TICKER], &[]);
+        wrong_operation["req_id"] = json!(btc_id);
+        wrong_operation["op"] = json!("unsubscribe");
+        let wrong_legacy_topic = json!({
+            "success": false,
+            "op": "subscribe",
+            "topic": ETH_OPTION_TICKER,
+            "req_id": btc_id,
+            "ret_msg": "already subscribed",
+        });
+        let wrong_legacy_success_topic = json!({
+            "success": true,
+            "op": "subscribe",
+            "topic": ETH_OPTION_TICKER,
+            "req_id": btc_id,
+        });
+        let malformed_legacy_topic = json!({
+            "success": true,
+            "op": "subscribe",
+            "topic": 1,
+            "req_id": btc_id,
+        });
+
+        for frame in [
+            option_response(&[BTC_OPTION_TICKER], &[ETH_OPTION_TICKER]),
+            option_response(&[BTC_OPTION_TICKER], &[BTC_OPTION_TICKER]),
+            option_response(&["tickers.UNRELATED"], &[]),
+            wrong_request,
+            wrong_operation,
+            wrong_legacy_topic,
+            wrong_legacy_success_topic,
+            malformed_legacy_topic,
+            json!({
+                "success": true,
+                "op": "subscribe",
+                "type": "COMMAND_RESP",
+                "data": {"successTopics": [BTC_OPTION_TICKER]},
+            }),
+        ] {
+            send_option_frame(&mut socket, frame).await;
+        }
+
+        await_option_responses(&mut socket, &mut output).await;
+        let mut pending = ws_client.subscriptions.pending_subscribe_topics();
+        pending.sort_unstable();
+        assert_eq!(ws_client.subscription_count(), 0);
+        assert_eq!(pending, topics);
+
+        let legacy_ack = json!({"success": true, "op": "subscribe", "req_id": btc_id});
+        send_option_frame(&mut socket, legacy_ack).await;
+        send_option_frame(&mut socket, option_response(&[], &[ETH_OPTION_TICKER])).await;
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 1);
+        assert_eq!(
+            ws_client.subscriptions.pending_subscribe_topics(),
+            [ETH_OPTION_TICKER]
+        );
+        assert_eq!(
+            ws_client
+                .subscriptions
+                .get_reference_count(ETH_OPTION_TICKER),
+            1
+        );
+
+        ws_client
+            .unsubscribe(vec![BTC_OPTION_TICKER.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "unsubscribe", BTC_OPTION_TICKER).await;
+        send_option_frame(&mut socket, option_response(&[], &[BTC_OPTION_TICKER])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 0);
+        assert_eq!(
+            ws_client.subscriptions.pending_unsubscribe_topics(),
+            [BTC_OPTION_TICKER]
+        );
+        assert_eq!(ws_client.subscriptions.all_topics(), [ETH_OPTION_TICKER]);
+        ws_client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_malformed_auth_does_not_trigger_legacy_replay() {
+        let (mut ws_client, _listener, mut socket) = connect_option_client().await;
+        let mut output = Box::pin(ws_client.stream());
+        ws_client
+            .subscribe(vec![BTC_OPTION_TICKER.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", BTC_OPTION_TICKER).await;
+
+        let malformed = json!({"type": "COMMAND_RESP", "success": true, "op": "auth"});
+        send_option_frame(&mut socket, malformed).await;
+        let marker = json!({"success": false, "ret_msg": "malformed response checkpoint"});
+        send_option_frame(&mut socket, marker).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = output.next().await.unwrap();
+
+                if matches!(event, BybitWsMessage::Error(e) if e.message == "malformed response checkpoint") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        ws_client
+            .subscribe(vec![ETH_OPTION_TICKER.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", ETH_OPTION_TICKER).await;
+        assert_eq!(ws_client.subscription_count(), 0);
+        ws_client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_serializes_rapid_unsubscribe_and_resubscribe() {
+        let (mut ws_client, _listener, mut socket) = connect_option_client().await;
+        let mut output = Box::pin(ws_client.stream());
+        let topics = vec![BTC_OPTION_TICKER.to_string()];
+
+        ws_client.subscribe(topics.clone()).await.unwrap();
+        let initial_id = receive_option_request(&mut socket, "subscribe", BTC_OPTION_TICKER).await;
+        ws_client.subscribe(topics.clone()).await.unwrap();
+        ws_client.unsubscribe(topics.clone()).await.unwrap();
+        ws_client.unsubscribe(topics.clone()).await.unwrap();
+        ws_client.subscribe(topics.clone()).await.unwrap();
+        ws_client
+            .subscribe(vec![ETH_OPTION_TICKER.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", ETH_OPTION_TICKER).await;
+
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        let unsubscribe_id =
+            receive_option_request(&mut socket, "unsubscribe", BTC_OPTION_TICKER).await;
+        assert_ne!(initial_id, unsubscribe_id);
+        assert_eq!(ws_client.subscription_count(), 0);
+        assert_eq!(
+            ws_client
+                .subscriptions
+                .get_reference_count(BTC_OPTION_TICKER),
+            1
+        );
+
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        let resubscribe_id =
+            receive_option_request(&mut socket, "subscribe", BTC_OPTION_TICKER).await;
+        assert_ne!(unsubscribe_id, resubscribe_id);
+        assert_eq!(ws_client.subscription_count(), 0);
+
+        let mut stale = option_response(&[BTC_OPTION_TICKER], &[]);
+        stale["req_id"] = json!(unsubscribe_id);
+        stale["op"] = json!("unsubscribe");
+        send_option_frame(&mut socket, stale).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 0);
+
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 1);
+        assert_eq!(
+            ws_client.subscriptions.pending_subscribe_topics(),
+            [ETH_OPTION_TICKER]
+        );
+
+        ws_client.unsubscribe(topics).await.unwrap();
+        receive_option_request(&mut socket, "unsubscribe", BTC_OPTION_TICKER).await;
+        assert_eq!(
+            ws_client.subscriptions.pending_unsubscribe_topics(),
+            [BTC_OPTION_TICKER]
+        );
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 0);
+        assert!(
+            ws_client
+                .subscriptions
+                .pending_unsubscribe_topics()
+                .is_empty()
+        );
+        assert_eq!(
+            ws_client
+                .subscriptions
+                .get_reference_count(BTC_OPTION_TICKER),
+            0
+        );
+        ws_client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_reconnect_replays_only_desired_topics() {
+        let (mut ws_client, listener, mut socket) = connect_option_client().await;
+        let mut output = Box::pin(ws_client.stream());
+        let topics = vec![BTC_OPTION_TICKER.to_string(), ETH_OPTION_TICKER.to_string()];
+        ws_client.subscribe(topics).await.unwrap();
+        receive_option_request(&mut socket, "subscribe", BTC_OPTION_TICKER).await;
+        let eth_id = receive_option_request(&mut socket, "subscribe", ETH_OPTION_TICKER).await;
+        send_option_frame(&mut socket, option_response(&[BTC_OPTION_TICKER], &[])).await;
+        send_option_frame(&mut socket, option_response(&[ETH_OPTION_TICKER], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 2);
+
+        ws_client
+            .unsubscribe(vec![BTC_OPTION_TICKER.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "unsubscribe", BTC_OPTION_TICKER).await;
+        send_option_frame(
+            &mut socket,
+            option_response(&[BTC_OPTION_TICKER], &[ETH_OPTION_TICKER]),
+        )
+        .await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(
+            ws_client.subscriptions.pending_unsubscribe_topics(),
+            [BTC_OPTION_TICKER]
+        );
+
+        socket.close(None).await.unwrap();
+        let mut replacement = accept_option_socket(&listener).await;
+        let replay_id =
+            receive_option_request(&mut replacement, "subscribe", ETH_OPTION_TICKER).await;
+        let event = tokio::time::timeout(Duration::from_secs(5), output.next())
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(BybitWsMessage::Reconnected)));
+        assert_ne!(eth_id, replay_id);
+        assert_eq!(ws_client.subscription_count(), 0);
+        assert_eq!(
+            ws_client.subscriptions.pending_subscribe_topics(),
+            [ETH_OPTION_TICKER]
+        );
+        assert!(
+            ws_client
+                .subscriptions
+                .pending_unsubscribe_topics()
+                .is_empty()
+        );
+        assert_eq!(
+            ws_client
+                .subscriptions
+                .get_reference_count(ETH_OPTION_TICKER),
+            1
+        );
+        assert_eq!(
+            ws_client
+                .subscriptions
+                .get_reference_count(BTC_OPTION_TICKER),
+            0
+        );
+
+        let mut stale = option_response(&[ETH_OPTION_TICKER], &[]);
+        stale["req_id"] = json!(eth_id);
+        send_option_frame(&mut replacement, stale).await;
+        await_option_responses(&mut replacement, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 0);
+
+        send_option_frame(&mut replacement, option_response(&[ETH_OPTION_TICKER], &[])).await;
+        await_option_responses(&mut replacement, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 1);
+        assert!(
+            ws_client
+                .subscriptions
+                .pending_subscribe_topics()
+                .is_empty()
+        );
+        ws_client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn option_subscription_ack_sequences_book_replacement_writes() {
+        let (mut ws_client, _listener, mut socket) = connect_option_client().await;
+        let mut output = Box::pin(ws_client.stream());
+        let instrument_id = InstrumentId::from("BTC-26MAR27-45000-C-USDT-OPTION.BYBIT");
+        let topic = "orderbook.25.BTC-26MAR27-45000-C-USDT";
+        let initial_gate = SnapshotGate::default();
+        initial_gate.lock().close();
+
+        let (result, _) = tokio::join!(
+            ws_client.subscribe_book(
+                instrument_id,
+                25,
+                CancellationToken::new(),
+                initial_gate.clone()
+            ),
+            receive_option_request(&mut socket, "subscribe", topic),
+        );
+        result.unwrap();
+        assert!(!initial_gate.lock().is_closed());
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 1);
+
+        let rejected_gate = SnapshotGate::default();
+        rejected_gate.lock().close();
+        let result = ws_client.resubscribe_book(
+            instrument_id,
+            25,
+            CancellationToken::new(),
+            rejected_gate.clone(),
+        );
+
+        let reject_removal = async {
+            receive_option_request(&mut socket, "unsubscribe", topic).await;
+            send_option_frame(&mut socket, option_response(&[], &[topic])).await;
+        };
+
+        let (result, ()) = tokio::join!(result, reject_removal);
+        assert!(matches!(result, Err(BybitWsError::Transport(_))));
+        assert!(rejected_gate.lock().is_closed());
+        assert_eq!(ws_client.subscriptions.pending_subscribe_topics(), [topic]);
+
+        let replacement_gate = SnapshotGate::default();
+        replacement_gate.lock().close();
+        let result = ws_client.resubscribe_book(
+            instrument_id,
+            25,
+            CancellationToken::new(),
+            replacement_gate.clone(),
+        );
+
+        let replace_subscription = async {
+            receive_option_request(&mut socket, "unsubscribe", topic).await;
+            assert!(replacement_gate.lock().is_closed());
+            ws_client
+                .subscribe(vec![ETH_OPTION_TICKER.to_string()])
+                .await
+                .unwrap();
+            receive_option_request(&mut socket, "subscribe", ETH_OPTION_TICKER).await;
+            send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+            receive_option_request(&mut socket, "subscribe", topic).await;
+        };
+
+        let (result, ()) = tokio::join!(result, replace_subscription);
+        result.unwrap();
+        assert!(!replacement_gate.lock().is_closed());
+        assert_eq!(ws_client.subscription_count(), 0);
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(ws_client.subscription_count(), 1);
+        assert_eq!(
+            ws_client.subscriptions.pending_subscribe_topics(),
+            [ETH_OPTION_TICKER]
+        );
+        ws_client.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn command_during_sender_publication_reaches_initialized_handler() {
