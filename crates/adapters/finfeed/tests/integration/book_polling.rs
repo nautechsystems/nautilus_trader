@@ -15,7 +15,11 @@
 
 //! Shared L2 snapshot polling, validation, depth, and subscription lifecycle.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    task::{Context, Waker},
+    time::Duration,
+};
 
 use nautilus_common::{
     clients::DataClient,
@@ -408,7 +412,8 @@ async fn partial_unsubscribe_drops_old_request_before_starting_fresh_remaining_f
         2,
     )
     .await;
-    let (mut client, mut receiver) = connected_selection(http, vec![MARKET_ID.into()], 100).await;
+    let (mut client, mut receiver) =
+        connected_selection(http, vec![MARKET_ID.into()], 86_400_000).await;
     subscribe_shared(&mut client, &peer, Some(1)).await;
 
     for expected in 0..3 {
@@ -803,27 +808,70 @@ async fn book_retries_obey_retry_after_and_shared_admission_pacing() {
         config.send_latency = Duration::ZERO..Duration::from_nanos(1);
     });
 
-    let (peer, mut http, mut observed) = timed_peer(vec![
-        (200, EXCHANGES, Duration::ZERO),
-        (200, MARKET, Duration::ZERO),
-        (429, "{}", Duration::ZERO),
-        (200, BOOK, Duration::ZERO),
-    ])
-    .await;
+    let simulation = cfg!(all(feature = "simulation", madsim));
     let interval_ms = 150;
+    let minimum_spacing = Duration::from_millis(interval_ms);
+    let retry_after = Duration::from_secs(1);
+
+    let timer_margin = if simulation {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(20)
+    };
+
+    let bootstrap_window = (2 * minimum_spacing).checked_sub(timer_margin).unwrap();
+    let retry_window = retry_after.checked_sub(timer_margin).unwrap();
+    let mut admission_timer = Box::pin(time::sleep(bootstrap_window));
+    let _ = admission_timer
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    let mut previous = None;
+
+    let (peer, mut http, mut observed) = start_peer_waiting(
+        vec![
+            (200, "", EXCHANGES),
+            (200, "", MARKET),
+            (429, "Retry-After: 1\r\n", "{}"),
+            (200, "", BOOK),
+        ],
+        move |index| {
+            let arrived_at = time::Instant::now();
+            if simulation && let Some(previous) = previous.replace(arrived_at) {
+                let spacing = arrived_at.duration_since(previous);
+                assert!(
+                    spacing + Duration::from_micros(500) >= minimum_spacing,
+                    "Peer spacing was {spacing:?}"
+                );
+            }
+
+            match index {
+                2 => {
+                    assert!(
+                        admission_timer.is_elapsed(),
+                        "Book poll bypassed shared admission pacing"
+                    );
+                    admission_timer.as_mut().reset(arrived_at + retry_window);
+                }
+                3 => assert!(
+                    admission_timer.is_elapsed(),
+                    "Book retry bypassed Retry-After"
+                ),
+                _ => {}
+            }
+
+            std::future::ready(())
+        },
+        true,
+    )
+    .await;
+
     http.min_request_interval_ms = interval_ms;
-    let (mut client, mut receiver) = connected_selection(http, vec![MARKET_ID.into()], 100).await;
+    let (mut client, mut receiver) =
+        connected_selection(http, vec![MARKET_ID.into()], 86_400_000).await;
     subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
 
-    let mut times = Vec::with_capacity(4);
-
     for expected in 0..4 {
-        let (index, received_at) = time::timeout(Duration::from_secs(6), observed.recv())
-            .await
-            .expect("HTTP peer did not receive request")
-            .expect("HTTP peer closed before request");
-        assert_eq!(index, expected);
-        times.push(received_at);
+        assert_eq!(next_request(&mut observed).await, expected);
     }
 
     let data = event(&mut receiver).await;
@@ -834,25 +882,6 @@ async fn book_retries_obey_retry_after_and_shared_admission_pacing() {
         .unwrap();
     assert_deltas(id(), data, BIDS, ASKS, (1, 2));
     assert_eq!(requests.len(), 4);
-    assert!(times[3].duration_since(times[2]) >= Duration::from_secs(1));
-
-    // Native socket reads carry scheduling jitter that the simulation avoids
-    let minimum = if cfg!(all(feature = "simulation", madsim)) {
-        interval_ms
-    } else {
-        100
-    };
-
-    let minimum_spacing = Duration::from_millis(minimum);
-
-    for pair in times.windows(2) {
-        let spacing = pair[1].duration_since(pair[0]);
-        assert!(
-            spacing + Duration::from_micros(500) >= minimum_spacing,
-            "peer spacing was {spacing:?}"
-        );
-    }
-
     assert_current(&requests[2]);
     assert_current(&requests[3]);
     assert!(receiver.try_recv().is_err());

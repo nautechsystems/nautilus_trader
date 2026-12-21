@@ -221,6 +221,7 @@ struct TestServerState {
     closed_orders_request_count: Arc<AtomicUsize>,
     /// Counts WebSocket connections, so a test can wait for the client to reconnect.
     ws_connection_count: Arc<AtomicUsize>,
+    ws_fills_subscription_count: Arc<AtomicUsize>,
     /// The params of each executions subscribe the server received, without the token.
     ws_execution_subscriptions: Arc<std::sync::Mutex<Vec<Value>>>,
     /// When set, every executions subscribe asking for `snap_orders` gets this message on its
@@ -295,6 +296,7 @@ impl Default for TestServerState {
             closed_orders_repeat: Arc::new(AtomicBool::new(false)),
             closed_orders_request_count: Arc::new(AtomicUsize::new(0)),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
+            ws_fills_subscription_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             ws_amend_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -366,43 +368,11 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     continue;
                 };
 
-                let executions_subscribe = payload.get("method").and_then(Value::as_str)
-                    == Some("subscribe")
-                    && payload["params"]["channel"] == "executions";
-
-                if executions_subscribe {
-                    let mut params = payload["params"].clone();
-                    params.as_object_mut().unwrap().remove("token");
-                    state
-                        .ws_execution_subscriptions
-                        .lock()
-                        .unwrap()
-                        .push(params);
-                }
-
-                if payload.get("method").and_then(Value::as_str) == Some("batch_add") {
-                    state
-                        .ws_batch_submit_request_count
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-
-                if let Some(reply) = ws_reply(&payload, &state)
-                    && socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
+                if handle_socket_command(&mut socket, &state, &payload)
+                    .await
+                    .is_err()
                 {
                     break;
-                }
-
-                if executions_subscribe && payload["params"]["snap_orders"] == true {
-                    let snapshot = state.ws_executions_snapshot.lock().await.clone();
-
-                    if let Some(snapshot) = snapshot
-                        && socket.send(Message::Text(snapshot.into())).await.is_err()
-                    {
-                        break;
-                    }
                 }
             }
             Message::Ping(data) => {
@@ -415,6 +385,50 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
             _ => {}
         }
     }
+}
+
+async fn handle_socket_command(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    payload: &Value,
+) -> Result<(), axum::Error> {
+    let method = payload.get("method").and_then(Value::as_str);
+    let executions_subscribe =
+        method == Some("subscribe") && payload["params"]["channel"] == "executions";
+    if executions_subscribe {
+        let mut params = payload["params"].clone();
+        params.as_object_mut().unwrap().remove("token");
+        state
+            .ws_execution_subscriptions
+            .lock()
+            .unwrap()
+            .push(params);
+    }
+
+    if payload["event"] == "subscribe" && payload["feed"] == "fills" {
+        state
+            .ws_fills_subscription_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    if method == Some("batch_add") {
+        state
+            .ws_batch_submit_request_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    if let Some(reply) = ws_reply(payload, state) {
+        socket.send(Message::Text(reply.to_string().into())).await?;
+    }
+
+    if executions_subscribe && payload["params"]["snap_orders"] == true {
+        let snapshot = state.ws_executions_snapshot.lock().await.clone();
+        if let Some(snapshot) = snapshot {
+            socket.send(Message::Text(snapshot.into())).await?;
+        }
+    }
+
+    Ok(())
 }
 
 const SPOT_WS_VENUE_ORDER_ID: &str = "OWSADD-12345-ACCEPT";
@@ -12884,13 +12898,7 @@ async fn test_futures_submit_sends_the_full_client_order_id(
     client.submit_order(submit_order_command(&order)).unwrap();
 
     if sent {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state.submit_request_count.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the order is sent");
+        wait_for_count(&state.submit_request_count, 1).await;
         let requests = state.command_requests.lock().await.clone();
         assert!(
             requests.iter().any(|request| {
@@ -12942,15 +12950,8 @@ async fn test_futures_submit_order_list_with_a_long_client_order_id_is_denied_wh
 
     let ids: Vec<ClientOrderId> = members.iter().map(Order::client_order_id).collect();
     let denied: Vec<ClientOrderId> = denied.iter().map(|index| ids[*index]).collect();
-
     if denied.is_empty() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state.batch_submit_request_count.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the open member is sent");
+        wait_for_count(&state.batch_submit_request_count, 1).await;
         let mut denials = Vec::new();
 
         while let Ok(event) = rx.try_recv() {
@@ -14304,27 +14305,24 @@ async fn test_futures_cancel_and_modify_name_the_order_by_one_identifier(
         client.cancel_order(cmd).unwrap();
     }
 
-    let path = if modify {
-        "/derivatives/api/v3/editorder"
+    let (path, request_count) = if modify {
+        ("/derivatives/api/v3/editorder", &state.modify_request_count)
     } else {
-        "/derivatives/api/v3/cancelorder"
+        (
+            "/derivatives/api/v3/cancelorder",
+            &state.cancel_request_count,
+        )
     };
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(request) = state
-                .command_requests
-                .lock()
-                .await
-                .iter()
-                .find(|request| request.starts_with(path))
-            {
-                return request.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the command is sent");
+
+    wait_for_count(request_count, 1).await;
+    let request = state
+        .command_requests
+        .lock()
+        .await
+        .iter()
+        .find(|request| request.starts_with(path))
+        .expect("the command request is recorded")
+        .clone();
 
     let names_venue_order_id = request.contains("V-ONE-ID-1");
     let names_client_order_id = request.contains(&format!("cliOrdId={LONG_CLIENT_ORDER_ID}"));
@@ -17029,6 +17027,8 @@ async fn test_futures_partial_fill_update_without_echo_uses_the_ready_stream(
         .unwrap();
     client.submit_order(submit_order_command(&order)).unwrap();
 
+    wait_for_count(&state.submit_request_count, 1).await;
+    wait_for_count(&state.ws_fills_subscription_count, 1).await;
     if stream != FuturesFillStream::SnapshotAfterPlacement {
         state
             .ws_message_tx
@@ -17053,11 +17053,12 @@ async fn test_futures_partial_fill_update_without_echo_uses_the_ready_stream(
     match stream {
         FuturesFillStream::SocketDrop => {
             state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
-            wait_for_count(&state.ws_connection_count, 2).await;
+            wait_for_count(&state.ws_fills_subscription_count, 2).await;
         }
         FuturesFillStream::ExplicitReconnect => {
             client.disconnect().await.unwrap();
             client.connect().await.unwrap();
+            wait_for_count(&state.ws_fills_subscription_count, 2).await;
         }
         FuturesFillStream::Continuous | FuturesFillStream::SnapshotAfterPlacement => {}
     }

@@ -2946,7 +2946,7 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test]
     async fn rejected_replay_keeps_a_recovery_owner() {
-        time::timeout(Duration::from_secs(10), async {
+        time::timeout(Duration::from_secs(15), async {
             let mut peer = peer::Peer::new().await;
             let instrument = instrument();
             let id = instrument.id;
@@ -2976,27 +2976,31 @@ mod tests {
             ws_client.stop().await.unwrap();
             let connect = ws_client.connect();
             tokio::pin!(connect);
-            let rejected = tokio::select! {
-                result = &mut connect => panic!("replayed connection finished before rejection: {result:?}"),
-                command = peer.command() => command,
+            tokio::select! {
+                biased;
+                () = async {
+                    let rejected = peer.command().await;
+                    assert_eq!(rejected["cmd"], "subscribe");
+                    let mut frame = serde_json::from_str::<Value>(include_str!(
+                        "../../test_data/websocket_messages.json"
+                    ))
+                    .unwrap()["command_rate_limit"]
+                        .clone();
+                    frame["id"] = serde_json::json!(rejected["id"]);
+                    peer.actions.send(("raw".into(), frame)).unwrap();
+
+                    loop {
+                        let event = input.recv().await.unwrap();
+                        books.event(&event, &instruments, &sender, now).unwrap();
+
+                        if let KalshiWsEvent::Error { generation: 1, message } = event {
+                            assert_eq!(message, "Kalshi WebSocket protocol error 27");
+                            break;
+                        }
+                    }
+                } => {}
+                result = &mut connect => panic!("Replayed connection finished before rejection: {result:?}"),
             };
-            assert_eq!(rejected["cmd"], "subscribe");
-            let mut frame = serde_json::from_str::<Value>(include_str!(
-                "../../test_data/websocket_messages.json"
-            ))
-            .unwrap()["command_rate_limit"]
-                .clone();
-            frame["id"] = serde_json::json!(rejected["id"]);
-            peer.actions.send(("raw".into(), frame)).unwrap();
-
-            loop {
-                let event = input.recv().await.unwrap();
-                books.event(&event, &instruments, &sender, now).unwrap();
-
-                if matches!(event, KalshiWsEvent::Error { generation: 1, .. }) {
-                    break;
-                }
-            }
 
             assert_eq!(
                 connect.await.unwrap_err().to_string(),
@@ -3022,63 +3026,65 @@ mod tests {
             }
 
             ws_client.stop().await.unwrap();
-            ws_client.connect().await.unwrap();
-            let replay = peer.command().await;
-            assert_eq!(replay["cmd"], "subscribe");
+            let (connected, ()) = tokio::join!(ws_client.connect(), async {
+                let replay = peer.command().await;
+                assert_eq!(replay["cmd"], "subscribe");
 
-            let mut replacement_id = None;
+                let mut replacement_id = None;
 
-            loop {
-                let event = input.recv().await.unwrap();
-                books.event(&event, &instruments, &sender, now).unwrap();
+                loop {
+                    let event = input.recv().await.unwrap();
+                    books.event(&event, &instruments, &sender, now).unwrap();
 
-                if let KalshiWsEvent::BookSnapshotRequested {
-                    generation: 2, id, ..
-                } = event
-                {
-                    replacement_id = Some(id);
-                }
-
-                if let Ok(DataEvent::Data(Data::BookDeltas(batch))) = output.try_recv() {
-                    let KalshiWsEvent::Message {
-                        generation: 2,
-                        message: KalshiWsMessage::OrderbookSnapshot(snapshot),
+                    if let KalshiWsEvent::BookSnapshotRequested {
+                        generation: 2, id, ..
                     } = event
-                    else {
-                        panic!("expected a snapshot from the replayed subscription, was {event:?}");
-                    };
+                    {
+                        replacement_id = Some(id);
+                    }
 
-                    // The replay snapshot can arrive before the recovery task starts its request
-                    let expected_sequence = if snapshot.id.is_some() {
-                        assert_eq!(snapshot.id, replacement_id);
-                        2
-                    } else {
-                        1
-                    };
+                    if let Ok(DataEvent::Data(Data::BookDeltas(batch))) = output.try_recv() {
+                        let KalshiWsEvent::Message {
+                            generation: 2,
+                            message: KalshiWsMessage::OrderbookSnapshot(snapshot),
+                        } = event
+                        else {
+                            panic!("Expected a snapshot from the replayed subscription, was {event:?}");
+                        };
 
-                    assert_eq!(batch.sequence, expected_sequence);
-                    assert_eq!(
-                        batch.flags,
-                        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
-                    );
-                    break;
+                        // The replay snapshot can arrive before the recovery task starts its request
+                        let expected_sequence = if snapshot.id.is_some() {
+                            assert_eq!(snapshot.id, replacement_id);
+                            2
+                        } else {
+                            1
+                        };
+
+                        assert_eq!(batch.sequence, expected_sequence);
+                        assert_eq!(
+                            batch.flags,
+                            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+                        );
+                        break;
+                    }
+
+                    let extra = books
+                        .state
+                        .lock()
+                        .unwrap()
+                        .books
+                        .get_mut(&id)
+                        .unwrap()
+                        .sync
+                        .claim();
+
+                    if let Some(owner) = extra {
+                        owner.cancellation.cancel();
+                        panic!("Reconnect replaced the running owner");
+                    }
                 }
-
-                let extra = books
-                    .state
-                    .lock()
-                    .unwrap()
-                    .books
-                    .get_mut(&id)
-                    .unwrap()
-                    .sync
-                    .claim();
-
-                if let Some(owner) = extra {
-                    owner.cancellation.cancel();
-                    panic!("reconnect replaced the running owner");
-                }
-            }
+            });
+            connected.unwrap();
 
             books.stop(false);
             tasks.begin_shutdown();

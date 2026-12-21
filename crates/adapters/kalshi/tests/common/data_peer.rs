@@ -19,6 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -433,12 +434,16 @@ impl Peer {
     }
 
     pub(super) async fn command(&mut self) -> Value {
-        loop {
-            let command = self.commands.recv().await.unwrap();
-            if command["cmd"] != "closed" {
-                return command;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let command = self.commands.recv().await.expect("Kalshi peer closed");
+                if command["cmd"] != "closed" {
+                    return command;
+                }
             }
-        }
+        })
+        .await
+        .expect("Timed out waiting for a Kalshi WebSocket command")
     }
 }
 
