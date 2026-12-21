@@ -7044,10 +7044,14 @@ impl DataActorCore {
         self.bar_warmup.replay_queued() && self.requests.borrow().has_ready_groups()
     }
 
-    // Returns `None` while a queued group step is pending, which delivers the groups instead
+    // Returns `None` while a group step queued behind the last queued replay is pending, which
+    // delivers the groups instead
     #[cfg(feature = "python")]
     pub(crate) fn queue_group_step(&self) -> Option<GroupStep> {
-        self.requests.borrow_mut().queue_group_step()
+        let replayed_through = self.bar_warmup.replayed_through();
+        self.requests
+            .borrow_mut()
+            .queue_group_step(replayed_through)
     }
 
     // Returns the handlers of the cleared requests, whose destruction can run author code

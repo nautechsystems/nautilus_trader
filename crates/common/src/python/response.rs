@@ -595,7 +595,7 @@ fn queue_response<T>(
             scope: None,
             wrapper: None,
             group: None,
-            group_step: None,
+            _group_step: None,
         })
     });
 
@@ -604,8 +604,9 @@ fn queue_response<T>(
     }
 }
 
-// Queues the delivery of the ready groups behind the replay they wait for, unless a pending group
-// step delivers them. The terminal envelope only names the origin request and reaches no hook
+// Queues the delivery of the ready groups behind the replay they wait for, unless a group step
+// pending behind that replay delivers them. The terminal envelope only names the origin request
+// and reaches no hook
 fn queue_groups<T>(actor: &T, origin: ResponseScope, request_id: UUID4)
 where
     T: DataActor + HookOwner + Debug + 'static,
@@ -627,7 +628,7 @@ where
             scope: Some(origin),
             wrapper: None,
             group: None,
-            group_step: Some(group_step),
+            _group_step: Some(group_step),
         })
     });
 }
@@ -644,7 +645,7 @@ struct ResponseCallback {
     scope: Option<ResponseScope>,
     wrapper: Option<PyDataResponse>,
     group: Option<ResponseGroup>,
-    group_step: Option<GroupStep>,
+    _group_step: Option<GroupStep>,
 }
 
 // `scope` is `None` for a group that its request state does not accept, which calls no hook
@@ -737,8 +738,6 @@ where
                     }
                 }
                 ResponseStage::Groups => {
-                    // Once the step runs, groups that wait for a later replay queue the next one
-                    self.group_step = None;
                     let origin = self.scope.as_mut()?;
                     origin.leave();
                     if !core.is_response_current(origin) {

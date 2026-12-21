@@ -9733,6 +9733,9 @@ def install_retry(actor, bar_type, events):
 
 def join_on_response(actor, request_ids, events):
     def join():
+        # Joins from the response that completes the last of the requests
+        if any(actor.is_pending_request(request_id) for request_id in request_ids):
+            return
         AFTER_RESPONSE.clear()
         actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
         actor.publish_signal("joined", "sent")
@@ -10437,6 +10440,13 @@ def released(first, last):
         "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
          ('live', 4), ('response', True, None), ('join', True)]"
     )]
+    #[case::join_then_signal_from_later_replay_response(
+        "second_replay_signal",
+        7,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('live', 4), ('response', True, None), ('join', True), ('response', True, None), \
+         ('join', True), ('signal', 'sent')]"
+    )]
     fn test_python_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar(
         #[case] scenario: &str,
         #[case] callbacks: usize,
@@ -10479,14 +10489,23 @@ def released(first, last):
                         .unwrap();
                     bars.push(python_warmup_bar(bar_type, 5));
                 }
-                "second_replay" => {
+                "second_replay" | "second_replay_signal" => {
                     join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
                     let other = BarType::from_str("NZD/USD.SIM-1-MINUTE-LAST-EXTERNAL").unwrap();
                     actor
                         .bind(py)
                         .call_method1("subscribe_bars", (other,))
                         .unwrap();
-                    requests.push(request_python_warmup_bars(py, &actor, other));
+                    let other_request = request_python_warmup_bars(py, &actor, other);
+
+                    if scenario == "second_replay_signal" {
+                        module
+                            .getattr("join_on_response")
+                            .unwrap()
+                            .call1((actor.bind(py), vec![other_request.to_string()], &events))
+                            .unwrap();
+                    }
+                    requests.push(other_request);
                     bars.push(python_warmup_bar(other, 4));
                 }
                 _ => {}
