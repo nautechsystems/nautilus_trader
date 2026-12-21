@@ -997,6 +997,7 @@ mod tests {
         identifiers::{AccountId, ClientOrderId},
         types::Money,
     };
+    use nautilus_testkit::clock::with_clock_hold;
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
@@ -1439,12 +1440,22 @@ mod tests {
         let submitter = budget_test_client(url, &signer, Some(1_000));
         block_trading_bucket(&signer, kind, "120").await;
 
-        let started = tokio::time::Instant::now();
-        let result = send_command(&submitter, kind).await;
+        // Keep virtual time fixed during loopback I/O and advance only the rate-limit wait.
+        let result = with_clock_hold("rate-limited submission", async {
+            let started = tokio::time::Instant::now();
+            let mut submission = Box::pin(send_command(&submitter, kind));
+            assert!(futures_util::poll!(&mut submission).is_pending());
+            tokio::time::advance(Duration::from_millis(119_999)).await;
+            assert!(futures_util::poll!(&mut submission).is_pending());
+            assert!(bodies.lock().is_empty());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let result = submission.await;
+            assert_eq!(started.elapsed(), Duration::from_secs(120));
+            result
+        })
+        .await;
         server.abort();
-
         result.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(120));
         assert_eq!(bodies.lock().len(), 1);
     }
 
@@ -1505,9 +1516,36 @@ mod tests {
             r#"{"error":"internal error"}"#.to_string(),
         )])
         .await;
-        let submitter = budget_test_client(url, &format!("ambiguous-block-{kind}"), None);
-
-        let error = send_command(&submitter, kind).await.unwrap_err();
+        let signer = format!("ambiguous-block-{kind}");
+        let submitter = budget_test_client(url, &signer, None);
+        let limiter = PolymarketRateLimiter::for_signer(&signer);
+        let bucket = trading_bucket(kind);
+        let error = with_clock_hold("ambiguous submission retry", async {
+            let started = tokio::time::Instant::now();
+            let mut submission = Box::pin(send_command(&submitter, kind));
+            tokio::select! {
+                biased;
+                result = &mut submission => panic!("submission returned before retry backoff: {result:?}"),
+                () = async {
+                    loop {
+                        // The expired deadline prevents token debits, and the held clock
+                        // prevents refill or block expiry for this test's signer.
+                        let error = limiter.acquire("/order", bucket, 1, Some(started)).await.unwrap_err();
+                        if error.to_string().contains("rate-limit wait of 300000ms") {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            assert!(futures_util::poll!(&mut submission).is_pending());
+            assert_eq!(bodies.lock().len(), 1);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let error = submission.await.unwrap_err();
+            assert_eq!(started.elapsed(), Duration::from_millis(1));
+            error
+        }).await;
         server.abort();
 
         let not_sent = format!(
@@ -1548,7 +1586,7 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn test_definitive_cancel_retry_after_ambiguous_attempt_stays_unknown(
         #[values("cancel", "cancel_market", "cancel_batch")] kind: &str,
     ) {
@@ -1567,7 +1605,10 @@ mod tests {
         .await;
         let submitter = budget_test_client(url, &format!("ambiguous-then-rejected-{kind}"), None);
 
-        let error = send_command(&submitter, kind).await.unwrap_err();
+        let error = tokio::time::timeout(Duration::from_secs(60), send_command(&submitter, kind))
+            .await
+            .expect("cancel did not complete after ambiguous attempt")
+            .unwrap_err();
         server.abort();
 
         let expected = "transport error: cancel outcome unknown after an earlier attempt: HTTP error 400: invalid order id";
@@ -1602,10 +1643,13 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let count = requests.clone();
+        let request_received = Arc::new(tokio::sync::Notify::new());
+        let arrived = request_received.clone();
 
         let server = tokio::spawn(async move {
             let handler = move || {
                 count.fetch_add(1, Ordering::Relaxed);
+                arrived.notify_one();
                 std::future::pending::<StatusCode>()
             };
 
@@ -1631,7 +1675,17 @@ mod tests {
             },
         );
 
-        let error = send_command(&submitter, kind).await.unwrap_err();
+        let error = with_clock_hold("in-flight submission budget expiry", async {
+            let mut submission = Box::pin(send_command(&submitter, kind));
+            tokio::select! {
+                result = &mut submission => panic!("submission returned before reaching the venue: {result:?}"),
+                () = request_received.notified() => {}
+            }
+            tokio::time::advance(Duration::from_millis(999)).await;
+            assert!(futures_util::poll!(&mut submission).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            submission.await.unwrap_err()
+        }).await;
         server.abort();
 
         match kind {
@@ -1673,18 +1727,21 @@ mod tests {
     }
 
     async fn block_trading_bucket(signer: &str, kind: &str, retry_after: &str) {
-        let bucket = if kind.starts_with("cancel") {
-            TradingBucket::Cancel
-        } else {
-            TradingBucket::Order
-        };
-
+        let bucket = trading_bucket(kind);
         let headers = RateLimitHeaders::parse(
             &[(HEADER_RETRY_AFTER.to_string(), retry_after.to_string())].into(),
         );
         PolymarketRateLimiter::for_signer(signer)
             .observe_response("/order", bucket, 0, 0, &headers, false)
             .await;
+    }
+
+    fn trading_bucket(kind: &str) -> TradingBucket {
+        if kind.starts_with("cancel") {
+            TradingBucket::Cancel
+        } else {
+            TradingBucket::Order
+        }
     }
 
     fn submission_test_client(

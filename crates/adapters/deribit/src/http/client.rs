@@ -2701,7 +2701,7 @@ mod tests {
 
     use futures_util::poll;
     use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
-    use nautilus_testkit::http::assert_http_redirect_rejected;
+    use nautilus_testkit::{clock::with_clock_hold, http::assert_http_redirect_rejected};
     use rstest::rstest;
 
     use super::*;
@@ -3341,7 +3341,9 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(3, 40, 5_000));
         let started = tokio::time::Instant::now();
 
-        let error = read_instruments(&client).await.unwrap_err();
+        let error = with_clock_hold("over-budget read rejection", read_instruments(&client))
+            .await
+            .unwrap_err();
         probe.server.abort();
 
         assert!(matches!(
@@ -3353,7 +3355,7 @@ mod tests {
         ));
         assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(2)));
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(started.elapsed() < tokio::time::Duration::from_millis(500));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[rstest]

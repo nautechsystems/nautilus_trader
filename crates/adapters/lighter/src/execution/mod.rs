@@ -5828,7 +5828,7 @@ mod fixtures {
         client.http_client = LighterHttpClient::new(
             LighterEnvironment::Testnet,
             Some(format!("http://{addr}")),
-            1,
+            30,
             None,
         )
         .unwrap();

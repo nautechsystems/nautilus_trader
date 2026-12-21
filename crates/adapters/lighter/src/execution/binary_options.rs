@@ -1842,6 +1842,7 @@ mod tests {
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{AccountBalance, Currency, Money, Price, Quantity},
     };
+    use nautilus_testkit::clock::with_clock_hold;
     use rstest::rstest;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
@@ -3913,12 +3914,15 @@ mod tests {
         assert_eq!(reprobe_until_ms, exec_until_ms);
 
         let credential = client.credential.as_ref().unwrap();
-        let err = refresh_nonce_baseline(
-            &client.dispatch,
-            &client.http_client,
-            credential,
-            1,
-            reconnect_now,
+        let err = with_clock_hold(
+            "refresh nonce with unresolved transaction",
+            refresh_nonce_baseline(
+                &client.dispatch,
+                &client.http_client,
+                credential,
+                1,
+                reconnect_now,
+            ),
         )
         .await
         .unwrap_err();
@@ -3933,22 +3937,26 @@ mod tests {
         probe.connection_epoch = None;
         client.clock = Box::leak(Box::new(AtomicTime::new(false, reconnect_now)));
 
-        let probe_task = tokio::spawn(run_order_probe(
-            None,
-            Some(probe),
-            acked_probe_context(&client),
-        ));
-        tokio::task::yield_now().await;
-
-        client
-            .clock
-            .set_time(UnixNanos::from_millis(start_ms + 5_000));
-        tokio::time::advance(Duration::from_millis(2_500) + ACKED_ORDER_LOOKUP_DELAY).await;
+        with_clock_hold("delayed order receipt probe", async {
+            let mut probe_task = Box::pin(run_order_probe(
+                None,
+                Some(probe),
+                acked_probe_context(&client),
+            ));
+            assert!(futures_util::poll!(&mut probe_task).is_pending());
+            client.clock.set_time(UnixNanos::from_millis(start_ms + 5_000));
+            let delay = Duration::from_millis(2_500) + ACKED_ORDER_LOOKUP_DELAY;
+            tokio::time::advance(delay.checked_sub(Duration::from_millis(1)).unwrap()).await;
+            assert!(futures_util::poll!(&mut probe_task).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::select! {
+                biased;
+                () = tx_requested.notified() => {},
+                () = &mut probe_task => panic!("probe returned before the venue observed the transaction lookup"),
+            }
+            probe_task.await;
+        }).await;
         tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(2), tx_requested.notified())
-            .await
-            .unwrap();
-        probe_task.await.unwrap();
 
         match rx.try_recv().expect("expected OrderAccepted from receipt") {
             ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
@@ -3961,14 +3969,18 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         next_nonce_value.store((TEST_NEXT_NONCE + 1) as u64, Ordering::SeqCst);
-        let refreshed = refresh_nonce_baseline(
-            &client.dispatch,
-            &client.http_client,
-            credential,
-            1,
-            UnixNanos::from_millis(start_ms + 3_500),
+        let refreshed = tokio::time::timeout(
+            Duration::from_secs(60),
+            refresh_nonce_baseline(
+                &client.dispatch,
+                &client.http_client,
+                credential,
+                1,
+                UnixNanos::from_millis(start_ms + 3_500),
+            ),
         )
         .await
+        .expect("nonce refresh did not complete")
         .unwrap();
         assert_eq!(refreshed, TEST_NEXT_NONCE + 1);
         assert_eq!(

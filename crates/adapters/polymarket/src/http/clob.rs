@@ -993,16 +993,75 @@ fn canceled_count(response: &BatchCancelResponse) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_core::UnixNanos;
+    use std::time::Duration;
+
+    use nautilus_core::{UnixNanos, string::secret::SecretString};
     use nautilus_model::{
         enums::{BookType, OrderSide},
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
+    use nautilus_testkit::clock::with_clock_hold;
     use rstest::rstest;
 
     use super::*;
-    use crate::http::models::{ClobBookLevel, ClobBookResponse};
+    use crate::http::{
+        models::{ClobBookLevel, ClobBookResponse},
+        rate_limits::HEADER_RETRY_AFTER,
+    };
+
+    #[rstest]
+    #[case::order(Method::POST, TradingBucket::Order)]
+    #[case::cancel(Method::DELETE, TradingBucket::Cancel)]
+    #[tokio::test(start_paused = true)]
+    async fn test_trading_dispatch_waits_for_rate_limit(
+        #[case] method: Method,
+        #[case] bucket: TradingBucket,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let credential = Credential::new(
+            SecretString::from("test-key"),
+            SecretString::from("dGVzdA=="),
+            SecretString::from("test-passphrase"),
+        )
+        .unwrap();
+        let http = PolymarketClobHttpClient::new(
+            credential,
+            format!("tracked-block-{bucket}"),
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            5,
+        )
+        .unwrap();
+        let headers =
+            RateLimitHeaders::parse(&[(HEADER_RETRY_AFTER.to_string(), "120".to_string())].into());
+        http.rate_limiter
+            .observe_response(PATH_POST_ORDER, bucket, 0, 0, &headers, false)
+            .await;
+
+        with_clock_hold("tracked trading request dispatch", async {
+            let dispatch = TradingDispatch::default();
+            let mut request = std::pin::pin!(http.send_trading::<serde_json::Value>(
+                method,
+                PATH_POST_ORDER,
+                None,
+                bucket,
+                1,
+                |_| 0,
+                Error::from_status_code,
+                || Ok(()),
+                &dispatch,
+            ));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert!(!dispatch.dispatched());
+            tokio::time::advance(Duration::from_millis(119_999)).await;
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert!(!dispatch.dispatched());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert!(dispatch.dispatched());
+        })
+        .await;
+    }
 
     fn build_book_from_response(resp: &ClobBookResponse) -> OrderBook {
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");

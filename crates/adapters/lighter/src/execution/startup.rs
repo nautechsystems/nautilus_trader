@@ -1350,6 +1350,7 @@ mod tests {
         reports::{ExecutionMassStatus, FillReport, PositionStatusReport},
         types::{Currency, Money, Price, Quantity},
     };
+    use nautilus_testkit::clock::with_clock_hold;
     use parking_lot::Mutex;
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -1904,11 +1905,13 @@ mod tests {
         })
         .await;
 
-        let mass = client
-            .generate_mass_status(Some(60))
-            .await
-            .unwrap()
-            .unwrap();
+        let mass = if position_first {
+            client.generate_mass_status(Some(60)).await
+        } else {
+            with_clock_hold("startup mass status", client.generate_mass_status(Some(60))).await
+        }
+        .unwrap()
+        .unwrap();
         server.abort();
         let _ = server.await;
 
@@ -1998,7 +2001,7 @@ mod tests {
     #[case::matching(false, false)]
     #[case::changed_without_trade(true, false)]
     #[case::flat_with_history(false, true)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_retains_native_history_before_queued_close(
         #[case] position_gap: bool,
         #[case] flat_with_history: bool,
@@ -2087,7 +2090,12 @@ mod tests {
         })
         .await;
 
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -2162,7 +2170,7 @@ mod tests {
     #[case::whole_second_cancel(100, false, false, true, None)]
     #[case::earlier_rest_fill(100, false, false, false, Some(true))]
     #[case::missing_earlier_fill(100, false, false, false, Some(false))]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_preserves_newer_rest_cancel_after_queued_fill(
         #[case] delay_ms: i64,
         #[case] status_first: bool,
@@ -2254,7 +2262,12 @@ mod tests {
         })
         .await;
 
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -2318,7 +2331,7 @@ mod tests {
     #[case::queued_then_offsetting_rest_same_ms(false, true, Decimal::ONE, (0, true), "1.0000", true)]
     #[case::snapshot_still_predates_later_rest(false, true, Decimal::ONE, (1, false), "1.0000", false)]
     #[case::position_missing_trade(false, true, Decimal::ZERO, (1, false), "0.0050", false)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_reconciles_rest_and_queued_fills_on_same_market(
         #[case] also_in_rest: bool,
         #[case] streamed_order_in_rest: bool,
@@ -2452,7 +2465,12 @@ mod tests {
         })
         .await;
 
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -2864,7 +2882,7 @@ mod tests {
     #[case::earlier_retained(10_000, None, Some(30_000), true)]
     #[case::at_retention_boundary(10_000, None, Some(2_000), false)]
     #[case::earlier_unknown_coverage(10_000, None, None, false)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_requires_native_trade_for_covered_filled_order(
         #[case] delay_ms: u64,
         #[case] lookback_mins: Option<u64>,
@@ -2908,7 +2926,12 @@ mod tests {
         }
 
         let server = startup_fill_server(&mut client, orders, trades, || {}).await;
-        let mass = client.generate_mass_status(lookback_mins).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(lookback_mins),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -2929,7 +2952,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_requires_native_trade_when_cached_external_order_partially_fills() {
         let mut rig = dispatcher_rig("REST-OLD-ORDER-PARTIAL");
         let (mut open, mut partial, trade) = startup_sell_fill(&rig);
@@ -2957,7 +2980,12 @@ mod tests {
         let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
         cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id);
         let server = startup_fill_server(&mut client, vec![partial], Vec::new(), || {}).await;
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -2972,7 +3000,7 @@ mod tests {
     #[rstest]
     #[case::historical(120 * 60 * 1_000, false)]
     #[case::within_lookback(30 * 60 * 1_000, true)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_uses_order_history_for_partial_cancel(
         #[case] order_age_ms: i64,
         #[case] expect_missing_trade: bool,
@@ -2991,7 +3019,12 @@ mod tests {
         client.dispatch.replace_position_snapshot(&[], &[], &[]);
 
         let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), || {}).await;
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -3014,7 +3047,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mass_status_matches_rest_trade_to_streamed_order() {
         let mut rig = dispatcher_rig("STARTUP-WS-ORDER");
         let (_, terminal, trade) = startup_sell_fill(&rig);
@@ -3049,7 +3082,12 @@ mod tests {
         })
         .await;
 
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_mass_status(Some(60)),
+        )
+        .await
+        .expect("startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -3311,6 +3349,7 @@ mod tests {
             .replace_position_snapshot(&[position], &[], &[]);
         client.dispatch.note_active_market(terminal.market_index);
         let reads = Arc::new(AtomicUsize::new(0));
+        let history_requested = Arc::new(tokio::sync::Notify::new());
         let app = startup_older_order_routes(
             &rig,
             terminal,
@@ -3320,22 +3359,47 @@ mod tests {
             rest_state,
             evidence,
             reads.clone(),
+            history_requested.clone(),
             ts_fill,
         );
         let server = serve_child_reports(&mut client, app).await;
-        let start = tokio::time::Instant::now();
-        let mass = client
-            .generate_startup_mass_status(Some(60), &[instrument_id])
-            .await;
-        let elapsed = start.elapsed();
+        let scope = [instrument_id];
+        let mass = if evidence == StartupFillEvidence::StalledHistory {
+            with_clock_hold("stalled startup history deadline", async {
+                let start = tokio::time::Instant::now();
+                let mut request = std::pin::pin!(client.generate_startup_mass_status(Some(60), &scope));
+                tokio::select! {
+                    result = &mut request => panic!("request returned before stalled history: {result:?}"),
+                    () = history_requested.notified() => {}
+                }
+                tokio::time::advance(TERMINAL_FILL_DELAY.checked_sub(Duration::from_millis(1)).unwrap()).await;
+                assert!(futures_util::poll!(&mut request).is_pending());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let mass = request.await;
+                assert_eq!(start.elapsed(), TERMINAL_FILL_DELAY);
+                mass
+            }).await
+        } else if evidence == StartupFillEvidence::DuringWait {
+            client.generate_startup_mass_status(Some(60), &scope).await
+        } else if history_available {
+            with_clock_hold(
+                "startup history recovery",
+                client.generate_startup_mass_status(Some(60), &scope),
+            )
+            .await
+        } else {
+            tokio::time::resume();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                client.generate_startup_mass_status(Some(60), &scope),
+            )
+            .await
+            .expect("scoped startup mass status did not complete")
+        };
         server.abort();
         let _ = server.await;
 
         assert_eq!(reads.load(Ordering::Relaxed), 1);
-
-        if evidence == StartupFillEvidence::StalledHistory {
-            assert_eq!(elapsed, TERMINAL_FILL_DELAY);
-        }
 
         if !history_available {
             assert_eq!(
@@ -3379,6 +3443,7 @@ mod tests {
         rest_state: (bool, bool),
         evidence: StartupFillEvidence,
         reads: Arc<AtomicUsize>,
+        history_requested: Arc<tokio::sync::Notify>,
         ts_fill: UnixNanos,
     ) -> Router {
         let order_index = terminal.order_id.clone();
@@ -3413,6 +3478,7 @@ mod tests {
                 get(move |Query(query): Query<AHashMap<String, String>>| {
                     let order_index = order_index.clone();
                     let reads = reads.clone();
+                    let history_requested = history_requested.clone();
                     let earlier = earlier.clone();
                     let trade = trade.clone();
 
@@ -3422,6 +3488,7 @@ mod tests {
                             reads.fetch_add(1, Ordering::Relaxed);
 
                             if evidence == StartupFillEvidence::StalledHistory {
+                                history_requested.notify_one();
                                 std::future::pending::<()>().await;
                             }
 
@@ -3643,7 +3710,17 @@ mod tests {
         )
         .await;
 
-        let mass = client.generate_mass_status(Some(60)).await;
+        let mass = if restore {
+            client.generate_mass_status(Some(60)).await
+        } else {
+            tokio::time::resume();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                client.generate_mass_status(Some(60)),
+            )
+            .await
+            .expect("startup mass status did not complete")
+        };
         server.abort();
         let _ = server.await;
 
@@ -3667,7 +3744,7 @@ mod tests {
     #[rstest]
     #[case::excluded_market_failure(false)]
     #[case::active_order_retry(true)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn startup_mass_status_scopes_order_requests(#[case] retry_active: bool) {
         let (mut client, cache, _) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
@@ -3729,9 +3806,12 @@ mod tests {
                 );
 
         let server = serve_child_reports(&mut client, app).await;
-        let result = client
-            .generate_startup_mass_status(Some(60), &[instrument_id])
-            .await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.generate_startup_mass_status(Some(60), &[instrument_id]),
+        )
+        .await
+        .expect("scoped startup mass status did not complete");
         server.abort();
         let _ = server.await;
 
@@ -4051,7 +4131,13 @@ mod tests {
         )
         .await;
 
-        let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+        let mass = if delayed {
+            client.generate_mass_status(None).await
+        } else {
+            with_clock_hold("startup mass status", client.generate_mass_status(None)).await
+        }
+        .unwrap()
+        .unwrap();
         server.abort();
         let _ = server.await;
 
