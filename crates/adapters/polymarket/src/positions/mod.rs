@@ -511,35 +511,56 @@ impl PolymarketPositionClient {
         metadata: &str,
     ) -> Result<PolymarketPositionTransaction> {
         let mut submission = self.submission.lock().await;
-        if let Some(previous) = submission.as_ref() {
-            let Some(transaction_id) = previous.transaction_id.as_deref() else {
-                return Err(Error::exchange(
-                    "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations",
-                ));
-            };
 
+        let previous_state = if let Some(previous) = submission.as_ref()
+            && let Some(transaction_id) = previous.transaction_id.as_deref()
+        {
             let transaction = self.relayer.get_transaction(transaction_id).await?;
             if !transaction.state.is_terminal() {
                 return Err(Error::exchange(format!(
                     "Deposit Wallet transaction {transaction_id} is still pending"
                 )));
             }
-        }
+
+            Some(transaction.state)
+        } else {
+            None
+        };
 
         let nonce = self
             .wallet
             .verify(self.signer.address(), self.deposit_wallet)
             .await?;
-        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
 
         if let Some(previous) = submission.as_ref()
-            && nonce <= previous.nonce
+            && (previous_state.is_none() || nonce <= previous.nonce)
         {
-            return Err(Error::exchange(
-                "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations",
-            ));
+            if matches!(
+                previous_state,
+                None | Some(RelayerTransactionState::Failed | RelayerTransactionState::Invalid)
+            ) && nonce == previous.nonce
+                && self
+                    .wallet
+                    .is_expired_unused(self.deposit_wallet, previous.nonce, previous.deadline)
+                    .await?
+            {
+                log::info!(
+                    "Releasing expired Deposit Wallet reservation: wallet={:#x}, nonce={}, deadline={}",
+                    self.deposit_wallet,
+                    previous.nonce,
+                    previous.deadline,
+                );
+                *submission = None;
+            } else {
+                return Err(Error::exchange(if previous_state.is_none() {
+                    "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations"
+                } else {
+                    "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations"
+                }));
+            }
         }
 
+        let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
         let deadline = now.saturating_add(U256::from(self.deadline_secs));
 
         let wallet_calls: Vec<_> = calls
@@ -559,6 +580,7 @@ impl PolymarketPositionClient {
         )?;
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: None,
         });
 
@@ -593,6 +615,7 @@ impl PolymarketPositionClient {
 
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: Some(transaction_id.clone()),
         });
 
@@ -613,6 +636,7 @@ enum PositionMarket {
 #[derive(Debug)]
 struct WalletSubmission {
     nonce: U256,
+    deadline: U256,
     transaction_id: Option<String>,
 }
 
