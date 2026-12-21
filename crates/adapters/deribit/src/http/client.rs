@@ -3235,7 +3235,7 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
         let started = tokio::time::Instant::now();
 
-        let response = read_instruments(&client).await.unwrap();
+        let response = read_with_retry(&client).await.unwrap();
         let requests = probe.requests.lock().await.clone();
         probe.server.abort();
 
@@ -3256,7 +3256,7 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
         let started = tokio::time::Instant::now();
 
-        read_instruments(&client).await.unwrap();
+        read_with_retry(&client).await.unwrap();
         probe.server.abort();
 
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -3278,7 +3278,7 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
         let started = tokio::time::Instant::now();
 
-        read_instruments(&client).await.unwrap();
+        read_with_retry(&client).await.unwrap();
         probe.server.abort();
 
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -3300,7 +3300,7 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
         let started = tokio::time::Instant::now();
 
-        read_instruments(&client).await.unwrap();
+        read_with_retry(&client).await.unwrap();
         probe.server.abort();
 
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -3322,11 +3322,32 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
         let started = tokio::time::Instant::now();
 
-        read_instruments(&client).await.unwrap();
+        read_with_retry(&client).await.unwrap();
         probe.server.abort();
 
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(started.elapsed() >= tokio::time::Duration::from_secs(2));
+    }
+
+    async fn read_with_retry(
+        client: &DeribitRawHttpClient,
+    ) -> Result<DeribitJsonRpcResponse<Vec<crate::http::models::DeribitInstrument>>, DeribitHttpError>
+    {
+        with_clock_hold("HTTP read retry", async {
+            let mut request = pin!(read_instruments(client));
+
+            for _ in 0..4_000 {
+                if let Poll::Ready(result) = poll!(&mut request) {
+                    return result;
+                }
+
+                tokio::time::advance(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
+            }
+
+            panic!("HTTP read retry did not complete within 4 seconds of virtual time");
+        })
+        .await
     }
 
     #[rstest]

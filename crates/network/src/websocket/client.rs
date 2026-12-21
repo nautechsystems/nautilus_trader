@@ -11135,6 +11135,7 @@ mod rust_tests {
         let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
         let (writer_tx, mut writer_rx) =
             crate::writer::channel(crate::writer::DEFAULT_WRITER_CAPACITY);
+        let started = tokio::time::Instant::now();
         let task = WebSocketClientInner::spawn_heartbeat_task(
             Arc::clone(&connection_state),
             1,
@@ -11142,11 +11143,19 @@ mod rust_tests {
             writer_tx,
         );
 
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let cmd = writer_rx
-            .recv()
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_eq!(
+            writer_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let cmd = tokio::time::timeout(Duration::from_secs(1), writer_rx.recv())
             .await
-            .expect("heartbeat task should enqueue");
+            .expect("heartbeat task should enqueue at its interval")
+            .expect("writer channel should remain open");
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
 
         match cmd.0 {
             WriterCommand::Heartbeat(msg) => assert_eq!(msg, expected),
