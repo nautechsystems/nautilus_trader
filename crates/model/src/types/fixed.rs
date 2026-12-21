@@ -361,6 +361,14 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
 
     let precision = u8::try_from(fraction.len())
         .map_err(|_| format!("Decimal value '{value}' has too many fractional digits"))?;
+
+    // Every 19-digit magnitude fits in u64, so only longer inputs need checked i128 arithmetic
+    if whole.len() + fraction.len() <= 19 {
+        let magnitude = digits.fold(0_u64, |acc, byte| acc * 10 + u64::from(byte - b'0'));
+        let mantissa = i128::from(magnitude);
+        return Ok((if negative { -mantissa } else { mantissa }, precision));
+    }
+
     let mut mantissa = 0_i128;
     for digit in digits.map(|byte| i128::from(byte - b'0')) {
         mantissa = if negative {
@@ -1226,6 +1234,8 @@ mod tests {
     #[case("-.5", -5, 1)]
     #[case("1.", 1, 0)]
     #[case("0001.0200", 10200, 4)]
+    #[case("-999999999.9999999999", -9_999_999_999_999_999_999, 10)]
+    #[case("1844674407370955161.6", 18_446_744_073_709_551_616, 1)]
     fn test_parse_decimal_mantissa_syntax(
         #[case] input: &str,
         #[case] mantissa: i128,
