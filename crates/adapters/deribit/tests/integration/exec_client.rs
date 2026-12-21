@@ -4176,6 +4176,65 @@ async fn test_request_fill_reports_fails_in_scope_historical_miss() {
     assert!(uncached.to_string().contains("ETH-PERPETUAL.DERIBIT"));
 }
 
+#[rstest]
+#[case::empty_order_id("order_id", "")]
+#[case::empty_trade_id("trade_id", "")]
+#[case::whitespace_label("label", " ")]
+#[tokio::test]
+async fn test_invalid_trade_identifier_fails_fill_reports(
+    #[case] field: &str,
+    #[case] value: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let client = cached_http_client(addr).await;
+    let account_id = AccountId::from("DERIBIT-001");
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let corrected = bad_btc_trade(CORRECTED_FEE);
+    let mut invalid = corrected.clone();
+    invalid[field] = json!(value);
+    let trade_id = invalid["trade_id"].as_str().unwrap();
+    let expected_request_error = format!("failed to parse trade {trade_id} for BTC-PERPETUAL");
+    let expected_parse_error = format!("invalid Deribit fill {field}");
+
+    *state.user_trades_result.lock().await = trades_result(&[valid_btc_trade(), invalid.clone()]);
+
+    for instrument in [Some(instrument_id), None] {
+        let error = client
+            .request_fill_reports(account_id, instrument, None, None)
+            .await
+            .expect_err("a required malformed trade must fail the whole fill request");
+
+        assert_eq!(error.to_string(), expected_request_error);
+        assert_eq!(
+            error.chain().nth(1).unwrap().to_string(),
+            expected_parse_error
+        );
+    }
+
+    invalid["instrument_name"] = json!("BTC-27DEC24");
+    *state.user_trades_result.lock().await = trades_result(&[valid_btc_trade(), invalid]);
+    state
+        .unfiltered_instrument_trades
+        .store(true, Ordering::Relaxed);
+    let filtered = client
+        .request_fill_reports(account_id, Some(instrument_id), None, None)
+        .await
+        .expect("a trade for another instrument must be filtered before parsing");
+
+    assert_eq!(filtered.len(), 1);
+    assert_valid_fill(&filtered[0]);
+
+    *state.user_trades_result.lock().await = trades_result(&[valid_btc_trade(), corrected]);
+    let recovered = client
+        .request_fill_reports(account_id, Some(instrument_id), None, None)
+        .await
+        .expect("a request with the corrected trade must succeed");
+
+    assert_eq!(recovered.len(), 2);
+    assert_valid_fill(&recovered[0]);
+    assert_corrected_fill(&recovered[1]);
+}
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

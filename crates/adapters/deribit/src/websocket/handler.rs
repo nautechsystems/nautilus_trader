@@ -4457,11 +4457,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blank("")]
-    #[case::unknown("UNREGISTERED-FEE")]
+    #[case::blank_currency("fee_currency", "")]
+    #[case::unknown_currency("fee_currency", "UNREGISTERED-FEE")]
+    #[case::empty_order_id("order_id", "")]
+    #[case::empty_trade_id("trade_id", "")]
+    #[case::whitespace_label("label", " ")]
     #[tokio::test]
-    async fn invalid_trade_fee_currency_leaves_tracked_fill_available_for_replay(
-        #[case] fee_currency: &str,
+    async fn invalid_trade_leaves_tracked_fill_available_for_replay(
+        #[case] field: &str,
+        #[case] value: &str,
     ) {
         let mut handler = routing_test_handler();
         let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
@@ -4486,7 +4490,7 @@ mod tests {
 
         let corrected_trade = trade_data();
         let mut invalid_trade = corrected_trade.clone();
-        invalid_trade["fee_currency"] = serde_json::json!(fee_currency);
+        invalid_trade[field] = serde_json::json!(value);
         let mut other_trade = corrected_trade.clone();
         other_trade["order_id"] = serde_json::json!("ETH-584830575");
         other_trade["trade_id"] = serde_json::json!("ETH-2696069");
@@ -4503,8 +4507,14 @@ mod tests {
         };
 
         assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].venue_order_id,
+            VenueOrderId::from("ETH-584830575")
+        );
         assert_eq!(reports[0].trade_id, TradeId::from("ETH-2696069"));
+        assert_eq!(reports[0].client_order_id, None);
         assert!(handler.pending_outgoing.is_empty());
+        assert_eq!(handler.emitted_trades.len(), 1);
         assert!(!handler.emitted_trades.contains(&(venue_order_id, trade_id)));
         assert!(!handler.order_contexts.contains_key(&venue_order_id));
         assert!(

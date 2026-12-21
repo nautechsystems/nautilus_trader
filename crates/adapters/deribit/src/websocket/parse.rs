@@ -906,8 +906,9 @@ pub fn parse_user_trade_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
-    let venue_order_id = VenueOrderId::new(&msg.order_id);
-    let trade_id = TradeId::new(&msg.trade_id);
+    let venue_order_id =
+        VenueOrderId::new_checked(&msg.order_id).context("invalid Deribit fill order_id")?;
+    let trade_id = TradeId::new_checked(&msg.trade_id).context("invalid Deribit fill trade_id")?;
 
     // Deribit marks liquidation-triggered trades with "M" (maker liquidated),
     // "T" (taker liquidated), or "MT" (both). Absent means a normal trade.
@@ -952,13 +953,15 @@ pub fn parse_user_trade_msg(
     let fee_currency = msg.fee_currency.parse::<Currency>()?;
     let commission = Money::from_decimal(msg.fee, fee_currency)?;
 
-    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
-
     let client_order_id = msg
         .label
-        .as_ref()
-        .filter(|l| !l.is_empty())
-        .map(ClientOrderId::new);
+        .as_deref()
+        .filter(|label| !label.is_empty())
+        .map(ClientOrderId::new_checked)
+        .transpose()
+        .context("invalid Deribit fill label")?;
+
+    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
 
     Ok(FillReport::new(
         account_id,
@@ -2742,6 +2745,7 @@ mod tests {
         let fill = parse_user_trade_msg(&trade, &instrument, account_id, ts_init).unwrap();
 
         let wire_trade = &wire[0];
+        assert_eq!(wire_trade["label"].as_str(), Some(""));
         assert_eq!(wire_trade["combo_id"].as_str(), Some("BTC-FS-25DEC26_PERP"));
         assert_eq!(wire_trade["combo_trade_id"].as_str(), Some("307519204"));
         assert_eq!(
@@ -2775,6 +2779,56 @@ mod tests {
         );
         assert_eq!(fill.ts_event, UnixNanos::new(1_790_000_542_307_000_000));
         assert_eq!(fill.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case::empty_order_id("order_id", "")]
+    #[case::empty_trade_id("trade_id", "")]
+    #[case::overlong_trade_id("trade_id", "1234567890123456789012345678901234567")]
+    #[case::whitespace_label("label", " ")]
+    fn test_parse_user_trade_msg_rejects_invalid_identifier(
+        #[case] field: &str,
+        #[case] value: &str,
+    ) {
+        let [mut trade]: [serde_json::Value; 1] =
+            parse_notification_data("ws_user_trades_extra_fields.json");
+        trade[field] = serde_json::json!(value);
+        let trade = serde_json::from_str(&trade.to_string()).unwrap();
+
+        let error = parse_user_trade_msg(
+            &trade,
+            &test_perpetual_instrument(),
+            AccountId::new("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), format!("invalid Deribit fill {field}"));
+    }
+
+    #[rstest]
+    #[case::missing(None, None)]
+    #[case::exact(Some(" O-0001 "), Some(" O-0001 "))]
+    fn test_parse_user_trade_msg_maps_client_label(
+        #[case] label: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let [mut trade]: [DeribitUserTradeMsg; 1] =
+            parse_notification_data("ws_user_trades_extra_fields.json");
+        trade.label = label.map(str::to_owned);
+
+        let fill = parse_user_trade_msg(
+            &trade,
+            &test_perpetual_instrument(),
+            AccountId::new("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fill.client_order_id.as_ref().map(ClientOrderId::as_str),
+            expected
+        );
     }
 
     #[rstest]
