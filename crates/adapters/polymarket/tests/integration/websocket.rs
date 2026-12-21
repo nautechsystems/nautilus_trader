@@ -44,6 +44,7 @@ use nautilus_polymarket::{
         pool::PolymarketMarketConnectionPool,
     },
 };
+use nautilus_testkit::clock::with_clock_hold;
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -66,6 +67,7 @@ struct TestServerState {
     received_user_auth: Arc<tokio::sync::Mutex<Option<Value>>>,
     drop_next_connection: Arc<AtomicBool>,
     ping_count: Arc<AtomicUsize>,
+    frame_received: Arc<tokio::sync::Notify>,
 }
 
 impl Default for TestServerState {
@@ -78,6 +80,7 @@ impl Default for TestServerState {
             received_user_auth: Arc::new(tokio::sync::Mutex::new(None)),
             drop_next_connection: Arc::new(AtomicBool::new(false)),
             ping_count: Arc::new(AtomicUsize::new(0)),
+            frame_received: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -134,6 +137,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
                         .lock()
                         .await
                         .push(text.to_string());
+                    state.frame_received.notify_one();
                 }
 
                 if text == "PING" {
@@ -205,6 +209,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
             }
             Message::Ping(data) => {
                 state.ping_count.fetch_add(1, Ordering::Relaxed);
+
+                state.frame_received.notify_one();
 
                 if socket.send(Message::Pong(data)).await.is_err() {
                     break;
@@ -316,24 +322,20 @@ async fn test_market_heartbeat_uses_control_frames_before_initial_subscription()
     let mut client =
         PolymarketWebSocketClient::new_market(Some(ws_url), false, TransportBackend::default());
 
-    client.connect().await.expect("connect failed");
-    wait_until_active(&client, 2.0).await;
+    with_clock_hold("market heartbeat", async {
+        client.connect().await.expect("connect failed");
+        assert!(client.is_active());
+        tokio::task::yield_now().await;
 
-    tokio::time::advance(Duration::from_secs(10)).await;
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state.ping_count.load(Ordering::Relaxed) > 0
-                    || !state.received_market_texts.lock().await.is_empty()
-            }
-        },
-        Duration::from_secs(1),
-    )
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        state.frame_received.notified().await;
+
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert_eq!(state.ping_count.load(Ordering::Relaxed), 1);
+        assert!(state.received_market_texts.lock().await.is_empty());
+    })
     .await;
-
-    assert_eq!(state.ping_count.load(Ordering::Relaxed), 1);
-    assert!(state.received_market_texts.lock().await.is_empty());
 
     // The handler runs on the global live runtime, so use real time for its shutdown deadlines
     tokio::time::resume();

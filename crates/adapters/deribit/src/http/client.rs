@@ -2701,7 +2701,7 @@ mod tests {
 
     use futures_util::poll;
     use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
-    use nautilus_testkit::http::assert_http_redirect_rejected;
+    use nautilus_testkit::{clock::with_clock_hold, http::assert_http_redirect_rejected};
     use rstest::rstest;
 
     use super::*;
@@ -3232,16 +3232,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn read_retries_without_a_backoff_hint_and_keeps_request_params() {
         let probe = spawn_retry_probe(vec![too_many_requests(None), empty_result()]).await;
-        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
-        let started = tokio::time::Instant::now();
+        let mut config = probe_retry_config(1, 5_000, 5_000);
+        config.immediate_first = true;
+        let client = probe_client(&probe.url, config);
 
-        let response = read_instruments(&client).await.unwrap();
+        let response = with_clock_hold("immediate read retry", read_instruments(&client))
+            .await
+            .unwrap();
         let requests = probe.requests.lock().await.clone();
         probe.server.abort();
 
-        assert!(response.result.is_some());
+        assert_eq!(response.result.unwrap().len(), 0);
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(started.elapsed() < tokio::time::Duration::from_millis(400));
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["method"], "public/get_instruments");
         assert_eq!(requests[0]["params"]["currency"], "BTC");
@@ -3250,83 +3252,103 @@ mod tests {
     }
 
     #[rstest]
+    #[case::http_429(too_many_requests(Some("1")), 1_000)]
+    #[case::non_rpc_json_429(
+        ProbeStep::Status {
+            code: 429,
+            retry_after: Some("1"),
+            body: r#"{"error":"rate limited"}"#,
+        },
+        1_000
+    )]
+    #[case::empty_rpc_429(
+        ProbeStep::Status {
+            code: 429,
+            retry_after: Some("1"),
+            body: r#"{"jsonrpc":"2.0","id":1}"#,
+        },
+        1_000
+    )]
+    #[case::longer_header_on_jsonrpc_429(
+        ProbeStep::Status {
+            code: 429,
+            retry_after: Some("2"),
+            body: r#"{"jsonrpc":"2.0","id":1,"error":{"code":10028,"message":"too_many_requests","data":{"wait":1}}}"#,
+        },
+        2_000
+    )]
     #[tokio::test(start_paused = true)]
-    async fn read_honors_retry_after_on_http_429() {
-        let probe = spawn_retry_probe(vec![too_many_requests(Some("1")), empty_result()]).await;
-        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
-        let started = tokio::time::Instant::now();
+    async fn read_honors_retry_after(#[case] rejected: ProbeStep, #[case] delay_ms: u64) {
+        let probe = spawn_retry_probe(vec![rejected, empty_result()]).await;
+        let mut config = probe_retry_config(1, delay_ms, 5_000);
+        config.immediate_first = true;
+        let client = probe_client(&probe.url, config);
 
-        read_instruments(&client).await.unwrap();
+        let error = with_clock_hold(
+            "read retry at the budget boundary",
+            read_instruments(&client),
+        )
+        .await
+        .unwrap_err();
         probe.server.abort();
 
-        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+        assert!(error.is_retryable());
+        assert_eq!(error.retry_after(), Some(Duration::from_millis(delay_ms)));
+        assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
     }
 
     #[rstest]
     #[tokio::test(start_paused = true)]
-    async fn read_honors_retry_after_on_non_rpc_json_429() {
-        let probe = spawn_retry_probe(vec![
-            ProbeStep::Status {
-                code: 429,
-                retry_after: Some("1"),
-                body: r#"{"error":"rate limited"}"#,
-            },
-            empty_result(),
-        ])
-        .await;
-        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
-        let started = tokio::time::Instant::now();
+    async fn read_waits_for_retry_after_before_starting_the_next_request() {
+        static REJECTION_DECODED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-        read_instruments(&client).await.unwrap();
-        probe.server.abort();
+        #[derive(Debug)]
+        struct RetryProbeResult;
 
-        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
-    }
+        impl<'de> serde::Deserialize<'de> for RetryProbeResult {
+            fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+                if serde::Deserialize::deserialize(source)? {
+                    Ok(Self)
+                } else {
+                    REJECTION_DECODED.notify_one();
+                    Err(serde::de::Error::custom("scripted retryable response"))
+                }
+            }
+        }
 
-    #[rstest]
-    #[tokio::test(start_paused = true)]
-    async fn read_honors_retry_after_on_an_empty_rpc_429() {
-        let probe = spawn_retry_probe(vec![
-            ProbeStep::Status {
-                code: 429,
-                retry_after: Some("1"),
-                body: r#"{"jsonrpc":"2.0","id":1}"#,
-            },
-            empty_result(),
-        ])
-        .await;
-        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
-        let started = tokio::time::Instant::now();
-
-        read_instruments(&client).await.unwrap();
-        probe.server.abort();
-
-        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
-    }
-
-    #[rstest]
-    #[tokio::test(start_paused = true)]
-    async fn read_uses_the_longer_header_on_a_jsonrpc_429() {
         let probe = spawn_retry_probe(vec![
             ProbeStep::Status {
                 code: 429,
                 retry_after: Some("2"),
-                body: r#"{"jsonrpc":"2.0","id":1,"error":{"code":10028,"message":"too_many_requests","data":{"wait":1}}}"#,
+                body: r#"{"jsonrpc":"2.0","id":1,"result":false}"#,
             },
-            empty_result(),
+            ProbeStep::Json(json!({"jsonrpc": "2.0", "id": 2, "result": true})),
         ])
         .await;
         let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
-        let started = tokio::time::Instant::now();
 
-        read_instruments(&client).await.unwrap();
+        with_clock_hold("retry-after dispatch boundary", async {
+            let mut read = pin!(client.send_request::<RetryProbeResult, _>(
+                "public/get_instruments",
+                GetInstrumentsParams::new(crate::common::enums::DeribitCurrency::BTC),
+                false,
+            ));
+            tokio::select! {
+                () = REJECTION_DECODED.notified() => {},
+                result = &mut read => panic!("read completed before receiving the scripted rejection: {result:?}"),
+            }
+
+            tokio::time::advance(Duration::from_millis(1_999)).await;
+            assert!(poll!(&mut read).is_pending());
+            assert_eq!(client.request_id.load(Ordering::SeqCst), 2);
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(read.await.unwrap().result.is_some());
+        }).await;
+
         probe.server.abort();
 
-        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(started.elapsed() >= tokio::time::Duration::from_secs(2));
+        assert_eq!(probe.attempts.load(Ordering::SeqCst), 2);
     }
 
     #[rstest]
@@ -3341,7 +3363,9 @@ mod tests {
         let client = probe_client(&probe.url, probe_retry_config(3, 40, 5_000));
         let started = tokio::time::Instant::now();
 
-        let error = read_instruments(&client).await.unwrap_err();
+        let error = with_clock_hold("over-budget read rejection", read_instruments(&client))
+            .await
+            .unwrap_err();
         probe.server.abort();
 
         assert!(matches!(
@@ -3353,7 +3377,7 @@ mod tests {
         ));
         assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(2)));
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(started.elapsed() < tokio::time::Duration::from_millis(500));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[rstest]
