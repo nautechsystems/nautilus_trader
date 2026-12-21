@@ -468,9 +468,16 @@ fn create_router(state: TestServerState) -> Router {
         .with_state(state)
 }
 
-async fn start_raw_response_server(status: StatusCode, body: &'static str) -> SocketAddr {
+async fn start_raw_response_server(status: StatusCode, body: impl Into<String>) -> SocketAddr {
+    let body = body.into();
     let app = Router::new()
-        .route("/api/v2", post(move || async move { (status, body) }))
+        .route(
+            "/api/v2",
+            post(move || {
+                let body = body.clone();
+                async move { (status, body) }
+            }),
+        )
         .route("/health", get(|| async { "OK" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -484,6 +491,21 @@ async fn start_raw_response_server(status: StatusCode, body: &'static str) -> So
     });
 
     addr
+}
+
+async fn client_with_instrument_response(response: Value) -> DeribitHttpClient {
+    let addr = start_raw_response_server(StatusCode::OK, response.to_string()).await;
+    wait_for_server(addr).await;
+    DeribitHttpClient::new(
+        Some(format!("http://{addr}/api/v2")),
+        DeribitEnvironment::Testnet,
+        5,
+        0,
+        1000,
+        10_000,
+        None,
+    )
+    .unwrap()
 }
 
 async fn get_instrument_from_raw_response(
@@ -680,6 +702,23 @@ async fn test_get_instrument_success() {
 }
 
 #[tokio::test]
+async fn test_request_instrument_rejects_unknown_instrument_type() {
+    let mut response = load_test_data("http_get_instrument.json");
+    response["result"]["instrument_type"] = json!("quanto");
+    let client = client_with_instrument_response(response).await;
+
+    let error = client
+        .request_instrument(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Unsupported Deribit instrument_type \"quanto\""
+    );
+}
+
+#[tokio::test]
 async fn test_get_instrument_invalid_params() {
     let state = TestServerState::default();
     let addr = start_test_server(state.clone()).await;
@@ -806,6 +845,29 @@ async fn test_get_instruments_success() {
             .get("public/get_instruments")
             .expect("Request count should be tracked"),
         1
+    );
+}
+
+#[tokio::test]
+async fn test_request_instruments_skips_unknown_instrument_type() {
+    let mut response = load_test_data("http_get_instruments.json");
+    let rows = response["result"].as_array_mut().unwrap();
+    rows.truncate(2);
+    rows[0]["instrument_type"] = json!("quanto");
+    let client = client_with_instrument_response(response).await;
+
+    let instruments = client
+        .request_instruments(DeribitCurrency::BTC, Some(DeribitProductType::Future))
+        .await
+        .unwrap();
+    let mapped: Vec<_> = instruments
+        .iter()
+        .map(|instrument| (instrument.id(), instrument.is_inverse()))
+        .collect();
+
+    assert_eq!(
+        mapped,
+        vec![(InstrumentId::from("BTC-27DEC24.DERIBIT"), true)]
     );
 }
 

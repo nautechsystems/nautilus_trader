@@ -88,6 +88,11 @@ currency. For inverse USD amounts, the adapter sends the same quantity with eith
 `quote_quantity`. Deribit's `contract_size` converts between `amount` and the optional `contracts` field.
 The Nautilus multiplier is one.
 
+For derivatives, `is_inverse` is true when `instrument_type` is `reversed` and false when the field
+is `linear`, `null`, or omitted. A single-instrument lookup fails on any other string, including an
+empty string. Bulk lookups log a warning and skip that definition while returning the other valid
+instruments.
+
 ### Perpetual futures
 
 Format: `{Currency}-PERPETUAL`
@@ -181,9 +186,8 @@ Examples:
 InstrumentId.from_str("BTC-FS-25DEC26_PERP.DERIBIT")
 ```
 
-The adapter models future combos as `CryptoFuturesSpread`, priced in USD as the spread
-between legs, with crypto settlement currency and `is_inverse` set per the upstream
-`instrument_type`.
+The adapter models future combos as `CryptoFuturesSpread`. It prices the spread between legs in USD
+and uses a crypto settlement currency.
 
 ### Option combos
 
