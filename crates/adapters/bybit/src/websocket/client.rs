@@ -73,6 +73,7 @@ use crate::{
             BybitPositionIdx, BybitProductType, BybitTpSlMode, BybitWsOrderRequestOp,
             resolve_trigger_type,
         },
+        instruments::{option_definition_is_stale, validate_cached_option_price},
         parse::{
             bar_spec_to_bybit_interval, ensure_supported_live_bar_price_type, extract_base_coin,
             extract_raw_symbol, map_time_in_force, spot_leverage, spot_market_unit,
@@ -595,6 +596,7 @@ impl BybitWebSocketClient {
             auth_tracker.clone(),
             self.auth_wait_timeout,
             subscriptions.clone(),
+            Arc::clone(self.order_instruments()),
             self.rate_limiter.clone(),
             Arc::clone(&self.recv_window_ms),
         );
@@ -1051,10 +1053,19 @@ impl BybitWebSocketClient {
         &self.bar_types_cache
     }
 
-    /// Adds an instrument to the shared instruments cache.
+    /// Adds an instrument to the shared instruments cache, retaining a newer option definition.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        self.instruments_cache
-            .insert(instrument.id().symbol.inner(), instrument);
+        let symbol = instrument.id().symbol.inner();
+        if !matches!(instrument, InstrumentAny::CryptoOption(_)) {
+            self.instruments_cache.insert(symbol, instrument);
+            return;
+        }
+
+        self.instruments_cache.rcu(|cache| {
+            if !option_definition_is_stale(cache.get(&symbol), &instrument) {
+                cache.insert(symbol, instrument.clone());
+            }
+        });
     }
 
     /// Returns a snapshot of the instruments cache keyed by symbol.
@@ -1559,7 +1570,8 @@ impl BybitWebSocketClient {
     /// Returns an error if the order request fails or if not authenticated.
     pub async fn place_order(&self, params: BybitWsPlaceOrderParams) -> BybitWsResult<String> {
         let req_id = UUID4::new().to_string();
-        self.place_order_with_id(params, req_id.clone()).await?;
+        self.place_order_with_id(params, req_id.clone(), None)
+            .await?;
         Ok(req_id)
     }
 
@@ -1567,6 +1579,7 @@ impl BybitWebSocketClient {
         &self,
         params: BybitWsPlaceOrderParams,
         req_id: String,
+        option_price_instrument: Option<InstrumentId>,
     ) -> BybitWsResult<()> {
         self.require_authenticated().await?;
         let category = params.category;
@@ -1582,6 +1595,7 @@ impl BybitWebSocketClient {
             weight: 1,
             referer,
             args: vec![serde_json::to_value(params)?],
+            option_price_instrument,
         };
         self.send_cmd(HandlerCommand::SendOrder { command }).await
     }
@@ -1593,7 +1607,8 @@ impl BybitWebSocketClient {
     /// Returns an error if the amend request fails or if not authenticated.
     pub async fn amend_order(&self, params: BybitWsAmendOrderParams) -> BybitWsResult<String> {
         let req_id = UUID4::new().to_string();
-        self.amend_order_with_id(params, req_id.clone()).await?;
+        self.amend_order_with_id(params, req_id.clone(), None)
+            .await?;
         Ok(req_id)
     }
 
@@ -1601,6 +1616,7 @@ impl BybitWebSocketClient {
         &self,
         params: BybitWsAmendOrderParams,
         req_id: String,
+        option_price_instrument: Option<InstrumentId>,
     ) -> BybitWsResult<()> {
         self.require_authenticated().await?;
         let command = BybitWsOrderCommand {
@@ -1610,6 +1626,7 @@ impl BybitWebSocketClient {
             weight: 1,
             referer: None,
             args: vec![serde_json::to_value(params)?],
+            option_price_instrument,
         };
         self.send_cmd(HandlerCommand::SendOrder { command }).await
     }
@@ -1638,6 +1655,7 @@ impl BybitWebSocketClient {
             weight: 1,
             referer: None,
             args: vec![serde_json::to_value(params)?],
+            option_price_instrument: None,
         };
         self.send_cmd(HandlerCommand::SendOrder { command }).await
     }
@@ -1651,12 +1669,14 @@ impl BybitWebSocketClient {
         &self,
         orders: Vec<BybitWsPlaceOrderParams>,
     ) -> BybitWsResult<Vec<String>> {
-        self.batch_place_orders_tracked(orders, |_, _| {}).await
+        self.batch_place_orders_tracked(orders, None, |_, _| {})
+            .await
     }
 
     pub(crate) async fn batch_place_orders_tracked(
         &self,
         orders: Vec<BybitWsPlaceOrderParams>,
+        option_price_instrument: Option<InstrumentId>,
         mut register: impl FnMut(&str, Range<usize>),
     ) -> BybitWsResult<Vec<String>> {
         self.require_authenticated().await?;
@@ -1690,7 +1710,12 @@ impl BybitWebSocketClient {
         for (include, chunk) in chunks {
             let end = start + chunk.len();
             let req_id = UUID4::new().to_string();
-            commands.push(self.build_batch_place_command(chunk, req_id.clone(), include)?);
+            commands.push(self.build_batch_place_command(
+                chunk,
+                req_id.clone(),
+                include,
+                option_price_instrument,
+            )?);
             register(&req_id, start..end);
             req_ids.push(req_id);
             start = end;
@@ -1706,6 +1731,7 @@ impl BybitWebSocketClient {
         orders: Vec<BybitWsPlaceOrderParams>,
         req_id: String,
         include_referer: bool,
+        option_price_instrument: Option<InstrumentId>,
     ) -> BybitWsResult<BybitWsOrderCommand> {
         let category = orders[0].category;
         let order_count = orders.len();
@@ -1760,6 +1786,7 @@ impl BybitWebSocketClient {
             weight: batch_weight(category, order_count),
             referer,
             args: vec![serde_json::to_value(args)?],
+            option_price_instrument,
         })
     }
 
@@ -1781,7 +1808,7 @@ impl BybitWebSocketClient {
 
         let category = Self::batch_category(orders.iter().map(|order| order.category))?;
         let req_ids = Self::batch_request_ids(category, orders.len());
-        self.batch_amend_orders_with_ids(orders, req_ids.clone())
+        self.batch_amend_orders_with_ids(orders, req_ids.clone(), None)
             .await?;
         Ok(req_ids)
     }
@@ -1790,6 +1817,7 @@ impl BybitWebSocketClient {
         &self,
         orders: Vec<BybitWsAmendOrderParams>,
         req_ids: Vec<String>,
+        option_price_instrument: Option<InstrumentId>,
     ) -> BybitWsResult<()> {
         self.require_authenticated().await?;
         let category = Self::batch_category(orders.iter().map(|order| order.category))?;
@@ -1802,7 +1830,11 @@ impl BybitWebSocketClient {
 
         let mut commands = Vec::with_capacity(req_ids.len());
         for (orders, req_id) in orders.chunks(chunk_limit).zip(req_ids) {
-            commands.push(Self::build_batch_amend_command(orders.to_vec(), req_id)?);
+            commands.push(Self::build_batch_amend_command(
+                orders.to_vec(),
+                req_id,
+                option_price_instrument,
+            )?);
         }
         self.send_cmd(HandlerCommand::SendOrders { commands }).await
     }
@@ -1810,6 +1842,7 @@ impl BybitWebSocketClient {
     fn build_batch_amend_command(
         orders: Vec<BybitWsAmendOrderParams>,
         req_id: String,
+        option_price_instrument: Option<InstrumentId>,
     ) -> BybitWsResult<BybitWsOrderCommand> {
         let category = orders[0].category;
         let order_count = orders.len();
@@ -1843,6 +1876,7 @@ impl BybitWebSocketClient {
             weight: batch_weight(category, order_count),
             referer: None,
             args: vec![serde_json::to_value(args)?],
+            option_price_instrument,
         })
     }
 
@@ -1923,14 +1957,18 @@ impl BybitWebSocketClient {
             weight: batch_weight(category, order_count),
             referer: None,
             args: vec![serde_json::to_value(args)?],
+            option_price_instrument: None,
         })
     }
 
     /// Submits an order using Nautilus domain objects.
     ///
+    /// Loads explicit option price rules from the trade client's instrument cache.
+    ///
     /// # Errors
     ///
-    /// Returns an error if order submission fails or if not authenticated.
+    /// Returns an error if the session is unauthenticated, the option price is invalid,
+    /// the required instrument is missing, or submission fails.
     #[expect(clippy::too_many_arguments)]
     pub async fn submit_order(
         &self,
@@ -1953,6 +1991,11 @@ impl BybitWebSocketClient {
         bbo_level: Option<String>,
         smp_type: Option<BybitOrderSmpType>,
     ) -> BybitWsResult<String> {
+        let use_cash_price = bbo_side_type.is_none();
+        if use_cash_price {
+            self.validate_order_price(product_type, instrument_id, price)?;
+        }
+
         let params = self.build_place_order_params(
             product_type,
             instrument_id,
@@ -1976,14 +2019,23 @@ impl BybitWebSocketClient {
             smp_type,
         )?;
 
-        self.place_order(params).await
+        let req_id = UUID4::new().to_string();
+        let option_price_instrument =
+            (product_type == BybitProductType::Option && use_cash_price && price.is_some())
+                .then_some(instrument_id);
+        self.place_order_with_id(params, req_id.clone(), option_price_instrument)
+            .await?;
+        Ok(req_id)
     }
 
     /// Modifies an existing order using Nautilus domain objects.
     ///
+    /// Loads explicit option price rules from the trade client's instrument cache.
+    ///
     /// # Errors
     ///
-    /// Returns an error if modification fails or if not authenticated.
+    /// Returns an error if the session is unauthenticated, the option price is invalid,
+    /// the required instrument is missing, or modification fails.
     pub async fn modify_order(
         &self,
         product_type: BybitProductType,
@@ -1993,6 +2045,8 @@ impl BybitWebSocketClient {
         quantity: Option<Quantity>,
         price: Option<Price>,
     ) -> BybitWsResult<String> {
+        self.validate_order_price(product_type, instrument_id, price)?;
+
         let params = self.build_amend_order_params(
             product_type,
             instrument_id,
@@ -2002,7 +2056,28 @@ impl BybitWebSocketClient {
             price,
         )?;
 
-        self.amend_order(params).await
+        let req_id = UUID4::new().to_string();
+        let option_price_instrument =
+            (product_type == BybitProductType::Option && price.is_some()).then_some(instrument_id);
+        self.amend_order_with_id(params, req_id.clone(), option_price_instrument)
+            .await?;
+        Ok(req_id)
+    }
+
+    fn validate_order_price(
+        &self,
+        product_type: BybitProductType,
+        instrument_id: InstrumentId,
+        price: Option<Price>,
+    ) -> BybitWsResult<()> {
+        validate_cached_option_price(self.order_instruments(), product_type, instrument_id, price)
+            .map_err(|e| BybitWsError::ClientError(format!("{e:#}")))
+    }
+
+    fn order_instruments(&self) -> &Arc<AtomicMap<Ustr, InstrumentAny>> {
+        self.http_client
+            .as_ref()
+            .map_or(&self.instruments_cache, |http| &http.instruments_cache)
     }
 
     /// Cancels an order using Nautilus domain objects.
@@ -2323,7 +2398,8 @@ mod tests {
     use crate::{
         common::{
             enums::{BybitMarketUnit, BybitTimeInForce},
-            testing::load_test_json,
+            parse::parse_option_instrument,
+            testing::{eth_option_definition, eth_option_instrument, load_test_json},
         },
         websocket::{messages::BybitWsFrame, parse_bybit_ws_frame},
     };
@@ -2477,6 +2553,7 @@ mod tests {
             weight: 1,
             referer: None,
             args: vec![serde_json::json!({"category": "linear"})],
+            option_price_instrument: None,
         };
 
         client
@@ -2854,6 +2931,131 @@ mod tests {
         assert!(cmd_rx.try_recv().is_err());
     }
 
+    #[rstest]
+    fn standalone_option_caches_retain_newer_price_steps() {
+        let http = trade_http_client();
+        let ws = BybitWebSocketClient::new_public(None, 30);
+        let previous = eth_option_instrument(1.into());
+        let instrument_id = previous.id();
+        let mut changed = eth_option_definition();
+        let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+        steps[0].max = "4".to_string();
+        steps[1].min = "4".to_string();
+        let current = parse_option_instrument(&changed, 2.into(), 2.into()).unwrap();
+        for instrument in [current, previous] {
+            http.cache_instrument(instrument.clone());
+            ws.cache_instrument(instrument);
+        }
+
+        let price = Some(Price::from("4.79"));
+        let product = BybitProductType::Option;
+        let expected = "Bybit option price 4.79 must be a multiple of tick size 0.1";
+        assert_eq!(
+            http.validate_order_price(product, instrument_id, price)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            ws.validate_order_price(product, instrument_id, price)
+                .unwrap_err()
+                .to_string(),
+            format!("Client error: {expected}")
+        );
+    }
+
+    #[rstest]
+    #[case::fine("4.79", true)]
+    #[case::off_grid("5.01", false)]
+    #[tokio::test]
+    async fn option_domain_order_prices_validate_before_send(
+        #[case] price: &str,
+        #[case] sent: bool,
+        #[values(true, false)] create: bool,
+    ) {
+        let http = trade_http_client();
+        let instrument = eth_option_instrument(0.into());
+        let instrument_id = instrument.id();
+        http.cache_instrument(instrument);
+        let ws_client = BybitWebSocketClient::new_trade(
+            BybitEnvironment::Testnet,
+            http,
+            None,
+            20,
+            TransportBackend::default(),
+            None,
+        );
+        ws_client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Active.as_u8(), Ordering::Release);
+        ws_client.auth_tracker.succeed();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write().await = cmd_tx;
+        let order_id = ClientOrderId::from("standalone-option-order");
+        let product = BybitProductType::Option;
+        let order_price = Some(Price::from(price));
+
+        let result = if create {
+            ws_client
+                .submit_order(
+                    product,
+                    instrument_id,
+                    order_id,
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    Quantity::from("0.5"),
+                    false,
+                    None,
+                    order_price,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        } else {
+            ws_client
+                .modify_order(product, instrument_id, order_id, None, None, order_price)
+                .await
+        };
+
+        if sent {
+            let request_id = result.unwrap();
+
+            let HandlerCommand::SendOrder { command } = cmd_rx.try_recv().unwrap() else {
+                panic!("expected standalone option order");
+            };
+
+            let op = if create {
+                BybitWsOrderRequestOp::Create
+            } else {
+                BybitWsOrderRequestOp::Amend
+            };
+
+            assert_eq!(command.req_id, request_id);
+            assert_eq!(command.op, op);
+            assert_eq!(command.args[0]["symbol"], "ETH-24SEP27-7000-C-USDT");
+            assert_eq!(command.args[0]["price"], price);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Bybit option price 5.01 must be a multiple of tick size 0.1")
+            );
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn option_batch_chunks_preserve_request_correlation() {
         let client = BybitWebSocketClient::new_trade(
@@ -2959,7 +3161,7 @@ mod tests {
             BybitWebSocketClient::batch_request_ids(BybitProductType::Option, amend_orders.len());
 
         client
-            .batch_amend_orders_with_ids(amend_orders, amend_req_ids.clone())
+            .batch_amend_orders_with_ids(amend_orders, amend_req_ids.clone(), None)
             .await
             .unwrap();
 
@@ -3127,7 +3329,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let command = client
-            .build_batch_place_command(orders, "req-smp-batch".to_string(), true)
+            .build_batch_place_command(orders, "req-smp-batch".to_string(), true, None)
             .expect("failed to build batch command");
 
         let items = batch_nested_items(&command);

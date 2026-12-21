@@ -845,6 +845,35 @@ from Bybit's per-contract option market data.
 Bar (kline) data is not available for options. Bybit does not provide kline
 streams for this product type.
 
+Option book prices, quotes, and live trades use the instrument's price precision. A price
+that requires more decimal places produces a parse error, including on a live block trade.
+A recent trade response can use a higher precision to preserve prices from an earlier tick
+size. Separate responses can use different precisions. Mark and index prices retain the
+reported value at the build's fixed-point precision. Order and fill reports retain exact
+representable prices that exceed the instrument's precision.
+
+#### Option price increments
+
+Bybit can set a different tick size for each option premium range.
+
+- The **tick size bands** in `info["tick_size_steps"]` come from Bybit's `priceFilter.tickSizeStep`.
+  The fields `min`, `max`, and `tickSize` use decimal strings. Each range is `(min, max]`.
+  The final band also accepts `""` for `max` to indicate no upper bound.
+  See [Bybit V5 instruments info](https://bybit-exchange.github.io/docs/v5/market/instrument).
+- The adapter **rejects invalid order prices before sending**. A price must be a positive multiple of
+  the tick size for its range, or of `price_increment` if the instrument has no bands. A nonblank
+  `order_iv` skips the cash price check on submission. An amend with an explicit price always checks
+  that price.
+- To **construct an exact fine-band price**, use `Price.from_str("4.79")` in Python or
+  `Price::from("4.79")` in Rust. The instrument's `price_precision` covers the scalar and band ticks.
+  `make_price`, `next_bid_price`, and `next_ask_price` use the scalar `price_increment`. For an ETH
+  option with a scalar increment of 0.10, `make_price` rounds 4.79 to 4.80.
+- For **standalone HTTP orders and amends**, load the instrument with `request_instruments` on the
+  HTTP client that handles the order. If you load the definition separately, use that client's
+  `cache_instrument` method. WebSocket domain methods for priced orders and amends use the HTTP cache
+  attached by `new_trade`. For a WebSocket client without an attached HTTP client, use the WebSocket
+  client's `cache_instrument`.
+
 #### Options order parameters
 
 In addition to the standard order parameters, option orders accept:

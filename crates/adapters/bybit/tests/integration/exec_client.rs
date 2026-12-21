@@ -37,7 +37,7 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ExecutionReport,
             GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, QueryAccount, SubmitOrder,
+            ModifyOrder, QueryAccount, SubmitOrder, SubmitOrderList,
         },
         system::SocketState,
     },
@@ -60,14 +60,14 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
         VenueOrderId,
     },
-    instruments::stubs::crypto_perpetual_ethusdt,
+    instruments::{Instrument, stubs::crypto_perpetual_ethusdt},
     orders::{
-        LimitIfTouchedOrder, MarketIfTouchedOrder, MarketOrder, Order, OrderAny, StopLimitOrder,
-        StopMarketOrder, TrailingStopMarketOrder, builder::OrderTestBuilder,
+        LimitIfTouchedOrder, MarketIfTouchedOrder, MarketOrder, Order, OrderAny, OrderList,
+        StopLimitOrder, StopMarketOrder, TrailingStopMarketOrder, builder::OrderTestBuilder,
         stubs::TestOrderEventStubs,
     },
     reports::{FillReport, PositionStatusReport},
-    types::{AccountBalance, Currency, Money, Price, Quantity},
+    types::{AccountBalance, Currency, Money, Price, Quantity, fixed::FIXED_PRECISION},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
@@ -82,6 +82,7 @@ use crate::{
             BybitEnvironment, BybitMarginMode, BybitOrderSmpType, BybitPositionMode,
             BybitProductType,
         },
+        testing::eth_option_instrument,
     },
     config::BybitExecutionClientConfig,
     data_types::{BybitMarginBorrowResult, BybitMarginRepayResult, BybitMarginStatusResult},
@@ -1722,6 +1723,173 @@ async fn test_exec_client_submit_order_sends_configured_smp_type(
 }
 
 #[rstest]
+#[case::ws_single(false, false, "4.79", None, true)]
+#[case::ws_single_off_grid(false, false, "5.01", None, false)]
+#[case::ws_batch(false, true, "4.79", None, true)]
+#[case::ws_batch_off_grid(false, true, "5.01", None, false)]
+#[case::ws_iv_batch(false, true, "5.01", Some("0.5"), true)]
+#[case::demo_single(true, false, "4.79", None, true)]
+#[case::demo_batch(true, true, "4.79", None, true)]
+#[case::demo_batch_off_grid(true, true, "5.01", None, false)]
+#[tokio::test]
+async fn test_exec_client_option_submit_uses_price_steps(
+    #[case] demo: bool,
+    #[case] batch: bool,
+    #[case] price: &str,
+    #[case] order_iv: Option<&str>,
+    #[case] sent: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = if demo {
+        create_test_demo_exec_config(addr)
+    } else {
+        create_test_exec_config(addr)
+    };
+
+    config.product_types = vec![BybitProductType::Option];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let ts = client.clock.get_time_ns();
+    let instrument = eth_option_instrument(ts);
+    let instrument_id = instrument.id();
+    let symbol = instrument.raw_symbol();
+    client.on_instrument(instrument);
+    let trader_id = TraderId::from("TESTER-001");
+    let strategy_id = StrategyId::from("S-001");
+    let client_id = *BYBIT_CLIENT_ID;
+    let client_order_id = ClientOrderId::from("option-price-test");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(trader_id)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .quantity(Quantity::from("0.5"))
+        .price(Price::from(price))
+        .build();
+    let init = order.init_event().clone();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client_id), false)
+        .unwrap();
+    let params = order_iv.map(|iv| Params::new([("order_iv".to_string(), json!(iv))].into()));
+
+    if batch {
+        let list = OrderList::new(
+            OrderListId::from("option-price-list"),
+            instrument_id,
+            strategy_id,
+            vec![client_order_id],
+            ts,
+        );
+
+        let cmd = SubmitOrderList::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            list,
+            vec![init],
+            None,
+            None,
+            params,
+            UUID4::new(),
+            ts,
+            None,
+        );
+
+        client.submit_order_list(cmd).unwrap();
+    } else {
+        let cmd = SubmitOrder::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            init,
+            None,
+            None,
+            params,
+            UUID4::new(),
+            ts,
+            None,
+        );
+
+        client.submit_order(cmd).unwrap();
+    }
+
+    let outcome = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            ExecutionEvent::Order(
+                event @ (OrderEventAny::Submitted(_) | OrderEventAny::Denied(_)),
+            ) if event.client_order_id() == client_order_id => Some(event),
+            _ => None,
+        })
+        .expect("expected a submission outcome");
+
+    if sent {
+        assert!(matches!(outcome, OrderEventAny::Submitted(_)));
+
+        let requests = if demo {
+            &state.place_order_payloads
+        } else {
+            &state.trade_order_payloads
+        };
+
+        wait_until_async(
+            || async { requests.lock().await.len() == 1 },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let request = requests.lock().await[0].clone();
+
+        let payload = if demo {
+            assert_eq!(request["category"], "option");
+            &request
+        } else {
+            ws_option_order_entry(&request, batch, ["order.create", "order.create-batch"])
+        };
+
+        assert_eq!(payload["symbol"], symbol.as_str());
+        assert_eq!(payload["orderLinkId"], client_order_id.as_str());
+        assert_eq!(payload["qty"], "0.5");
+        assert_eq!(payload["price"], price);
+        assert_eq!(payload.get("orderIv").and_then(Value::as_str), order_iv);
+    } else {
+        let OrderEventAny::Denied(denied) = outcome else {
+            panic!("expected local price denial, found {outcome:?}");
+        };
+
+        assert!(
+            denied
+                .reason
+                .contains("Bybit option price 5.01 must be a multiple of tick size 0.1")
+        );
+        assert!(state.place_order_payloads.lock().await.is_empty());
+        assert!(state.trade_order_payloads.lock().await.is_empty());
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+fn ws_option_order_entry<'a>(payload: &'a Value, batch: bool, operations: [&str; 2]) -> &'a Value {
+    let args = &payload["args"][0];
+    assert_eq!(args["category"], "option");
+
+    if batch {
+        assert_eq!(payload["op"], operations[1]);
+        let orders = args["request"].as_array().unwrap();
+        assert_eq!(orders.len(), 1);
+        return &orders[0];
+    }
+
+    assert_eq!(payload["op"], operations[0]);
+    args
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_exec_client_trade_rate_limit_emits_no_terminal_rejection() {
     let _capture = client_logging::capture_logs().await;
@@ -2551,7 +2719,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
             canceled["result"]["list"][0]["avgPrice"] = json!("3930.41");
         }
 
-        state.cancel_order_reports.lock().await.insert(
+        state.order_query_responses.lock().await.insert(
             venue_order_id.to_string(),
             VecDeque::from([empty.clone(), empty, open, canceled]),
         );
@@ -2747,7 +2915,7 @@ async fn test_exec_client_demo_cancel_filled_confirmation_emits_no_event() {
     order["avgPrice"] = json!("3930.41");
     order["leavesQty"] = json!("0");
     state
-        .cancel_order_reports
+        .order_query_responses
         .lock()
         .await
         .insert("open-order-1".to_string(), VecDeque::from([response]));
@@ -3150,6 +3318,144 @@ async fn test_exec_client_modify_order_payload(
 }
 
 #[rstest]
+#[case::demo_single(true, false, Some("4.79"), None, None)]
+#[case::demo_batch(true, true, Some("4.79"), None, None)]
+#[case::demo_quantity_only(true, false, None, Some("0.5"), None)]
+#[case::ws_single(false, false, Some("4.79"), None, None)]
+#[case::ws_batch(false, true, Some("4.79"), None, None)]
+#[case::ws_iv_only(false, true, None, None, Some("0.5"))]
+#[tokio::test]
+async fn test_exec_client_option_amends_use_price_steps(
+    #[case] demo: bool,
+    #[case] batch: bool,
+    #[case] price: Option<&str>,
+    #[case] qty: Option<&str>,
+    #[case] order_iv: Option<&str>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = if demo {
+        create_test_demo_exec_config(addr)
+    } else {
+        create_test_exec_config(addr)
+    };
+
+    config.product_types = vec![BybitProductType::Option];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    client.start().unwrap();
+
+    let ts = client.clock.get_time_ns();
+    let instrument = eth_option_instrument(ts);
+    let instrument_id = instrument.id();
+    let symbol = instrument.raw_symbol();
+    client.on_instrument(instrument);
+    let trader_id = TraderId::from("TESTER-001");
+    let strategy_id = StrategyId::from("S-001");
+    let client_id = *BYBIT_CLIENT_ID;
+    let invalid_order = ClientOrderId::from("invalid-option-amend");
+    let valid_order = ClientOrderId::from("valid-option-amend");
+
+    let amend = |order_id, venue_id, price: Option<Price>, qty, order_iv: Option<&str>| {
+        let params = order_iv.map(|iv| Params::new([("order_iv".to_string(), json!(iv))].into()));
+
+        ModifyOrder::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            instrument_id,
+            order_id,
+            Some(VenueOrderId::from(venue_id)),
+            qty,
+            price,
+            None,
+            UUID4::new(),
+            ts,
+            params,
+            None,
+        )
+    };
+
+    let invalid = amend(
+        invalid_order,
+        "venue-invalid",
+        Some(Price::from("5.01")),
+        None,
+        None,
+    );
+    let valid = amend(
+        valid_order,
+        "venue-valid",
+        price.map(Price::from),
+        qty.map(Quantity::from),
+        order_iv,
+    );
+    let denied_command_id = invalid.command_id;
+
+    if batch {
+        let cmd = BatchModifyOrders::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            instrument_id,
+            vec![invalid, valid],
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+
+        client.batch_modify_orders(cmd).unwrap();
+    } else {
+        client.modify_order(invalid).unwrap();
+        client.modify_order(valid).unwrap();
+    }
+
+    let denied = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) => Some(denied),
+            _ => None,
+        })
+        .expect("expected a local modify denial");
+
+    let requests = if demo {
+        &state.amend_order_payloads
+    } else {
+        &state.trade_order_payloads
+    };
+
+    wait_until_async(
+        || async { requests.lock().await.len() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let request = requests.lock().await[0].clone();
+
+    let payload = if demo {
+        assert_eq!(request["category"], "option");
+        &request
+    } else {
+        ws_option_order_entry(&request, batch, ["order.amend", "order.amend-batch"])
+    };
+
+    assert_eq!(denied.instrument_id, instrument_id);
+    assert_eq!(denied.client_order_id, invalid_order);
+    assert_eq!(denied.causation_id, Some(denied_command_id));
+    assert_eq!(
+        denied.reason.as_str(),
+        "Bybit option price 5.01 must be a multiple of tick size 0.1"
+    );
+    assert_eq!(payload["symbol"], symbol.as_str());
+    assert_eq!(payload["orderId"], "venue-valid");
+    assert_eq!(payload.get("price").and_then(Value::as_str), price);
+    assert_eq!(payload.get("qty").and_then(Value::as_str), qty);
+    assert_eq!(payload.get("orderIv").and_then(Value::as_str), order_iv);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] demo: bool) {
     let (addr, state) = start_test_server().await.unwrap();
@@ -3517,6 +3823,87 @@ async fn test_exec_client_demo_modify_whole_http_failure_does_not_reject() {
     client.modify_order(cmd).unwrap();
 
     assert_no_modify_rejected(&mut rx, Duration::from_millis(300)).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_demo_option_amend_report_parse_failure_stays_in_flight() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_demo_exec_config(addr);
+    config.product_types = vec![BybitProductType::Option];
+    let (mut client, mut events, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    client.start().unwrap();
+    let ts = client.clock.get_time_ns();
+    let instrument = eth_option_instrument(ts);
+    let instrument_id = instrument.id();
+    let raw_symbol = instrument.raw_symbol();
+    client.on_instrument(instrument);
+
+    let venue_order_id = VenueOrderId::from("option-amend-acknowledged");
+    let client_order_id = ClientOrderId::from("option-amend-report-failure");
+    let mut report = load_test_data("http_get_orders_realtime.json");
+    report["result"]["category"] = json!("option");
+    report["result"]["list"].as_array_mut().unwrap().truncate(1);
+    let entry = &mut report["result"]["list"][0];
+    entry["symbol"] = json!(raw_symbol.as_str());
+    entry["orderId"] = json!(venue_order_id.as_str());
+    entry["orderLinkId"] = json!(client_order_id.as_str());
+    let excess = "0".repeat(usize::from(FIXED_PRECISION) - 2);
+    entry["price"] = json!(format!("4.79{excess}1"));
+    state.acknowledge_amend_order.store(true, Ordering::Relaxed);
+    state
+        .order_query_responses
+        .lock()
+        .await
+        .insert(venue_order_id.to_string(), VecDeque::from([report]));
+    let queries = state.orders_realtime_requests.load(Ordering::Relaxed);
+
+    let cmd = ModifyOrder::new(
+        TraderId::from("TESTER-001"),
+        Some(*BYBIT_CLIENT_ID),
+        StrategyId::from("S-001"),
+        instrument_id,
+        client_order_id,
+        Some(venue_order_id),
+        None,
+        Some(Price::from("4.79")),
+        None,
+        UUID4::new(),
+        ts,
+        None,
+        None,
+    );
+
+    client.modify_order(cmd).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks.all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(
+        state.amend_order_payloads.lock().await.as_slice(),
+        &[json!({
+            "category": "option",
+            "symbol": raw_symbol.as_str(),
+            "orderId": venue_order_id.as_str(),
+            "price": "4.79",
+        })]
+    );
+    assert_eq!(
+        state.orders_realtime_requests.load(Ordering::Relaxed),
+        queries + 1
+    );
+
+    for event in std::iter::from_fn(|| events.try_recv().ok()) {
+        if let ExecutionEvent::Order(event) = event {
+            assert_ne!(event.client_order_id(), client_order_id, "{event:?}");
+        }
+    }
 
     client.disconnect().await.unwrap();
 }

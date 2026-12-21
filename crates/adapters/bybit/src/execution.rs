@@ -86,6 +86,7 @@ use crate::{
             BybitOrderSmpType, BybitOrderType, BybitPositionIdx, BybitPositionMode,
             BybitProductType, BybitTpSlMode, resolve_trigger_type,
         },
+        instruments::cash_order_price,
         parse::{
             BybitTpSlParams, bybit_rejection_due_post_only, extract_raw_symbol, get_price_str,
             make_hedge_venue_position_id, map_time_in_force, nanos_to_millis,
@@ -995,6 +996,26 @@ impl BybitExecutionClient {
         }
     }
 
+    fn validate_submit_params(
+        &self,
+        order: &OrderAny,
+        product_type: BybitProductType,
+        tp_sl: &BybitTpSlParams,
+    ) -> Result<(), OrderDeniedReason> {
+        Self::validate_bbo_params(order, product_type, tp_sl).map_err(|e| {
+            OrderDeniedReason::ValidationFailed {
+                detail: e.to_string(),
+            }
+        })?;
+
+        let price = cash_order_price(order.price(), tp_sl.order_iv.as_deref());
+        self.http_client
+            .validate_order_price(product_type, order.instrument_id(), price)
+            .map_err(|e| OrderDeniedReason::ValidationFailed {
+                detail: format!("{e:#}"),
+            })
+    }
+
     fn validate_bbo_params(
         order: &OrderAny,
         product_type: BybitProductType,
@@ -1135,7 +1156,8 @@ fn submit_rejection_reason(error: &anyhow::Error) -> Option<&str> {
     for cause in error.chain() {
         if let Some(submit_error) = cause.downcast_ref::<BybitSubmitOrderError>() {
             return match submit_error {
-                BybitSubmitOrderError::Rejected { reason } => Some(reason.as_str()),
+                BybitSubmitOrderError::NotSent { reason }
+                | BybitSubmitOrderError::Rejected { reason } => Some(reason.as_str()),
                 BybitSubmitOrderError::MissingOrderId
                 | BybitSubmitOrderError::PostSubmitLookup { .. } => None,
             };
@@ -2054,10 +2076,7 @@ impl ExecutionClient for BybitExecutionClient {
             }
         };
 
-        if let Err(e) = Self::validate_bbo_params(&order, product_type, &tp_sl) {
-            let denied = OrderDeniedReason::ValidationFailed {
-                detail: e.to_string(),
-            };
+        if let Err(denied) = self.validate_submit_params(&order, product_type, &tp_sl) {
             self.emitter.emit_order_denied(&order, &denied.to_string());
             return Ok(());
         }
@@ -2205,10 +2224,17 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![None],
                     PendingOperation::Place,
                     Vec::new(),
+                    None,
                 ),
             );
 
-            if let Err(e) = ws_trade.place_order_with_id(params, req_id.clone()).await {
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
+
+            if let Err(e) = ws_trade
+                .place_order_with_id(params, req_id.clone(), option_price_instrument)
+                .await
+            {
                 dispatch_state.pending_requests.remove(&req_id);
                 dispatch_state.cleanup_rejected_order(client_order_id);
                 let reason = e.to_string();
@@ -2308,14 +2334,12 @@ impl ExecutionClient for BybitExecutionClient {
                     break;
                 }
 
-                if let Err(e) = Self::validate_bbo_params(&order, product_type, &tp_sl) {
-                    denial = Some((
-                        *cid,
-                        OrderDeniedReason::ValidationFailed {
-                            detail: e.to_string(),
-                        },
-                        list_denied,
-                    ));
+                let validation =
+                    validate_option_batch_instrument(instrument_id, order.instrument_id())
+                        .and_then(|()| self.validate_submit_params(&order, product_type, &tp_sl));
+
+                if let Err(reason) = validation {
+                    denial = Some((*cid, reason, list_denied));
                     break;
                 }
 
@@ -2512,16 +2536,23 @@ impl ExecutionClient for BybitExecutionClient {
 
         self.spawn_task("submit_order_list", async move {
             let mut req_ids = Vec::new();
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
+
             if let Err(e) = ws_trade
-                .batch_place_orders_tracked(order_params, |req_id, range| {
-                    let ids = client_order_ids[range].to_vec();
-                    let venue_ids = vec![None; ids.len()];
-                    req_ids.push(req_id.to_owned());
-                    dispatch_state.pending_requests.insert(
-                        req_id.to_owned(),
-                        (ids, venue_ids, PendingOperation::Place, Vec::new()),
-                    );
-                })
+                .batch_place_orders_tracked(
+                    order_params,
+                    option_price_instrument,
+                    |req_id, range| {
+                        let ids = client_order_ids[range].to_vec();
+                        let venue_ids = vec![None; ids.len()];
+                        req_ids.push(req_id.to_owned());
+                        dispatch_state.pending_requests.insert(
+                            req_id.to_owned(),
+                            (ids, venue_ids, PendingOperation::Place, Vec::new(), None),
+                        );
+                    },
+                )
                 .await
             {
                 for req_id in req_ids {
@@ -2563,17 +2594,22 @@ impl ExecutionClient for BybitExecutionClient {
             .and_then(|p| p.get("order_iv"))
             .is_some();
 
-        if self.config.environment == BybitEnvironment::Demo && has_order_iv {
-            log::warn!(
-                "Modify command failed local validation for {client_order_id}: {}",
-                "Option params (order_iv) are not supported in demo mode",
-            );
+        let validation = if self.config.environment == BybitEnvironment::Demo && has_order_iv {
+            Err("Option params (order_iv) are not supported in demo mode".to_string())
+        } else {
+            self.http_client
+                .validate_order_price(product_type, instrument_id, cmd.price)
+                .map_err(|e| format!("{e:#}"))
+        };
+
+        if let Err(reason) = validation {
+            log::warn!("Modify command failed local validation for {client_order_id}: {reason}");
             emitter.emit_order_modify_denied_event(
                 strategy_id,
                 instrument_id,
                 client_order_id,
                 venue_order_id,
-                "Option params (order_iv) are not supported in demo mode",
+                &reason,
                 clock.get_time_ns(),
                 Some(cmd.command_id),
             );
@@ -2667,6 +2703,9 @@ impl ExecutionClient for BybitExecutionClient {
 
         self.spawn_task("modify_order", async move {
             let req_id = UUID4::new().to_string();
+            let option_price_instrument = (product_type == BybitProductType::Option
+                && cmd.price.is_some())
+            .then_some(instrument_id);
             dispatch_state.pending_requests.insert(
                 req_id.clone(),
                 (
@@ -2674,10 +2713,14 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![venue_order_id],
                     PendingOperation::Amend,
                     vec![Some(cmd.command_id)],
+                    option_price_instrument.map(|id| (id, vec![strategy_id])),
                 ),
             );
 
-            if let Err(e) = ws_trade.amend_order_with_id(params, req_id.clone()).await {
+            if let Err(e) = ws_trade
+                .amend_order_with_id(params, req_id.clone(), option_price_instrument)
+                .await
+            {
                 dispatch_state.pending_requests.remove(&req_id);
                 emitter.emit_order_modify_denied_event(
                     strategy_id,
@@ -2722,7 +2765,16 @@ impl ExecutionClient for BybitExecutionClient {
         let mut command_ids = Vec::with_capacity(cmd.modifies.len());
 
         for modify in &cmd.modifies {
-            match Self::build_ws_amend_params(modify, product_type, raw_symbol) {
+            let params = validate_option_batch_instrument(instrument_id, modify.instrument_id)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    self.http_client
+                        .validate_order_price(product_type, instrument_id, modify.price)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .and_then(|()| Self::build_ws_amend_params(modify, product_type, raw_symbol));
+
+            match params {
                 Ok(params) => {
                     amend_params.push(params);
                     strategy_ids.push(modify.strategy_id);
@@ -2737,7 +2789,7 @@ impl ExecutionClient for BybitExecutionClient {
                     );
                     emitter.emit_order_modify_denied_event(
                         modify.strategy_id,
-                        instrument_id,
+                        modify.instrument_id,
                         modify.client_order_id,
                         modify.venue_order_id,
                         &reason,
@@ -2758,31 +2810,35 @@ impl ExecutionClient for BybitExecutionClient {
         self.spawn_task("batch_modify_orders", async move {
             let req_ids = BybitWebSocketClient::batch_request_ids(product_type, amend_params.len());
             let chunk_limit = batch_send_limit(product_type);
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
 
-            for (req_id, ((chunk_cids, chunk_voids), chunk_commands)) in req_ids.iter().zip(
-                client_order_ids
-                    .chunks(chunk_limit)
-                    .map(|chunk| chunk.to_vec())
-                    .zip(
-                        venue_order_ids
-                            .chunks(chunk_limit)
-                            .map(|chunk| chunk.to_vec()),
-                    )
-                    .zip(command_ids.chunks(chunk_limit)),
-            ) {
+            for (index, req_id) in req_ids.iter().enumerate() {
+                let start = index * chunk_limit;
+                let end = (start + chunk_limit).min(amend_params.len());
+                let range = start..end;
+                let option_amend_owners = option_price_instrument
+                    .filter(|_| {
+                        amend_params[range.clone()]
+                            .iter()
+                            .any(|entry| entry.price.is_some())
+                    })
+                    .map(|id| (id, strategy_ids[range.clone()].to_vec()));
+
                 dispatch_state.pending_requests.insert(
                     req_id.clone(),
                     (
-                        chunk_cids,
-                        chunk_voids,
+                        client_order_ids[range.clone()].to_vec(),
+                        venue_order_ids[range.clone()].to_vec(),
                         PendingOperation::Amend,
-                        chunk_commands.iter().copied().map(Some).collect(),
+                        command_ids[range].iter().copied().map(Some).collect(),
+                        option_amend_owners,
                     ),
                 );
             }
 
             if let Err(e) = ws_trade
-                .batch_amend_orders_with_ids(amend_params, req_ids.clone())
+                .batch_amend_orders_with_ids(amend_params, req_ids.clone(), option_price_instrument)
                 .await
             {
                 for req_id in req_ids {
@@ -2905,6 +2961,7 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![venue_order_id],
                     PendingOperation::Cancel,
                     vec![Some(cmd.command_id)],
+                    None,
                 ),
             );
 
@@ -3116,6 +3173,7 @@ impl ExecutionClient for BybitExecutionClient {
                         chunk_voids,
                         PendingOperation::Cancel,
                         chunk_commands.iter().copied().map(Some).collect(),
+                        None,
                     ),
                 );
             }
@@ -3185,6 +3243,25 @@ fn validate_order(
     if product_type == BybitProductType::Option && is_conditional {
         return Err(OrderDeniedReason::UnsupportedOrderType {
             order_type: order.order_type(),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_option_batch_instrument(
+    instrument_id: InstrumentId,
+    leg_instrument_id: InstrumentId,
+) -> Result<(), OrderDeniedReason> {
+    if instrument_id != leg_instrument_id
+        && [instrument_id, leg_instrument_id].into_iter().any(|id| {
+            BybitProductType::from_suffix(id.symbol.as_str()) == Some(BybitProductType::Option)
+        })
+    {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: format!(
+                "Bybit option batch instrument {leg_instrument_id} must match {instrument_id}"
+            ),
         });
     }
 
@@ -4148,8 +4225,8 @@ mod tests {
         common::{
             consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             enums::{BybitMarketUnit, BybitOrderStatus, BybitTimeInForce},
-            parse::{parse_linear_instrument, parse_spot_instrument},
-            testing::load_test_json,
+            parse::{parse_linear_instrument, parse_option_instrument, parse_spot_instrument},
+            testing::{eth_option_definition, load_test_json},
         },
         http::models::{BybitInstrumentLinearResponse, BybitInstrumentSpotResponse},
         websocket::messages::{BybitWsAccountExecutionMsg, BybitWsAccountOrderMsg, BybitWsMessage},
@@ -4249,6 +4326,170 @@ mod tests {
         assert_eq!(fill.last_px, Price::from("0.005159"));
         assert_eq!(fill.last_px.precision, 6);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_execution_option_price_steps_reject_stale_definitions() {
+        let (mut client, _) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let previous = eth_option_definition();
+        let mut changed = previous.clone();
+        let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+        steps[0].max = "4".to_string();
+        steps[1].min = "4".to_string();
+        let price = Some(Price::from("4.79"));
+
+        let ts = UnixNanos::new(1);
+        let initial = parse_option_instrument(&previous, ts, ts).unwrap();
+        let instrument_id = initial.id();
+        client.on_instrument(initial);
+        client
+            .http_client
+            .validate_order_price(BybitProductType::Option, instrument_id, price)
+            .unwrap();
+
+        for (time, definition) in [(2, &changed), (4, &changed), (3, &previous)] {
+            let ts = UnixNanos::new(time);
+            let instrument = parse_option_instrument(definition, ts, ts).unwrap();
+            client.on_instrument(instrument);
+        }
+
+        let error = client
+            .http_client
+            .validate_order_price(BybitProductType::Option, instrument_id, price)
+            .unwrap_err();
+        let definition = client
+            .http_client
+            .get_instrument(&instrument_id.symbol.inner())
+            .unwrap();
+
+        assert_eq!(definition.ts_init(), UnixNanos::new(4));
+        assert_eq!(definition.price_precision(), 2);
+        assert_eq!(
+            error.to_string(),
+            "Bybit option price 4.79 must be a multiple of tick size 0.1"
+        );
+    }
+
+    #[rstest]
+    fn test_option_order_list_rejects_mixed_symbols_with_iv() {
+        let (mut client, cache) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let trader_id = client.core.trader_id;
+        let strategy_id = StrategyId::from("OPTION-001");
+        let eth = InstrumentId::from("ETH-24SEP27-7000-C-USDT-OPTION.BYBIT");
+        let btc = InstrumentId::from("BTC-25DEC26-47500-P-USDT-OPTION.BYBIT");
+        let eth_order = ClientOrderId::from("eth-iv");
+        let btc_order = ClientOrderId::from("btc-iv");
+        let mut inits = Vec::new();
+
+        for (instrument_id, order_id) in [(eth, eth_order), (btc, btc_order)] {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(order_id)
+                .quantity(Quantity::from("0.5"))
+                .price(Price::from("5.01"))
+                .build();
+            inits.push(order.init_event().clone());
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+                .unwrap();
+        }
+
+        let ts = UnixNanos::default();
+        let order_list_id = OrderListId::from("option-iv-list");
+
+        let list = OrderList::new(
+            order_list_id,
+            eth,
+            strategy_id,
+            vec![eth_order, btc_order],
+            ts,
+        );
+
+        let params = Params::new([("order_iv".to_string(), serde_json::json!("0.5"))].into());
+
+        let command = SubmitOrderList::new(
+            trader_id,
+            Some(*BYBIT_CLIENT_ID),
+            strategy_id,
+            list,
+            inits,
+            None,
+            None,
+            Some(params),
+            UUID4::new(),
+            ts,
+            None,
+        );
+
+        client.submit_order_list(command).unwrap();
+
+        let denied = [eth_order, btc_order].map(|order_id| {
+            let ExecutionEvent::Order(OrderEventAny::Denied(event)) = events.try_recv().unwrap()
+            else {
+                panic!("expected local denial for {order_id}");
+            };
+
+            assert_eq!(event.client_order_id, order_id);
+            event.reason
+        });
+
+        assert_eq!(
+            denied[0].as_str(),
+            OrderDeniedReason::OrderListDenied { order_list_id }.to_string()
+        );
+        assert!(denied[1].contains("Bybit option batch instrument BTC-25DEC26-47500-P-USDT-OPTION.BYBIT must match ETH-24SEP27-7000-C-USDT-OPTION.BYBIT"));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[rstest]
+    fn test_option_price_amend_requires_cached_instrument() {
+        let (mut client, _) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let instrument_id = InstrumentId::from("ETH-24SEP27-7000-C-USDT-OPTION.BYBIT");
+        let order_id = ClientOrderId::from("unloaded-option-amend");
+        let command_id = UUID4::new();
+
+        let command = ModifyOrder::new(
+            client.core.trader_id,
+            Some(*BYBIT_CLIENT_ID),
+            StrategyId::from("OPTION-001"),
+            instrument_id,
+            order_id,
+            None,
+            None,
+            Some(Price::from("4.79")),
+            None,
+            command_id,
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        client.modify_order(command).unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) = events.try_recv().unwrap()
+        else {
+            panic!("expected a local denial when the option definition is missing");
+        };
+
+        assert_eq!(event.client_order_id, order_id);
+        assert_eq!(event.instrument_id, instrument_id);
+        assert_eq!(event.causation_id, Some(command_id));
+        let expected =
+            format!("load the Bybit option instrument {instrument_id} before sending a price");
+        assert_eq!(event.reason.as_str(), expected);
     }
 
     async fn wait_for_spawned_tasks(client: &BybitExecutionClient) {
@@ -6090,6 +6331,7 @@ mod tests {
                 vec![Some(report.venue_order_id)],
                 operation,
                 Vec::new(),
+                None,
             ),
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -10822,15 +11064,23 @@ mod tests {
     }
 
     #[rstest]
-    fn test_submit_rejection_reason_matches_confirmed_rejection() {
-        let err = anyhow::Error::from(BybitSubmitOrderError::Rejected {
-            reason: "EC_PostOnlyWillTakeLiquidity".to_string(),
-        });
+    #[case::venue(
+        BybitSubmitOrderError::Rejected { reason: "EC_PostOnlyWillTakeLiquidity".to_string() },
+        "EC_PostOnlyWillTakeLiquidity"
+    )]
+    #[case::local_option_grid(
+        BybitSubmitOrderError::NotSent {
+            reason: "Bybit option price 4.79 must be a multiple of tick size 0.1".to_string()
+        },
+        "Bybit option price 4.79 must be a multiple of tick size 0.1"
+    )]
+    fn test_submit_rejection_reason_matches_definitive_failure(
+        #[case] error: BybitSubmitOrderError,
+        #[case] expected: &str,
+    ) {
+        let err = anyhow::Error::from(error);
 
-        assert_eq!(
-            submit_rejection_reason(&err),
-            Some("EC_PostOnlyWillTakeLiquidity"),
-        );
+        assert_eq!(submit_rejection_reason(&err), Some(expected));
     }
 
     #[rstest]

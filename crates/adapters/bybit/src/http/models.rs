@@ -35,8 +35,8 @@ use crate::common::{
     },
     models::{
         BybitCursorList, BybitCursorListResponse, BybitListResponse, BybitResponse, LeverageFilter,
-        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, SpotLotSizeFilter,
-        SpotPriceFilter,
+        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, OptionPriceFilter,
+        SpotLotSizeFilter, SpotPriceFilter,
     },
     parse::{
         bool_or_int, deserialize_decimal_or_zero, deserialize_i32_or_string,
@@ -703,7 +703,7 @@ pub struct BybitInstrumentOption {
     pub launch_time: String,
     pub delivery_time: String,
     pub delivery_fee_rate: String,
-    pub price_filter: LinearPriceFilter,
+    pub price_filter: OptionPriceFilter,
     pub lot_size_filter: OptionLotSizeFilter,
     #[serde(default)]
     pub symbol_id: Option<i64>,

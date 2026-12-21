@@ -98,6 +98,12 @@ pub enum BybitHttpError {
 /// Error raised while submitting a Bybit order.
 #[derive(Debug, Error)]
 pub enum BybitSubmitOrderError {
+    /// Local validation failed before transmission.
+    #[error("{reason}")]
+    NotSent {
+        /// Local validation failure reason.
+        reason: String,
+    },
     /// Bybit accepted the request envelope, but did not return an order ID.
     #[error("No order_id in response")]
     MissingOrderId,

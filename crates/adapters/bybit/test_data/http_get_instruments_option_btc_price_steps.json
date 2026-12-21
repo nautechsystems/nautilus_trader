@@ -1,0 +1,47 @@
+{
+  "retCode": 0,
+  "retMsg": "success",
+  "result": {
+    "category": "option",
+    "nextPageCursor": "",
+    "list": [
+      {
+        "symbolId": 514034,
+        "symbol": "BTC-25DEC26-47500-P-USDT",
+        "status": "Trading",
+        "baseCoin": "BTC",
+        "quoteCoin": "USDT",
+        "settleCoin": "USDT",
+        "optionsType": "Put",
+        "launchTime": "1797289200000",
+        "deliveryTime": "1798185600000",
+        "deliveryFeeRate": "0.00015",
+        "priceFilter": {
+          "minPrice": "1",
+          "maxPrice": "1110000",
+          "tickSize": "5",
+          "tickSizeStep": [
+            {
+              "min": "0",
+              "max": "100",
+              "tickSize": "1"
+            },
+            {
+              "min": "100",
+              "max": "",
+              "tickSize": "5"
+            }
+          ]
+        },
+        "lotSizeFilter": {
+          "maxOrderQty": "10000",
+          "minOrderQty": "0.01",
+          "qtyStep": "0.01"
+        },
+        "displayName": "BTCUSDT-25DEC26-47500-P"
+      }
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1797854152880
+}

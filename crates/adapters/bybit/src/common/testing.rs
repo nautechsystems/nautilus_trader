@@ -17,6 +17,14 @@
 
 use std::{fs, path::PathBuf};
 
+use nautilus_core::UnixNanos;
+use nautilus_model::instruments::InstrumentAny;
+
+use crate::{
+    common::parse::parse_option_instrument,
+    http::models::{BybitInstrumentOption, BybitInstrumentOptionResponse},
+};
+
 #[cfg(test)]
 #[must_use]
 /// Loads the named JSON fixture from the Bybit `test_data` directory.
@@ -28,4 +36,14 @@ pub fn load_test_json(file_name: &str) -> String {
         .join("test_data")
         .join(file_name);
     fs::read_to_string(path).expect("failed to load Bybit test fixture")
+}
+
+pub(crate) fn eth_option_definition() -> BybitInstrumentOption {
+    let json = load_test_json("http_get_instruments_option_eth_price_steps.json");
+    let mut response: BybitInstrumentOptionResponse = serde_json::from_str(&json).unwrap();
+    response.result.list.remove(0)
+}
+
+pub(crate) fn eth_option_instrument(ts_init: UnixNanos) -> InstrumentAny {
+    parse_option_instrument(&eth_option_definition(), ts_init, ts_init).unwrap()
 }

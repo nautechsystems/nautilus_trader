@@ -13,14 +13,30 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Instrument definition diffing and emission for the Bybit adapter.
+//! Instrument metadata and definition changes for the Bybit adapter.
+
+use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
+use nautilus_core::{AtomicMap, Params};
 use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
+    types::{Price, fixed::FIXED_PRECISION},
 };
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::Value;
+use ustr::Ustr;
+
+use crate::common::{
+    consts::BYBIT_VENUE, enums::BybitProductType, models::OptionPriceStep,
+    parse::parse_exact_decimal,
+};
+
+const OPTION_PRICE_STEPS_KEY: &str = "tick_size_steps";
 
 /// Returns `true` if the economically meaningful fields of two instruments differ.
 ///
@@ -42,6 +58,24 @@ pub(crate) fn economics_differ(a: &InstrumentAny, b: &InstrumentAny) -> bool {
         || a.max_notional() != b.max_notional()
         || a.min_price() != b.min_price()
         || a.max_price() != b.max_price()
+        || option_price_steps(a) != option_price_steps(b)
+}
+
+pub(crate) fn option_price_grid_differ(a: &InstrumentAny, b: &InstrumentAny) -> bool {
+    let previous_steps = option_price_steps(a);
+    let current_steps = option_price_steps(b);
+    previous_steps != current_steps
+        || (matches!(b, InstrumentAny::CryptoOption(_))
+            && current_steps.is_none()
+            && a.price_increment() != b.price_increment())
+}
+
+pub(crate) fn option_definition_is_stale(
+    current: Option<&InstrumentAny>,
+    instrument: &InstrumentAny,
+) -> bool {
+    matches!(instrument, InstrumentAny::CryptoOption(_))
+        && current.is_some_and(|current| current.ts_init() > instrument.ts_init())
 }
 
 /// Compares a fresh instrument snapshot against cached definitions, emitting [`DataEvent::Data`]
@@ -75,6 +109,197 @@ pub fn diff_and_emit_instruments(
     }
 }
 
+pub(crate) fn cash_order_price<T>(price: Option<T>, order_iv: Option<&str>) -> Option<T> {
+    price.filter(|_| order_iv.is_none_or(|iv| iv.trim().is_empty()))
+}
+
+pub(crate) fn validate_cached_option_price(
+    cache: &AtomicMap<Ustr, InstrumentAny>,
+    product_type: BybitProductType,
+    instrument_id: InstrumentId,
+    price: Option<Price>,
+) -> anyhow::Result<()> {
+    if product_type == BybitProductType::Option
+        && let Some(price) = price
+    {
+        validate_option_price_in_cache(&cache.load(), instrument_id, price)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_option_price_in_cache(
+    instruments: &AHashMap<Ustr, InstrumentAny>,
+    instrument_id: InstrumentId,
+    price: Price,
+) -> anyhow::Result<()> {
+    let instrument = instruments
+        .get(&instrument_id.symbol.inner())
+        .with_context(|| {
+            format!("load the Bybit option instrument {instrument_id} before sending a price")
+        })?;
+
+    validate_option_price(instrument_id, instrument, price)
+}
+
+pub(crate) fn validate_order_price(
+    product_type: BybitProductType,
+    instrument_id: InstrumentId,
+    instrument: &InstrumentAny,
+    price: Option<Price>,
+) -> anyhow::Result<()> {
+    if product_type == BybitProductType::Option
+        && let Some(price) = price
+    {
+        validate_option_price(instrument_id, instrument, price)?;
+    }
+
+    Ok(())
+}
+
+fn validate_option_price(
+    instrument_id: InstrumentId,
+    instrument: &InstrumentAny,
+    price: Price,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        instrument_id.venue == *BYBIT_VENUE
+            && instrument.id() == instrument_id
+            && matches!(instrument, InstrumentAny::CryptoOption(_)),
+        "invalid Bybit option definition {} for {instrument_id}",
+        instrument.id()
+    );
+    anyhow::ensure!(
+        !price.is_sentinel() && price.precision <= FIXED_PRECISION && price.is_positive(),
+        "Bybit option order price must be positive and representable"
+    );
+
+    let tick = if let Some(steps) = option_price_steps(instrument) {
+        find_option_tick(steps, price)?
+    } else {
+        instrument.price_increment()
+    };
+
+    anyhow::ensure!(
+        !tick.is_sentinel()
+            && tick.precision <= FIXED_PRECISION
+            && tick.is_positive()
+            && price.raw() % tick.raw() == 0,
+        "Bybit option price {price} must be a multiple of tick size {tick}"
+    );
+    Ok(())
+}
+
+fn find_option_tick(steps: &Value, price: Price) -> anyhow::Result<Price> {
+    let steps = steps
+        .as_array()
+        .context("invalid cached Bybit option tick size steps")?;
+    let price_value = price.as_decimal();
+    let mut expected_min = Some(Decimal::ZERO);
+    let mut tick = None;
+
+    for step in steps {
+        let step = OptionPriceStep::<&str>::deserialize(step)
+            .context("invalid cached Bybit option tick size step")?;
+        let band = parse_option_band(&step, expected_min)?;
+        if band.min < price_value && band.max.is_none_or(|max| price_value <= max) {
+            tick = Some(band.tick_size);
+        }
+
+        expected_min = band.max;
+    }
+
+    tick.with_context(|| format!("Bybit option price {price} is outside the tick size bands"))
+}
+
+pub(crate) fn option_price_metadata(
+    increment: Price,
+    steps: &[OptionPriceStep],
+) -> anyhow::Result<(Price, Option<Params>)> {
+    if steps.is_empty() {
+        return Ok((increment, None));
+    }
+
+    let mut precision = increment.precision;
+    let mut canonical_steps = Vec::with_capacity(steps.len());
+    let mut expected_min = Some(Decimal::ZERO);
+    for step in steps {
+        let band = parse_option_band(&step.as_borrowed(), expected_min)?;
+        precision = precision.max(band.tick_size.precision);
+        expected_min = band.max;
+
+        let step = OptionPriceStep {
+            min: band.min.to_string(),
+            max: band.max.map_or_else(String::new, |max| max.to_string()),
+            tick_size: band.tick_size.to_string(),
+        };
+
+        canonical_steps.push(step);
+    }
+
+    let steps = Arc::new(serde_json::to_value(canonical_steps)?);
+    let info = Params::from_shared([(OPTION_PRICE_STEPS_KEY.to_string(), steps)].into());
+    let increment = Price::from_decimal_dp(increment.as_decimal(), precision)?;
+    Ok((increment, Some(info)))
+}
+
+struct OptionPriceBand {
+    min: Decimal,
+    max: Option<Decimal>,
+    tick_size: Price,
+}
+
+fn parse_option_band(
+    step: &OptionPriceStep<&str>,
+    expected_min: Option<Decimal>,
+) -> anyhow::Result<OptionPriceBand> {
+    let min = parse_exact_decimal(step.min)
+        .context("invalid option tickSizeStep min")?
+        .normalize();
+
+    let max = if step.max.is_empty() {
+        None
+    } else {
+        let max = parse_exact_decimal(step.max)
+            .context("invalid option tickSizeStep max")?
+            .normalize();
+        Some(max)
+    };
+
+    anyhow::ensure!(
+        expected_min == Some(min) && max.is_none_or(|max| min < max),
+        "option tickSizeStep must contain contiguous increasing bands starting at zero"
+    );
+
+    let tick_size = parse_exact_decimal(step.tick_size)
+        .context("invalid option tickSizeStep tickSize")?
+        .normalize();
+    anyhow::ensure!(
+        tick_size > Decimal::ZERO,
+        "option tickSizeStep tickSize must be positive"
+    );
+    anyhow::ensure!(
+        tick_size.scale() <= u32::from(FIXED_PRECISION),
+        "option tickSizeStep tickSize exceeds supported price precision"
+    );
+    let tick_size = Price::from_decimal_dp(tick_size, tick_size.scale() as u8)
+        .context("option tickSizeStep tickSize is outside supported price range")?;
+
+    Ok(OptionPriceBand {
+        min,
+        max,
+        tick_size,
+    })
+}
+
+fn option_price_steps(instrument: &InstrumentAny) -> Option<&Value> {
+    let InstrumentAny::CryptoOption(option) = instrument else {
+        return None;
+    };
+
+    option.info.as_ref()?.get(OPTION_PRICE_STEPS_KEY)
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_core::UnixNanos;
@@ -88,6 +313,129 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
+    use crate::{
+        common::{
+            parse::parse_option_instrument,
+            testing::{eth_option_instrument, load_test_json},
+        },
+        http::models::BybitInstrumentOptionResponse,
+    };
+
+    #[rstest]
+    #[case::eth_minimum("eth", "0.01", None)]
+    #[case::eth_fine("eth", "4.79", None)]
+    #[case::eth_adjacent_below("eth", "4.99", None)]
+    #[case::eth_boundary("eth", "5.00", None)]
+    #[case::eth_adjacent_above("eth", "5.01", Some("0.1"))]
+    #[case::eth_first_coarse_price("eth", "5.10", None)]
+    #[case::eth_unbounded("eth", "100000.20", None)]
+    #[case::eth_off_fine_grid("eth", "4.795", Some("0.01"))]
+    #[case::btc_minimum("btc", "1", None)]
+    #[case::btc_adjacent_below("btc", "99", None)]
+    #[case::btc_boundary("btc", "100", None)]
+    #[case::btc_adjacent_above("btc", "101", Some("5"))]
+    #[case::btc_first_coarse_price("btc", "105", None)]
+    #[case::btc_unbounded("btc", "1200000", None)]
+    fn test_option_price_steps_validate_positive_multiples(
+        #[case] underlying: &str,
+        #[case] price: &str,
+        #[case] rejected_tick: Option<&str>,
+    ) {
+        let filename = format!("http_get_instruments_option_{underlying}_price_steps.json");
+        let json = load_test_json(&filename);
+        let response: BybitInstrumentOptionResponse = serde_json::from_str(&json).unwrap();
+        let ts = UnixNanos::default();
+        let instrument = parse_option_instrument(&response.result.list[0], ts, ts).unwrap();
+        let price = Price::from(price);
+
+        let result = validate_option_price(instrument.id(), &instrument, price);
+
+        if let Some(tick) = rejected_tick {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("Bybit option price {price} must be a multiple of tick size {tick}")
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[rstest]
+    #[case::eth_boundary("eth", "5", "0.01")]
+    #[case::eth_above("eth", "5.01", "0.1")]
+    #[case::btc_boundary("btc", "100", "1")]
+    #[case::btc_above("btc", "101", "5")]
+    fn test_option_price_steps_use_inclusive_upper_bound(
+        #[case] underlying: &str,
+        #[case] price: &str,
+        #[case] tick: &str,
+    ) {
+        let filename = format!("http_get_instruments_option_{underlying}_price_steps.json");
+        let json = load_test_json(&filename);
+        let response: BybitInstrumentOptionResponse = serde_json::from_str(&json).unwrap();
+        let ts = UnixNanos::default();
+        let instrument = parse_option_instrument(&response.result.list[0], ts, ts).unwrap();
+        let steps = option_price_steps(&instrument).unwrap();
+        let price = Price::from(price);
+
+        let actual = find_option_tick(steps, price).unwrap();
+
+        assert_eq!(actual, Price::from(tick));
+    }
+
+    #[rstest]
+    #[case::zero("0", "Bybit option order price must be positive and representable")]
+    #[case::negative("-0.1", "Bybit option order price must be positive and representable")]
+    #[case::off_grid("4.79", "Bybit option price 4.79 must be a multiple of tick size 0.1")]
+    fn test_option_price_steps_reject_invalid_prices_with_scalar_fallback(
+        #[case] price: &str,
+        #[case] reason: &str,
+    ) {
+        let json = load_test_json("http_get_instruments_option.json");
+        let response: BybitInstrumentOptionResponse = serde_json::from_str(&json).unwrap();
+        let ts = UnixNanos::default();
+        let instrument = parse_option_instrument(&response.result.list[0], ts, ts).unwrap();
+
+        let result = validate_option_price(instrument.id(), &instrument, Price::from(price));
+
+        validate_option_price(instrument.id(), &instrument, Price::from("4.7")).unwrap();
+        assert_eq!(result.unwrap_err().to_string(), reason);
+    }
+
+    #[rstest]
+    #[case::wrong_requested_venue(false)]
+    #[case::wrong_cached_venue(true)]
+    fn test_option_price_steps_require_matching_bybit_instrument(#[case] foreign_cache: bool) {
+        let mut instrument = eth_option_instrument(0.into());
+        let bybit = instrument.id();
+        let foreign = InstrumentId::new(bybit.symbol, "OTHER".into());
+        let (request, cached) = if foreign_cache {
+            (bybit, foreign)
+        } else {
+            (foreign, bybit)
+        };
+
+        let InstrumentAny::CryptoOption(option) = &mut instrument else {
+            panic!("expected an option instrument");
+        };
+
+        option.id = cached;
+        let cache = AtomicMap::new();
+        cache.insert(bybit.symbol.inner(), instrument);
+
+        let error = validate_cached_option_price(
+            &cache,
+            BybitProductType::Option,
+            request,
+            Some(Price::from("4.79")),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("invalid Bybit option definition {cached} for {request}")
+        );
+    }
 
     /// Builds a BTCUSDT linear perp with the given economic fields; everything else is fixed so a
     /// single varied field is what the diff sees.

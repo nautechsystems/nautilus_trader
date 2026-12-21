@@ -83,7 +83,7 @@ use crate::{
         },
         credential::credential_env_vars,
         enums::BybitProductType,
-        instruments::economics_differ,
+        instruments::{economics_differ, option_price_grid_differ},
         parse::{
             INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
             ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
@@ -124,7 +124,7 @@ pub struct BybitDataClient {
     shutdown_errors: Vec<String>,
     data_sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-    instrument_publish_lock: Arc<parking_lot::Mutex<()>>,
+    instrument_publish_lock: Arc<parking_lot::Mutex<AHashMap<InstrumentId, UnixNanos>>>,
     book_depths: Arc<AtomicMap<InstrumentId, u32>>,
     book_sync: BookSyncTracker,
     quote_subs: Arc<AtomicSet<InstrumentId>>,
@@ -237,7 +237,7 @@ impl BybitDataClient {
             shutdown_errors: Vec::new(),
             data_sender,
             instruments: Arc::new(AtomicMap::new()),
-            instrument_publish_lock: Arc::new(parking_lot::Mutex::new(())),
+            instrument_publish_lock: Arc::new(parking_lot::Mutex::new(AHashMap::new())),
             book_depths: Arc::new(AtomicMap::new()),
             book_sync: BookSyncTracker::default(),
             quote_subs: Arc::new(AtomicSet::new()),
@@ -383,7 +383,7 @@ impl BybitDataClient {
 
                         match result {
                             Ok((fetched, statuses)) => {
-                                let _publish_guard = instrument_publish_lock.lock();
+                                let mut publish_guard = instrument_publish_lock.lock();
 
                                 if cancel.is_cancelled() {
                                     return;
@@ -394,7 +394,9 @@ impl BybitDataClient {
                                     &instruments,
                                     &sender,
                                     &fetched,
+                                    &mut publish_guard,
                                     false,
+                                    clock,
                                 );
 
                                 all_statuses.extend(statuses);
@@ -936,19 +938,35 @@ fn apply_instrument_definitions(
     cache: &AtomicMap<InstrumentId, InstrumentAny>,
     sender: &EventSender<DataEvent>,
     instruments: &[InstrumentAny],
+    option_price_confirmations: &mut AHashMap<InstrumentId, UnixNanos>,
     publish_unchanged: bool,
+    clock: &AtomicTime,
 ) {
     let current = cache.load();
     let mut accepted = Vec::new();
     let mut changed = Vec::new();
 
+    if !option_price_confirmations.is_empty() {
+        let now = clock.get_time_ns();
+        option_price_confirmations.retain(|id, _| {
+            current
+                .get(id)
+                .is_some_and(|i| i.expiration_ns().is_none_or(|expiry| expiry > now))
+        });
+    }
+
     for instrument in instruments {
-        let previous = current.get(&instrument.id());
+        let id = instrument.id();
+        let previous = current.get(&id);
         if previous.is_some_and(|previous| previous.ts_init() > instrument.ts_init()) {
             continue;
         }
 
+        let confirm = option_price_confirmations
+            .get(&id)
+            .is_some_and(|published_at| instrument.ts_init() > *published_at);
         if publish_unchanged
+            || confirm
             || previous.is_none_or(|previous| {
                 economics_differ(previous, instrument)
                     || previous
@@ -978,6 +996,40 @@ fn apply_instrument_definitions(
 
     for instrument in changed {
         send_data(sender, instrument.clone().into());
+        update_option_price_confirmation(
+            option_price_confirmations,
+            current.get(&instrument.id()),
+            instrument,
+            clock,
+        );
+    }
+}
+
+fn update_option_price_confirmation(
+    confirmations: &mut AHashMap<InstrumentId, UnixNanos>,
+    previous: Option<&InstrumentAny>,
+    instrument: &InstrumentAny,
+    clock: &AtomicTime,
+) {
+    // Execution can reject the first publication if its bootstrap request started later.
+    let id = instrument.id();
+
+    if previous.is_some_and(|prev| option_price_grid_differ(prev, instrument)) {
+        let published_at = clock.get_time_ns();
+        if instrument
+            .expiration_ns()
+            .is_none_or(|expiry| expiry > published_at)
+        {
+            confirmations.insert(id, published_at);
+            return;
+        }
+    }
+
+    if confirmations
+        .get(&id)
+        .is_some_and(|published_at| instrument.ts_init() > *published_at)
+    {
+        confirmations.remove(&id);
     }
 }
 
@@ -1039,9 +1091,11 @@ impl DataClient for BybitDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("Resetting {id}", id = self.client_id);
-        let _publish_guard = self.instrument_publish_lock.lock();
+        let mut publish_guard = self.instrument_publish_lock.lock();
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+        publish_guard.clear();
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1108,13 +1162,15 @@ impl DataClient for BybitDataClient {
         }
 
         {
-            let _publish_guard = self.instrument_publish_lock.lock();
+            let mut publish_guard = self.instrument_publish_lock.lock();
             apply_instrument_definitions(
                 &self.http_client,
                 &self.instruments,
                 &self.data_sender,
                 &all_instruments,
+                &mut publish_guard,
                 true,
+                self.clock,
             );
         }
 
@@ -1973,7 +2029,7 @@ impl DataClient for BybitDataClient {
                 }
             }
 
-            let _publish_guard = instrument_publish_lock.lock();
+            let mut publish_guard = instrument_publish_lock.lock();
 
             if cancel.is_cancelled() {
                 return;
@@ -1985,7 +2041,9 @@ impl DataClient for BybitDataClient {
                     &instruments_cache,
                     &sender,
                     &all_instruments,
+                    &mut publish_guard,
                     false,
+                    clock,
                 );
             }
 
@@ -2046,7 +2104,7 @@ impl DataClient for BybitDataClient {
                 Ok(fetched) => {
                     if let Some(instrument) = fetched.into_iter().find(|i| i.id() == instrument_id)
                     {
-                        let _publish_guard = instrument_publish_lock.lock();
+                        let mut publish_guard = instrument_publish_lock.lock();
 
                         if cancel.is_cancelled() {
                             return;
@@ -2059,7 +2117,9 @@ impl DataClient for BybitDataClient {
                                 &instruments,
                                 &sender,
                                 definitions,
+                                &mut publish_guard,
                                 false,
+                                clock,
                             );
                         }
 
@@ -2370,7 +2430,7 @@ fn send_request_failed(
     sender: &EventSender<DataEvent>,
     request_id: UUID4,
     reason: String,
-    publish_lock: &parking_lot::Mutex<()>,
+    publish_lock: &parking_lot::Mutex<AHashMap<InstrumentId, UnixNanos>>,
     cancel: &CancellationToken,
 ) {
     let _publish_guard = publish_lock.lock();
@@ -2592,7 +2652,7 @@ pub(crate) mod tests {
             enums::{BybitEnvironment, BybitProductType, BybitSymbolType},
             parse::{parse_linear_instrument, parse_option_instrument},
             rate_limit::BYBIT_OPTION_SUBSCRIPTION_LIMIT,
-            testing::load_test_json,
+            testing::{eth_option_definition, load_test_json},
         },
         config::BybitDataClientConfig,
         data_types::BybitLiquidation,
@@ -2651,7 +2711,15 @@ pub(crate) mod tests {
 
             definition.ts_init = ts;
             definition.info = Some(info);
-            apply_instrument_definitions(&http, &cache, &sender, &[instrument], false);
+            apply_instrument_definitions(
+                &http,
+                &cache,
+                &sender,
+                &[instrument],
+                &mut AHashMap::new(),
+                false,
+                get_atomic_clock_realtime(),
+            );
         }
 
         let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
@@ -2721,7 +2789,9 @@ pub(crate) mod tests {
                 &client.instruments,
                 &client.data_sender,
                 &[incoming],
+                &mut client.instrument_publish_lock.lock(),
                 false,
+                client.clock,
             );
         }
 
@@ -2746,6 +2816,164 @@ pub(crate) mod tests {
             assert_eq!(cached.ts_init(), accepted_at);
             assert_eq!(cached.price_increment(), expected_increment);
         }
+    }
+
+    #[rstest]
+    #[case::stepped(true)]
+    #[case::scalar_fallback(false)]
+    fn test_option_price_step_boundaries_refresh_parser_caches(#[case] stepped: bool) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let execution = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let mut confirmations = AHashMap::new();
+        let clock = AtomicTime::new(false, 0.into());
+        let mut previous = eth_option_definition();
+        let mut changed = previous.clone();
+        if stepped {
+            let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+            steps[0].max = "4".to_string();
+            steps[1].min = "4".to_string();
+        } else {
+            previous.price_filter.tick_size_step = None;
+            changed.price_filter.tick_size_step = None;
+            previous.price_filter.scalar.tick_size = "0.01".to_string();
+        }
+
+        let mut apply = |request_start, publication_time, definition| {
+            clock.set_time(UnixNanos::new(publication_time));
+            let ts = UnixNanos::new(request_start);
+            let instrument = parse_option_instrument(definition, ts, ts).unwrap();
+            apply_instrument_definitions(
+                &http,
+                &cache,
+                &sender,
+                &[instrument],
+                &mut confirmations,
+                false,
+                &clock,
+            );
+        };
+
+        apply(1, 1, &previous);
+
+        let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
+            panic!("expected the initial instrument definition");
+        };
+
+        let instrument_id = initial.id();
+        let bootstrap = UnixNanos::new(5);
+        let bootstrap = parse_option_instrument(&previous, bootstrap, bootstrap).unwrap();
+        execution.cache_instruments(&[bootstrap]);
+
+        apply(2, 10, &changed);
+
+        let DataEvent::Data(Data::Instrument(refreshed)) = events.try_recv().unwrap() else {
+            panic!("expected the changed option instrument definition");
+        };
+
+        execution.cache_execution_instrument(&refreshed);
+        let price = Some(Price::from("4.79"));
+        let product = BybitProductType::Option;
+        execution
+            .validate_order_price(product, instrument_id, price)
+            .unwrap();
+
+        assert_eq!(refreshed.id(), instrument_id);
+        assert_eq!(refreshed.ts_init(), UnixNanos::new(2));
+
+        if stepped {
+            let steps = refreshed.info().unwrap().get("tick_size_steps").unwrap();
+            assert_eq!(refreshed.price_precision(), initial.price_precision());
+            assert_eq!(refreshed.price_increment(), initial.price_increment());
+            assert_eq!(steps[0]["max"], "4");
+            assert_eq!(steps[1]["min"], "4");
+        } else {
+            assert_eq!(refreshed.price_precision(), 1);
+            assert_eq!(refreshed.price_increment(), Price::from("0.1"));
+            assert!(refreshed.info().is_none());
+        }
+
+        apply(1, 11, &previous);
+        apply(3, 12, &changed);
+        apply(10, 13, &changed);
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        apply(11, 14, &changed);
+
+        let DataEvent::Data(Data::Instrument(confirmed)) = events.try_recv().unwrap() else {
+            panic!("expected the option price band confirmation");
+        };
+
+        execution.cache_execution_instrument(&confirmed);
+        assert_eq!(confirmed.info(), refreshed.info());
+        assert_eq!(confirmed.ts_init(), UnixNanos::new(11));
+        assert_eq!(
+            execution
+                .validate_order_price(product, instrument_id, price)
+                .unwrap_err()
+                .to_string(),
+            "Bybit option price 4.79 must be a multiple of tick size 0.1"
+        );
+
+        apply(12, 15, &changed);
+        apply(4, 16, &previous);
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert!(confirmations.is_empty());
+
+        let stale = parse_option_instrument(&previous, 3.into(), 3.into()).unwrap();
+        http.cache_instruments(&[stale]);
+
+        for cached in [
+            cache.get_cloned(&instrument_id).unwrap(),
+            http.get_instrument(&instrument_id.symbol.inner()).unwrap(),
+        ] {
+            assert_eq!(cached.ts_init(), UnixNanos::new(12));
+            assert_eq!(cached.info(), refreshed.info());
+        }
+    }
+
+    #[rstest]
+    #[case::expired(true)]
+    #[case::removed(false)]
+    fn test_option_price_confirmation_expires_with_definition(#[case] expired: bool) {
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let definition = eth_option_definition();
+        let previous = parse_option_instrument(&definition, 1.into(), 1.into()).unwrap();
+        let instrument_id = previous.id();
+        let mut confirmations = AHashMap::from_iter([(instrument_id, 1.into())]);
+
+        let now = if expired {
+            let expiration = previous.expiration_ns().unwrap();
+            cache.insert(instrument_id, previous);
+            expiration
+        } else {
+            2.into()
+        };
+
+        let current = parse_option_instrument(&definition, now, now).unwrap();
+
+        apply_instrument_definitions(
+            &http,
+            &cache,
+            &sender,
+            &[current],
+            &mut confirmations,
+            false,
+            &AtomicTime::new(false, now),
+        );
+
+        assert!(confirmations.is_empty());
     }
 
     fn tradfi_linear_instrument() -> InstrumentAny {

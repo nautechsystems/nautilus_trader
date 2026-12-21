@@ -24,9 +24,14 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use dashmap::DashMap;
-use nautilus_core::string::secret::{REDACTED, SecretString};
+use nautilus_core::{
+    AtomicMap,
+    string::secret::{REDACTED, SecretString},
+};
 use nautilus_live::book::snapshot::SnapshotGate;
+use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny};
 use nautilus_network::{
     error::SendError,
     retry::{RetryManager, create_websocket_retry_manager},
@@ -36,6 +41,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+use ustr::Ustr;
 
 use super::{
     enums::BybitWsOperation,
@@ -48,6 +54,8 @@ use super::{
 };
 use crate::common::{
     enums::{BybitProductType, BybitWsOrderRequestOp},
+    instruments::{cash_order_price, validate_option_price_in_cache},
+    parse::parse_price,
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
         BybitRateLimiter,
@@ -63,6 +71,7 @@ pub struct BybitWsOrderCommand {
     pub(crate) weight: u32,
     pub(crate) referer: Option<String>,
     pub(crate) args: Vec<Value>,
+    pub(crate) option_price_instrument: Option<InstrumentId>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,6 +152,7 @@ pub(super) struct BybitWsFeedHandler {
     auth_timeout: Duration,
     auth_deadline: Option<tokio::time::Instant>,
     subscriptions: SubscriptionState,
+    order_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     rate_limiter: BybitRateLimiter,
     recv_window_ms: Arc<AtomicU64>,
     pending_rates: DashMap<String, PendingRate>,
@@ -164,6 +174,7 @@ impl BybitWsFeedHandler {
         auth_tracker: AuthTracker,
         auth_timeout: Duration,
         subscriptions: SubscriptionState,
+        order_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
         rate_limiter: BybitRateLimiter,
         recv_window_ms: Arc<AtomicU64>,
     ) -> Self {
@@ -177,6 +188,7 @@ impl BybitWsFeedHandler {
             auth_timeout,
             auth_deadline: None,
             subscriptions,
+            order_instruments,
             rate_limiter,
             recv_window_ms,
             pending_rates: DashMap::new(),
@@ -295,6 +307,9 @@ impl BybitWsFeedHandler {
             return Ok(false);
         }
 
+        self.validate_option_prices(command)
+            .map_err(|e| OrderSendFailure::NotSent(BybitWsError::ClientError(format!("{e:#}"))))?;
+
         let connection_epoch = client.connection_epoch();
         let recv_window_ms = self.recv_window_ms.load(Ordering::Acquire);
         let request = BybitWsSignedOrderRequest {
@@ -321,6 +336,51 @@ impl BybitWsFeedHandler {
             client.send_text_on_connection(payload, None, connection_epoch),
         )
         .await
+    }
+
+    fn validate_option_prices(&self, command: &BybitWsOrderCommand) -> anyhow::Result<()> {
+        let Some(instrument_id) = command.option_price_instrument else {
+            return Ok(());
+        };
+
+        let args = command
+            .args
+            .first()
+            .context("missing Bybit option order args")?;
+
+        let orders: &[Value] = if matches!(
+            command.op,
+            BybitWsOrderRequestOp::CreateBatch | BybitWsOrderRequestOp::AmendBatch
+        ) {
+            args["request"]
+                .as_array()
+                .context("missing Bybit option order batch")?
+        } else {
+            std::slice::from_ref(args)
+        };
+
+        let is_create = matches!(
+            command.op,
+            BybitWsOrderRequestOp::Create | BybitWsOrderRequestOp::CreateBatch
+        );
+        let mut instruments = None;
+
+        for order in orders {
+            let order_iv = if is_create {
+                order["orderIv"].as_str()
+            } else {
+                None
+            };
+
+            if let Some(price) = cash_order_price(order.get("price"), order_iv) {
+                let price = price.as_str().context("invalid Bybit option order price")?;
+                let price = parse_price(price, "price")?;
+                let cache = instruments.get_or_insert_with(|| self.order_instruments.load());
+                validate_option_price_in_cache(cache, instrument_id, price)?;
+            }
+        }
+
+        Ok(())
     }
 
     async fn write_order(
@@ -1185,6 +1245,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_common::testing::wait_until_async;
     use nautilus_core::string::secret::REDACTED;
+    use nautilus_model::instruments::Instrument;
     use nautilus_network::websocket::{WebSocketConfig, auth::AuthState, channel_message_handler};
     use rstest::rstest;
     use ustr::Ustr;
@@ -1193,8 +1254,9 @@ mod tests {
     use crate::common::{
         consts::BYBIT_WS_TOPIC_DELIMITER,
         enums::{BybitCancelType, BybitOrderStatus},
+        parse::parse_option_instrument,
         rate_limit::BybitRateLimiter,
-        testing::load_test_json,
+        testing::{eth_option_definition, eth_option_instrument, load_test_json},
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
@@ -1212,6 +1274,7 @@ mod tests {
             auth_tracker,
             Duration::from_secs(5),
             subscriptions,
+            Arc::new(AtomicMap::new()),
             BybitRateLimiter::for_websocket(
                 "wss://bybit-handler-test.invalid",
                 Some("test-key"),
@@ -1736,6 +1799,7 @@ mod tests {
             weight: 1,
             referer: None,
             args: vec![serde_json::json!({"category": "linear"})],
+            option_price_instrument: None,
         };
 
         let failure = handler.send_order(&command).await.unwrap_err();
@@ -1751,6 +1815,112 @@ mod tests {
 
         assert_eq!(request_id, "not-sent-request");
         assert_eq!(reason, "Client error: No active WebSocket client");
+    }
+
+    #[rstest]
+    #[case::create(BybitWsOrderRequestOp::Create, false)]
+    #[case::create_batch(BybitWsOrderRequestOp::CreateBatch, true)]
+    #[case::amend(BybitWsOrderRequestOp::Amend, false)]
+    #[case::amend_batch(BybitWsOrderRequestOp::AmendBatch, true)]
+    #[tokio::test]
+    async fn queued_option_price_is_checked_after_waiting_for_quota(
+        #[case] op: BybitWsOrderRequestOp,
+        #[case] batch: bool,
+    ) {
+        let (mut handler, cmd_tx, mut requests) = connect_book_handler().await;
+        let product = BybitProductType::Option;
+        let (endpoint, _) = order_operation(op);
+        handler.auth_tracker.succeed();
+        handler.rate_limiter = BybitRateLimiter::for_websocket(
+            "wss://bybit-option-band-test.invalid",
+            Some(endpoint),
+            None,
+        );
+        let instrument = eth_option_instrument(1.into());
+        let instrument_id = instrument.id();
+        let symbol = instrument.raw_symbol();
+        let cache = Arc::clone(&handler.order_instruments);
+        cache.insert(instrument_id.symbol.inner(), instrument);
+        validate_option_price_in_cache(
+            &cache.load(),
+            instrument_id,
+            parse_price("4.79", "price").unwrap(),
+        )
+        .unwrap();
+        let req_id = "checked-option-request";
+        let order = serde_json::json!({"symbol": symbol.as_str(), "price": "4.79"});
+
+        let args = if batch {
+            serde_json::json!({"category": "option", "request": [order]})
+        } else {
+            order
+        };
+
+        tokio::time::pause();
+        handler
+            .rate_limiter
+            .observe_account(endpoint, Some(product), 1, 0, None);
+        cmd_tx
+            .send(HandlerCommand::SendOrder {
+                command: BybitWsOrderCommand {
+                    req_id: req_id.to_string(),
+                    op,
+                    category: product,
+                    weight: 1,
+                    referer: None,
+                    args: vec![args.clone()],
+                    option_price_instrument: Some(instrument_id),
+                },
+            })
+            .unwrap();
+
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let mut changed = eth_option_definition();
+        let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+        steps[0].max = "4".to_string();
+        steps[1].min = "4".to_string();
+        let changed = parse_option_instrument(&changed, 2.into(), 2.into()).unwrap();
+        cache.insert(instrument_id.symbol.inner(), changed);
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        let Some(BybitWsMessage::OrderNotSent { request_id, reason }) =
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .unwrap()
+        else {
+            panic!("expected the queued option command to fail before transmission");
+        };
+
+        assert_eq!(request_id, req_id);
+        assert_eq!(
+            reason,
+            "Client error: Bybit option price 4.79 must be a multiple of tick size 0.1"
+        );
+        assert!(!handler.pending_rates.contains_key(req_id));
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        let raw_id = "raw-option-request";
+        cmd_tx
+            .send(HandlerCommand::SendOrder {
+                command: BybitWsOrderCommand {
+                    req_id: raw_id.to_string(),
+                    op,
+                    category: product,
+                    weight: 1,
+                    referer: None,
+                    args: vec![args],
+                    option_price_instrument: None,
+                },
+            })
+            .unwrap();
+
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(next_request(&mut requests).await["reqId"], raw_id);
+        drop(next);
+        handler.inner.as_ref().unwrap().disconnect().await;
     }
 
     #[rstest]
@@ -1778,6 +1948,7 @@ mod tests {
             weight: 1,
             referer: None,
             args: vec![serde_json::json!({"category": "linear"})],
+            option_price_instrument: None,
         };
 
         cmd_tx
