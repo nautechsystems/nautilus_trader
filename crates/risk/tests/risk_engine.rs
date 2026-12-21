@@ -987,7 +987,7 @@ fn order_filled(
         cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD"),
     )));
 
-    // Matches the xbtusd_bitmex fixture schedule these tests were written against
+    // Keep the test fee schedule independent of the instrument fixture
     let fee_rates = MakerTakerFeeRates::new(dec!(-0.00025), dec!(0.00075));
     let commission = account
         .calculate_commission(

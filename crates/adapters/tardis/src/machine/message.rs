@@ -385,8 +385,8 @@ mod tests {
         let json_data = load_test_json("book_change.json");
         let message: BookChangeMsg = serde_json::from_str(&json_data).unwrap();
 
-        assert_eq!(message.symbol, "XBTUSD");
-        assert_eq!(message.exchange, TardisExchange::Bitmex);
+        assert_eq!(message.symbol, "BTC-PERPETUAL");
+        assert_eq!(message.exchange, TardisExchange::Deribit);
         assert!(!message.is_snapshot);
         assert!(message.bids.is_empty());
         assert_eq!(message.asks.len(), 1);
@@ -406,8 +406,8 @@ mod tests {
     fn test_parse_book_change_message_skips_empty_book_levels() {
         let json_data = r#"{
             "type": "book_change",
-            "symbol": "XBTUSD",
-            "exchange": "bitmex",
+            "symbol": "BTC-PERPETUAL",
+            "exchange": "deribit",
             "isSnapshot": false,
             "bids": [{"price": 7984, "amount": 100}, {}],
             "asks": [{}],
@@ -433,8 +433,8 @@ mod tests {
         let json_data = format!(
             r#"{{
                 "type": "book_change",
-                "symbol": "XBTUSD",
-                "exchange": "bitmex",
+                "symbol": "BTC-PERPETUAL",
+                "exchange": "deribit",
                 "isSnapshot": false,
                 "bids": {bids},
                 "asks": [],
@@ -453,8 +453,8 @@ mod tests {
         let json_data = load_test_json("book_snapshot.json");
         let message: BookSnapshotMsg = serde_json::from_str(&json_data).unwrap();
 
-        assert_eq!(message.symbol, "XBTUSD");
-        assert_eq!(message.exchange, TardisExchange::Bitmex);
+        assert_eq!(message.symbol, "BTC-PERPETUAL");
+        assert_eq!(message.exchange, TardisExchange::Deribit);
         assert_eq!(message.name, "book_snapshot_2_50ms");
         assert_eq!(message.depth, 2);
         assert_eq!(message.interval, 50);
@@ -524,8 +524,8 @@ mod tests {
         let json_data = load_test_json("trade.json");
         let message: TradeMsg = serde_json::from_str(&json_data).unwrap();
 
-        assert_eq!(message.symbol, "XBTUSD");
-        assert_eq!(message.exchange, TardisExchange::Bitmex);
+        assert_eq!(message.symbol, "BTC-PERPETUAL");
+        assert_eq!(message.exchange, TardisExchange::Deribit);
         assert_eq!(
             message.id,
             Some("282a0445-0e3a-abeb-f403-11003204ea1b".to_string())
@@ -600,8 +600,8 @@ mod tests {
         let json_data = load_test_json("bar.json");
         let message: BarMsg = serde_json::from_str(&json_data).unwrap();
 
-        assert_eq!(message.symbol, "XBTUSD");
-        assert_eq!(message.exchange, TardisExchange::Bitmex);
+        assert_eq!(message.symbol, "BTC-PERPETUAL");
+        assert_eq!(message.exchange, TardisExchange::Deribit);
         assert_eq!(message.name, "trade_bar_10000ms");
         assert_eq!(message.interval, 10_000);
         assert_eq!(message.open, dec!(7623.5));
@@ -676,8 +676,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case(r#"{"type":"quote","symbol":"XBTUSD"}"#, "unknown variant `quote`")]
-    #[case(r#"{"symbol":"XBTUSD"}"#, "missing field `type`")]
+    #[case(r#"{"type":"quote","symbol":"BTCUSD"}"#, "unknown variant `quote`")]
+    #[case(r#"{"symbol":"BTCUSD"}"#, "missing field `type`")]
     fn test_decode_ws_message_rejects_invalid_type(#[case] text: &str, #[case] expected: &str) {
         let error = decode_ws_message(text).unwrap_err();
 

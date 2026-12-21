@@ -1,8 +1,8 @@
 [
   {
     "type": "trade",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "price": 100000000.123456789,
     "amount": 100000000.123456789,
     "side": "buy",
@@ -11,8 +11,8 @@
   },
   {
     "type": "trade",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "price": 100000000.123456788,
     "amount": 100000000.123456788,
     "side": "buy",
@@ -21,8 +21,8 @@
   },
   {
     "type": "trade",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "price": 100000000.005000001,
     "amount": 100000000.005000001,
     "side": "sell",
@@ -31,8 +31,8 @@
   },
   {
     "type": "book_change",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "isSnapshot": false,
     "bids": [{"price": 100000000.123456789, "amount": 100000000.123456789}],
     "asks": [{"price": 100000000.123456788, "amount": 100000000.123456788}],
@@ -51,8 +51,8 @@
   },
   {
     "type": "book_change",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "isSnapshot": false,
     "bids": [{"price": 7984.5, "amount": 1.1102230246251565e-16}],
     "asks": [],
@@ -61,8 +61,8 @@
   },
   {
     "type": "trade",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "price": 7996.50,
     "amount": 50.0,
     "side": "sell",
@@ -71,8 +71,8 @@
   },
   {
     "type": "trade",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "price": 7996.5,
     "amount": 50,
     "side": "sell",
@@ -81,8 +81,8 @@
   },
   {
     "type": "book_change",
-    "symbol": "XBTUSD",
-    "exchange": "bitmex",
+    "symbol": "BTC-PERPETUAL",
+    "exchange": "deribit",
     "isSnapshot": false,
     "bids": [
       {"price": 7984.5, "amount": 0.129},

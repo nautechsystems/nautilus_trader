@@ -46,6 +46,13 @@ Feature flags control code inclusion for Rust builds and Python bindings:
 - [Rust examples](examples/)
 - [Python examples](../../../examples/live/tardis/)
 
+## Test fixtures
+
+[`trades_1.csv`](test_data/csv/trades_1.csv) contains 10 consecutive trades starting at
+`70745472` from the [Tardis Deribit `BTC-PERPETUAL` export for 2020-04-01][deribit-trades].
+
+[deribit-trades]: https://datasets.tardis.dev/v1/deribit/trades/2020/04/01/BTC-PERPETUAL.csv.gz
+
 ## License
 
 The source code for NautilusTrader is available on GitHub under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).

@@ -734,7 +734,7 @@ mod tests {
 
         let price_precision = 0;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let deltas =
             parse_book_change_msg_as_deltas(&msg, price_precision, size_precision, instrument_id)
                 .unwrap();
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(deltas.ts_init, UnixNanos::from(1_571_830_193_469_000_000));
         assert_eq!(
             deltas.deltas[0].instrument_id,
-            InstrumentId::from("XBTUSD.BITMEX")
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT")
         );
         assert_eq!(deltas.deltas[0].action, BookAction::Update);
         assert_eq!(deltas.deltas[0].order.price, Price::from("7985"));
@@ -772,7 +772,7 @@ mod tests {
 
         let price_precision = 1;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let deltas =
             parse_book_snapshot_msg_as_deltas(&msg, price_precision, size_precision, instrument_id)
                 .unwrap();
@@ -849,7 +849,7 @@ mod tests {
 
         let price_precision = 1;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let depth =
             parse_book_snapshot_msg_as_depth(&msg, price_precision, size_precision, instrument_id)
@@ -910,8 +910,8 @@ mod tests {
             })
             .collect();
         let msg = BookSnapshotMsg {
-            symbol: ustr::Ustr::from("XBTUSD"),
-            exchange: TardisExchange::Bitmex,
+            symbol: ustr::Ustr::from("BTC-PERPETUAL"),
+            exchange: TardisExchange::Deribit,
             name: "book_snapshot_25_100ms".to_string(),
             depth: 25,
             interval: 100,
@@ -921,7 +921,7 @@ mod tests {
             local_timestamp: "2019-10-25T13:39:46.961Z".parse::<Timestamp>().unwrap(),
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let depth = parse_book_snapshot_msg_as_depth(&msg, 1, 0, instrument_id).unwrap();
 
         assert_eq!(depth.instrument_id, instrument_id);
@@ -944,7 +944,7 @@ mod tests {
 
         let price_precision = 1;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let quote =
             parse_book_snapshot_msg_as_quote(&msg, price_precision, size_precision, instrument_id)
                 .expect("Failed to parse book snapshot quote message");
@@ -965,7 +965,7 @@ mod tests {
 
         let price_precision = 0;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let trade = parse_trade_msg(&msg, price_precision, size_precision, instrument_id)
             .expect("Failed to parse trade message");
 
@@ -986,7 +986,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_trade_message_derives_trade_id_when_missing() {
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let first = parse_trade_msg(&build_trade_msg_without_id(), 0, 0, instrument_id).unwrap();
         let second = parse_trade_msg(&build_trade_msg_without_id(), 0, 0, instrument_id).unwrap();
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_trade_message_derives_trade_id_when_empty() {
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let mut msg = build_trade_msg_without_id();
         msg.id = Some(String::new());
@@ -1019,12 +1019,12 @@ mod tests {
 
         let price_precision = 1;
         let size_precision = 0;
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let bar = parse_bar_msg(&msg, price_precision, size_precision, instrument_id).unwrap();
 
         assert_eq!(
             bar.bar_type,
-            BarType::from("XBTUSD.BITMEX-10-SECOND-LAST-EXTERNAL")
+            BarType::from("BTC-PERPETUAL.DERIBIT-10-SECOND-LAST-EXTERNAL")
         );
         assert_eq!(bar.open, Price::from("7623.5"));
         assert_eq!(bar.high, Price::from("7623.5"));
@@ -1041,11 +1041,12 @@ mod tests {
         let msg: BookSnapshotMsg = serde_json::from_str(&json_data).unwrap();
         let ws_msg = WsMessage::BookSnapshot(msg);
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
         let info = Arc::new(TardisInstrumentMiniInfo::new(
             instrument_id,
             None,
-            TardisExchange::Bitmex,
+            TardisExchange::Deribit,
             1,
             0,
         ));
@@ -1094,11 +1095,12 @@ mod tests {
         let msg: BookSnapshotMsg = serde_json::from_str(&json_data).unwrap();
         let ws_msg = WsMessage::BookSnapshot(msg);
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
         let info = Arc::new(TardisInstrumentMiniInfo::new(
             instrument_id,
             None,
-            TardisExchange::Bitmex,
+            TardisExchange::Deribit,
             1,
             0,
         ));
@@ -1431,8 +1433,8 @@ mod tests {
         // Test with minimal data (only funding_rate, no mark/index)
         let json = r#"{
             "type": "derivative_ticker",
-            "symbol": "BTCUSD",
-            "exchange": "bitmex",
+            "symbol": "BTC-PERPETUAL",
+            "exchange": "deribit",
             "lastPrice": null,
             "openInterest": null,
             "fundingRate": 0.0001,
@@ -1443,7 +1445,7 @@ mod tests {
         }"#;
         let msg: DerivativeTickerMsg = serde_json::from_str(json).unwrap();
 
-        let instrument_id = InstrumentId::from("BTCUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let funding = parse_derivative_ticker_msg(&msg, instrument_id).unwrap();
         assert_eq!(funding.unwrap().next_funding_ns, None);
@@ -1566,7 +1568,7 @@ mod tests {
             panic!("Expected trade messages, was {messages:?}");
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let first_trade = parse_trade_msg(first, 9, 9, instrument_id).unwrap();
         let second_trade = parse_trade_msg(second, 9, 9, instrument_id).unwrap();
@@ -1589,7 +1591,7 @@ mod tests {
             panic!("Expected trade message, was {:?}", messages[2]);
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let trade = parse_trade_msg(msg, 2, 2, instrument_id).unwrap();
 
@@ -1608,7 +1610,7 @@ mod tests {
             panic!("Expected book change message, was {:?}", messages[3]);
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let deltas = parse_book_change_msg_as_deltas(msg, 9, 9, instrument_id).unwrap();
 
@@ -1666,7 +1668,7 @@ mod tests {
             panic!("Expected book change message, was {:?}", messages[5]);
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let deltas = parse_book_change_msg_as_deltas(msg, 1, 0, instrument_id).unwrap();
 
@@ -1686,12 +1688,12 @@ mod tests {
             panic!("Expected trade messages, was {messages:?}");
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let padded_trade = parse_trade_msg(padded, 1, 0, instrument_id).unwrap();
         let plain_trade = parse_trade_msg(plain, 1, 0, instrument_id).unwrap();
         let csv_trade_id = derive_trade_id(
-            ustr::Ustr::from("XBTUSD"),
+            ustr::Ustr::from("BTC-PERPETUAL"),
             padded_trade.ts_event.as_u64(),
             &7996.5_f64.to_string(),
             &50.0_f64.to_string(),
@@ -1712,7 +1714,7 @@ mod tests {
             panic!("Expected book change message, was {:?}", messages[8]);
         };
 
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
         let deltas = parse_book_change_msg_as_deltas(msg, 1, 2, instrument_id).unwrap();
 

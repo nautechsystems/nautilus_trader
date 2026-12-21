@@ -24,13 +24,21 @@ use std::{
 
 use axum::{
     Router,
-    extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    extract::{
+        State,
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
+    },
     response::IntoResponse,
     routing::get,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
+use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::Data, enums::BookType, identifiers::InstrumentId, orderbook::OrderBook,
+    data::{Data, TradeTick},
+    enums::{AggressorSide, BookType},
+    identifiers::{InstrumentId, TradeId},
+    orderbook::OrderBook,
+    types::{Price, Quantity},
 };
 use nautilus_tardis::{
     common::enums::TardisExchange,
@@ -133,11 +141,16 @@ async fn start_mock_ws_server(app: Router) -> (SocketAddr, tokio::task::JoinHand
     (addr, handle)
 }
 
-async fn handle_replay_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|mut socket: WebSocket| async move {
-        // Send a trade message then close normally
-        let _ = socket.send(Message::Text(TRADE_FIXTURE.into())).await;
-        let _ = socket.close().await;
+async fn handle_replay_ws(ws: WebSocketUpgrade, State(trade): State<String>) -> impl IntoResponse {
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let _ = socket.send(Message::Text(trade.into())).await;
+
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::NORMAL,
+                reason: "".into(),
+            })))
+            .await;
     })
 }
 
@@ -156,9 +169,9 @@ fn create_machine_client(addr: SocketAddr) -> TardisMachineClient {
         TardisMachineClient::new(Some(&base_url), true, BookSnapshotOutput::Deltas).unwrap();
 
     let info = TardisInstrumentMiniInfo::new(
-        InstrumentId::from("XBTUSD.BITMEX"),
-        Some(Ustr::from("XBTUSD")),
-        TardisExchange::Bitmex,
+        InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+        Some(Ustr::from("BTC-PERPETUAL")),
+        TardisExchange::Deribit,
         1,
         0,
     );
@@ -167,15 +180,32 @@ fn create_machine_client(addr: SocketAddr) -> TardisMachineClient {
 }
 
 #[rstest]
+#[case::deribit(TardisExchange::Deribit, "BTC-PERPETUAL", "BTC-PERPETUAL.DERIBIT")]
+#[case::historical_bitmex(TardisExchange::Bitmex, "XBTUSD", "XBTUSD.BITMEX")]
 #[tokio::test]
-async fn test_replay_stream_receives_trade() {
-    let app = Router::new().route("/ws-replay-normalized", get(handle_replay_ws));
+async fn test_replay_stream_receives_trade(
+    #[case] exchange: TardisExchange,
+    #[case] symbol: &str,
+    #[case] instrument_id: &str,
+) {
+    let mut trade: serde_json::Value = serde_json::from_str(TRADE_FIXTURE).unwrap();
+    trade["exchange"] = exchange.to_string().into();
+    trade["symbol"] = symbol.into();
+    let app = Router::new()
+        .route("/ws-replay-normalized", get(handle_replay_ws))
+        .with_state(trade.to_string());
     let (addr, _handle) = start_mock_ws_server(app).await;
-    let client = create_machine_client(addr);
+    let base_url = format!("ws://{addr}");
+    let mut client =
+        TardisMachineClient::new(Some(&base_url), true, BookSnapshotOutput::Deltas).unwrap();
+    let instrument_id = InstrumentId::from(instrument_id);
+    let info =
+        TardisInstrumentMiniInfo::new(instrument_id, Some(Ustr::from(symbol)), exchange, 1, 0);
+    client.add_instrument_info(info);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange,
+        symbols: Some(vec![symbol.to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec!["trade".to_string()],
@@ -183,18 +213,19 @@ async fn test_replay_stream_receives_trade() {
     }];
 
     let stream = client.replay(options).await.unwrap();
-    futures_util::pin_mut!(stream);
+    let received: Vec<_> = stream.try_collect().await.unwrap();
 
-    let mut received = Vec::new();
+    let expected = TradeTick::new(
+        instrument_id,
+        Price::from("7996.0"),
+        Quantity::from(50),
+        AggressorSide::Sell,
+        TradeId::new("282a0445-0e3a-abeb-f403-11003204ea1b"),
+        UnixNanos::from("2019-10-23T10:32:49.669Z"),
+        UnixNanos::from("2019-10-23T10:32:49.740Z"),
+    );
 
-    while let Some(result) = stream.next().await {
-        match result {
-            Ok(data) => received.push(data),
-            Err(_) => break,
-        }
-    }
-
-    assert!(!received.is_empty(), "Expected at least one trade");
+    assert_eq!(received, [Data::Trade(expected)]);
 }
 
 #[rstest]
@@ -208,8 +239,8 @@ async fn test_disconnect_message_skipped() {
     let client = create_machine_client(addr);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange: TardisExchange::Deribit,
+        symbols: Some(vec!["BTC-PERPETUAL".to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec!["trade".to_string()],
@@ -238,7 +269,9 @@ async fn test_disconnect_message_skipped() {
 #[rstest]
 #[tokio::test]
 async fn test_machine_client_close() {
-    let app = Router::new().route("/ws-replay-normalized", get(handle_replay_ws));
+    let app = Router::new()
+        .route("/ws-replay-normalized", get(handle_replay_ws))
+        .with_state(TRADE_FIXTURE.to_string());
     let (addr, _handle) = start_mock_ws_server(app).await;
     let mut client = create_machine_client(addr);
 
@@ -263,8 +296,8 @@ async fn test_replay_stream_receives_book_deltas() {
     let client = create_machine_client(addr);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange: TardisExchange::Deribit,
+        symbols: Some(vec!["BTC-PERPETUAL".to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec!["book_change".to_string()],
@@ -305,8 +338,8 @@ async fn test_replay_stream_receives_bar() {
     let client = create_machine_client(addr);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange: TardisExchange::Deribit,
+        symbols: Some(vec!["BTC-PERPETUAL".to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec!["trade_bar_1m".to_string()],
@@ -404,8 +437,8 @@ async fn test_replay_stream_multiple_message_types() {
     let client = create_machine_client(addr);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange: TardisExchange::Deribit,
+        symbols: Some(vec!["BTC-PERPETUAL".to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec![
@@ -449,8 +482,8 @@ async fn test_replay_stream_malformed_message_continues() {
     let client = create_machine_client(addr);
 
     let options = vec![ReplayNormalizedRequestOptions {
-        exchange: TardisExchange::Bitmex,
-        symbols: Some(vec!["XBTUSD".to_string()]),
+        exchange: TardisExchange::Deribit,
+        symbols: Some(vec!["BTC-PERPETUAL".to_string()]),
         from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
         to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
         data_types: vec!["trade".to_string()],

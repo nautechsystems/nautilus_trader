@@ -910,12 +910,12 @@ mod tests {
 
     #[rstest]
     fn test_trades_replay_catalog_round_trip() {
-        let instrument_id = InstrumentId::from("XBTUSD.BITMEX");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
         let compression = ParquetCompression::Zstd.as_parquet_compression();
         let info = Arc::new(TardisInstrumentMiniInfo::new(
             instrument_id,
             None,
-            TardisExchange::Bitmex,
+            TardisExchange::Deribit,
             1,
             0,
         ));

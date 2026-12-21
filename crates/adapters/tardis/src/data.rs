@@ -827,12 +827,9 @@ mod tests {
     }
 
     #[rstest]
+    #[case("Real-time streaming is not supported for exchange coinflex", false)]
     #[case(
-        "Error: Real-time streaming is not supported for exchange bitmex",
-        false
-    )]
-    #[case(
-        "Error: Real-time streaming is not supported for exchange coinflex",
+        "Error: Real-time streaming is not supported for exchange serum",
         false
     )]
     #[case("Too many subsequent errors when connecting to deribit WS API", true)]
@@ -889,7 +886,7 @@ mod tests {
             websocket
                 .close(Some(tungstenite::protocol::CloseFrame {
                     code: tungstenite::protocol::frame::coding::CloseCode::Error,
-                    reason: "Error: Real-time streaming is not supported for exchange bitmex"
+                    reason: "Error: Real-time streaming is not supported for exchange coinflex"
                         .into(),
                 }))
                 .await

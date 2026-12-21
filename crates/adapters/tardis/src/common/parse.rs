@@ -524,7 +524,7 @@ mod tests {
 
     #[rstest]
     #[case(TardisExchange::Binance, "ETHUSDT", "ETHUSDT.BINANCE")]
-    #[case(TardisExchange::Bitmex, "XBTUSD", "XBTUSD.BITMEX")]
+    #[case(TardisExchange::Deribit, "BTC-PERPETUAL", "BTC-PERPETUAL.DERIBIT")]
     #[case(TardisExchange::Bybit, "BTCUSDT", "BTCUSDT.BYBIT")]
     #[case(TardisExchange::OkexFutures, "BTC-USD-200313", "BTC-USD-200313.OKEX")]
     #[case(TardisExchange::HuobiDmLinearSwap, "FOO-BAR", "FOO-BAR.HUOBI")]

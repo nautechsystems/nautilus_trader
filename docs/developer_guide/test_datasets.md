@@ -335,7 +335,6 @@ fixtures. Use the Parquet standard above for new datasets.
 | HISTDATA EURUSD.SIM quotes | HISTDATA | Parquet (large)  | `test_data/large/`  | Migrated |
 | Tardis Deribit L2          | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
 | Tardis Binance snapshots   | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
-| Tardis BitMEX trades       | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
 
 The former `nautechsystems/nautilus_data` catalog maps to the HISTDATA EURUSD.SIM Parquet
 files above. Raw HISTDATA CSV files remain user-fetched.
