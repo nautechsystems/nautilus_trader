@@ -259,6 +259,10 @@ controlled when the investigation needs tighter conditions.
 Run the benchmark multiple times. Report the best or median per case and state which aggregate was used.
 Criterion's confidence intervals describe each run; multiple full runs expose session-level drift.
 
+Before accepting or rejecting an optimization based on elapsed time,
+[compare fresh executable copies](docs/developer_guide/benchmarking.md#compare-fresh-executable-copies).
+Use two identical baseline copies to measure how much timings vary without a code change.
+
 ### Measurement context
 
 Published results include the CPU model, kernel or operating system, Rust toolchain, and build profile.
