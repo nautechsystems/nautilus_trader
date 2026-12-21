@@ -4985,6 +4985,7 @@ impl OrderMatchingEngine {
         }
 
         let liquidity_side = order.liquidity_side().unwrap();
+        let trade_charged = self.trade_consumption.saturating_sub(tc_before);
 
         match self.apply_fills(
             &order,
@@ -4996,11 +4997,18 @@ impl OrderMatchingEngine {
             None,
             false,
         ) {
-            // The fills after the cancel never applied, so their liquidity stays available
+            // The fills after the cancel never applied, so their liquidity and trade volume
+            // stay available
             Ok(Some(applied)) => {
                 if let Some(journal) = journal {
                     self.release_unapplied_fills(&journal, applied);
                 }
+
+                let unapplied: QuantityRaw =
+                    fills[applied..].iter().map(|(_, qty)| qty.raw()).sum();
+                self.trade_consumption = self
+                    .trade_consumption
+                    .saturating_sub(unapplied.min(trade_charged));
             }
             Ok(None) => {}
             Err(e) => log::error!("Cannot fill limit order {}: {e}", order.client_order_id()),
@@ -5937,13 +5945,16 @@ impl OrderMatchingEngine {
             return;
         }
 
-        // Exits awaiting release, emulated, or on another instrument still count as working
+        // Exits awaiting release (even with a modify pending), emulated, on another instrument,
+        // or a market-to-limit exit about to rest its remainder still count as working
         let exits_closed = parent.linked_order_ids().is_some_and(|ids| {
             ids.iter().all(|id| {
                 self.order_snapshot(*id).is_some_and(|child| {
                     self.contingent_order_is_closed(&child)
                         || (child.instrument_id() == self.instrument.id()
                             && child.is_open()
+                            && !Self::is_awaiting_release(&child)
+                            && !self.is_resting_market_to_limit(&child, exit)
                             && !self.core.order_exists(*id))
                 })
             })
@@ -5952,6 +5963,19 @@ impl OrderMatchingEngine {
         if exits_closed {
             self.cancel_order(&parent, Some(false));
         }
+    }
+
+    // A modify on an order not yet released leaves it pending update from submitted
+    fn is_awaiting_release(order: &OrderAny) -> bool {
+        order.status() == OrderStatus::PendingUpdate
+            && order.previous_status() == Some(OrderStatus::Submitted)
+    }
+
+    // The filling market-to-limit `exit` rests any remainder once its fills are applied
+    fn is_resting_market_to_limit(&self, child: &OrderAny, exit: &OrderAny) -> bool {
+        child.client_order_id() == exit.client_order_id()
+            && child.order_type() == OrderType::MarketToLimit
+            && self.engine_filled_qty(child) < child.quantity()
     }
 
     fn process_fill_contingencies(
@@ -6051,12 +6075,7 @@ impl OrderMatchingEngine {
             log::debug!("Added position id {position_id} to cache for order {id}");
         }
 
-        if child.is_open()
-            && !(matches!(child.status(), OrderStatus::PendingUpdate)
-                && child
-                    .previous_status()
-                    .is_some_and(|s| matches!(s, OrderStatus::Submitted)))
-        {
+        if child.is_open() && !Self::is_awaiting_release(child) {
             return Ok(());
         }
 
