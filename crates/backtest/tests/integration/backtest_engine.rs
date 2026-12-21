@@ -42,6 +42,7 @@ use nautilus_common::{
     },
     component::Component,
     enums::ComponentState,
+    greeks::GreeksCalculator,
     msgbus::{self, ShareableMessageHandler, TypedHandler},
     nautilus_actor,
     signal::Signal,
@@ -3455,6 +3456,141 @@ fn test_instrument_close_precedes_expiration_timer_at_same_timestamp(
         expiration_fill_price(&engine, venue, option_id),
         close_price
     );
+}
+
+#[derive(Debug)]
+struct TradePriceStrategy {
+    core: StrategyCore,
+    instrument_ids: [InstrumentId; 2],
+    received: Rc<RefCell<Vec<TradeTick>>>,
+}
+
+nautilus_strategy!(TradePriceStrategy);
+
+impl DataActor for TradePriceStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        for instrument_id in self.instrument_ids {
+            self.subscribe_trades(instrument_id, None, None);
+        }
+
+        Ok(())
+    }
+
+    fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
+        let last = self.cache().price(&tick.instrument_id, PriceType::Last);
+        anyhow::ensure!(
+            last == Some(tick.price),
+            "Cached LAST for {} was {last:?}, expected {}",
+            tick.instrument_id,
+            tick.price,
+        );
+        self.received.borrow_mut().push(*tick);
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_synthetic_bar_trades_replay_to_strategy_and_greeks() {
+    let venue = Venue::from("BINANCE");
+    let now = UnixNanos::from(1_700_000_000_000_000_000_u64);
+    let expiry = now + DurationNanos::from_secs(30 * 24 * 60 * 60);
+    let underlying = option_underlying_equity(venue);
+    let option = option_contract(venue, expiry);
+    let underlying_id = underlying.id();
+    let option_id = option.id();
+    let mut engine = create_engine();
+    engine.add_instrument(&underlying).unwrap();
+    engine.add_instrument(&option).unwrap();
+
+    let received = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(TradePriceStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_ids: [underlying_id, option_id],
+            received: received.clone(),
+        })
+        .unwrap();
+
+    let mut expected = Vec::new();
+    let spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
+
+    for (instrument, prices, volume, ts_init) in [
+        (
+            &underlying,
+            ["149.50", "150.50", "149.00", "150.00"],
+            "7",
+            now - DurationNanos::new(1),
+        ),
+        (&option, ["8.00", "8.75", "7.65", "8.25"], "2", now),
+    ] {
+        let instrument_id = instrument.id();
+        let bar_type = BarType::new(instrument_id, spec, AggregationSource::External);
+        let [open, high, low, close] = prices.map(Price::from);
+        let ts_event = ts_init - DurationNanos::from_secs(60);
+
+        let bar = Bar::new(
+            bar_type,
+            open,
+            high,
+            low,
+            close,
+            Quantity::from(volume),
+            ts_event,
+            ts_init,
+        );
+
+        let ticks = bar.to_trade_ticks(instrument.size_increment()).unwrap();
+        let data = ticks.iter().copied().map(Data::Trade).collect();
+        engine.add_data(data, None, true, true).unwrap();
+        expected.extend(ticks);
+    }
+
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(*received.borrow(), expected);
+    assert_eq!(engine.get_result().iterations, 6);
+    let cache = &engine.kernel().cache;
+
+    {
+        let cache = cache.borrow();
+        assert_eq!(
+            cache.price(&underlying_id, PriceType::Last),
+            Some(Price::from("150.00"))
+        );
+        assert_eq!(
+            cache.price(&option_id, PriceType::Last),
+            Some(Price::from("8.25"))
+        );
+        assert_eq!(cache.price(&underlying_id, PriceType::Mid), None);
+        assert_eq!(cache.price(&option_id, PriceType::Mid), None);
+    }
+
+    let calculator = GreeksCalculator::new(cache.clone(), engine.kernel().clock.clone());
+    let greeks = calculator
+        .instrument_greeks(
+            option_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(now),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(greeks.underlying_price, 150.0);
+    assert!((greeks.price - 8.25).abs() < 1e-8);
+    engine.dispose();
 }
 
 #[rstest]

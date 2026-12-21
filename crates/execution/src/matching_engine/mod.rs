@@ -50,6 +50,7 @@ use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessResult};
 use nautilus_model::{
     data::{
         Bar, BarType, InstrumentClose, MarkPriceUpdate, OrderBookDelta, QuoteTick, TradeTick,
+        bar::BarTickSizes,
         order::{BookOrder, OrderId},
     },
     enums::{
@@ -8330,72 +8331,5 @@ fn write_filled_qty(order: &mut OrderAny, filled_qty: Quantity) {
         OrderAny::StopMarket(o) => o.filled_qty = filled_qty,
         OrderAny::TrailingStopLimit(o) => o.filled_qty = filled_qty,
         OrderAny::TrailingStopMarket(o) => o.filled_qty = filled_qty,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BarTickSizes {
-    open: Quantity,
-    high: Quantity,
-    low: Quantity,
-    close: Quantity,
-}
-
-impl BarTickSizes {
-    fn from_volume(volume: Quantity, size_increment: Quantity) -> Self {
-        let precision_diff = FIXED_PRECISION.saturating_sub(volume.precision);
-        let scale = QuantityRaw::pow(10, u32::from(precision_diff));
-        let units = volume.raw() / scale;
-        let increment_units = (size_increment.raw() / scale).max(1);
-        let rounded_units = (units / increment_units) * increment_units;
-        let increments = rounded_units / increment_units;
-        let zero = Quantity::zero(volume.precision);
-        let size =
-            |increments| Quantity::from_raw(increments * increment_units * scale, volume.precision);
-
-        match increments {
-            0 => Self {
-                open: zero,
-                high: zero,
-                low: zero,
-                close: zero,
-            },
-
-            // One increment cannot cover both high and low without exceeding the bar volume.
-            1 => Self {
-                open: zero,
-                high: zero,
-                low: zero,
-                close: size(1),
-            },
-            2 => Self {
-                open: zero,
-                high: size(1),
-                low: size(1),
-                close: zero,
-            },
-            3 => {
-                let path_size = size(1);
-
-                Self {
-                    open: path_size,
-                    high: path_size,
-                    low: path_size,
-                    close: zero,
-                }
-            }
-            _ => {
-                let path_increments = increments / 4;
-                let close_increments = increments - (path_increments * 3);
-                let path_size = size(path_increments);
-
-                Self {
-                    open: path_size,
-                    high: path_size,
-                    low: path_size,
-                    close: size(close_increments),
-                }
-            }
-        }
     }
 }

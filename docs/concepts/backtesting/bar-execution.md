@@ -107,6 +107,36 @@ engine.add_venue(
 )
 ```
 
+## Replay LAST bars as trades
+
+Use `Bar::to_trade_ticks` in Rust or `Bar.to_trade_ticks` in Python to replay LAST bars as
+synthetic trades. Subscribed strategies receive the ticks, and `GreeksCalculator` can use the
+cached LAST price when a midpoint is unavailable.
+
+For a tick-only run, use an `L1_MBP` venue. Use bars whose price and volume precisions match the
+instrument's `price_precision` and `size_precision`. The size increment must use the bar volume's
+precision.
+
+After registering the instrument with the backtest engine, convert its bars in replay order.
+
+```python
+ticks = [tick for bar in bars for tick in bar.to_trade_ticks(instrument.size_increment)]
+if ticks:
+    engine.add_data(ticks)
+```
+
+- The converter uses a fixed open, high, low, close order regardless of `bar_adaptive_high_low_ordering`.
+  Low volumes can omit earlier prices. The final tick carries the close when at least one size
+  increment fits. Only bars that emit ticks refresh the cached LAST price.
+- The ticks keep both bar timestamps. Follow the [bar timestamp convention](#bar-timestamp-convention)
+  and preserve the returned tick order. To avoid duplicate trade IDs within an instrument, use one
+  source bar stream per instrument with unique `(ts_event, ts_init)` pairs.
+
+The ticks have `NO_AGGRESSOR` and, with `trade_execution=True`, can fill resting orders on either
+side. Set `trade_execution=False` to skip ordinary trade-driven matching. Accepted ticks still
+update the L1 book. Adding the source bars as execution data can apply the same price moves and
+volume twice. See [trade-based execution](trade-execution.md) for venue behavior.
+
 ## Order submission timing
 
 Bar N's OHLC sequence runs before `on_bar(N)`. Without a latency model, an order submitted from

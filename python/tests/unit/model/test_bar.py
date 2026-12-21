@@ -24,6 +24,7 @@ from datetime import timedelta
 import pytest
 
 from nautilus_trader.model import AggregationSource
+from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarAggregation
 from nautilus_trader.model import BarSpecification
@@ -33,6 +34,8 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import Symbol
+from nautilus_trader.model import TradeId
+from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
 
 
@@ -50,6 +53,49 @@ def audusd_1_min_bid(audusd_id: InstrumentId, one_min_bid: object) -> object:
     Audusd 1 min bid.
     """
     return BarType(audusd_id, one_min_bid)
+
+
+def test_bar_to_trade_ticks() -> None:
+    """
+    Match the Rust conversion case for volume between size increments.
+    """
+    bar_type = BarType.from_str("TEST.SIM-1-MINUTE-LAST-EXTERNAL")
+
+    bar = Bar(
+        bar_type,
+        Price.from_str("7.20"),
+        Price.from_str("11.40"),
+        Price.from_str("6.10"),
+        Price.from_str("9.30"),
+        Quantity.from_str("0.11"),
+        1_000,
+        1_001,
+    )
+
+    expected = [
+        TradeTick(
+            bar_type.instrument_id,
+            Price.from_str(price),
+            Quantity.from_str(size),
+            AggressorSide.NO_AGGRESSOR,
+            TradeId(f"B-00000000000003e800000000000003e9-{leg}"),
+            1_000,
+            1_001,
+        )
+        for leg, price, size in [
+            ("0", "7.20", "0.02"),
+            ("1", "11.40", "0.02"),
+            ("2", "6.10", "0.02"),
+            ("3", "9.30", "0.04"),
+        ]
+    ]
+
+    ticks = bar.to_trade_ticks(Quantity.from_str("0.02"))
+
+    assert ticks == expected
+    assert [(tick.price.precision, tick.size.precision) for tick in ticks] == [(2, 2)] * 4
+    with pytest.raises(ValueError, match="Size increment must be positive"):
+        bar.to_trade_ticks(Quantity.from_str("0.00"))
 
 
 def test_bar_spec_equality() -> None:

@@ -9,6 +9,7 @@ Released on TBD (UTC).
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
 - Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
+- Added `Bar::to_trade_ticks` with Python bindings to convert LAST bars into synthetic trades
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models

@@ -38,7 +38,7 @@ use pyo3::{
 };
 
 use crate::{
-    data::bar::{Bar, BarSpecification, BarType},
+    data::{Bar, BarSpecification, BarType, TradeTick},
     enums::{AggregationSource, BarAggregation, PriceType},
     identifiers::InstrumentId,
     python::common::PY_MODULE_MODEL,
@@ -524,6 +524,39 @@ impl Bar {
     #[pyo3(name = "ts_init")]
     fn py_ts_init(&self) -> u64 {
         self.ts_init.as_u64()
+    }
+
+    /// Converts a LAST bar to synthetic trades in open, high, low, close order.
+    ///
+    /// Pass the instrument's `size_increment`. The ticks retain the bar's price and size precision
+    /// and both timestamps. Use the completed bar's availability time as `ts_init`.
+    ///
+    /// The total size is the bar volume rounded down to a whole number of increments. Every trade
+    /// has no aggressor side. The number of increments determines which prices appear.
+    ///
+    /// - Zero increments yield no ticks.
+    /// - One increment yields the close.
+    /// - Two increments yield high and close, or low and close if the high equals the close and
+    ///   the low differs.
+    /// - Three increments yield the close and two earlier legs. The path omits the last earlier leg that equals
+    ///   the close, or the open if all earlier prices differ from the close.
+    /// - Four or more increments yield all four legs. The open, high, and low each receive a quarter of
+    ///   the increments rounded down, and the close receives the rest.
+    ///
+    /// Trade IDs derive from the timestamp pair and the OHLC leg. To avoid duplicate IDs within
+    /// an instrument, use one source stream per instrument with unique `(ts_event, ts_init)` pairs.
+    /// Preserve the returned tick order in replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The bar's price type differs from LAST.
+    /// - Any OHLC price or the volume is undefined or invalid.
+    /// - The OHLC prices use different precisions.
+    /// - The size increment is zero, undefined, invalid, or uses a different precision from the volume.
+    #[pyo3(name = "to_trade_ticks")]
+    fn py_to_trade_ticks(&self, size_increment: Quantity) -> PyResult<Vec<TradeTick>> {
+        self.to_trade_ticks(size_increment).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]

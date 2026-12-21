@@ -37,12 +37,16 @@ use nautilus_core::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit};
+use super::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit, TradeTick};
 use crate::{
     deserialization::StringInput,
-    enums::{AggregationSource, BarAggregation, PriceType},
-    identifiers::InstrumentId,
-    types::{Price, Quantity, fixed::FIXED_DECIMAL},
+    enums::{AggregationSource, AggressorSide, BarAggregation, PriceType},
+    identifiers::{InstrumentId, TradeId},
+    types::{
+        Price, Quantity,
+        fixed::{FIXED_DECIMAL, FIXED_PRECISION},
+        quantity::QuantityRaw,
+    },
 };
 
 pub const BAR_SPEC_1_SECOND_LAST: BarSpecification = BarSpecification {
@@ -1258,6 +1262,117 @@ impl Bar {
         self.bar_type.instrument_id()
     }
 
+    /// Converts a LAST bar to synthetic trades in open, high, low, close order.
+    ///
+    /// Pass the instrument's `size_increment`. The ticks retain the bar's price and size precision
+    /// and both timestamps. Use the completed bar's availability time as `ts_init`.
+    ///
+    /// The total size is the bar volume rounded down to a whole number of increments. Every trade
+    /// has no aggressor side. The number of increments determines which prices appear.
+    ///
+    /// - Zero increments yield no ticks.
+    /// - One increment yields the close.
+    /// - Two increments yield high and close, or low and close if the high equals the close and
+    ///   the low differs.
+    /// - Three increments yield the close and two earlier legs. The path omits the last earlier leg that equals
+    ///   the close, or the open if all earlier prices differ from the close.
+    /// - Four or more increments yield all four legs. The open, high, and low each receive a quarter of
+    ///   the increments rounded down, and the close receives the rest.
+    ///
+    /// Trade IDs derive from the timestamp pair and the OHLC leg. To avoid duplicate IDs within
+    /// an instrument, use one source stream per instrument with unique `(ts_event, ts_init)` pairs.
+    /// Preserve the returned tick order in replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The bar's price type differs from LAST.
+    /// - Any OHLC price or the volume is undefined or invalid.
+    /// - The OHLC prices use different precisions.
+    /// - The size increment is zero, undefined, invalid, or uses a different precision from the volume.
+    pub fn to_trade_ticks(&self, size_increment: Quantity) -> anyhow::Result<Vec<TradeTick>> {
+        anyhow::ensure!(
+            self.bar_type.spec().price_type == PriceType::Last,
+            "Synthetic trades require a LAST bar"
+        );
+
+        for price in [self.open, self.high, self.low, self.close] {
+            anyhow::ensure!(
+                !price.is_sentinel(),
+                "Synthetic trades require defined bar prices"
+            );
+            Price::from_raw_checked(price.raw(), price.precision)?;
+            anyhow::ensure!(
+                price.precision == self.open.precision,
+                "Bar prices must share the same precision"
+            );
+        }
+
+        anyhow::ensure!(!self.volume.is_undefined(), "Bar volume is undefined");
+        anyhow::ensure!(
+            size_increment.is_positive(),
+            "Size increment must be positive"
+        );
+        anyhow::ensure!(
+            size_increment.precision == self.volume.precision,
+            "Size increment precision must match bar volume precision"
+        );
+        Quantity::from_raw_checked(self.volume.raw(), self.volume.precision)?;
+        Quantity::from_raw_checked(size_increment.raw(), size_increment.precision)?;
+
+        if self.volume.raw() < size_increment.raw() {
+            return Ok(Vec::new());
+        }
+
+        let sizes = BarTickSizes::from_volume(self.volume, size_increment);
+
+        let mut path = [
+            ('0', self.open, sizes.open),
+            ('1', self.high, sizes.high),
+            ('2', self.low, sizes.low),
+        ];
+
+        let mut close_size = sizes.close;
+        if close_size.is_zero() {
+            let fallback = if sizes.open.is_positive() { 0 } else { 2 };
+            let donor = path
+                .iter()
+                .rposition(|(_, price, size)| *price == self.close && size.is_positive())
+                .unwrap_or(fallback);
+            std::mem::swap(&mut path[donor].2, &mut close_size);
+        }
+
+        let instrument_id = self.instrument_id();
+        let ts_event = self.ts_event.as_u64();
+        let ts_init = self.ts_init.as_u64();
+        let mut trade_id_value = format!("B-{ts_event:016x}{ts_init:016x}-");
+        let mut ticks = Vec::new();
+
+        for (leg, price, size) in path.into_iter().chain([('3', self.close, close_size)]) {
+            if size.is_zero() {
+                continue;
+            }
+
+            trade_id_value.push(leg);
+            let trade_id = TradeId::new(&trade_id_value);
+            trade_id_value.pop();
+
+            let tick = TradeTick::new(
+                instrument_id,
+                price,
+                size,
+                AggressorSide::NoAggressor,
+                trade_id,
+                self.ts_event,
+                self.ts_init,
+            );
+
+            ticks.push(tick);
+        }
+
+        Ok(ticks)
+    }
+
     /// Returns the metadata for the type, for use with serialization formats.
     #[must_use]
     pub fn get_metadata(
@@ -1313,6 +1428,75 @@ impl HasTsInit for Bar {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct BarTickSizes {
+    pub open: Quantity,
+    pub high: Quantity,
+    pub low: Quantity,
+    pub close: Quantity,
+}
+
+impl BarTickSizes {
+    #[inline]
+    #[must_use]
+    pub fn from_volume(volume: Quantity, size_increment: Quantity) -> Self {
+        let precision_diff = FIXED_PRECISION.saturating_sub(volume.precision);
+        let scale = QuantityRaw::pow(10, u32::from(precision_diff));
+        let units = volume.raw() / scale;
+        let increment_units = (size_increment.raw() / scale).max(1);
+        let increments = units / increment_units;
+        let zero = Quantity::zero(volume.precision);
+        let size =
+            |increments| Quantity::from_raw(increments * increment_units * scale, volume.precision);
+
+        match increments {
+            0 => Self {
+                open: zero,
+                high: zero,
+                low: zero,
+                close: zero,
+            },
+
+            // One increment cannot cover both high and low without exceeding the bar volume.
+            1 => Self {
+                open: zero,
+                high: zero,
+                low: zero,
+                close: size(1),
+            },
+            2 => Self {
+                open: zero,
+                high: size(1),
+                low: size(1),
+                close: zero,
+            },
+            3 => {
+                let path_size = size(1);
+
+                Self {
+                    open: path_size,
+                    high: path_size,
+                    low: path_size,
+                    close: zero,
+                }
+            }
+            _ => {
+                let path_increments = increments / 4;
+                let close_increments = increments - (path_increments * 3);
+                let path_size = size(path_increments);
+
+                Self {
+                    open: path_size,
+                    high: path_size,
+                    low: path_size,
+                    close: size(close_increments),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -1321,7 +1505,189 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::identifiers::{Symbol, Venue};
+    use crate::{
+        identifiers::{Symbol, Venue},
+        types::{ERROR_PRICE, price::PRICE_UNDEF, quantity::QUANTITY_UNDEF},
+    };
+
+    #[rstest]
+    #[case::zero("0.00", &[])]
+    #[case::below_increment("0.01", &[])]
+    #[case::one_increment("0.03", &[("3", "9.30", "0.02")])]
+    #[case::two_increments("0.04", &[("1", "11.40", "0.02"), ("3", "9.30", "0.02")])]
+    #[case::three_increments(
+        "0.06", &[("1", "11.40", "0.02"), ("2", "6.10", "0.02"), ("3", "9.30", "0.02")]
+    )]
+    #[case::rounds_down(
+        "0.11", &[("0", "7.20", "0.02"), ("1", "11.40", "0.02"), ("2", "6.10", "0.02"), ("3", "9.30", "0.04")]
+    )]
+    fn test_bar_to_trade_ticks(#[case] volume: &str, #[case] expected: &[(&str, &str, &str)]) {
+        let instrument_id = InstrumentId::from("TEST.SIM");
+
+        let bar_type = BarType::new(
+            instrument_id,
+            BAR_SPEC_1_MINUTE_LAST,
+            AggregationSource::External,
+        );
+
+        let bar = Bar::new(
+            bar_type,
+            Price::from("7.20"),
+            Price::from("11.40"),
+            Price::from("6.10"),
+            Price::from("9.30"),
+            Quantity::from(volume),
+            1_000.into(),
+            1_001.into(),
+        );
+
+        let ticks = bar.to_trade_ticks(Quantity::from("0.02")).unwrap();
+
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(leg, price, size)| {
+                let trade_id = TradeId::new(format!("B-00000000000003e800000000000003e9-{leg}"));
+
+                TradeTick::new(
+                    instrument_id,
+                    Price::from(*price),
+                    Quantity::from(*size),
+                    AggressorSide::NoAggressor,
+                    trade_id,
+                    1_000.into(),
+                    1_001.into(),
+                )
+            })
+            .collect();
+
+        assert_eq!(ticks, expected);
+
+        for tick in ticks {
+            assert_eq!(tick.price.precision, 2);
+            assert_eq!(tick.size.precision, 2);
+        }
+    }
+
+    #[rstest]
+    #[case::close_reuses_high("0.04", &["7.20", "11.40"])]
+    #[case::repeated_prices("0.08", &["7.20", "11.40", "7.20", "11.40"])]
+    fn test_bar_to_trade_ticks_repeated_prices(#[case] volume: &str, #[case] expected: &[&str]) {
+        let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+
+        let bar = Bar::new(
+            bar_type,
+            Price::from("7.20"),
+            Price::from("11.40"),
+            Price::from("7.20"),
+            Price::from("11.40"),
+            Quantity::from(volume),
+            1_000.into(),
+            1_001.into(),
+        );
+
+        let ticks = bar.to_trade_ticks(Quantity::from("0.02")).unwrap();
+        let prices: Vec<_> = ticks.iter().map(|tick| tick.price.to_string()).collect();
+        assert_eq!(prices, expected);
+    }
+
+    #[rstest]
+    #[case::not_last("BID", "1.00", "0.02", "Synthetic trades require a LAST bar")]
+    #[case::zero_increment("LAST", "1.00", "0.00", "Size increment must be positive")]
+    #[case::different_precision(
+        "LAST",
+        "1.00",
+        "0.010",
+        "Size increment precision must match bar volume precision"
+    )]
+    fn test_bar_to_trade_ticks_rejects_invalid_inputs(
+        #[case] price_type: &str,
+        #[case] volume: &str,
+        #[case] increment: &str,
+        #[case] expected: &str,
+    ) {
+        let bar_type =
+            BarType::from_str(&format!("TEST.SIM-1-MINUTE-{price_type}-EXTERNAL")).unwrap();
+        let price = Price::from("7.20");
+
+        let bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(volume),
+            1_000.into(),
+            1_001.into(),
+        );
+
+        let e = bar.to_trade_ticks(Quantity::from(increment)).unwrap_err();
+        assert_eq!(e.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::undefined_price(
+        Price::from_raw(PRICE_UNDEF, 0),
+        Quantity::from(1),
+        "Synthetic trades require defined bar prices"
+    )]
+    #[case::error_price(
+        ERROR_PRICE,
+        Quantity::from(1),
+        "Synthetic trades require defined bar prices"
+    )]
+    #[case::undefined_volume(
+        Price::from("1"),
+        Quantity::from_raw(QUANTITY_UNDEF, 0),
+        "Bar volume is undefined"
+    )]
+    fn test_bar_to_trade_ticks_rejects_sentinels(
+        #[case] price: Price,
+        #[case] volume: Quantity,
+        #[case] expected: &str,
+    ) {
+        let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+
+        let bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            volume,
+            1_000.into(),
+            1_001.into(),
+        );
+
+        let e = bar.to_trade_ticks(Quantity::from(1)).unwrap_err();
+        assert_eq!(e.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::invalid_precision(crate::types::fixed::MAX_PRECISION + 1, "`precision` exceeded maximum")]
+    #[case::mixed_precision(3, "Bar prices must share the same precision")]
+    fn test_bar_to_trade_ticks_rejects_invalid_precision(
+        #[case] precision: u8,
+        #[case] expected: &str,
+    ) {
+        let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+        let price = Price::from("7.20");
+
+        let mut bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(1),
+            1_000.into(),
+            1_001.into(),
+        );
+
+        bar.close.precision = precision;
+
+        let e = bar.to_trade_ticks(Quantity::from(1)).unwrap_err();
+        assert!(e.to_string().contains(expected));
+    }
 
     fn timestamp(value: &str) -> Timestamp {
         value.parse().unwrap()
@@ -2440,13 +2806,17 @@ mod tests {
 
 #[cfg(test)]
 mod property_tests {
-    use std::str::FromStr;
+    use std::{collections::HashSet, str::FromStr};
 
     use proptest::prelude::*;
     use rstest::rstest;
+    use rust_decimal::Decimal;
 
     use super::*;
-    use crate::identifiers::{Symbol, Venue};
+    use crate::{
+        identifiers::{Symbol, Venue},
+        types::fixed::MAX_PRECISION,
+    };
 
     fn symbol_strategy() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec![
@@ -2521,6 +2891,102 @@ mod property_tests {
     }
 
     proptest! {
+        #[rstest]
+        fn prop_bar_to_trade_ticks_volume_and_replay(
+            precision in 0_u8..=MAX_PRECISION,
+            volume_units in 0_u32..100_000,
+            increment_units in 1_u32..100,
+            ts_event in any::<u64>(),
+            delay in 0_u64..1_000,
+        ) {
+            let scale = QuantityRaw::pow(10, u32::from(FIXED_PRECISION.saturating_sub(precision)));
+            let increment = Quantity::from_raw(QuantityRaw::from(increment_units) * scale, precision);
+            let volume = Quantity::from_raw(QuantityRaw::from(volume_units) * scale, precision);
+            let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+            let ts_init = ts_event.saturating_add(delay);
+            let bar = Bar::new(
+                bar_type,
+                Price::from("7.20"),
+                Price::from("11.40"),
+                Price::from("6.10"),
+                Price::from("9.30"),
+                volume,
+                ts_event.into(),
+                ts_init.into(),
+            );
+
+            let ticks = bar.to_trade_ticks(increment).unwrap();
+            let replay = bar.to_trade_ticks(increment).unwrap();
+            let rounded_volume = volume.raw() - volume.raw() % increment.raw();
+            let total = ticks.iter().map(|tick| tick.size.raw()).sum::<QuantityRaw>();
+            let ids: HashSet<_> = ticks.iter().map(|tick| tick.trade_id).collect();
+
+            prop_assert_eq!(&ticks, &replay);
+            prop_assert_eq!(total, rounded_volume);
+            prop_assert_eq!(ids.len(), ticks.len());
+            prop_assert_eq!(ticks.last().map(|tick| tick.price), (rounded_volume > 0).then_some(bar.close));
+            for tick in ticks {
+                prop_assert!(tick.size.is_positive());
+                prop_assert_eq!(tick.size.raw() % increment.raw(), 0);
+                prop_assert_eq!(tick.size.precision, precision);
+                prop_assert_eq!(tick.ts_event, bar.ts_event);
+                prop_assert_eq!(tick.ts_init, bar.ts_init);
+            }
+        }
+
+        #[rstest]
+        fn prop_bar_to_trade_ticks_preserves_distinct_prices_with_repeated_close(
+            cents in prop::array::uniform3(-8_i64..=8),
+            close_index in 0_usize..3,
+            increment_units in 1_u32..100,
+            remainder in 0_u32..100,
+        ) {
+            let [open, other_a, other_b] = cents.map(|value| {
+                let price = Decimal::new(value, 2);
+                Price::from_decimal_dp(price, 2).unwrap()
+            });
+            let high = open.max(other_a).max(other_b);
+            let low = open.min(other_a).min(other_b);
+            let path = [open, high, low];
+            let close = path[close_index];
+            let volume = Quantity::from(3 * increment_units + remainder % increment_units);
+            let increment = Quantity::from(increment_units);
+            let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+            let bar = Bar::new(bar_type, open, high, low, close, volume, 1_000.into(), 1_001.into());
+
+            let ticks = bar.to_trade_ticks(increment).unwrap();
+            let prices: HashSet<_> = ticks.iter().map(|tick| tick.price).collect();
+            let expected_prices: HashSet<_> = path.into_iter().collect();
+            let sizes: Vec<_> = ticks.iter().map(|tick| tick.size).collect();
+
+            prop_assert_eq!(prices, expected_prices);
+            prop_assert_eq!(sizes, [increment; 3]);
+            prop_assert_eq!(ticks.last().map(|tick| tick.price), Some(close));
+        }
+
+        #[rstest]
+        fn prop_bar_to_trade_ticks_ids_are_distinct_across_timestamp_pairs(
+            ts_event in prop_oneof![Just(0_u64), Just(u64::MAX - 1), 0_u64..u64::MAX],
+            delay in 1_u64..=1_000,
+        ) {
+            let ts_init = ts_event.saturating_add(delay);
+            let bar_type = BarType::from("TEST.SIM-1-MINUTE-LAST-EXTERNAL");
+            let price = Price::from("7.20");
+            let volume = Quantity::from(4);
+            let increment = Quantity::from(1);
+            let bar = Bar::new(bar_type, price, price, price, price, volume, ts_event.into(), ts_init.into());
+            let later_event = Bar { ts_event: (ts_event + 1).into(), ..bar };
+            let earlier_init = Bar { ts_init: (ts_init - 1).into(), ..bar };
+
+            let ids: HashSet<_> = [bar, later_event, earlier_init]
+                .iter()
+                .flat_map(|bar| bar.to_trade_ticks(increment).unwrap())
+                .map(|tick| tick.trade_id)
+                .collect();
+
+            prop_assert_eq!(ids.len(), 12);
+        }
+
         #[rstest]
         fn prop_bar_type_string_round_trip(
             symbol in symbol_strategy(),
