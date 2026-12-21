@@ -664,7 +664,7 @@ fn apply_price_change(
         return deltas;
     }
 
-    if !is_crossed(book) {
+    if !is_locked_or_crossed(book) {
         return deltas;
     }
 
@@ -732,8 +732,8 @@ fn apply_price_change(
         last.flags |= RecordFlag::F_LAST as u8;
     }
 
-    if is_crossed(book) {
-        log::warn!("Book for {instrument_id} remains crossed at the venue top");
+    if is_locked_or_crossed(book) {
+        log::warn!("Book for {instrument_id} remains locked or crossed at the venue top");
     }
 
     OrderBookDeltas::new(instrument_id, batch)
@@ -743,6 +743,13 @@ fn is_crossed(book: &OrderBook) -> bool {
     matches!(
         (book.best_bid_price(), book.best_ask_price()),
         (Some(bid), Some(ask)) if bid > ask
+    )
+}
+
+fn is_locked_or_crossed(book: &OrderBook) -> bool {
+    matches!(
+        (book.best_bid_price(), book.best_ask_price()),
+        (Some(bid), Some(ask)) if bid >= ask
     )
 }
 
@@ -4037,7 +4044,10 @@ mod tests {
     )]
     #[case::locked_book(
         ("0.31", PolymarketOrderSide::Sell, "2", Some("0.30"), Some("0.31")),
-        vec![(BookAction::Update, OrderSide::Sell, "0.31", "2.00")],
+        vec![
+            (BookAction::Update, OrderSide::Sell, "0.31", "2.00"),
+            (BookAction::Delete, OrderSide::Buy, "0.31", "0.00"),
+        ],
         false,
     )]
     #[case::invalid_top(
