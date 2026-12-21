@@ -89,6 +89,67 @@ pub struct PrivateState {
     pub(super) reports_admitted: bool,
 }
 
+struct RecordedFills<'a> {
+    client_order_id: ClientOrderId,
+    by_trade: HashMap<TradeId, &'a OrderFilled>,
+}
+
+impl<'a> RecordedFills<'a> {
+    fn new(
+        client_order_id: ClientOrderId,
+        events: impl Iterator<Item = &'a OrderEventAny>,
+    ) -> Self {
+        let mut by_trade = HashMap::new();
+
+        for event in events {
+            if let OrderEventAny::Filled(fill) = event {
+                by_trade.insert(fill.trade_id, fill);
+            }
+        }
+        Self {
+            client_order_id,
+            by_trade,
+        }
+    }
+
+    fn matching(&self, report: &FillReport) -> Option<&'a OrderFilled> {
+        let recorded = *self.by_trade.get(&report.trade_id)?;
+        (recorded.account_id == report.account_id
+            && recorded.instrument_id == report.instrument_id
+            && recorded.venue_order_id == report.venue_order_id
+            && recorded.client_order_id == self.client_order_id
+            && report
+                .client_order_id
+                .is_none_or(|id| id == self.client_order_id)
+            && recorded.order_side == report.order_side)
+            .then_some(recorded)
+    }
+}
+
+pub(super) struct RecoveryFills<'a> {
+    reports: &'a [FillReport],
+    recorded: RecordedFills<'a>,
+}
+
+impl<'a> RecoveryFills<'a> {
+    fn new(
+        client_order_id: ClientOrderId,
+        events: impl Iterator<Item = &'a OrderEventAny>,
+        reports: &'a [FillReport],
+    ) -> Self {
+        let recorded = if reports.is_empty() {
+            RecordedFills::new(client_order_id, std::iter::empty())
+        } else {
+            RecordedFills::new(client_order_id, events)
+        };
+        Self { reports, recorded }
+    }
+
+    pub(super) fn matching(&self, report: &FillReport) -> Option<&'a OrderFilled> {
+        self.recorded.matching(report)
+    }
+}
+
 #[allow(
     clippy::missing_panics_doc,
     reason = "private state mutex poisoning is not expected"
@@ -1333,7 +1394,9 @@ impl PrivateState {
         let order = self
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
-        let plan = self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)?;
+        let fills = RecoveryFills::new(order.client_order_id(), order.events_ref().iter(), fills);
+        let plan =
+            self.plan_recovered_order(source, &fills, instrument, emitter, ts_init, order.clone())?;
         anyhow::ensure!(
             plan.as_ref().is_none_or(|plan| !plan.incomplete_fills),
             IncompleteFillCoverage
@@ -1344,7 +1407,7 @@ impl PrivateState {
     pub(super) fn plan_recovered_order(
         &self,
         source: &VenueOrder,
-        fills: &[FillReport],
+        fills: &RecoveryFills<'_>,
         instrument: &BinaryOption,
         emitter: &ExecutionEventEmitter,
         ts_init: UnixNanos,
@@ -1399,17 +1462,18 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
-        if self.order_is_stale(source, fills, &order, ts_last) {
+        if self.order_is_stale(source, fills.reports, &order, ts_last) {
             return Ok(None);
         }
 
         let held = source.status == VenueStatus::Canceled
-            && self.order_awaits_fills(venue_id, source, fills);
-        self.check_settled_order(source, fills, &order, instrument.id)?;
+            && self.order_awaits_fills(venue_id, source, fills.reports);
+        self.check_settled_order(source, fills.reports, &order, instrument.id)?;
         let mut fresh_fills = Vec::new();
+        let mut effective_trades = None;
         let mut filled = order.filled_qty().as_decimal();
 
-        for fill in fills {
+        for fill in fills.reports {
             if self.fill_accounted(id, fill.trade_id) {
                 continue;
             }
@@ -1430,7 +1494,15 @@ impl PrivateState {
                 continue;
             }
 
-            if !order.trade_ids().contains(&&fill.trade_id) {
+            let effective_trades = effective_trades.get_or_insert_with(|| {
+                order
+                    .trade_ids()
+                    .into_iter()
+                    .copied()
+                    .collect::<HashSet<_>>()
+            });
+
+            if !effective_trades.contains(&fill.trade_id) {
                 filled = filled
                     .checked_add(fill.last_qty.as_decimal())
                     .context("private order fill count overflow")?;
@@ -1501,38 +1573,51 @@ impl PrivateState {
         let before_status = order.status();
         let before_filled = order.filled_qty();
 
-        for fill in fresh_fills {
-            if order.trade_ids().contains(&&fill.trade_id) {
-                fresh.push((None, fill.clone()));
-                continue;
+        if let Some(mut effective_trades) = effective_trades {
+            for fill in fresh_fills {
+                if effective_trades.contains(&fill.trade_id) {
+                    let mut accounting = fill.clone();
+                    if let Some(recorded) = fills.matching(fill) {
+                        accounting.last_qty = recorded.last_qty;
+                        accounting.last_px = recorded.last_px;
+                        accounting.liquidity_side = recorded.liquidity_side;
+                        accounting.ts_event = recorded.ts_event;
+                        if let Some(commission) = recorded.commission {
+                            accounting.commission = commission;
+                        }
+                    }
+                    fresh.push((None, accounting));
+                    continue;
+                }
+
+                let filled = OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    id,
+                    venue_id,
+                    emitter.account_id(),
+                    fill.trade_id,
+                    context.identity.order_side,
+                    context.identity.order_type,
+                    fill.last_qty,
+                    fill.last_px,
+                    Currency::USD(),
+                    fill.liquidity_side,
+                    UUID4::new(),
+                    fill.ts_event,
+                    ts_init,
+                    false,
+                    None,
+                    Some(fill.commission),
+                    None,
+                );
+
+                let event = OrderEventAny::Filled(filled);
+                order.apply(event.clone())?;
+                effective_trades.insert(fill.trade_id);
+                fresh.push((Some(event), fill.clone()));
             }
-
-            let filled = OrderFilled::new(
-                order.trader_id(),
-                order.strategy_id(),
-                instrument.id,
-                id,
-                venue_id,
-                emitter.account_id(),
-                fill.trade_id,
-                context.identity.order_side,
-                context.identity.order_type,
-                fill.last_qty,
-                fill.last_px,
-                Currency::USD(),
-                fill.liquidity_side,
-                UUID4::new(),
-                fill.ts_event,
-                ts_init,
-                false,
-                None,
-                Some(fill.commission),
-                None,
-            );
-
-            let event = OrderEventAny::Filled(filled);
-            order.apply(event.clone())?;
-            fresh.push((Some(event), fill.clone()));
         }
 
         let filled = order.filled_qty().as_decimal();
@@ -1796,37 +1881,26 @@ impl PrivateState {
         })
     }
 
-    pub(super) fn log_fill_mismatch(&mut self, order: &OrderAny, report: &FillReport) {
+    pub(super) fn compare_recovery_fills<'a>(
+        &mut self,
+        client_order_id: ClientOrderId,
+        events: impl Iterator<Item = &'a OrderEventAny>,
+        reports: &'a [FillReport],
+    ) -> RecoveryFills<'a> {
+        let fills = RecoveryFills::new(client_order_id, events, reports);
+        for report in reports {
+            if let Some(recorded) = fills.matching(report) {
+                self.log_fill_mismatch(recorded, report);
+            }
+        }
+        fills
+    }
+
+    fn log_fill_mismatch(&mut self, recorded: &OrderFilled, report: &FillReport) {
         if self
             .logged_fill_mismatches
             .as_ref()
             .is_some_and(|logged| logged.contains(&report.trade_id))
-        {
-            return;
-        }
-
-        let Some(recorded) = order
-            .events_ref()
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill),
-                _ => None,
-            })
-        else {
-            return;
-        };
-
-        let client_order_id = order.client_order_id();
-
-        if recorded.account_id != report.account_id
-            || recorded.instrument_id != report.instrument_id
-            || recorded.venue_order_id != report.venue_order_id
-            || recorded.client_order_id != client_order_id
-            || report
-                .client_order_id
-                .is_some_and(|id| id != client_order_id)
-            || recorded.order_side != report.order_side
         {
             return;
         }
@@ -1853,7 +1927,7 @@ impl PrivateState {
                  continuing recovery",
                 report.account_id.as_str().escape_debug(),
                 report.instrument_id,
-                client_order_id.as_str().escape_debug(),
+                recorded.client_order_id.as_str().escape_debug(),
                 report.venue_order_id.as_str().escape_debug(),
                 report.trade_id.as_str().escape_debug(),
                 report.order_side,
@@ -1878,24 +1952,57 @@ impl PrivateState {
         fills: &[FillReport],
         omissions: Option<(&HashSet<VenueOrderId>, UnixNanos)>,
     ) -> anyhow::Result<()> {
+        self.observe_fill_reports(cache, fills, omissions.map(|(omitted, _)| omitted))?;
+        self.admit_checked_reports(cache, orders, fills, omissions)
+    }
+
+    pub(super) fn observe_fill_reports(
+        &mut self,
+        cache: &Cache,
+        fills: &[FillReport],
+        omitted: Option<&HashSet<VenueOrderId>>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !fills.iter().any(|fill| self.mismatched_fill_notice(fill)),
             "REST fill report conflicts with a pending Kalshi fill notice"
         );
 
-        for report in fills {
-            if omissions.is_some_and(|(omitted, _)| omitted.contains(&report.venue_order_id)) {
-                continue;
-            }
+        let mut orders = HashMap::new();
+        let reports: Vec<_> = fills
+            .iter()
+            .filter(|report| !omitted.is_some_and(|ids| ids.contains(&report.venue_order_id)))
+            .filter_map(|report| {
+                let id = report
+                    .client_order_id
+                    .or_else(|| cache.client_order_id(&report.venue_order_id).copied())?;
+                orders.entry(id).or_insert_with(|| cache.order_ref(&id));
+                Some((id, report))
+            })
+            .collect();
 
-            let id = report
-                .client_order_id
-                .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
-            if let Some(order) = id.and_then(|id| cache.order_ref(&id)) {
-                self.log_fill_mismatch(&order, report);
+        let recorded: HashMap<_, _> = orders
+            .iter()
+            .filter_map(|(&id, order)| {
+                let order = order.as_ref()?;
+                Some((id, RecordedFills::new(id, order.events_ref().iter())))
+            })
+            .collect();
+
+        for (id, report) in reports {
+            if let Some(recorded) = recorded.get(&id).and_then(|fills| fills.matching(report)) {
+                self.log_fill_mismatch(recorded, report);
             }
         }
+        Ok(())
+    }
 
+    pub(super) fn admit_checked_reports(
+        &mut self,
+        cache: &Cache,
+        orders: &[OrderStatusReport],
+        fills: &[FillReport],
+        omissions: Option<(&HashSet<VenueOrderId>, UnixNanos)>,
+    ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
 
@@ -3428,6 +3535,97 @@ mod tests {
     }
 
     #[rstest]
+    fn repeated_fill_accounting_copy_keeps_recorded_terms() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let (emitter, output) = emitter();
+        let recorded = report(&source, &instrument, emitter.account_id());
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&recorded),
+                &instrument,
+                &emitter,
+                UnixNanos::from(543),
+            )
+            .unwrap()
+            .unwrap();
+        let order = plan.result;
+        let client_id = order.client_order_id();
+        state.restore(order.clone());
+        let net = Decimal::new(75, 2);
+        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        assert!(!state.report_covered(client_id, Some(recorded.trade_id), net));
+
+        let received = FillReport {
+            last_qty: Quantity::from("0.74"),
+            last_px: Price::from("0.590000"),
+            commission: Money::from_decimal_exact(Decimal::new(2, 6), Currency::USD()).unwrap(),
+            liquidity_side: match recorded.liquidity_side {
+                LiquiditySide::Maker => LiquiditySide::Taker,
+                _ => LiquiditySide::Maker,
+            },
+            ts_event: UnixNanos::from(recorded.ts_event.as_u64() + 1),
+            report_id: UUID4::new(),
+            ts_init: UnixNanos::from(544),
+            ..recorded
+        };
+        let fills = [received.clone()];
+        state.compare_recovery_fills(client_id, order.events_ref().iter(), &fills);
+        assert!(
+            state
+                .logged_fill_mismatches
+                .as_ref()
+                .unwrap()
+                .contains(&recorded.trade_id)
+        );
+
+        let plan = state
+            .plan_order(&source, &fills, &instrument, &emitter, received.ts_init)
+            .unwrap()
+            .unwrap();
+        let [(event, accounting)] = plan.fresh.as_slice() else {
+            panic!("expected exactly one accounting entry");
+        };
+        assert!(event.is_none());
+        assert_eq!(accounting.last_qty, recorded.last_qty);
+        assert_eq!(
+            accounting,
+            &FillReport {
+                last_qty: recorded.last_qty,
+                last_px: recorded.last_px,
+                commission: recorded.commission,
+                liquidity_side: recorded.liquidity_side,
+                ts_event: recorded.ts_event,
+                ..received
+            }
+        );
+        assert_eq!(fills, [received]);
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = instrument.id.symbol.to_string();
+        position.position_fp = FixedPoint(net);
+        let plans = [plan];
+        let openings = state.openings(&plans, &[position], &[]).unwrap();
+        assert_eq!(openings[&instrument.id], Decimal::ZERO);
+        assert_eq!(
+            state.preview(&plans, &openings, &[]).unwrap()[&instrument.id],
+            net
+        );
+        state.apply_plans(Vec::from(plans), &emitter).unwrap();
+        assert_eq!(state.positions[&instrument.id], net);
+        assert!(state.report_covered(client_id, Some(recorded.trade_id), net));
+        assert!(output.is_empty());
+    }
+
+    #[rstest]
     #[case("0.75", "1")]
     #[case("-0.75", "0.42")]
     fn settlement_uses_exact_timestamp_without_inventing_a_fill(
@@ -4226,8 +4424,16 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let fills = RecoveryFills::new(order.client_order_id(), order.events_ref().iter(), &[]);
         let plan = state
-            .plan_recovered_order(&source, &[], &instrument, &emitter, collected_at, order)
+            .plan_recovered_order(
+                &source,
+                &fills,
+                &instrument,
+                &emitter,
+                collected_at,
+                order.clone(),
+            )
             .unwrap()
             .unwrap();
 
