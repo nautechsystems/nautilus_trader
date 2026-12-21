@@ -854,6 +854,9 @@ impl HyperliquidDataClient {
                                             );
                                         }
                                     }
+                                    stream_health.lock().retain(|channel, instrument_id| {
+                                        channel != MarketDataChannel::Quote || ws_client.has_quote_stream(&instrument_id)
+                                    });
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
                                         &ws_client,
@@ -2287,6 +2290,11 @@ impl MarketDataStreamHealthMonitor {
 
     fn clear(&mut self) {
         self.streams.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(MarketDataChannel, InstrumentId) -> bool) {
+        self.streams
+            .retain(|(channel, instrument_id), _| keep(*channel, *instrument_id));
     }
 
     fn record_receive(

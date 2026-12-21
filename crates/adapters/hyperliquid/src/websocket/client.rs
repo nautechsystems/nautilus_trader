@@ -432,7 +432,6 @@ impl HyperliquidWebSocketClient {
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
         let instruments = Arc::clone(&self.instruments);
-        let cmd_tx_for_reconnect = cmd_tx.clone();
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let quote_streams = Arc::clone(&self.quote_streams);
@@ -463,7 +462,6 @@ impl HyperliquidWebSocketClient {
 
                 let now_ns = get_atomic_clock_realtime().get_time_ns();
                 let instruments_guard = instruments.load();
-                let mut replay_subscriptions = Vec::with_capacity(topics.len());
 
                 for topic in topics {
                     let subscription = subscription_from_topic(&topic).inspect_err(|e| {
@@ -488,39 +486,10 @@ impl HyperliquidWebSocketClient {
                         subscriptions.confirm_unsubscribe(&topic);
                         rate_limits.release_subscription(client_id, &topic);
                         if let Some(coin) = subscription_coin(&subscription) {
-                            book_streams.remove(&Ustr::from(coin));
+                            let coin = Ustr::from(coin);
+                            book_streams.remove(&coin);
+                            quote_streams.remove(&coin);
                         }
-                        continue;
-                    }
-
-                    if is_expired_outcome_subscription(
-                        &subscription,
-                        &instruments_guard,
-                        now_ns,
-                    ) {
-                        log::warn!(
-                            "Skipping resubscription to expired HIP-4 outcome: topic={topic}"
-                        );
-                        subscriptions.mark_unsubscribe(&topic);
-                        subscriptions.confirm_unsubscribe(&topic);
-                        rate_limits.release_subscription(client_id, &topic);
-                        if let Some(coin) = subscription_coin(&subscription) {
-                            book_streams.remove(&Ustr::from(coin));
-                        }
-                        continue;
-                    }
-
-                    if is_expired_outcome_subscription(
-                        &subscription,
-                        &instruments_guard,
-                        now_ns,
-                    ) {
-                        log::warn!(
-                            "Skipping resubscription to expired HIP-4 outcome: topic={topic}"
-                        );
-                        subscriptions.mark_unsubscribe(&topic);
-                        subscriptions.confirm_unsubscribe(&topic);
-                        rate_limits.release_subscription(client_id, &topic);
                         continue;
                     }
 
@@ -544,26 +513,8 @@ impl HyperliquidWebSocketClient {
                     if !handler.replay_subscription(subscription).await {
                         break;
                     }
-                    }
                 }
 
-                if replay_subscriptions.is_empty() {
-                    log::debug!("No active subscriptions to restore after reconnection");
-                    return;
-                }
-
-                log::info!(
-                    "Resubscribing to {} active subscriptions after reconnection",
-                    replay_subscriptions.len()
-                );
-
-                for subscription in replay_subscriptions {
-                    if let Err(e) = cmd_tx_for_reconnect.send(HandlerCommand::Subscribe {
-                        subscriptions: vec![subscription],
-                    }) {
-                        log::error!("Failed to send resubscribe command: {e}");
-                    }
-                }
             };
 
             loop {
@@ -1801,6 +1752,14 @@ impl HyperliquidWebSocketClient {
             })
     }
 
+    pub(crate) fn has_quote_stream(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                self.quote_streams
+                    .contains_key(&instrument.raw_symbol().inner())
+            })
+    }
+
     pub(crate) async fn wait_for_subscriptions_confirmed(
         &self,
         timeout: Duration,
@@ -2599,9 +2558,14 @@ impl HyperliquidWebSocketClient {
         let coin = instrument.raw_symbol().inner();
 
         let subscription = SubscriptionRequest::Bbo { coin };
+        let topic = super::handler::subscription_to_key(&subscription);
         let cmd_tx = self.cmd_tx.read().await;
 
         self.quote_streams.remove(&coin);
+
+        if !self.subscriptions.all_topics().iter().any(|t| t == &topic) {
+            return Ok(());
+        }
 
         self.send_unsubscription(&cmd_tx, subscription)?;
         Ok(())
@@ -5489,5 +5453,57 @@ pub(crate) mod tests {
 
         ws_client.disconnect().await.expect("disconnect failed");
         server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn unsubscribe_quotes_skips_frame_when_topic_not_in_subscription_state() {
+        use nautilus_model::{identifiers::Symbol, instruments::BinaryOption, types::Currency};
+        let instrument = InstrumentAny::BinaryOption(
+            BinaryOption::builder()
+                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+                .raw_symbol(Symbol::from("BTC"))
+                .asset_class(nautilus_model::enums::AssetClass::Alternative)
+                .currency(Currency::USDC())
+                .activation_ns(UnixNanos::from(1_000_000_000))
+                .expiration_ns(UnixNanos::from(4_102_444_800_000_000_000))
+                .price_precision(5)
+                .size_precision(0)
+                .price_increment(Price::from("0.00001"))
+                .size_increment(Quantity::from("1"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .expect("failed to build BinaryOption"),
+        );
+        let coin = instrument.raw_symbol().inner();
+
+        let ws_client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+        ws_client.cache_instrument(instrument.clone());
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write().await = cmd_tx;
+
+        // Simulate local quote_streams entry remaining after reconnect purged the topic
+        ws_client.quote_streams.insert(coin, ());
+        assert!(ws_client.has_quote_stream(&instrument.id()));
+        assert!(ws_client.subscriptions.all_topics().is_empty());
+
+        ws_client
+            .unsubscribe_quotes(instrument.id())
+            .await
+            .expect("unsubscribe_quotes should succeed cleanly");
+
+        assert!(!ws_client.has_quote_stream(&instrument.id()));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "should not send Unsubscribe command when topic is absent from SubscriptionState"
+        );
     }
 }
