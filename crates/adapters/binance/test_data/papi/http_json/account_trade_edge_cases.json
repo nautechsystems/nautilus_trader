@@ -1,0 +1,104 @@
+{
+  "empty": [],
+  "object": {},
+  "um_missing_id": [
+    {
+      "symbol": "SOLUSDT",
+      "orderId": 49213,
+      "side": "SELL",
+      "price": "187.62",
+      "qty": "2.75",
+      "realizedPnl": "0.88",
+      "quoteQty": "515.955",
+      "commission": "0.206382",
+      "commissionAsset": "USDT",
+      "time": 1753270123456,
+      "buyer": false,
+      "maker": true,
+      "positionSide": "LONG"
+    }
+  ],
+  "um_numeric_quote_qty": [
+    {
+      "symbol": "ADAUSDT",
+      "id": 1952,
+      "orderId": 80445,
+      "side": "BUY",
+      "price": "0.75",
+      "qty": "41",
+      "realizedPnl": "1.64",
+      "quoteQty": 30.75,
+      "commission": "0.003075",
+      "commissionAsset": "USDT",
+      "time": 1753278345678,
+      "buyer": true,
+      "maker": false,
+      "positionSide": "SHORT"
+    }
+  ],
+  "cm_inexact_base_qty": [
+    {
+      "symbol": "BTCUSD_PERP",
+      "id": 18778,
+      "orderId": 78209,
+      "pair": "BTCUSD",
+      "side": "SELL",
+      "price": "85000.5",
+      "qty": "4",
+      "realizedPnl": "-0.000325",
+      "marginAsset": "BTC",
+      "baseQty": "0.0047058546714431091581814224622",
+      "commission": "0.000002353",
+      "commissionAsset": "BTC",
+      "time": 1753279123456,
+      "buyer": false,
+      "maker": true,
+      "positionSide": "LONG"
+    }
+  ],
+  "margin_invalid_commission": [
+    {
+      "symbol": "LTCUSDT",
+      "id": 9813,
+      "orderId": 28913,
+      "price": "125.33",
+      "qty": "1.75",
+      "commission": "unknown",
+      "commissionAsset": "USDT",
+      "time": 1753281234567,
+      "isBuyer": false,
+      "isMaker": true,
+      "isBestMatch": true
+    }
+  ],
+  "margin_invalid_maker": [
+    {
+      "symbol": "AVAXUSDT",
+      "id": 7094,
+      "orderId": 85606,
+      "price": "23.17",
+      "qty": "7.67",
+      "commission": "0.005",
+      "commissionAsset": "AVAX",
+      "time": 1753289345678,
+      "isBuyer": true,
+      "isMaker": 1,
+      "isBestMatch": true
+    }
+  ],
+  "margin_invalid_time": [
+    {
+      "symbol": "SOLBTC",
+      "id": 2131,
+      "orderId": 192678,
+      "price": "0.00152",
+      "qty": "9.5",
+      "commission": "0.00001444",
+      "commissionAsset": "BTC",
+      "time": "1753291456789",
+      "isBuyer": false,
+      "isMaker": true,
+      "isBestMatch": true
+    }
+  ]
+}

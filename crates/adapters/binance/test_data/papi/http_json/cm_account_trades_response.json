@@ -1,0 +1,36 @@
+[
+  {
+    "symbol": "ETHUSD_PERP",
+    "id": 9007199254740993,
+    "orderId": 9007199254740997,
+    "pair": "ETHUSD",
+    "side": "SELL",
+    "price": "2400.00",
+    "qty": "7",
+    "realizedPnl": "0.000570000000000097",
+    "marginAsset": "ETH",
+    "baseQty": "0.029166666666666667",
+    "commission": "-0.000008750000000003",
+    "commissionAsset": "BNB",
+    "time": 1753215678923,
+    "buyer": false,
+    "maker": true,
+    "positionSide": "BOTH"
+  },
+  {
+    "symbol": "ETHUSD_PERP",
+    "id": 9007199254741021,
+    "orderId": 9007199254741037,
+    "pair": "ETHUSD",
+    "side": "BUY",
+    "price": "2560.00",
+    "qty": "11",
+    "realizedPnl": "-0.00083",
+    "marginAsset": "ETH",
+    "baseQty": "0.04296875",
+    "time": 1753215680234,
+    "buyer": true,
+    "maker": false,
+    "positionSide": "SHORT"
+  }
+]

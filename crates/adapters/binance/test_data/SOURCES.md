@@ -40,7 +40,8 @@ for cases where a docs example is missing or stale.
 
 | Surface               | Parser functions                                     | Primary source                                                                                                                                 |
 | --------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| PAPI account REST     | Response models under `src/papi/http/models.rs`.     | [PAPI account docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/account) |
+| PAPI account REST     | Account models under `src/papi/http/models.rs`.      | [PAPI account docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/account) |
+| PAPI trade REST       | Trade models under `src/papi/http/models.rs`.        | [PAPI trade docs](https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade)     |
 | PAPI user data stream | Event models under `src/papi/websocket/messages.rs`. | [PAPI user data streams](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/user-data-streams)               |
 
 ## Notes
@@ -53,6 +54,11 @@ for cases where a docs example is missing or stale.
   official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel.
   - `papi/http_json/um_position_risk_response.json` covers the one-way response from Query UM Position Information.
   - `papi/http_json/cm_position_risk_response.json` covers the hedge response from Query CM Position Information.
+
+- The `papi/http_json/*_account_trades_response.json` fixtures follow the UM Account Trade List,
+  CM Account Trade List, and Margin Account Trade List sections of the PAPI trade docs.
+  The fields match the official `binance-sdk-derivatives-trading-portfolio-margin` 17.1.0 wheel.
+  The `papi/http_json/account_trade_edge_cases.json` fixture covers empty lists and malformed responses.
 
 - The `papi/user_data_json/events.json` fixtures are independently authored synthetic examples
   of the 12 Portfolio Margin private event families. They cover partial updates and both

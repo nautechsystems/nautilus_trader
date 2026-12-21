@@ -15,6 +15,8 @@
 
 //! Binance Portfolio Margin (PAPI) HTTP response models.
 //!
+//! Trade decimal strings deserialize without rounding. Numeric JSON tokens are invalid.
+//!
 //! Optional decimal fields distinguish missing, `null`, and empty inputs, which deserialize to
 //! `None`, from an explicit `"0"` input, which deserializes to `Some(Decimal::ZERO)`.
 
@@ -23,7 +25,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use ustr::Ustr;
 
-use crate::papi::serialization::deserialize_optional_exact_decimal;
+use crate::{
+    common::enums::BinanceSide,
+    papi::serialization::{deserialize_exact_decimal, deserialize_optional_exact_decimal},
+};
 
 /// Response from `GET /papi/v1/balance`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -385,6 +390,122 @@ pub struct BinancePapiCmPositionRisk {
     pub update_time: Option<i64>,
 }
 
+/// USD-M trade from the array returned by `GET /papi/v1/um/userTrades`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiUmAccountTrade {
+    /// Contract symbol.
+    pub symbol: Ustr,
+    /// Venue trade ID.
+    pub id: i64,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Account side of the trade.
+    pub side: BinanceSide,
+    /// Execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub qty: Decimal,
+    /// Realized profit or loss.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub realized_pnl: Decimal,
+    /// Executed quantity in the quote asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub quote_qty: Decimal,
+    /// Commission with the venue's original sign, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub commission: Option<Decimal>,
+    /// Commission asset, if reported.
+    #[serde(default)]
+    pub commission_asset: Option<Ustr>,
+    /// Trade time in milliseconds.
+    pub time: i64,
+    /// Whether the account was the buyer.
+    pub buyer: bool,
+    /// Whether the account provided liquidity.
+    pub maker: bool,
+    /// Venue position side, such as `BOTH`, `LONG`, or `SHORT`.
+    pub position_side: Ustr,
+}
+
+/// COIN-M trade from the array returned by `GET /papi/v1/cm/userTrades`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiCmAccountTrade {
+    /// Contract symbol.
+    pub symbol: Ustr,
+    /// Venue trade ID.
+    pub id: i64,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Underlying pair shared by contracts, such as `ETHUSD`.
+    pub pair: Ustr,
+    /// Account side of the trade.
+    pub side: BinanceSide,
+    /// Execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Executed quantity in contracts.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub qty: Decimal,
+    /// Realized profit or loss.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub realized_pnl: Decimal,
+    /// Margin asset for the contract.
+    pub margin_asset: Ustr,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub base_qty: Decimal,
+    /// Commission with the venue's original sign, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub commission: Option<Decimal>,
+    /// Commission asset, if reported.
+    #[serde(default)]
+    pub commission_asset: Option<Ustr>,
+    /// Trade time in milliseconds.
+    pub time: i64,
+    /// Whether the account was the buyer.
+    pub buyer: bool,
+    /// Whether the account provided liquidity.
+    pub maker: bool,
+    /// Venue position side, such as `BOTH`, `LONG`, or `SHORT`.
+    pub position_side: Ustr,
+}
+
+/// Margin trade from the array returned by `GET /papi/v1/margin/myTrades`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinancePapiMarginAccountTrade {
+    /// Trading pair symbol.
+    pub symbol: Ustr,
+    /// Venue trade ID.
+    pub id: i64,
+    /// Venue order ID.
+    pub order_id: i64,
+    /// Execution price.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub price: Decimal,
+    /// Executed quantity in the base asset.
+    #[serde(deserialize_with = "deserialize_exact_decimal")]
+    pub qty: Decimal,
+    /// Commission with the venue's original sign, if reported.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub commission: Option<Decimal>,
+    /// Commission asset, if reported.
+    #[serde(default)]
+    pub commission_asset: Option<Ustr>,
+    /// Trade time in milliseconds.
+    pub time: i64,
+    /// Whether the account was the buyer.
+    pub is_buyer: bool,
+    /// Whether the account provided liquidity.
+    pub is_maker: bool,
+    /// Binance's `isBestMatch` response flag.
+    pub is_best_match: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
@@ -476,6 +597,84 @@ mod tests {
 
         assert!(um_err.to_string().contains(expected), "{um_err}");
         assert!(cm_err.to_string().contains(expected), "{cm_err}");
+    }
+
+    #[fixture]
+    fn account_trade_edge_cases() -> Map<String, Value> {
+        serde_json::from_str(include_str!(
+            "../../../test_data/papi/http_json/account_trade_edge_cases.json"
+        ))
+        .unwrap()
+    }
+
+    #[rstest]
+    fn test_account_trades_accept_empty_arrays(mut account_trade_edge_cases: Map<String, Value>) {
+        let body = account_trade_edge_cases.remove("empty").unwrap();
+
+        let um: Vec<BinancePapiUmAccountTrade> = serde_json::from_value(body.clone()).unwrap();
+        let cm: Vec<BinancePapiCmAccountTrade> = serde_json::from_value(body.clone()).unwrap();
+        let margin: Vec<BinancePapiMarginAccountTrade> = serde_json::from_value(body).unwrap();
+
+        assert_eq!(um, []);
+        assert_eq!(cm, []);
+        assert_eq!(margin, []);
+    }
+
+    #[rstest]
+    fn test_account_trades_reject_non_array(mut account_trade_edge_cases: Map<String, Value>) {
+        let body = account_trade_edge_cases.remove("object").unwrap();
+
+        let um =
+            serde_json::from_value::<Vec<BinancePapiUmAccountTrade>>(body.clone()).unwrap_err();
+        let cm =
+            serde_json::from_value::<Vec<BinancePapiCmAccountTrade>>(body.clone()).unwrap_err();
+        let margin =
+            serde_json::from_value::<Vec<BinancePapiMarginAccountTrade>>(body).unwrap_err();
+
+        for e in [um, cm, margin] {
+            assert!(e.to_string().contains("expected a sequence"), "{e}");
+        }
+    }
+
+    #[rstest]
+    #[case::missing_id("um_missing_id", "missing field `id`")]
+    #[case::numeric_quote_qty("um_numeric_quote_qty", "expected a string")]
+    fn test_um_account_trades_reject_malformed_rows(
+        mut account_trade_edge_cases: Map<String, Value>,
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        let body = account_trade_edge_cases.remove(name).unwrap();
+        let e = serde_json::from_value::<Vec<BinancePapiUmAccountTrade>>(body).unwrap_err();
+
+        assert!(e.to_string().contains(expected), "{e}");
+    }
+
+    #[rstest]
+    fn test_cm_account_trades_reject_inexact_base_qty(
+        mut account_trade_edge_cases: Map<String, Value>,
+    ) {
+        let body = account_trade_edge_cases
+            .remove("cm_inexact_base_qty")
+            .unwrap();
+        let e = serde_json::from_value::<Vec<BinancePapiCmAccountTrade>>(body).unwrap_err();
+
+        assert!(e.to_string().contains("high precision"), "{e}");
+    }
+
+    #[rstest]
+    #[case::invalid_commission("margin_invalid_commission", "Invalid decimal")]
+    #[case::invalid_maker("margin_invalid_maker", "expected a boolean")]
+    #[case::invalid_time("margin_invalid_time", "expected i64")]
+    fn test_margin_account_trades_reject_malformed_rows(
+        mut account_trade_edge_cases: Map<String, Value>,
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        let body = account_trade_edge_cases.remove(name).unwrap();
+        let e = serde_json::from_value::<Vec<BinancePapiMarginAccountTrade>>(body).unwrap_err();
+
+        assert!(e.to_string().contains(expected), "{e}");
     }
 
     #[rstest]

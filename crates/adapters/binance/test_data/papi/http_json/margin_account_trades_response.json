@@ -1,0 +1,28 @@
+[
+  {
+    "symbol": "ETHBTC",
+    "id": 9007199254740993,
+    "orderId": 9007199254740997,
+    "price": "0.034567890123456789",
+    "qty": "3.825",
+    "commission": "0.000132100000000003",
+    "commissionAsset": "ETH",
+    "time": 1753216789034,
+    "isBuyer": true,
+    "isMaker": false,
+    "isBestMatch": true
+  },
+  {
+    "symbol": "ETHBTC",
+    "id": 9007199254741045,
+    "orderId": 9007199254741057,
+    "price": "0.030781",
+    "qty": "0.19",
+    "commission": "",
+    "commissionAsset": null,
+    "time": 1753216790145,
+    "isBuyer": false,
+    "isMaker": true,
+    "isBestMatch": true
+  }
+]
