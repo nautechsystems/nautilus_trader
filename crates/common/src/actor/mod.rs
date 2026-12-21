@@ -49,7 +49,7 @@ pub(crate) use dispatch::{ChainContext, PublicationScope};
 #[cfg(feature = "live")]
 pub(crate) use dispatch::{SendChainContext, collect_command_contexts};
 #[cfg(feature = "python")]
-pub(crate) use requests::{GroupStep, ResponseScope};
+pub(crate) use requests::ResponseScope;
 #[doc(hidden)]
 pub use storage::Payload as CallbackPayload;
 #[cfg(feature = "python")]

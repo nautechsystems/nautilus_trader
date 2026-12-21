@@ -13,8 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "python")]
-use std::rc::Weak;
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use ahash::{AHashMap, AHashSet};
@@ -30,8 +28,9 @@ pub(super) struct RequestLifecycle {
     ready: VecDeque<UUID4>,
     generation: Rc<()>,
     depth: Rc<Cell<usize>>,
+    // The last release ID replayed ahead of the newest queued group step
     #[cfg(feature = "python")]
-    group_step: Weak<u64>,
+    group_step_after: u64,
 }
 
 impl RequestLifecycle {
@@ -149,21 +148,11 @@ impl RequestLifecycle {
         !self.ready.is_empty()
     }
 
-    // A queued group step delivers every group ready when it runs, so a pending step that no later
-    // replay follows also serves the groups that become ready before it
+    // Returns `false` when a group step is already queued behind the replay. That step delivers
+    // every group ready when it runs, and runs only after the replay ends
     #[cfg(feature = "python")]
-    pub(super) fn queue_group_step(&mut self, replayed_through: u64) -> Option<GroupStep> {
-        if self
-            .group_step
-            .upgrade()
-            .is_some_and(|step| *step == replayed_through)
-        {
-            return None;
-        }
-
-        let step = Rc::new(replayed_through);
-        self.group_step = Rc::downgrade(&step);
-        Some(GroupStep { _pending: step })
+    pub(super) fn claim_group_step(&mut self, replayed_through: u64) -> bool {
+        std::mem::replace(&mut self.group_step_after, replayed_through) != replayed_through
     }
 
     pub(super) fn next_group_response(
@@ -223,7 +212,7 @@ impl Clone for RequestLifecycle {
             generation: Rc::new(()),
             depth: Rc::default(),
             #[cfg(feature = "python")]
-            group_step: Weak::new(),
+            group_step_after: 0,
         }
     }
 }
@@ -239,13 +228,6 @@ struct RequestGroup {
     children: Vec<UUID4>,
     remaining: usize,
     handler: Option<TypedHandler<DataResponseEnvelope>>,
-}
-
-/// Keeps a queued group step pending until the step runs or is dropped, with the last release ID
-/// replayed ahead of it.
-#[cfg(feature = "python")]
-pub(crate) struct GroupStep {
-    _pending: Rc<u64>,
 }
 
 pub(crate) struct ResponseScope {
