@@ -203,6 +203,8 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-16 | Replay cursor lookup                    |       1.36% typed spread | 3.07% more typed replay time           | Rejected               |
 | 2026-12-16 | L2 depth level reuse                    |    0.84% L2 delta spread | 2.21% more L2 delta replay time        | Rejected               |
 | 2026-12-16 | Simulated L1 queue updates              |      1.25% replay spread | 4.66% more high-precision replay time  | Rejected               |
+| 2026-12-21 | Replay timestamp reuse                  |    95% CIs, <5% slowdown | No clear preloaded gain                | Rejected               |
+| 2026-12-21 | L1 book level replacement               |        Fresh-copy 95% CI | 12.21% less preloaded replay time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1258,6 +1260,79 @@ with typed input.
 High-precision replay without orders takes 4.66% longer with legacy input and 3.36% longer with typed
 input, against baseline spreads of 1.25% and 0.51%. All five pairs show the slowdown. The profiles
 do not establish its cause.
+
+### 2026-12-21: Rejected replay timestamp reuse
+
+Reusing the next row's timestamp from the boundary check saves one iterator lookup per row.
+The 20,000-event single-stream quote and trade replay takes 3.00% less time (95% bootstrap interval
+for the change [-3.68%, -2.32%]). None of the eight canonical `run_preloaded` cases shows a clear gain.
+The 95% t interval for `load_build_run/scheduled_market_orders_typed` allows a 5.16% slowdown.
+The trial therefore fails to rule out a 5% regression. Standard and high-precision result exports
+match the baseline byte for byte.
+
+This local comparison uses separate clean standard-precision `bench-lto` builds against
+`49ee84602151ce9576b2536649e7d5b9cf4a8a65` on a Threadripper 9980X with Linux 7.0.0-44-generic
+and Rust 1.100.1. Each run uses CPU 36 with the `powersave` governor and ASLR enabled.
+The 12 [fresh-copy blocks](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies)
+use a 1-second warm-up, a 2-second measurement target, and 15 samples per case and copy.
+Across 50,000 whole-block bootstrap resamples, the identical-copy change for single-stream replay
+is -0.32% (95% CI [-1.78%, +0.96%], observed range [-6.34%, +3.22%]).
+
+### 2026-12-21: L1 book level replacement
+
+The [August trial](#2026-08-29-rejected-same-price-l1-node-reuse) predates the change to idle bar execution.
+In the canonical replay-only workload, the matching engine now applies only the last nonzero synthetic trade
+from each bar to the L1 book. A trade at the close repeats the price of the preceding quote.
+In the 10,000-row fixture, 10,231 of 20,000 updates (51.16%) repeat the previous price.
+Applying all four bar legs gives 3,168 repeats in 50,000 updates (6.34%).
+
+`BookLadder::replace_l1` updates a single order with a matching ID in one lookup, even when the price changes.
+It keeps the B-tree entry in place when the ladder has one level and its side, raw price, and precision match.
+
+In `gprofng` profiles of preloaded legacy replay (`--profile-time 10`), the inclusive share of whole-process CPU
+samples in `BookLadder::replace_l1` falls from 12.87% to 7.78%.
+
+The 20,000-event quote and trade replay changes prices on every update. The 1,000 L2 delta events
+carry 1,500 deltas and bypass L1 replacement.
+
+| Workload                | Baseline | Candidate |     Time change (95% CI) |   A/A change (95% CI) |       A/A range |
+| ----------------------- | -------: | --------: | -----------------------: | --------------------: | --------------: |
+| Preloaded legacy replay | 7.489 ms |  6.543 ms | -12.21% [-13.30, -11.11] | -0.54% [-1.49, +0.47] |  [-4.04, +5.10] |
+| Preloaded typed replay  | 7.901 ms |  6.922 ms | -12.66% [-13.74, -11.69] | -1.03% [-2.91, +0.92] |  [-9.24, +9.18] |
+| Quote and trade replay  | 8.269 ms |  7.481 ms |   -9.74% [-10.92, -8.57] | -0.32% [-1.88, +1.46] | [-5.09, +10.18] |
+| L2 delta events         | 0.395 ms |  0.391 ms |    -1.62% [-2.69, -0.61] | -0.69% [-2.35, +1.00] |  [-7.79, +6.15] |
+
+Times are medians of Criterion run medians, pooling both baseline copies. Changes and ranges use percentages.
+The [fresh-copy comparison](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies)
+balances all six run orders over 18 blocks. Changes use geometric means of the per-block ratios,
+with 20,000 whole-block resamples for the 95% confidence intervals.
+
+Across 36 calibration blocks, substituting a third baseline copy for the candidate yields
+-0.34% [-1.08, +0.41] for quote and trade replay and -0.63% [-1.61, +0.34] for L2 delta events.
+The quote and trade replay gain clears this variation. The L2 result remains inconclusive.
+
+- **Build.** Rust 1.100.1, standard precision, separate clean `bench-lto` builds. The baseline is
+  `a2bbcd2ab093d7fb3ddcb0de09e5b43d36304e78`.
+- **Host.** Shared Ryzen 9 7950X running Linux 6.8.0-155-generic with the `powersave` governor.
+  Each benchmark process runs on CPU 30 with ASLR disabled.
+- **Verification.** In each precision mode, baseline and candidate engine smoke checks produce byte-identical
+  [result and reference exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads)
+  for 13 workloads. Integration checks also match exactly for all eight canonical pairs per precision.
+
+| Executable identity | Baseline                                                           | Candidate                                                          |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Engine SHA-256      | `db4afb891ac20ec36fadd88aba78c4df0761c14bd5f3d62d61b730dcf56e566b` | `b8f69b29355ed7b4f3ce09ac5ed608ce178bd64f5fadb739bf7782da7a1e378b` |
+| Engine ELF build ID | `d79511f3d29e3f6f13a3898f4a4ff9099b4437bc`                         | `08372f73d754cedfdf1bd207e81eb4e962dae00a`                         |
+
+Build the [engine benchmark](#reproduce-the-matrix) for both versions. From the repository root, set
+`COPY` to each fresh executable and `RUN_DIR` to a separate results directory for each run.
+
+```bash
+cases='^backtest_engine/(canonical/run_preloaded/replay_only(_typed)?|run/market_data_replay/20000|data_routes/l2_deltas/1000)$'
+TEST_DATA_ROOT_PATH="$PWD" CRITERION_HOME="$RUN_DIR" RAYON_NUM_THREADS=1 \
+    taskset -c 30 setarch "$(uname -m)" -R "$COPY" --bench --noplot \
+    --warm-up-time 0.18 --measurement-time 0.50 --sample-size 20 --nresamples 3000 "$cases"
+```
 
 ## v1.231.0 and v2 comparison
 

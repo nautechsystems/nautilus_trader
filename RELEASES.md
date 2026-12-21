@@ -155,6 +155,7 @@ Released on TBD (UTC).
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
 - Optimized order book snapshot export, market-by-order deletion, and price grouping
+- Optimized L1 order book updates for quotes and trades
 - Optimized Kalshi open-only order status reports by fetching only resting orders (#5958), thanks @wangschien
 - Optimized Kalshi targeted order status reports with direct venue order ID lookups (#5959), thanks @wangschien
 - Optimized Polymarket WebSocket market decoding and price grid checks (#5965), thanks @imbolc
