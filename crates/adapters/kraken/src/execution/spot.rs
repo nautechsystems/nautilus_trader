@@ -242,6 +242,16 @@ impl KrakenSpotExecutionClient {
     }
 
     fn register_order_identity(&self, order: &OrderAny) {
+        self.order_request_state
+            .replace_submission(order.client_order_id(), || {
+                self.ws_dispatch_state
+                    .replace_spot_order(order.client_order_id(), || {
+                        self.register_dispatch_identity(order);
+                    });
+            });
+    }
+
+    fn register_dispatch_identity(&self, order: &OrderAny) {
         // Quote-quantity orders submit a quote amount (e.g. 100 USD), but the
         // venue reports fills in base units (e.g. 0.001 BTC). Registering the
         // raw `order.quantity()` would make the cumulative-fill comparison in
@@ -249,6 +259,8 @@ impl KrakenSpotExecutionClient {
         // order "open" forever. These orders instead flow through the
         // untracked path and the engine reconciles them from status reports.
         if order.is_quote_quantity() {
+            self.ws_dispatch_state
+                .record_pending_submission(order.client_order_id());
             return;
         }
         self.ws_dispatch_state.register_identity(
@@ -270,8 +282,8 @@ impl KrakenSpotExecutionClient {
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
     /// updates after a restart dispatch as tracked orders rather than as reports. A quote-quantity
-    /// order gets back only its shortened client order ID and venue order ID and still reports, as
-    /// at submission.
+    /// order gets back only its shortened client order ID and the binding of its venue order ID, or
+    /// without one its pending submission, and still reports, as at submission.
     fn restore_active_orders(&self) {
         self.ws_dispatch_state.forget_restored_orders();
 
@@ -284,17 +296,57 @@ impl KrakenSpotExecutionClient {
                     .insert(kraken_cl_ord_id, client_order_id);
             }
 
-            if let Some(venue_order_id) = order.venue_order_id() {
-                self.ws_dispatch_state
-                    .record_restored_venue_order_id(client_order_id, venue_order_id);
-            }
-
             // Untracked as at submission, see `register_order_identity`
             if order.is_quote_quantity() {
+                match order.venue_order_id() {
+                    Some(venue_order_id) => {
+                        self.ws_dispatch_state
+                            .cache_order_client_id(venue_order_id.as_str(), client_order_id);
+                        self.ws_dispatch_state.mark_restored_order(client_order_id);
+                    }
+                    None => self
+                        .ws_dispatch_state
+                        .record_pending_submission(client_order_id),
+                }
+
                 continue;
             }
 
             self.ws_dispatch_state.restore_order(&order);
+        }
+    }
+
+    fn reconcile_dispatch_closes(&self, reports: &[OrderStatusReport]) {
+        let cache = self.core.cache();
+        self.ws_dispatch_state.retire_spot_order_owners(
+            reports
+                .iter()
+                .filter(|report| report.order_status.is_closed())
+                .filter_map(|report| {
+                    let venue_order_id = report.venue_order_id;
+                    let cid = *cache.client_order_id(&venue_order_id)?;
+                    let order = cache.order_ref(&cid)?;
+                    (order.is_closed() && order.venue_order_id() == Some(venue_order_id))
+                        .then_some((venue_order_id, cid))
+                }),
+        );
+
+        drop(cache);
+
+        let quantities = self.order_qty_cache.load();
+        let closed: Vec<_> = reports
+            .iter()
+            .filter(|report| report.order_status.is_closed())
+            .map(|report| report.venue_order_id.as_str())
+            .filter(|id| quantities.contains_key(*id))
+            .collect();
+
+        if !closed.is_empty() {
+            self.order_qty_cache.rcu(|quantities| {
+                for id in &closed {
+                    quantities.remove(*id);
+                }
+            });
         }
     }
 
@@ -397,12 +449,6 @@ impl KrakenSpotExecutionClient {
         self.emitter.emit_order_submitted(order);
 
         let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
-
-        if !order.is_quote_quantity() {
-            self.order_qty_cache
-                .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-        }
-
         if kraken_cl_ord_id != client_order_id.as_str() {
             self.truncated_id_map
                 .insert(kraken_cl_ord_id, client_order_id);
@@ -476,6 +522,8 @@ impl KrakenSpotExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
+        let request_state = self.order_request_state.clone();
+        let request_id = request_state.record_rest_submission([client_order_id]);
 
         self.spawn_task(task_name, async move {
             let result = http
@@ -502,7 +550,7 @@ impl KrakenSpotExecutionClient {
                 )
                 .await;
 
-            match result {
+            request_state.settle_rest_submission(request_id, client_order_id, || match result {
                 Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                 Err(e) => match command_failure_from_submit_error(&e) {
                     CommandFailure::Ambiguous(reason) => {
@@ -526,7 +574,7 @@ impl KrakenSpotExecutionClient {
                         );
                     }
                 },
-            }
+            });
 
             Ok(())
         });
@@ -982,10 +1030,13 @@ impl KrakenSpotExecutionClient {
                     // The snapshot asked for at connect restates the orders the client tracks, and
                     // any other open order stays with startup reconciliation
                     if connect_snapshot
-                        && !dispatch::spot::resolves_to_tracked_order(
+                        && !dispatch::spot::observe_connect_snapshot_order(
                             exec,
                             dispatch_state,
                             truncated_id_map,
+                            instruments,
+                            account_id,
+                            ts_init,
                         )
                     {
                         log::debug!(
@@ -1010,7 +1061,19 @@ impl KrakenSpotExecutionClient {
             }
             KrakenSpotWsMessage::OrderResponse(response) => {
                 let ts_event = clock.get_time_ns().as_u64();
-                order_request_state.handle_response(&response, ts_event);
+                order_request_state.handle_response(&response, ts_event, &|venue_id, client_id| {
+                    dispatch::spot::link_submitted_order(
+                        venue_id,
+                        client_id,
+                        dispatch_state,
+                        emitter,
+                        instruments,
+                        truncated_id_map,
+                        order_qty_cache,
+                        account_id,
+                        ts_event.into(),
+                    );
+                });
             }
             KrakenSpotWsMessage::Reconnected => {
                 dispatch_state.set_connect_snapshot(false);
@@ -1037,6 +1100,8 @@ impl KrakenSpotExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
+        let request_state = self.order_request_state.clone();
+        let request_id = request_state.record_rest_submission(order_meta.iter().map(|meta| meta.2));
 
         self.spawn_task("submit_order_list", async move {
             let settle = |idx: usize, result: anyhow::Result<SpotBatchOrderResponse>| {
@@ -1047,7 +1112,7 @@ impl KrakenSpotExecutionClient {
                     Err(e) => Err(command_failure_from_spot_batch_error(&e)),
                 };
 
-                match outcome {
+                request_state.settle_rest_submission(request_id, client_order_id, || match outcome {
                     Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                     Err(CommandFailure::Ambiguous(reason)) => {
                         log::warn!(
@@ -1071,7 +1136,7 @@ impl KrakenSpotExecutionClient {
                             due_post_only,
                         );
                     }
-                }
+                });
             };
 
             http.send_order_batches(order_tuples, spot_account_type, settle)
@@ -1522,6 +1587,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         });
 
         if matched.is_some() {
+            self.reconcile_dispatch_closes(matched.as_slice());
             return Ok(matched);
         }
 
@@ -1565,6 +1631,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .await?;
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &read.reports);
+        self.reconcile_dispatch_closes(&read.reports);
         Ok(read.reports)
     }
 
@@ -1630,10 +1697,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await?;
-        self.ws_dispatch_state
-            .record_order_report_types(&read.open_order_types, &read.reports);
         let (order_reports, orders_coverage) = (read.reports, read.coverage);
         self.ws_dispatch_state.align_restored_orders(&order_reports);
+        self.ws_dispatch_state
+            .record_order_report_types(&read.open_order_types, &order_reports);
+        self.reconcile_dispatch_closes(&order_reports);
         let orders_complete = orders_coverage.is_complete();
         let (fill_reports, fills_complete) = self
             .http
@@ -1824,11 +1892,6 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
             self.register_order_identity(order);
             self.emitter.emit_order_submitted(order);
-
-            if !order.is_quote_quantity() {
-                self.order_qty_cache
-                    .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-            }
 
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map
@@ -2779,6 +2842,69 @@ mod tests {
             UnixNanos::default(),
             None,
         )
+    }
+
+    #[rstest]
+    fn test_spot_terminal_rest_row_retires_only_the_closed_orders_quantity() {
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            ..Default::default()
+        };
+
+        let client = KrakenSpotExecutionClient::new(core, config).unwrap();
+        let other_venue = VenueOrderId::new("OOTHER-AAAAA-AAAAAA");
+        let first = ClientOrderId::new("O-FIRST");
+        let second = ClientOrderId::new("O-SECOND");
+        client
+            .ws_dispatch_state
+            .cache_order_client_id(STARTUP_VENUE_ORDER_ID, first);
+        client
+            .ws_dispatch_state
+            .cache_order_client_id(other_venue.as_str(), second);
+        let other_qty = Quantity::from("2.0").as_decimal();
+        client.order_qty_cache.insert(
+            STARTUP_VENUE_ORDER_ID.to_string(),
+            Quantity::from("1.0").as_decimal(),
+        );
+        client
+            .order_qty_cache
+            .insert(other_venue.to_string(), other_qty);
+        let mut open = startup_order_row("0", false);
+        open.venue_order_id = other_venue;
+
+        client.reconcile_dispatch_closes(&[startup_order_row("0", true), open]);
+
+        let quantities = client.order_qty_cache.load();
+        assert_eq!(quantities.len(), 1);
+        assert_eq!(
+            quantities.get(other_venue.as_str()).copied(),
+            Some(other_qty)
+        );
+        assert_eq!(quantities.get(STARTUP_VENUE_ORDER_ID), None);
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .lookup_order_client_id(STARTUP_VENUE_ORDER_ID),
+            Some(first)
+        );
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .lookup_order_client_id(other_venue.as_str()),
+            Some(second)
+        );
     }
 
     /// A fill of `STARTUP_VENUE_ORDER_ID` for `last_qty` under `trade_id`.
