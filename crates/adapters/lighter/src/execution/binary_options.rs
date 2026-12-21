@@ -54,7 +54,10 @@ use super::{
     LOG_TARGET, LighterExecutionClient,
     orders::{is_grouped_order, unsupported_order_type_denial},
     recovery::record_child_order_fills,
-    reports::{LighterReportClient, format_between_timestamps, outside_report_window},
+    reports::{
+        LighterReportClient, format_between_timestamps, outside_report_window,
+        record_settlement_if_owned,
+    },
     stream::emit_lighter_position_reports,
 };
 use crate::{
@@ -292,6 +295,14 @@ impl LighterExecutionClient {
             };
 
             for trade in &trades.trades {
+                if is_binary_option_settlement_trade(&self.registry, trade) {
+                    record_settlement_if_owned(
+                        &self.dispatch,
+                        trade,
+                        Some(credential.account_index()),
+                    );
+                }
+
                 if is_binary_option_trade(trade)
                     && trade.market_id > 0
                     && self.registry.instrument_id(trade.market_id).is_none()

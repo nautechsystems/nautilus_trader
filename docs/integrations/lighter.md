@@ -118,10 +118,7 @@ live market data, full market lifecycle tracking, and limit/market order executi
   reject binary options to keep underlying oracle candles separate from contract prices.
 - **Lifecycle and settlement**: `subscribe_instrument_status` and `subscribe_instrument_close` combine
   `bo_market_stats` updates (`status` and `outcome`), refreshed `/api/v1/events` definitions (including
-  `is_frozen` freeze and unfreeze transitions), and trading-window boundaries. Final `InstrumentClose`
-  requires a confirmed REST `settlement_price`; channels without an execution close barrier publish it
-  immediately, while channels shared with a binary-options-enabled `LighterExecutionClient` hold it
-  until execution settlement reconciliation is implemented. See
+  `is_frozen` freeze and unfreeze transitions), and trading-window boundaries. See
   [Instrument status, close, and trades](#instrument-status-close-and-trades).
 - **Low-level APIs**: `LighterRawHttpClient::get_events` and `LighterHttpClient::request_events` expose
   venue event payloads, REST and WebSocket models decode binary options account positions, and
@@ -188,13 +185,17 @@ live market data, full market lifecycle tracking, and limit/market order executi
   flat position reports while a market is waiting for settlement, in settlement, settled, expired,
   or has a recorded settlement receipt. Unbounded startup mass status withholds fills for
   payout-stage markets without an open position so a fresh cache does not reopen paid-out exposure.
+- **Settlement and recovery**: The execution client can publish the close for a pending settlement
+  without a data subscription. Settlement waits when execution history is incomplete or recovered
+  fills would have to be inserted before fills already applied for the account and market. The first
+  cached close fixes the settlement price. Late fills can update orders while settled positions stay closed.
+- **Payout accounting**: The adapter checks each receipt's `usd_amount` against the reconciled
+  exposure and final price. USDC balances come from `account_all_assets` and `user_stats`.
 - **Collateral reconciliation**: REST order queries (`query_order`, `generate_order_status_report`,
   and `generate_order_status_reports`) apply recovered binary option order terms and closures to the
   collateral ledger. Reconnect clears external reserves immediately, and the subsequent
   `subscribed/account_all_orders` snapshot prunes confirmed local resting reserves omitted from the
   snapshot while preserving in-flight delayed taker reservations and unconfirmed local creates.
-- **Execution limits**: Execution-side settlement payouts, cash payout reconciliation, and
-  `InstrumentClose` close-barrier release are not implemented.
 
 ## Limitations
 
@@ -500,8 +501,9 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
   instruments. Final `InstrumentClose` emits only after REST confirms `settled` with an in-range
   `settlement_price` (never from window expiry or a provisional `outcome` alone). Data-only nodes and
   channels without a binary-options-enabled execution client publish `InstrumentClose` immediately upon
-  REST confirmation; when a binary-options-enabled `LighterExecutionClient` shares the data channel, its
-  close barrier holds publication until execution settlement reconciliation is implemented.
+  REST confirmation. On a shared execution channel, each registered execution client must reconcile
+  terminal orders and native fills, verify settlement receipts against its exposure, and authorize
+  the same final YES price before the close can publish.
 - **Trades**: Trade subscriptions use the public WebSocket stream and exclude `market-settlement` rows.
   Perpetual and spot trade history uses public `/api/v1/recentTrades` without credentials, filtering at
   most 100 trades to the requested time range without pagination. Binary option trade history always

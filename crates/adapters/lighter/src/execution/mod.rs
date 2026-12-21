@@ -30,6 +30,7 @@ mod orders;
 mod probes;
 mod recovery;
 mod reports;
+mod settlement;
 mod startup;
 mod stream;
 mod transactions;
@@ -50,7 +51,10 @@ use async_trait::async_trait;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
-    live::runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
+    live::{
+        runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
+        timer::LiveTimer,
+    },
     log_debug,
     messages::{
         DataEvent,
@@ -86,7 +90,6 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance},
 };
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -130,7 +133,7 @@ use crate::{
             LighterPositionMarginMode, LighterProductType, LighterTxType,
         },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
-        settlement::{BinaryOptionCloseBarrier, CloseBarrierRegistration},
+        settlement::CloseBarrierRegistration,
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_binary_option_instrument_id_with_venue,
             format_instrument_id_with_venue, format_venue_symbol, product_type_from_instrument_id,
@@ -239,8 +242,8 @@ pub struct LighterExecutionClient {
     nonce_recovery_inflight: Arc<AtomicBool>,
     auth_refresh_notify: Arc<tokio::sync::Notify>,
     binary_option_state: BinaryOptionExecutionState,
-    binary_option_close_barrier: Arc<Mutex<BinaryOptionCloseBarrier>>,
     binary_option_close_registration: Option<CloseBarrierRegistration>,
+    binary_option_settlement_timer: Option<LiveTimer>,
 }
 
 impl LighterExecutionClient {
@@ -379,8 +382,8 @@ impl LighterExecutionClient {
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             binary_option_state: BinaryOptionExecutionState::default(),
-            binary_option_close_barrier: Arc::new(Mutex::new(BinaryOptionCloseBarrier::default())),
             binary_option_close_registration: None,
+            binary_option_settlement_timer: None,
         })
     }
 
@@ -391,7 +394,8 @@ impl LighterExecutionClient {
         {
             self.binary_option_close_registration = Some(CloseBarrierRegistration::new(
                 sender,
-                &self.binary_option_close_barrier,
+                self.core.account_id,
+                &self.dispatch.bo_settlement,
             ));
         }
     }
@@ -635,6 +639,17 @@ impl LighterExecutionClient {
     }
 
     fn begin_session_shutdown(&mut self) {
+        if let Some(mut timer) = self.binary_option_settlement_timer.take() {
+            timer.cancel();
+        }
+
+        if self.binary_option_close_registration.is_some() {
+            self.dispatch
+                .bo_settlement
+                .lock()
+                .invalidate_authorizations();
+        }
+
         self.pending_tasks.begin_shutdown();
         self.cancellation_token.cancel();
         self.ws_client.begin_shutdown();
@@ -1841,7 +1856,8 @@ impl ExecutionClient for LighterExecutionClient {
 
         let ready = async {
             self.await_account_streams_ready(30.0).await?;
-            self.start_scheduled_cancel().await
+            self.start_scheduled_cancel().await?;
+            self.start_binary_option_settlement()
         }
         .await;
 

@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 use super::{
     LOG_TARGET, LighterExecutionClient, auth_token_rotation_channels,
     binary_options::{
-        handle_ws_bo_position_snapshot, handle_ws_bo_position_update, is_binary_option_market,
-        is_binary_option_order, is_binary_option_settlement_trade,
+        handle_ws_bo_position_snapshot, handle_ws_bo_position_update, is_binary_option_instrument,
+        is_binary_option_market, is_binary_option_order, is_binary_option_settlement_trade,
         spawn_binary_option_reconnect_refresh, sync_binary_option_order_collateral,
     },
     probes::{
@@ -194,6 +194,10 @@ impl LighterExecutionClient {
         let registry_for_loop = Arc::clone(&self.registry);
         let binary_option_state_for_loop = self.binary_option_state.clone();
         let bo_config_for_loop = self.binary_options_config().cloned();
+        let close_barrier = self
+            .binary_option_close_registration
+            .as_ref()
+            .map(|_| Arc::clone(&self.dispatch.bo_settlement));
         let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
         let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
         let nonce_ready_connection_epoch = Arc::clone(&self.nonce_ready_connection_epoch);
@@ -307,9 +311,7 @@ impl LighterExecutionClient {
                                             );
                                         }
                                         LighterExecutionReport::Settlement(trade) => {
-                                            if dispatch
-                                                .record_binary_option_settlement_receipt(&trade)
-                                            {
+                                            if record_settlement_if_owned(&dispatch, &trade, account_index) {
                                                 log::debug!(
                                                     target: LOG_TARGET, "Lighter binary option settlement receipt recorded: \
                                                      market_id={} trade_id={} price={} usd_amount={}",
@@ -494,6 +496,9 @@ impl LighterExecutionClient {
                                 emitter.send_account_state(*state);
                             }
                             Some(NautilusWsMessage::Reconnected { connection_epoch }) => {
+                                close_barrier.as_ref().inspect(|barrier| {
+                                    barrier.lock().invalidate_authorizations();
+                                });
                                 dispatch.terminals_recover.notify_one();
                                 dispatch.invalidate_position_snapshot();
                                 dispatch.bo_collateral.reset_for_reconnect();
@@ -1458,6 +1463,13 @@ pub(super) fn publish_unowned_fill(
         ExecutionReport::Fill(Box::new(fill.clone()))
     };
 
+    if is_binary_option_instrument(fill.instrument_id) {
+        dispatch
+            .bo_settlement
+            .lock()
+            .invalidate_authorization(fill.instrument_id);
+    }
+
     emitter.try_send_execution_report(event)?;
     let paired_status = state.pending_status.clone();
     dispatch.mark_unowned_trade_seen(fill, paired_status, position_before);
@@ -1796,6 +1808,16 @@ pub(super) fn dispatch_owned_trade(
 
             identity.record_order_version(filled.venue_order_id, order_version);
             filled.reconciliation = reconciliation;
+
+            if matches!(instrument, InstrumentAny::BinaryOption(_))
+                && dispatch.trade_source(trade_id).is_none()
+            {
+                dispatch
+                    .bo_settlement
+                    .lock()
+                    .invalidate_authorization(filled.instrument_id);
+            }
+
             ensure_accepted_emitted(
                 cloid,
                 venue_order_id,

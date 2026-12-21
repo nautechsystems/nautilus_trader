@@ -772,6 +772,18 @@ pub(super) struct OrderReportSweep {
 }
 
 impl LighterReportClient {
+    pub(super) fn publish_recovered_instrument(&self, instrument: &InstrumentAny) {
+        LighterExecutionClient::apply_instrument(
+            &self.registry,
+            &self.ws_client,
+            instrument.clone(),
+        );
+
+        if let Some(sender) = &self.data_sender {
+            let _ = sender.send(DataEvent::Data(instrument.clone().into()));
+        }
+    }
+
     pub(super) async fn query_order(
         &self,
         cmd: &QueryOrder,
@@ -1723,12 +1735,10 @@ pub(super) fn record_settlement_if_owned(
     dispatch: &WsDispatchState,
     trade: &LighterTrade,
     account_index: Option<i64>,
-) {
-    if account_index
+) -> bool {
+    account_index
         .is_some_and(|index| trade.bid_account_id == index || trade.ask_account_id == index)
-    {
-        dispatch.record_binary_option_settlement_receipt(trade);
-    }
+        && dispatch.record_binary_option_settlement_receipt(trade)
 }
 
 #[expect(
@@ -2007,6 +2017,14 @@ pub(super) fn execution_instruments_pending(
     dispatch: &WsDispatchState,
 ) -> AHashSet<InstrumentId> {
     let events = dispatch.order_events.lock();
+    execution_instruments_pending_with_events(core, dispatch, &events)
+}
+
+pub(super) fn execution_instruments_pending_with_events(
+    core: &ExecutionClientCore,
+    dispatch: &WsDispatchState,
+    events: &AHashMap<ClientOrderId, DeferredOrderEvents>,
+) -> AHashSet<InstrumentId> {
     let cache = core.cache();
     let mut pending = AHashSet::new();
     dispatch.any_order_identity(|cloid, identity, retired| {
@@ -2033,7 +2051,7 @@ pub(super) fn execution_instruments_pending(
         false
     });
 
-    for (cloid, deferred) in events.iter() {
+    for (cloid, deferred) in events {
         if dispatch.order_identity(cloid).is_none()
             && let Some(order) = cache.order(cloid)
             && order.parent_order_id().is_some()

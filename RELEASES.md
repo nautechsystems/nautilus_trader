@@ -22,6 +22,7 @@ Released on TBD (UTC).
 - Added Lighter Core binary options limit and market order execution and taker-delay handling
 - Added Lighter Core binary options collateral accounting and zero-fee settlement fill parsing
 - Added Lighter Core binary options position reporting, reconciliation, and collateral reserve sync
+- Added Lighter Core binary options settlement and recovery of pending payouts
 - Added Lighter integrator fee ticks to reported fill commission calculations across markets
 - Added Lighter Core opt-in binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA

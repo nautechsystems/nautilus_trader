@@ -38,8 +38,9 @@ use ustr::Ustr;
 
 use crate::{
     common::{
-        enums::LighterMarketStatus, parse::parse_millis_to_nanos,
-        settlement::publish_instrument_close,
+        enums::LighterMarketStatus,
+        parse::parse_millis_to_nanos,
+        settlement::{observe_close_price, publish_instrument_close},
     },
     http::{models::LighterBinaryOptionMarketStats, parse::BinaryOptionBookLifecycle},
 };
@@ -175,7 +176,12 @@ impl BinaryOptionLifecycleEntry {
         }
     }
 
-    fn confirm_settlement_close(&mut self, instrument_id: InstrumentId, now: UnixNanos) {
+    fn confirm_settlement_close(
+        &mut self,
+        sender: &EventSender<DataEvent>,
+        instrument_id: InstrumentId,
+        now: UnixNanos,
+    ) {
         if self.status != LighterMarketStatus::Settled {
             return;
         }
@@ -206,6 +212,7 @@ impl BinaryOptionLifecycleEntry {
             }
         };
 
+        observe_close_price(sender, instrument_id, price);
         if let Some(existing) = self.confirmed_close {
             if existing.close_price != price {
                 log::error!(
@@ -884,7 +891,7 @@ impl BinaryOptionLifecycle {
                 });
 
             if rest_settled {
-                entry.confirm_settlement_close(instrument_id, now);
+                entry.confirm_settlement_close(sender, instrument_id, now);
             }
 
             // Read subscription flags and send events under the entry lock so
@@ -1124,6 +1131,7 @@ fn send_binary_option_status(
 mod tests {
     use std::sync::Arc;
 
+    use nautilus_model::identifiers::AccountId;
     use parking_lot::Mutex;
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -1351,7 +1359,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = tx.into();
         let barrier = Arc::new(Mutex::new(BinaryOptionCloseBarrier::default()));
-        let _reg = CloseBarrierRegistration::new(sender.clone(), &barrier);
+        let _reg =
+            CloseBarrierRegistration::new(sender.clone(), AccountId::from("LIGHTER-001"), &barrier);
         let lifecycle = BinaryOptionLifecycle::new();
         let id = test_id();
 
@@ -1367,13 +1376,77 @@ mod tests {
         // Held behind execution close barrier.
         assert!(rx.try_recv().is_err());
 
-        assert!(authorize_and_publish_close(&sender, &barrier, id, dec!(1.000)).unwrap());
+        assert!(
+            authorize_and_publish_close(
+                &sender,
+                &barrier,
+                InstrumentClose::new(
+                    id,
+                    Price::from("1.000"),
+                    InstrumentCloseType::ContractExpired,
+                    ms(2_500),
+                    ms(2_500)
+                ),
+                0,
+                0
+            )
+            .unwrap()
+        );
 
         let DataEvent::Data(Data::InstrumentClose(close)) = rx.try_recv().unwrap() else {
             panic!("expected authorized InstrumentClose");
         };
 
         assert_eq!(close.close_price.as_decimal(), dec!(1.000));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::subscribed(true)]
+    #[case::unsubscribed(false)]
+    fn test_settlement_price_conflict_blocks_a_held_shared_close(#[case] subscribed: bool) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = tx.into();
+        let first = Arc::new(Mutex::new(BinaryOptionCloseBarrier::default()));
+        let second = Arc::new(Mutex::new(BinaryOptionCloseBarrier::default()));
+        let _first =
+            CloseBarrierRegistration::new(sender.clone(), AccountId::from("LIGHTER-001"), &first);
+        let _second =
+            CloseBarrierRegistration::new(sender.clone(), AccountId::from("LIGHTER-002"), &second);
+        let lifecycle = BinaryOptionLifecycle::new();
+        let id = test_id();
+
+        let close = InstrumentClose::new(
+            id,
+            Price::from("0.393"),
+            InstrumentCloseType::ContractExpired,
+            ms(2_500),
+            ms(2_500),
+        );
+
+        if subscribed {
+            lifecycle.activate_subscription(id, BinaryOptionLifecycleKind::Close, Some(18_954));
+            lifecycle.apply_book_lifecycle(
+                &sender,
+                id,
+                test_book_lifecycle(LighterMarketStatus::Settled, false, Some(393), Some(0)),
+                ms(2_500),
+                true,
+            );
+        }
+
+        assert!(!authorize_and_publish_close(&sender, &first, close, 0, 0).unwrap());
+        lifecycle.apply_book_lifecycle(
+            &sender,
+            id,
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(160), Some(0)),
+            ms(2_600),
+            true,
+        );
+
+        assert!(!first.lock().needs_reconciliation(id));
+        assert!(!second.lock().needs_reconciliation(id));
+        assert!(authorize_and_publish_close(&sender, &second, close, 0, 0).is_err());
         assert!(rx.try_recv().is_err());
     }
 

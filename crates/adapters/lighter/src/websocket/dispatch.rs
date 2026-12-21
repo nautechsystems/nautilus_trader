@@ -63,6 +63,7 @@ use crate::{
     common::{
         credential::Credential,
         enums::{LighterOrderType, LighterProductType, LighterTimeInForce},
+        settlement::BinaryOptionCloseBarrier,
         symbol::{MarketRegistry, product_type_from_instrument_id},
     },
     http::{
@@ -1209,21 +1210,6 @@ struct PositionSnapshot {
     bo: ProductPositionState,
 }
 
-#[derive(Debug)]
-struct BinaryOptionSettlementReceipts {
-    trade_ids: FifoCacheMap<TradeId, (), REPLAY_CACHE_CAPACITY>,
-    markets: FifoCacheMap<i64, (), REPLAY_CACHE_CAPACITY>,
-}
-
-impl Default for BinaryOptionSettlementReceipts {
-    fn default() -> Self {
-        Self {
-            trade_ids: FifoCacheMap::new(),
-            markets: FifoCacheMap::new(),
-        }
-    }
-}
-
 /// Per-client WebSocket dispatch state.
 ///
 /// Clones share state between the consumption loop and order-action methods
@@ -1289,7 +1275,7 @@ pub(crate) struct WsDispatchState {
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
     pub(crate) bo_collateral: Arc<BinaryOptionCollateralLedger>,
-    bo_settlement_receipts: Arc<Mutex<BinaryOptionSettlementReceipts>>,
+    pub(crate) bo_settlement: Arc<Mutex<BinaryOptionCloseBarrier>>,
 }
 
 type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
@@ -1516,7 +1502,7 @@ impl WsDispatchState {
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
             bo_collateral: Arc::new(BinaryOptionCollateralLedger::new()),
-            bo_settlement_receipts: Arc::new(Mutex::new(BinaryOptionSettlementReceipts::default())),
+            bo_settlement: Arc::new(Mutex::new(BinaryOptionCloseBarrier::default())),
         }
     }
 
@@ -3000,13 +2986,22 @@ impl WsDispatchState {
     }
 
     pub(crate) fn unowned_live_trades(&self) -> Vec<(TradeId, UnownedTrade)> {
+        self.unowned_live_trades_matching(|_| true)
+    }
+
+    pub(crate) fn unowned_live_trades_matching(
+        &self,
+        mut predicate: impl FnMut(&UnownedTrade) -> bool,
+    ) -> Vec<(TradeId, UnownedTrade)> {
         self.seen_trade_ids
             .inner
             .lock()
             .entries
             .iter()
             .filter_map(|(trade_id, (source, _))| match source {
-                TradeDedupSource::LiveUnowned(trade) => Some((*trade_id, trade.clone())),
+                TradeDedupSource::LiveUnowned(trade) if predicate(trade) => {
+                    Some((*trade_id, trade.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -3774,9 +3769,7 @@ impl WsDispatchState {
         snapshot.perp.skipped_market_ids = None;
         snapshot.bo.reports.clear();
         snapshot.bo.skipped_market_ids = None;
-        let mut settlements = self.bo_settlement_receipts.lock();
-        settlements.trade_ids.clear();
-        settlements.markets.clear();
+        self.bo_settlement.lock().clear_receipts();
     }
 
     pub(crate) fn invalidate_position_snapshot(&self) {
@@ -3877,22 +3870,11 @@ impl WsDispatchState {
             return false;
         };
 
-        let mut settlements = self.bo_settlement_receipts.lock();
-        settlements.markets.insert(trade.market_id, ());
-
-        if settlements.trade_ids.contains_key(&trade_id) {
-            return false;
-        }
-
-        settlements.trade_ids.insert(trade_id, ());
-        true
+        self.bo_settlement.lock().record_receipt(trade_id, trade)
     }
 
     pub(crate) fn has_binary_option_settlement_receipt(&self, market_id: i64) -> bool {
-        self.bo_settlement_receipts
-            .lock()
-            .markets
-            .contains_key(&market_id)
+        self.bo_settlement.lock().has_receipt(market_id)
     }
 
     /// Snapshot cached position reports and product-independent coverage under one lock.
