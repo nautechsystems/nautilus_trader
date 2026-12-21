@@ -762,6 +762,7 @@ impl OKXExecutionClient {
                     order_type: request.ord_type,
                     ts_last: UnixNanos::default(),
                     advance_ord_type: request.advance_ord_type.clone(),
+                    submit_ack_ambiguous: false,
                 },
             );
         }
@@ -780,14 +781,13 @@ impl OKXExecutionClient {
 
             match result {
                 Ok(response) => {
-                    dispatch_state.bind_order(
+                    dispatch_state.bind_algo_submit(
                         client_order_id,
                         VenueOrderId::new(response.algo_id.as_str()),
                     );
                 }
                 Err(e) => {
-                    let failure = classify_okx_http_failure(&e);
-                    dispatch_state.resolve_algo_submit_failure(client_order_id, &failure);
+                    let failure = dispatch_state.resolve_algo_submit_failure(client_order_id, &e);
                     emit_submit_failure(
                         failure,
                         &emitter,
@@ -6373,6 +6373,7 @@ mod tests {
                     order_type,
                     ts_last: UnixNanos::default(),
                     advance_ord_type: None,
+                    submit_ack_ambiguous: false,
                 },
             );
         }
@@ -7462,6 +7463,174 @@ mod tests {
             client.ws_dispatch_state.order_identity(client_order_id),
             None
         );
+    }
+
+    #[rstest]
+    #[case::blank_id("0", serde_json::json!([{"algoId": "", "sCode": "0"}]))]
+    #[case::malformed_id("0", serde_json::json!([{"algoId": "7003a", "sCode": "0"}]))]
+    #[case::mismatched_echo("0", serde_json::json!([{
+        "algoId": "7003", "algoClOrdId": "OTHER", "sCode": "0"
+    }]))]
+    #[case::multiple_rows("0", serde_json::json!([
+        {"algoId": "7003", "sCode": "0"}, {"algoId": "7004", "sCode": "0"}
+    ]))]
+    #[case::empty_rows("0", serde_json::json!([]))]
+    #[case::conflicting_codes("1", serde_json::json!([{"algoId": "7003", "sCode": "0"}]))]
+    #[case::wrong_order_rejection("1", serde_json::json!([{
+        "algoClOrdId": "OTHER", "sCode": "51000"
+    }]))]
+    #[case::conflicting_rejection_rows("2", serde_json::json!([
+        {"sCode": "51000"}, {"algoId": "7004", "sCode": "0"}
+    ]))]
+    #[case::missing_rejection_row("1", serde_json::json!([]))]
+    #[case::invalid_rejection_code("1", serde_json::json!([{"sCode": "error"}]))]
+    #[case::partial_success_row("0", serde_json::json!([{"sCode": "2"}]))]
+    #[case::aggregate_failure_row("1", serde_json::json!([{"sCode": "1"}]))]
+    #[case::conflicting_timeout("50004", serde_json::json!([{"sCode": "51000"}]))]
+    #[case::malformed_rejected_id("1", serde_json::json!([{"algoId": "7003a", "sCode": "51000"}]))]
+    #[case::contradictory_rejected_id("1", serde_json::json!([{"algoId": "7003", "sCode": "51000"}]))]
+    #[case::positional_row("0", serde_json::json!([["7003", null, null, "0", null, null]]))]
+    #[tokio::test]
+    async fn test_invalid_algo_submit_ack_retains_order_for_private_evidence(
+        #[case] code: &'static str,
+        #[case] data: Value,
+    ) {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let router = Router::new().route(
+            "/api/v5/trade/order-algo",
+            post(move |Json(request): Json<Value>| async move {
+                request_tx.send(request).unwrap();
+                Json(serde_json::json!({"code": code, "msg": "", "data": data}))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, cache) = build_test_exec_client_with_mock_venue(
+            listener.local_addr().unwrap(),
+            None,
+            OKXEnvironment::Live,
+        );
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client_order_id = ClientOrderId::from("OSTOPACK");
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(event_tx);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(InstrumentId::from("ETH-USDT.OKX"))
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("12.34500"))
+            .quote_quantity(true)
+            .trigger_price(Price::from("2345.67"))
+            .trigger_type(TriggerType::LastPrice)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*OKX_CLIENT_ID), false)
+            .unwrap();
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                client.core.trader_id,
+                Some(*OKX_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+            ))
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+        terminate_tasks(&client.pending_tasks, "test execution client")
+            .await
+            .expect("submission task completed without panic");
+
+        assert_eq!(request["algoClOrdId"], client_order_id.as_str());
+        assert_eq!(
+            request_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+        assert_eq!(
+            client.ws_dispatch_state.order_binding(client_order_id),
+            None
+        );
+        assert_eq!(
+            client.ws_dispatch_state.order_context(client_order_id),
+            Some(OrderContext::from(&order)),
+        );
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Submitted(event))
+                if event.client_order_id == client_order_id
+        ));
+        assert_eq!(
+            event_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+
+        let mut instrument = currency_pair_ethusdt();
+        instrument.id = order.instrument_id();
+        instrument.raw_symbol = Symbol::from("ETH-USDT");
+        let instruments = AtomicMap::new();
+        instruments.insert(
+            Ustr::from("ETH-USDT"),
+            InstrumentAny::CurrencyPair(instrument),
+        );
+        let mut parent: Value =
+            serde_json::from_str(include_str!("../test_data/ws_orders_algo.json")).unwrap();
+        let message = &mut parent["data"][0];
+        for (key, value) in [
+            ("algoClOrdId", client_order_id.as_str()),
+            ("algoId", "7004"),
+            ("instId", "ETH-USDT"),
+            ("instType", "SPOT"),
+            ("side", "buy"),
+            ("posSide", "net"),
+            ("tdMode", "cash"),
+            ("ordType", "conditional"),
+            ("sz", "12.34500"),
+            ("tgtCcy", "quote_ccy"),
+            ("slTriggerPx", "2345.67"),
+            ("slOrdPx", "-1"),
+            ("slTriggerPxType", "last"),
+        ] {
+            message[key] = Value::from(value);
+        }
+
+        dispatch_ws_message(
+            OKXWsMessage::AlgoOrders(serde_json::from_value(serde_json::json!([message])).unwrap()),
+            &client.emitter,
+            &client.ws_dispatch_state,
+            client.core.account_id,
+            client.core.account_type,
+            &instruments,
+            &mut FeeCache::new(),
+            &mut FilledQtyCache::new(),
+            &mut AHashMap::new(),
+            client.clock,
+        );
+
+        let venue_order_id = VenueOrderId::from("7004");
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .order_venue_binding(client_order_id),
+            Some((venue_order_id, false)),
+        );
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_order_id && event.venue_order_id == venue_order_id
+        ));
+        server.abort();
+        let _ = server.await;
     }
 
     #[rstest]

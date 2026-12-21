@@ -1142,11 +1142,16 @@ impl OKXHttpClient {
         })
     }
 
-    /// Places an algo order via HTTP.
+    /// Places an algo order via HTTP in a single attempt.
+    ///
+    /// OKX can accept the order despite a missing or invalid response or an unknown-outcome
+    /// code such as `50004` or `51149`. If the request includes `algo_cl_ord_id`,
+    /// `Self.request_algo_order_status_report` can look up the order before a retry.
+    /// An inconclusive lookup leaves the outcome unknown.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if the request does not yield a valid success acknowledgment.
     ///
     /// # References
     ///

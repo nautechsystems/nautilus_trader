@@ -9246,8 +9246,14 @@ async fn test_http_get_option_summary_returns_data() {
 }
 
 #[rstest]
+#[case::row_error("0", StatusCode::OK)]
+#[case::envelope_error("1", StatusCode::OK)]
+#[case::http_error("1", StatusCode::BAD_REQUEST)]
 #[tokio::test]
-async fn test_http_place_algo_order_returns_error_on_nonzero_scode() {
+async fn test_http_place_algo_order_returns_error_on_nonzero_scode(
+    #[case] code: &'static str,
+    #[case] status: StatusCode,
+) {
     let router = Router::new()
         .route(
             "/api/v5/public/instruments",
@@ -9255,8 +9261,10 @@ async fn test_http_place_algo_order_returns_error_on_nonzero_scode() {
         )
         .route(
             "/api/v5/trade/order-algo",
-            post(|_headers: HeaderMap| async {
-                Json(load_test_data("http_place_algo_order_rejected.json"))
+            post(move || async move {
+                let mut response = load_test_data("http_place_algo_order_rejected.json");
+                response["code"] = code.into();
+                (status, Json(response))
             }),
         );
 
@@ -9309,17 +9317,11 @@ async fn test_http_place_algo_order_returns_error_on_nonzero_scode() {
         )
         .await;
 
-    assert!(result.is_err(), "non-zero sCode should return error");
-    let err = result.unwrap_err();
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("51000"),
-        "error should contain sCode 51000, was: {err_str}"
-    );
-    assert!(
-        err_str.contains("Parameter instId error"),
-        "error should contain sMsg, was: {err_str}"
-    );
+    assert!(matches!(
+        result,
+        Err(OKXHttpError::OkxError { error_code, message })
+            if error_code == "51000" && message == "Parameter instId error"
+    ));
 }
 
 /// Returns a client that reads `balance` and has spot, margin, and swap instruments cached, so

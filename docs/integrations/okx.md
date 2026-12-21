@@ -1830,6 +1830,12 @@ OKX defines `50004` and `51149` as [unknown request outcomes](https://my.okx.com
 The adapter leaves these submissions unresolved. The OKX client does not enable submission retention itself;
 the default `RetainUnresolved` execution policy preserves them when reconciliation checks exhaust.
 
+An invalid or mismatched algo placement acknowledgment also leaves the submission unresolved.
+The adapter keeps the original order context so a matching private WebSocket update can resolve it.
+For a non-chase child order with uncertain ownership after an invalid acknowledgment, the adapter
+can look up the parent algo order. An inconclusive lookup leaves the child order for reconciliation
+and logs a warning.
+
 To resolve unacknowledged submissions locally after recovery exhaustion, select `ResolveLocally` when
 constructing the node:
 

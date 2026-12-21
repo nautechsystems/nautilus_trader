@@ -73,14 +73,15 @@ use nautilus_model::{
 };
 use nautilus_network::{
     http::{
-        HttpClient, HttpRedirectPolicy, Method, StatusCode, create_standard_nautilus_headers,
-        parse_retry_after,
+        HttpClient, HttpRedirectPolicy, HttpResponse, Method, StatusCode,
+        create_standard_nautilus_headers, parse_retry_after,
     },
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -300,6 +301,73 @@ fn deserialize_okx_response<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| classify_response_decode_error(&e))
 }
 
+fn decode_okx_response<T: DeserializeOwned>(
+    resp: &HttpResponse,
+    retry_after: Option<Duration>,
+    accepts_partial_success: bool,
+) -> Result<Vec<T>, OKXHttpError> {
+    if resp.status.is_success() {
+        let okx_response: OKXResponse<T> = deserialize_okx_response(&resp.body)?;
+        if okx_response.code != OKX_SUCCESS_CODE
+            && !(accepts_partial_success && okx_response.code == OKX_PARTIAL_SUCCESS_CODE)
+        {
+            let error_code = resolve_okx_error_code(&resp.body, &okx_response.code);
+            let message = resolve_okx_error_message(&resp.body, &okx_response.msg);
+            return Err(OKXHttpError::from_venue_response(
+                error_code,
+                message,
+                retry_after,
+            ));
+        }
+
+        Ok(okx_response.data)
+    } else {
+        let status =
+            StatusCode::from_u16(resp.status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let error_body = String::from_utf8_lossy(&resp.body);
+
+        if status == StatusCode::NOT_FOUND {
+            log::debug!("HTTP 404 with body: {error_body}");
+        } else {
+            log::debug!(
+                "HTTP error {} with body: {error_body}",
+                resp.status.as_str()
+            );
+        }
+
+        if let Ok(envelope) = serde_json::from_slice::<OKXErrorEnvelope>(&resp.body) {
+            let error_code = resolve_okx_error_code(&resp.body, &envelope.code);
+            let message = resolve_okx_error_message(&resp.body, &envelope.msg);
+            return Err(OKXHttpError::from_venue_response(
+                error_code,
+                message,
+                retry_after,
+            ));
+        }
+
+        Err(unstructured_http_error(status, &error_body, retry_after))
+    }
+}
+
+fn unstructured_http_error(
+    status: StatusCode,
+    body: &str,
+    retry_after: Option<Duration>,
+) -> OKXHttpError {
+    if status.as_u16() >= 500 || status == StatusCode::TOO_MANY_REQUESTS {
+        OKXHttpError::RetryableStatus {
+            status,
+            body: body.to_owned(),
+            retry_after,
+        }
+    } else {
+        OKXHttpError::UnexpectedStatus {
+            status,
+            body: body.to_owned(),
+        }
+    }
+}
+
 fn classify_response_decode_error(error: &serde_json::Error) -> OKXHttpError {
     if error.is_data() {
         OKXHttpError::ResponseDecoding(error.to_string())
@@ -331,17 +399,147 @@ mod tests {
             stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
         },
     };
+    use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
     use rstest::rstest;
     use rust_decimal::Decimal;
     use serde::{Serialize, Serializer, ser::Error as _};
 
     use super::{
         Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXRawHttpClient, Timestamp,
-        Ustr, deserialize_okx_response, parse_retry_after, reconciliation_history_page_limit,
-        resolve_okx_error_code, resolve_okx_error_message,
+        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
+        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
+        resolve_okx_error_message,
     };
     use crate::http::models::OKXFeeRate;
+
+    #[rstest]
+    #[case::missing(serde_json::json!({}), Some("A123"), None)]
+    #[case::null(serde_json::json!({"algoClOrdId": null, "clOrdId": null}), Some("A123"), None)]
+    #[case::empty(serde_json::json!({"algoClOrdId": "", "clOrdId": ""}), Some("A123"), Some(""))]
+    #[case::both(serde_json::json!({"algoClOrdId": "A123", "clOrdId": "A123"}), Some("A123"), Some("A123"))]
+    #[case::legacy(serde_json::json!({"algoClOrdId": "", "clOrdId": "A123"}), Some("A123"), Some(""))]
+    #[case::no_request_id(serde_json::json!({"algoClOrdId": ""}), None, Some(""))]
+    fn test_algo_submit_ack_accepts_optional_echoes(
+        #[case] mut row: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected_echo: Option<&str>,
+    ) {
+        let algo_id = "18446744073709551616";
+        row["algoId"] = algo_id.into();
+        row["sCode"] = "0".into();
+        row["sMsg"] = "".into();
+        row["reqId"] = "REQ456".into();
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        let response = ack.into_response(client_order_id, None).unwrap();
+
+        assert_eq!(response.algo_id, algo_id);
+        assert_eq!(response.algo_cl_ord_id.as_deref(), expected_echo);
+        assert_eq!(response.s_code.as_deref(), Some("0"));
+        assert_eq!(response.s_msg.as_deref(), Some(""));
+        assert_eq!(response.req_id.as_deref(), Some("REQ456"));
+    }
+
+    #[rstest]
+    #[case::missing_code("sCode", serde_json::Value::Null, Some("A123"), "invalid result code")]
+    #[case::blank_code("sCode", "".into(), Some("A123"), "invalid result code")]
+    #[case::padded_code("sCode", " 0 ".into(), Some("A123"), "invalid result code")]
+    #[case::malformed_code("sCode", "error".into(), Some("A123"), "invalid result code")]
+    #[case::missing_id(
+        "algoId",
+        serde_json::Value::Null,
+        Some("A123"),
+        "invalid algo order ID"
+    )]
+    #[case::unicode_id("algoId", "\u{ff17}\u{ff10}\u{ff10}\u{ff13}".into(), Some("A123"), "invalid algo order ID")]
+    #[case::padded_id("algoId", "7003 ".into(), Some("A123"), "invalid algo order ID")]
+    #[case::whitespace_echo("algoClOrdId", " ".into(), Some("A123"), "mismatched client order ID")]
+    #[case::wrong_legacy_echo("clOrdId", "B456".into(), Some("A123"), "mismatched client order ID")]
+    #[case::unexpected_echo("algoClOrdId", "B456".into(), None, "mismatched client order ID")]
+    fn test_algo_submit_ack_rejects_invalid_evidence(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut row = serde_json::json!({"algoId": "7003", "sCode": "0", "clOrdId": ""});
+        if let Some(client_order_id) = client_order_id {
+            row["algoClOrdId"] = client_order_id.into();
+        }
+
+        row[field] = value;
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        assert!(matches!(
+            ack.into_response(client_order_id, None),
+            Err(OKXHttpError::ResponseDecoding(reason))
+                if reason == format!("Invalid algo order acknowledgment: {expected}")
+        ));
+    }
+
+    #[rstest]
+    #[case::forbidden(StatusCode::FORBIDDEN, false)]
+    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::bad_gateway(StatusCode::BAD_GATEWAY, true)]
+    fn test_algo_submit_ack_preserves_unstructured_http_errors(
+        #[case] status: StatusCode,
+        #[case] retryable: bool,
+    ) {
+        let body = "<html>Gateway error</html>";
+        let retry_after = Some(Duration::from_secs(7));
+
+        let response = HttpResponse {
+            status: HttpStatus::new(status),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        let error = decode_algo_order_ack(&response, retry_after, Some("A123")).unwrap_err();
+
+        if retryable {
+            assert!(matches!(
+                error,
+                OKXHttpError::RetryableStatus { status: actual, body: response_body, retry_after: delay }
+                    if actual == status && response_body == body && delay == retry_after
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                OKXHttpError::UnexpectedStatus { status: actual, body: response_body }
+                    if actual == status && response_body == body
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::null_data(
+        r#"{"code":"50113","msg":"Invalid signature","data":null}"#,
+        "50113",
+        "Invalid signature"
+    )]
+    #[case::blank_message(
+        r#"{"code":"1","msg":" ","data":[{"sCode":"51000","sMsg":"Invalid order"}]}"#,
+        "51000",
+        "Invalid order"
+    )]
+    fn test_algo_submit_ack_preserves_gateway_rejection(
+        #[case] body: &'static str,
+        #[case] code: &str,
+        #[case] message: &str,
+    ) {
+        let response = HttpResponse {
+            status: HttpStatus::new(StatusCode::BAD_REQUEST),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        assert!(matches!(
+            decode_algo_order_ack(&response, None, Some("A123")),
+            Err(OKXHttpError::OkxError { error_code, message: actual })
+                if error_code == code && actual == message
+        ));
+    }
 
     #[rstest]
     fn test_public_quote_currencies_refresh_until_account_override() {
@@ -1387,6 +1585,35 @@ impl OKXRawHttpClient {
         body: Option<Vec<u8>>,
         authenticate: bool,
     ) -> Result<Vec<T>, OKXHttpError> {
+        let accepts_partial_success = matches!(
+            path,
+            "/api/v5/trade/batch-orders"
+                | "/api/v5/trade/amend-batch-orders"
+                | "/api/v5/trade/cancel-batch-orders"
+        );
+
+        self.send_request_decoded(
+            method,
+            path,
+            params,
+            body,
+            authenticate,
+            |response, retry_after| {
+                decode_okx_response(response, retry_after, accepts_partial_success)
+            },
+        )
+        .await
+    }
+
+    async fn send_request_decoded<T, P: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        params: Option<&P>,
+        body: Option<Vec<u8>>,
+        authenticate: bool,
+        decode: impl Fn(&HttpResponse, Option<Duration>) -> Result<T, OKXHttpError> + Copy,
+    ) -> Result<T, OKXHttpError> {
         let query_string = params
             .map(serde_urlencoded::to_string)
             .transpose()
@@ -1400,13 +1627,6 @@ impl OKXRawHttpClient {
             format!("{path}?{query_string}")
         };
         let url = format!("{}{full_path}", self.base_url);
-        let accepts_partial_success = matches!(
-            path,
-            "/api/v5/trade/batch-orders"
-                | "/api/v5/trade/amend-batch-orders"
-                | "/api/v5/trade/cancel-batch-orders"
-        );
-
         // Pre-compute rate limit keys once outside the retry closure
         let rate_keys: Vec<String> = Self::rate_limit_keys(path)
             .into_iter()
@@ -1450,60 +1670,7 @@ impl OKXRawHttpClient {
                 let now = self.clock.get_time_ns().to_datetime_utc();
                 let retry_after = retry_after(&resp.headers, now);
 
-                if resp.status.is_success() {
-                    let okx_response: OKXResponse<T> = deserialize_okx_response(&resp.body)?;
-
-                    if okx_response.code != OKX_SUCCESS_CODE
-                        && !(accepts_partial_success
-                            && okx_response.code == OKX_PARTIAL_SUCCESS_CODE)
-                    {
-                        let error_code = resolve_okx_error_code(&resp.body, &okx_response.code);
-                        let message = resolve_okx_error_message(&resp.body, &okx_response.msg);
-                        return Err(OKXHttpError::from_venue_response(
-                            error_code,
-                            message,
-                            retry_after,
-                        ));
-                    }
-
-                    Ok(okx_response.data)
-                } else {
-                    let status = StatusCode::from_u16(resp.status.as_u16())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let error_body = String::from_utf8_lossy(&resp.body);
-
-                    if status == StatusCode::NOT_FOUND {
-                        log::debug!("HTTP 404 with body: {error_body}");
-                    } else {
-                        log::debug!(
-                            "HTTP error {} with body: {error_body}",
-                            resp.status.as_str()
-                        );
-                    }
-
-                    if let Ok(envelope) = serde_json::from_slice::<OKXErrorEnvelope>(&resp.body) {
-                        let error_code = resolve_okx_error_code(&resp.body, &envelope.code);
-                        let message = resolve_okx_error_message(&resp.body, &envelope.msg);
-                        return Err(OKXHttpError::from_venue_response(
-                            error_code,
-                            message,
-                            retry_after,
-                        ));
-                    }
-
-                    if status.as_u16() >= 500 || status == StatusCode::TOO_MANY_REQUESTS {
-                        Err(OKXHttpError::RetryableStatus {
-                            status,
-                            body: error_body.to_string(),
-                            retry_after,
-                        })
-                    } else {
-                        Err(OKXHttpError::UnexpectedStatus {
-                            status,
-                            body: error_body.to_string(),
-                        })
-                    }
-                }
+                decode(&resp, retry_after)
             }
         };
 
@@ -6804,11 +6971,16 @@ impl OKXHttpClient {
         Ok(resp)
     }
 
-    /// Places an algo order via HTTP.
+    /// Places an algo order via HTTP in a single attempt.
+    ///
+    /// OKX can accept the order despite a missing or invalid response or an unknown-outcome
+    /// code such as `50004` or `51149`. If the request includes `algo_cl_ord_id`,
+    /// [`Self::request_algo_order_status_report`] can look up the order before a retry.
+    /// An inconclusive lookup leaves the outcome unknown.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if the request does not yield a valid success acknowledgment.
     ///
     /// # References
     ///
@@ -6824,27 +6996,18 @@ impl OKXHttpClient {
 
         let body = serde_json::to_vec(&request)?;
 
-        let resp: Vec<OKXPlaceAlgoOrderResponse> = self
-            .inner
-            .send_request::<_, ()>(
+        self.inner
+            .send_request_decoded::<_, ()>(
                 Method::POST,
                 "/api/v5/trade/order-algo",
                 None,
                 Some(body),
                 true,
+                |response, retry_after| {
+                    decode_algo_order_ack(response, retry_after, request.algo_cl_ord_id.as_deref())
+                },
             )
-            .await?;
-
-        let item = resp.into_iter().next().ok_or(OKXHttpError::EmptyResponse)?;
-
-        if let Some(ref code) = item.s_code
-            && code != "0"
-        {
-            let msg = item.s_msg.clone().unwrap_or_default();
-            return Err(OKXHttpError::from_venue_response(code.clone(), msg, None));
-        }
-
-        Ok(item)
+            .await
     }
 
     /// Cancels an algo order via HTTP.
@@ -7633,6 +7796,33 @@ impl OKXHttpClient {
             )
             .await?
             .reports)
+    }
+
+    pub(crate) async fn request_algo_parent(
+        &self,
+        parent: VenueOrderId,
+    ) -> anyhow::Result<OKXOrderAlgo> {
+        let rows = self
+            .inner
+            .get_algo_order(GetAlgoOrderParams {
+                algo_id: Some(parent.to_string()),
+                algo_cl_ord_id: None,
+            })
+            .await?;
+
+        let [order] = <[_; 1]>::try_from(rows)
+            .map_err(|_| anyhow::anyhow!("Expected one OKX algo parent"))?;
+        anyhow::ensure!(
+            order.algo_id == parent.as_str(),
+            "OKX returned a different algo parent"
+        );
+        anyhow::ensure!(
+            order.ord_id.is_empty()
+                || order.ord_id_list.is_empty()
+                || order.ord_id_list.contains(&order.ord_id),
+            "OKX returned inconsistent algo child order IDs"
+        );
+        Ok(order)
     }
 
     pub(crate) async fn request_targeted_algo_order_status_reports(
@@ -8486,6 +8676,174 @@ impl OKXHttpClient {
 
         Ok(Some(report))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OKXPlaceAlgoOrderAck {
+    algo_id: Option<String>,
+    algo_cl_ord_id: Option<String>,
+    cl_ord_id: Option<String>,
+    s_code: Option<String>,
+    s_msg: Option<String>,
+    req_id: Option<String>,
+}
+
+impl OKXPlaceAlgoOrderAck {
+    fn into_response(
+        self,
+        client_order_id: Option<&str>,
+        retry_after: Option<Duration>,
+    ) -> Result<OKXPlaceAlgoOrderResponse, OKXHttpError> {
+        if [self.algo_cl_ord_id.as_deref(), self.cl_ord_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|echo| !echo.is_empty() && Some(echo) != client_order_id)
+        {
+            return Err(OKXHttpError::ResponseDecoding(
+                "Invalid algo order acknowledgment: mismatched client order ID".into(),
+            ));
+        }
+
+        let algo_id = self.algo_id.unwrap_or_default();
+        if !algo_id.bytes().all(|byte| byte.is_ascii_digit())
+            || (algo_id.is_empty() && self.s_code.as_deref() == Some(OKX_SUCCESS_CODE))
+        {
+            return Err(OKXHttpError::ResponseDecoding(
+                "Invalid algo order acknowledgment: invalid algo order ID".into(),
+            ));
+        }
+
+        match self.s_code.as_deref() {
+            Some(OKX_SUCCESS_CODE) => {}
+            Some(code)
+                if !matches!(code, "1" | OKX_PARTIAL_SUCCESS_CODE)
+                    && is_algo_order_error_code(code) =>
+            {
+                if !algo_id.is_empty() {
+                    return Err(OKXHttpError::ResponseDecoding(
+                        "Invalid algo order acknowledgment: rejection includes an algo order ID"
+                            .into(),
+                    ));
+                }
+
+                return Err(OKXHttpError::from_venue_response(
+                    code.to_owned(),
+                    self.s_msg.unwrap_or_default(),
+                    retry_after,
+                ));
+            }
+            _ => {
+                return Err(OKXHttpError::ResponseDecoding(
+                    "Invalid algo order acknowledgment: invalid result code".into(),
+                ));
+            }
+        }
+
+        Ok(OKXPlaceAlgoOrderResponse {
+            algo_id,
+            algo_cl_ord_id: self.algo_cl_ord_id,
+            s_code: self.s_code,
+            s_msg: self.s_msg,
+            req_id: self.req_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct OKXPlaceAlgoOrderEnvelope<'a> {
+    code: String,
+    msg: String,
+    #[serde(borrow, default)]
+    data: Option<Vec<&'a RawValue>>,
+}
+
+fn decode_algo_order_ack(
+    response: &HttpResponse,
+    retry_after: Option<Duration>,
+    client_order_id: Option<&str>,
+) -> Result<OKXPlaceAlgoOrderResponse, OKXHttpError> {
+    if !response.status.is_success() && serde_json::from_slice::<&RawValue>(&response.body).is_err()
+    {
+        let status = StatusCode::from_u16(response.status.as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(unstructured_http_error(
+            status,
+            &String::from_utf8_lossy(&response.body),
+            retry_after,
+        ));
+    }
+
+    let envelope: OKXPlaceAlgoOrderEnvelope<'_> = decode_algo_ack_object(&response.body)?;
+    if envelope.code == OKX_PARTIAL_SUCCESS_CODE
+        || (envelope.code != OKX_SUCCESS_CODE && !is_algo_order_error_code(&envelope.code))
+    {
+        return Err(OKXHttpError::ResponseDecoding(
+            "Algo order acknowledgment has an invalid envelope code".into(),
+        ));
+    }
+
+    let mut rows = envelope.data.unwrap_or_default().into_iter();
+
+    let Some(row) = rows.next() else {
+        if !matches!(envelope.code.as_str(), OKX_SUCCESS_CODE | "1") {
+            return Err(OKXHttpError::from_venue_response(
+                envelope.code,
+                envelope.msg,
+                retry_after,
+            ));
+        }
+
+        return Err(OKXHttpError::EmptyResponse);
+    };
+
+    if rows.next().is_some() {
+        return Err(OKXHttpError::ResponseDecoding(
+            "Algo order acknowledgment has multiple result rows".into(),
+        ));
+    }
+
+    let mut ack: OKXPlaceAlgoOrderAck = decode_algo_ack_object(row.get().as_bytes())?;
+    let row_code = ack.s_code.as_deref();
+    let conflicting = if row_code == Some(OKX_SUCCESS_CODE) {
+        !response.status.is_success() || envelope.code != OKX_SUCCESS_CODE
+    } else {
+        !matches!(envelope.code.as_str(), OKX_SUCCESS_CODE | "1")
+            && row_code != Some(envelope.code.as_str())
+    };
+
+    if conflicting {
+        return Err(OKXHttpError::ResponseDecoding(
+            "Algo order acknowledgment has conflicting result codes".into(),
+        ));
+    }
+
+    let message = envelope.msg.trim();
+    if envelope.code != OKX_SUCCESS_CODE
+        && !message.is_empty()
+        && !message.eq_ignore_ascii_case("All operations failed")
+    {
+        ack.s_msg = Some(message.to_owned());
+    }
+
+    ack.into_response(client_order_id, retry_after)
+}
+
+fn decode_algo_ack_object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, OKXHttpError> {
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(OKXHttpError::ResponseDecoding(
+            "Algo order acknowledgment must be a JSON object".into(),
+        ));
+    }
+
+    serde_json::from_slice(body).map_err(|e| classify_response_decode_error(&e))
+}
+
+fn is_algo_order_error_code(code: &str) -> bool {
+    matches!(code.as_bytes().first(), Some(b'1'..=b'9'))
+        && code
+            .split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn parse_historical_candlestick(
