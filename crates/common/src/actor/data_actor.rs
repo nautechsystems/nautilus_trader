@@ -52,7 +52,7 @@ use ustr::Ustr;
 use super::registry::registration_identity;
 use super::{
     Actor,
-    binding::DataActorBinding,
+    binding::{DataActorBinding, DataActorQuoteBinding},
     dispatch::queued,
     indicators::{Indicators, SharedActorIndicator},
     registry::{
@@ -295,8 +295,8 @@ pub trait DataActorNative {
 /// methods for data actors.
 ///
 /// Default methods backed only by the native runtime carry explicit
-/// [`DataActorNative`] and [`Component`] bounds. The actor ID and clock facades
-/// use [`DataActorBinding`] to access component state.
+/// [`DataActorNative`] and [`Component`] bounds. Actors without a native core can
+/// use custom bindings for identity, clock access, and [`DataActor::subscribe_quotes`].
 pub trait DataActor {
     /// Returns the actor ID.
     ///
@@ -1737,13 +1737,16 @@ pub trait DataActor {
         );
     }
 
-    /// Subscribe to streaming [`QuoteTick`] data for one or more instruments.
+    /// Subscribes to streaming [`QuoteTick`] data for one or more instruments.
     ///
-    /// Duplicate IDs are removed in first-occurrence order.
+    /// The native binding removes duplicate IDs in first-occurrence order. An explicit
+    /// external client routes the full list. Otherwise, a cached spread uses the spread
+    /// route when `aggregate_spread_quotes` is enabled.
     ///
     /// # Panics
     ///
-    /// Panics if:
+    /// The native binding panics if:
+    /// - The actor is unregistered or a cache, clock, or message bus borrow conflicts.
     /// - The identifier collection is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
@@ -1755,22 +1758,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorQuoteBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |quote: &QuoteTick| {
-            deliver_actor(actor_id, quote, "quote", Self::handle_quote);
-        });
-
-        DataActorCore::subscribe_quotes(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid quote subscription identifier list or parameters");
+        self.binding_subscribe_quotes(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`InstrumentAny`] data for the `venue`.
@@ -7186,7 +7176,7 @@ impl DataActorNative for DataActorCore {
     }
 }
 
-fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
+pub(super) fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
 where
     T: DataActor + DataActorNative + Debug + 'static,
     E: Payload,

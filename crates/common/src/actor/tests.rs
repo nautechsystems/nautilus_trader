@@ -73,8 +73,8 @@ use {
 #[cfg(feature = "defi")]
 use super::storage::Payload;
 use super::{
-    Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig,
-    indicators::ActorIndicator,
+    Actor, DataActor, DataActorCore, DataActorNative, binding::subscribe_quotes_native,
+    data_actor::DataActorConfig, indicators::ActorIndicator,
 };
 use crate::{
     actor::registry::{deregister_actor, get_actor, get_actor_unchecked, register_actor},
@@ -4058,7 +4058,10 @@ fn test_unsubscribe_book_at_interval_keeps_other_intervals(
 }
 
 #[rstest]
+#[case::facade(false)]
+#[case::runtime(true)]
 fn test_subscribe_and_receive_quotes(
+    #[case] runtime: bool,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -4068,14 +4071,29 @@ fn test_subscribe_and_receive_quotes(
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
 
-    actor.subscribe_quotes(audusd_sim.id, None, None);
+    if runtime {
+        subscribe_quotes_native::<TestDataActor>(actor.core_mut(), audusd_sim.id, None, None);
+    } else {
+        actor.subscribe_quotes(audusd_sim.id, None, None);
+    }
 
     let topic = get_quotes_topic(audusd_sim.id);
-    let quote = QuoteTick::default();
-    msgbus::publish_quote(topic, &quote);
-    msgbus::publish_quote(topic, &quote);
 
-    assert_eq!(actor.received_quotes.len(), 2);
+    let first = QuoteTick {
+        instrument_id: audusd_sim.id,
+        ts_init: UnixNanos::from(17),
+        ..QuoteTick::default()
+    };
+
+    let second = QuoteTick {
+        ts_init: UnixNanos::from(23),
+        ..first
+    };
+
+    msgbus::publish_quote(topic, &first);
+    msgbus::publish_quote(topic, &second);
+
+    assert_eq!(actor.received_quotes, [first, second]);
 }
 
 #[rstest]
