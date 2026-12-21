@@ -264,6 +264,15 @@ pub(super) fn adjust_fills_for_partial_window(
     // Prefer the last flat close. Only use the last flip if the position never went flat
     let boundary = detect_zero_crossings(fills).max_by_key(|(_, qty)| qty.is_zero());
     if let Some((index, qty)) = boundary {
+        if !qty.is_zero() {
+            // A flip fill opens the residual position at its execution price
+            let (full_qty, full_value) = simulate_position(fills, divides_notional_by_price);
+
+            if check_position_match(full_qty, full_value, venue_position, tolerance) {
+                return FillAdjustmentResult::NoAdjustment;
+            }
+        }
+
         let lifecycle_boundary_ts = fills[index].ts_event;
 
         // A timestamp cutoff would drop a reopening fill tied with a flat close

@@ -2673,6 +2673,81 @@ fn test_adjust_fills_with_flip_scenario() {
 }
 
 #[rstest]
+#[case::addition(dec!(105), OrderSide::Sell, dec!(5), dec!(110), false, dec!(-10), dec!(107.5))]
+#[case::partial_close(dec!(105), OrderSide::Buy, dec!(2), dec!(110), false, dec!(-3), dec!(105))]
+#[case::inverse_addition(dec!(100), OrderSide::Sell, dec!(5), dec!(150), true, dec!(-10), dec!(120))]
+fn test_adjust_fills_preserves_matching_history_after_flip(
+    #[case] flip_px: Decimal,
+    #[case] side: OrderSide,
+    #[case] qty: Decimal,
+    #[case] px: Decimal,
+    #[case] divides_notional_by_price: bool,
+    #[case] expected_qty: Decimal,
+    #[case] expected_avg_px: Decimal,
+) {
+    let id = create_test_venue_order_id("ORDER1");
+    let fills = [
+        FillSnapshot::new(id, OrderSide::Buy, dec!(10), dec!(100), 1000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(15), flip_px, 2000),
+        FillSnapshot::new(id, side, qty, px, 3000),
+    ];
+    let position = venue_position_snapshot(expected_qty, expected_avg_px);
+
+    let result = adjust_fills_for_partial_window(
+        &fills,
+        &position,
+        dec!(0.0001),
+        divides_notional_by_price,
+        None,
+    );
+
+    assert_eq!(result, FillAdjustmentResult::NoAdjustment);
+}
+
+#[rstest]
+fn test_adjust_fills_replaces_mismatched_price_after_flip() {
+    let id = create_test_venue_order_id("ORDER1");
+    let fills = [
+        FillSnapshot::new(id, OrderSide::Buy, dec!(10), dec!(100), 1000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(15), dec!(105), 2000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(5), dec!(110), 3000),
+    ];
+    let position = venue_position_snapshot(dec!(-10), dec!(108));
+
+    let result = adjust_fills_for_partial_window(&fills, &position, dec!(0.0001), false, None);
+
+    assert_eq!(
+        result,
+        FillAdjustmentResult::ReplaceCurrentLifecycle {
+            synthetic_fill: FillSnapshot::new(id, OrderSide::Sell, dec!(10), dec!(108), 2999),
+        },
+    );
+}
+
+#[rstest]
+fn test_adjust_fills_filters_prior_flat_lifecycle_before_flip() {
+    let id = create_test_venue_order_id("ORDER1");
+    let fills = [
+        FillSnapshot::new(id, OrderSide::Buy, dec!(10), dec!(100), 1000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(10), dec!(102), 2000),
+        FillSnapshot::new(id, OrderSide::Buy, dec!(10), dec!(100), 3000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(15), dec!(105), 4000),
+        FillSnapshot::new(id, OrderSide::Sell, dec!(5), dec!(110), 5000),
+    ];
+    let position = venue_position_snapshot(dec!(-10), dec!(107.5));
+
+    let result = adjust_fills_for_partial_window(&fills, &position, dec!(0.0001), false, None);
+
+    assert_eq!(
+        result,
+        FillAdjustmentResult::FilterToCurrentLifecycle {
+            last_zero_crossing_ts: 2000,
+            current_lifecycle_fills: fills[2..].to_vec(),
+        },
+    );
+}
+
+#[rstest]
 fn test_detect_zero_crossings_complex_lifecycle() {
     let venue_order_id = create_test_venue_order_id("ORDER1");
     // Complex scenario with multiple lifecycles
