@@ -1312,8 +1312,8 @@ Conditional/algo orders (`STOP_MARKET`, `STOP_LIMIT`, `MARKET_IF_TOUCHED`,
 
 ### Pricing modes
 
-Options orders can be priced in three mutually exclusive ways. Pass the pricing mode via
-order `params`:
+Options orders can be priced in three mutually exclusive ways. For USD or IV pricing, pass the
+price in `strategy.submit_order(..., params=...)`:
 
 | Mode  | Parameter | Description                                      |
 | ----- | --------- | ------------------------------------------------ |
@@ -1321,24 +1321,34 @@ order `params`:
 | USD   | `px_usd`  | Price in USD terms.                              |
 | IV    | `px_vol`  | Price in implied volatility (1.0 = 100%).        |
 
-```python
-# Price in USD
-order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
-    order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_usd takes precedence
-    params={"px_usd": "100.5"},
-)
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`option`. Set `quantity` to a valid contract `Quantity` and `reference_price` to a positive `Price`
+in the contract's currency with at most `option.price_precision` decimal places. Nautilus uses this
+price for risk checks, so choose a value that reflects the intended option premium. The adapter
+sends only the selected price field to OKX. Set the value in `params` to your intended limit before submitting.
 
-# Price in implied volatility
+To submit an order priced in USD:
+
+```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
+    instrument_id=option.id,
     order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_vol takes precedence
-    params={"px_vol": "0.55"},
+    quantity=quantity,
+    price=reference_price,
 )
+strategy.submit_order(order, params={"px_usd": "100.5"})
+```
+
+To submit an order priced in implied volatility:
+
+```python
+order = strategy.order_factory.limit(
+    instrument_id=option.id,
+    order_side=OrderSide.BUY,
+    quantity=quantity,
+    price=reference_price,
+)
+strategy.submit_order(order, params={"px_vol": "0.55"})
 ```
 
 When modifying an order, the same `px_usd` or `px_vol` params can be passed to the modify
@@ -1465,21 +1475,23 @@ prices from YES-side prices when a strategy needs both outcomes.
 
 ### Event contract trading
 
-Pass the OKX event outcome through order `params` when submitting event contract orders:
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`event_contract`. Choose a quantity and limit price that meet its size limits, lot size, and tick
+size. This example passes `outcome` in `strategy.submit_order(..., params=...)` to submit a limit buy
+for the YES outcome:
 
 ```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-ABOVE-DAILY-261224-1600-65000.OKX"),
+    instrument_id=event_contract.id,
     order_side=OrderSide.BUY,
     quantity=Quantity.from_int(1),
-    price=Price.from_str("0.42"),
-    params={"outcome": "yes"},
+    price=Price.from_str("0.420"),
 )
-strategy.submit_order(order)
+strategy.submit_order(order, params={"outcome": "yes"})
 ```
 
-OKX requires `outcome` for `EVENTS` orders, which the adapter validates before
-sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
+OKX requires `outcome` to be `"yes"` or `"no"` for `EVENTS` orders. The adapter checks that it is
+present before sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
 omits it. Remove `speed_bump` from existing client calls and order `params`.
 
 Settlement fills arrive with OKX order category `delivery`. The adapter parses this
