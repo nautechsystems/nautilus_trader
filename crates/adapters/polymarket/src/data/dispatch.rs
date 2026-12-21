@@ -19,10 +19,13 @@
 //! snapshot. On the unsequenced feed, Polymarket reports a match as same-timestamp
 //! `price_change` messages that send the taker's resting remainder before removing the levels
 //! it consumed, while every message's `best_bid` / `best_ask` already reflect
-//! the completed match. A batch that leaves the local book crossed or locked
-//! therefore also deletes the levels beyond those prices, and the venue's later
-//! removals delete nothing. A level that changes sides at the same price arrives
-//! as a single update on the new side, so the stale level only shows as a lock. Sequenced batches apply the reported levels in wire order.
+//! the completed match. A batch that leaves the local book crossed therefore
+//! also deletes the levels beyond those prices, and the venue's later removals
+//! delete nothing. A level that changes sides at the same price arrives as a
+//! single update on the new side, so the stale level only shows as a lock; a
+//! locked batch deletes beyond the reported top only when that top is coherent
+//! and keeps the lock price on one side. Sequenced batches apply the reported
+//! levels in wire order.
 //!
 //! For book-delta output, both modes enforce the retained timestamp mark.
 //! A recovery snapshot can cover a withheld update by matching its non-empty hash.
