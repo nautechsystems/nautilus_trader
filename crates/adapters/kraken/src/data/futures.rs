@@ -70,7 +70,9 @@ use tokio_util::sync::CancellationToken;
 use super::apply_instrument_definitions;
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
-    common::{consts::KRAKEN_VENUE, lookup_instrument_in_snapshot},
+    common::{
+        consts::KRAKEN_VENUE, lookup_instrument_in_snapshot, parse::ensure_supported_bar_price_type,
+    },
     config::KrakenDataClientConfig,
     http::{
         KrakenFuturesHttpClient, futures::client::KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND,
@@ -1035,6 +1037,8 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             log::warn!(
                 "Cannot subscribe to {bar_type} bars: Kraken Futures does not support EXTERNAL bar streaming",
             );
@@ -1330,6 +1334,7 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_bar_price_type(bar_type)?;
 
         let http = self.http.clone();
         let sender = self.data_sender.clone();

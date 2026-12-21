@@ -57,7 +57,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
     }
 
     /// Holds `item` and returns `true` while warming up, otherwise returns `false`.
-    fn hold(&self, item: &T) -> bool {
+    pub(super) fn hold(&self, item: &T) -> bool {
         match self.0.borrow_mut().as_mut() {
             Some(warmup) => {
                 warmup.held.push(*item);

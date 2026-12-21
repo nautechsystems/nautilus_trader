@@ -110,6 +110,26 @@ def test_bar_spec_equality() -> None:
     assert spec1 != spec3
 
 
+@pytest.mark.parametrize(("source", "value"), [("MARK", 5), ("INDEX", 6)])
+def test_reference_price_bars_cannot_be_converted_to_trades(source: str, value: int) -> None:
+    """
+    Parse reference price bar types and reject synthetic trade conversion.
+    """
+    external = f"TEST.SIM-1-MINUTE-{source}-EXTERNAL"
+    internal = f"TEST.SIM-5-MINUTE-{source}-INTERNAL@1-MINUTE-EXTERNAL"
+    price_type = getattr(PriceType, source)
+    bar_type = BarType.from_str(external)
+    price = Price.from_str("7.20")
+    bar = Bar(bar_type, price, price, price, price, Quantity.from_str("0.00"), 1_000, 1_001)
+
+    assert price_type.value == value
+    assert bar_type.spec.price_type == price_type
+    assert str(bar_type) == external
+    assert str(BarType.from_str(internal)) == internal
+    with pytest.raises(ValueError, match="Synthetic trades require a LAST bar"):
+        bar.to_trade_ticks(Quantity.from_str("0.02"))
+
+
 def test_bar_spec_hash_and_str() -> None:
     """
     Test bar spec hash and str.

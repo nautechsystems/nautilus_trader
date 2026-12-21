@@ -84,7 +84,10 @@ use crate::{
         credential::credential_env_vars,
         enums::BybitProductType,
         instruments::economics_differ,
-        parse::{INSTRUMENT_TAGS_KEY, extract_raw_symbol, make_bybit_symbol},
+        parse::{
+            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
+            ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
+        },
         status::{diff_and_emit_statuses, emit_status},
     },
     config::{BybitDataClientConfig, diagnostic_credential},
@@ -1544,6 +1547,8 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_live_bar_price_type(bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
             let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Option {
@@ -1762,6 +1767,8 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_live_bar_price_type(bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
             let product_type = Self::get_product_type_for_instrument(instrument_id);
 
@@ -2190,6 +2197,7 @@ impl DataClient for BybitDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_historical_bar_price_type(bar_type)?;
 
         let http = self.http_client.clone();
         let bars_timestamp_on_close = self.config.bars_timestamp_on_close;
@@ -2543,9 +2551,10 @@ pub(crate) mod tests {
         messages::{
             DataEvent,
             data::{
-                SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes,
-                SubscribeTrades, SubscriptionError, UnsubscribeBookDeltas, UnsubscribeCustomData,
-                UnsubscribeFundingRates, UnsubscribeQuotes, UnsubscribeTrades,
+                SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates,
+                SubscribeQuotes, SubscribeTrades, SubscriptionError, UnsubscribeBars,
+                UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeFundingRates,
+                UnsubscribeQuotes, UnsubscribeTrades,
             },
         },
         testing::wait_until_async,
@@ -4099,6 +4108,50 @@ pub(crate) mod tests {
 
         let subs = client.ticker_subs.get_cloned(&instrument_id).unwrap();
         assert!(subs.contains("funding"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_bar_subscription_rejects_before_dispatch() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+
+        let subscribe = SubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let unsubscribe = UnsubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let reason = "Invalid bar type: Bybit bars only support LAST price type, received INDEX";
+
+        assert_eq!(
+            client.subscribe_bars(subscribe).unwrap_err().to_string(),
+            reason
+        );
+        assert_eq!(
+            client
+                .unsubscribe_bars(&unsubscribe)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
     }
 
     #[rstest]

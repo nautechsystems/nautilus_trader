@@ -2037,9 +2037,6 @@ where
     )
 )]
 pub enum PriceType {
-    // Bar price sources are not yet consistent with mark/index price subscriptions. The open
-    // decisions are whether to add a `PriceType::Index` variant, whether to aggregate bars
-    // internally from mark/index updates, and what the documented source derivation order is.
     /// The best quoted price at which buyers are willing to buy a quantity of an instrument.
     /// Often considered the best bid in the order book.
     Bid = 1,
@@ -2053,6 +2050,8 @@ pub enum PriceType {
     /// A reference price reflecting an instrument's fair value, often used for portfolio
     /// calculations and risk management.
     Mark = 5,
+    /// The reference price of the underlying index.
+    Index = 6,
 }
 
 /// A record flag bit field, indicating event end and data information.
@@ -2399,6 +2398,24 @@ mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
+
+    #[rstest]
+    fn test_price_type_discriminants() {
+        let variants: Vec<_> = PriceType::iter()
+            .map(|variant| (variant, variant as u8))
+            .collect();
+        assert_eq!(
+            variants,
+            [
+                (PriceType::Bid, 1),
+                (PriceType::Ask, 2),
+                (PriceType::Mid, 3),
+                (PriceType::Last, 4),
+                (PriceType::Mark, 5),
+                (PriceType::Index, 6),
+            ]
+        );
+    }
 
     #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     struct OptionalSides {
@@ -3002,6 +3019,7 @@ mod tests {
         "PositionSide::Short=SHORT",
         "PriceType::Ask=ASK",
         "PriceType::Bid=BID",
+        "PriceType::Index=INDEX",
         "PriceType::Last=LAST",
         "PriceType::Mark=MARK",
         "PriceType::Mid=MID",

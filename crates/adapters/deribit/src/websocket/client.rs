@@ -80,7 +80,7 @@ use crate::common::{
     },
     credential::{Credential, credential_env_vars},
     enums::DeribitEnvironment,
-    parse::bar_spec_to_resolution,
+    parse::{bar_spec_to_resolution, ensure_supported_bar_price_type},
 };
 
 /// Authentication timeout in seconds.
@@ -1643,6 +1643,9 @@ impl DeribitWebSocketClient {
     ///
     /// Returns an error if the subscription request fails.
     pub async fn subscribe_bars(&self, bar_type: BarType) -> DeribitWsResult<()> {
+        ensure_supported_bar_price_type(bar_type)
+            .map_err(|e| DeribitWsError::ClientError(e.to_string()))?;
+
         let resolution = bar_spec_to_resolution(&bar_type);
         self.subscribe_chart(bar_type.instrument_id(), &resolution)
             .await
@@ -1654,6 +1657,9 @@ impl DeribitWebSocketClient {
     ///
     /// Returns an error if the unsubscription request fails.
     pub async fn unsubscribe_bars(&self, bar_type: BarType) -> DeribitWsResult<()> {
+        ensure_supported_bar_price_type(bar_type)
+            .map_err(|e| DeribitWsError::ClientError(e.to_string()))?;
+
         let resolution = bar_spec_to_resolution(&bar_type);
         self.unsubscribe_chart(bar_type.instrument_id(), &resolution)
             .await

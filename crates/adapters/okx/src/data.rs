@@ -84,9 +84,10 @@ use crate::{
         },
         models::OKXInstrument,
         parse::{
-            decode_messages, extract_inst_family, okx_instrument_type_from_symbol,
-            okx_status_to_market_action, parse_base_quote_from_symbol, parse_instrument_any,
-            parse_instrument_id, parse_millisecond_timestamp, parse_price, parse_quantity,
+            bar_spec_as_okx_channel, decode_messages, extract_inst_family,
+            okx_instrument_type_from_symbol, okx_status_to_market_action,
+            parse_base_quote_from_symbol, parse_instrument_any, parse_instrument_id,
+            parse_millisecond_timestamp, parse_price, parse_quantity,
         },
         task::{spawn_task, terminate_tasks},
     },
@@ -2330,6 +2331,8 @@ impl DataClient for OKXDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {
@@ -2578,6 +2581,8 @@ impl DataClient for OKXDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {

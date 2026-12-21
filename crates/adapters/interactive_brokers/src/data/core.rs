@@ -67,9 +67,9 @@ use super::{
     cache::{OptionGreeksCache, QuoteCache},
     convert::{
         BarRequest, BarRequestRange, IbPriceConverter, TickPageOutcome, bar_request_range,
-        bar_type_to_ib_bar_size, extend_historical_tick_batch, historical_tick_in_range,
-        historical_tick_request_end, historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar,
-        ib_serves_historical_price_type, jiff_to_ib_datetime,
+        bar_type_to_ib_bar_size, ensure_supported_bar_price_type, extend_historical_tick_batch,
+        historical_tick_in_range, historical_tick_request_end, historical_timestamp_to_unix_nanos,
+        ib_bar_to_nautilus_bar, ib_serves_historical_price_type, jiff_to_ib_datetime,
         price_type_to_ib_realtime_what_to_show_for_security,
         price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
         should_continue_historical_tick_pagination,
@@ -1110,6 +1110,8 @@ impl DataClient for InteractiveBrokersDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(&bar_type)?;
+
             let cmd = cmd.with_bar_types(bar_type);
             tracing::debug!("Subscribing to bars for {}", bar_type);
 
@@ -2215,6 +2217,7 @@ impl DataClient for InteractiveBrokersDataClient {
 
     fn request_bars(&self, cmd: RequestBars) -> anyhow::Result<()> {
         let bar_type = cmd.single_bar_type()?;
+        ensure_supported_bar_price_type(&bar_type)?;
 
         tracing::debug!("Requesting bars for {bar_type}");
 
@@ -3163,6 +3166,63 @@ mod tests {
         let client = InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
 
         assert_eq!(client.venue(), None);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_reference_bars_are_rejected_before_connecting(#[case] price_type: &str) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        let target = BarType::from(format!("AAPL.NASDAQ-1-MINUTE-{price_type}-EXTERNAL").as_str());
+
+        let subscribe = SubscribeBars::new(
+            target,
+            Some(*IB_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let request = RequestBars::new(
+            target,
+            None,
+            None,
+            None,
+            Some(*IB_CLIENT_ID),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let expected = format!("Interactive Brokers does not provide {price_type} bars: {target}");
+
+        assert_eq!(
+            client
+                .subscribe_bars(subscribe)
+                .unwrap_err()
+                .root_cause()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            client.request_bars(request).unwrap_err().to_string(),
+            expected
+        );
+        assert_eq!(
+            bar_type_to_ib_bar_size(&target).unwrap_err().to_string(),
+            expected
+        );
     }
 
     #[rstest]

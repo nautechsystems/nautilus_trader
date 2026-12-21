@@ -35,12 +35,20 @@ Bar execution applies only when:
 - The venue has `bar_execution=True`.
 - The venue uses `BookType.L1_MBP`.
 - The bar has an external aggregation source.
+- The bar's price type is `LAST`, `BID`, `ASK`, or `MID`.
 
 Internally aggregated bars and bars sent to L2 or L3 venues still reach subscribed strategies. These bars do
 not update the matching engine's book or trigger matching.
 
+`INDEX` bars and index price updates reach strategies as reference data. They cannot select an execution
+bar type, change the executable book, or fill resting orders.
+
+Implicit unrealized PnL, portfolio valuation, and liquidation prices exclude `INDEX` bar closes.
+For explicit index valuation, read an index price from the cache and pass it to
+`portfolio.unrealized_pnl(instrument_id, price=price)`.
+
 :::warning[Time bars required for bar execution]
-For L1 venues with `bar_execution=True`, `BacktestEngine.run()` raises `RuntimeError` if a non-`MARK`
+For L1 venues with `bar_execution=True`, `BacktestEngine.run()` raises `RuntimeError` if an executable
 external bar uses a non-time aggregation, such as `TICK`, `VOLUME`, or `VALUE`.
 Set `bar_execution=False` to use these bars without bar-based fills.
 

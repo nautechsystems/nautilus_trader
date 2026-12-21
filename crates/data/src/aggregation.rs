@@ -1905,6 +1905,10 @@ impl TimeBarAggregator {
         self.timer_source = None;
     }
 
+    pub(crate) fn zero_volume(&self) -> Quantity {
+        Quantity::zero(self.core.builder.size_precision)
+    }
+
     pub(crate) fn set_timer_source(&mut self, source: BarAggregatorWeak) {
         let mut current = Some(Weak::clone(&source));
 
@@ -2270,7 +2274,8 @@ impl BarAggregator for TimeBarAggregator {
 
     fn update(&mut self, price: Price, size: Quantity, ts_init: UnixNanos) {
         let accepted = if self.historical_mode {
-            self.advance_historical_time(ts_init, self.is_left_open)
+            !(self.is_left_open && self.last_close_ns == Some(ts_init))
+                && self.advance_historical_time(ts_init, self.is_left_open)
         } else {
             self.advance_live_time(ts_init, self.is_left_open)
         };

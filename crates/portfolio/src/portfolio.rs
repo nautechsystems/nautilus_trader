@@ -3537,6 +3537,10 @@ fn update_bar(
     config: PortfolioConfig,
     bar: &Bar,
 ) {
+    if bar.bar_type.spec().price_type == PriceType::Index {
+        return;
+    }
+
     let instrument_id = bar.bar_type.instrument_id();
     inner
         .borrow_mut()

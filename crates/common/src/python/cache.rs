@@ -3443,6 +3443,8 @@ impl Cache {
     /// otherwise `p`, rounded half-even if necessary. The fallback applies when the precision
     /// limit or raw range rules out `p + 1`, and when `p` is the maximum float precision (16),
     /// so a midpoint of a float-convertible quote stays float-convertible.
+    ///
+    /// For `Index`, returns the most recently added index price update's value, or `None` if absent.
     #[pyo3(name = "price")]
     fn py_price(&self, instrument_id: InstrumentId, price_type: PriceType) -> Option<Price> {
         self.price(&instrument_id, price_type)

@@ -499,11 +499,17 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
 }
 
 #[rstest]
+#[case("1-TICK-LAST-INTERNAL@1-TICK-EXTERNAL", 1_000, "1000")]
+#[case("2-SECOND-MARK-INTERNAL@1-SECOND-EXTERNAL", 2_000_000_000, "0")]
+#[case("2-SECOND-INDEX-INTERNAL@1-SECOND-EXTERNAL", 2_000_000_000, "0")]
 fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
+    #[case] specification: &str,
+    #[case] ts: u64,
+    #[case] volume: &str,
 ) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -528,8 +534,7 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         &mut data_engine,
     );
 
-    let composite =
-        BarType::from(format!("{instrument_id}-1-TICK-LAST-INTERNAL@1-TICK-EXTERNAL").as_str());
+    let composite = BarType::from(format!("{instrument_id}-{specification}").as_str());
     let source = composite.composite();
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
@@ -556,9 +561,9 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         Price::from("0.65000"),
         Price::from("0.65000"),
         Price::from("0.65000"),
-        Quantity::from("1000"),
-        UnixNanos::from(1_000),
-        UnixNanos::from(1_000),
+        Quantity::from(volume),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
     );
     data_engine.response(DataResponse::Bars(BarsResponse::new(
         request_id,
@@ -567,17 +572,90 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         vec![bar],
         None,
         None,
-        UnixNanos::from(1_000),
+        UnixNanos::from(ts),
         Some(params),
     )));
 
-    // Aggregated bars are cached under the standard bar type (v1 parity)
+    let expected = Bar {
+        bar_type: composite.standard(),
+        ..bar
+    };
+
+    assert_eq!(cache.borrow().bar(&composite.standard()), Some(&expected),);
+}
+
+#[rstest]
+#[case("MARK")]
+#[case("INDEX")]
+fn test_historical_reference_bar_rejects_quote_request(
+    data_engine: Rc<RefCell<DataEngine>>,
+    client_id: ClientId,
+    #[case] source: &str,
+    #[values("", "@1-SECOND-EXTERNAL")] composite: &str,
+) {
+    let mut engine = data_engine.borrow_mut();
+    let id = InstrumentId::from("AUD/USD.SIM");
+    let bar_type = format!("{id}-1-MINUTE-{source}-INTERNAL{composite}");
+    let params: Params = serde_json::from_value(json!({"bar_types": [&bar_type]})).unwrap();
+
+    let quotes = RequestQuotes::new(
+        id,
+        None,
+        None,
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    let e = engine
+        .execute_request(RequestCommand::Quotes(quotes))
+        .unwrap_err();
     assert_eq!(
-        cache
-            .borrow()
-            .bar(&composite.standard())
-            .map(|bar| bar.ts_event),
-        Some(UnixNanos::from(1_000)),
+        e.to_string(),
+        format!(
+            "Cannot request {bar_type}: historical MARK and INDEX aggregation requires source bars"
+        ),
+    );
+    assert_eq!(engine.bar_aggregation_snapshots(id).count(), 0);
+}
+
+#[rstest]
+fn test_historical_reference_bar_rejects_mismatched_bar_interval(
+    data_engine: Rc<RefCell<DataEngine>>,
+    client_id: ClientId,
+) {
+    let mut engine = data_engine.borrow_mut();
+    let target = "AUD/USD.SIM-5-MINUTE-INDEX-INTERNAL@1-SECOND-EXTERNAL";
+    let source = BarType::from("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL");
+    let params: Params = serde_json::from_value(json!({"bar_types": [target]})).unwrap();
+
+    let request = RequestBars::new(
+        source,
+        None,
+        None,
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    let e = engine
+        .execute_request(RequestCommand::Bars(request))
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "Cannot aggregate {target} from {source}: the specified source bar chain is disconnected"
+        ),
+    );
+    assert_eq!(
+        engine
+            .bar_aggregation_snapshots(source.instrument_id())
+            .count(),
+        0
     );
 }
 

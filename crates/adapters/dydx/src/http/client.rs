@@ -109,7 +109,7 @@ const ENDPOINT_PERPETUAL_MARKETS: &str = "/v4/perpetualMarkets";
 const QUERY_MARKET_TYPE_PERPETUAL: &str = "marketType=PERPETUAL";
 const DYDX_INDEXER_REPORT_LIMIT: u32 = 1_000;
 
-fn bar_type_to_resolution(bar_type: &BarType) -> anyhow::Result<DydxCandleResolution> {
+pub(crate) fn bar_type_to_resolution(bar_type: &BarType) -> anyhow::Result<DydxCandleResolution> {
     if bar_type.aggregation_source() != AggregationSource::External {
         anyhow::bail!(
             "dYdX only supports EXTERNAL aggregation, was {:?}",

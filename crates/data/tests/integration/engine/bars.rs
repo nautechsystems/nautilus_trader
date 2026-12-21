@@ -20,6 +20,354 @@ use nautilus_model::enums::BarIntervalType;
 use super::*;
 
 #[rstest]
+#[case(PriceType::Mark, BarIntervalType::LeftOpen, ("104.00000", "105.00000"))]
+#[case(PriceType::Index, BarIntervalType::RightOpen, ("102.00000", "104.00000"))]
+fn test_reference_price_time_bars(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] source: PriceType,
+    #[case] interval: BarIntervalType,
+    #[case] expected_boundary: (&str, &str),
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let size_precision = audusd_sim.size_precision();
+    let clock = clock();
+    let cache = cache();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(DataEngineConfig {
+            time_bars_interval_type: interval,
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        }),
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let second = NANOSECONDS_IN_SECOND;
+    let start = 10 * second;
+    let close = start + second;
+    clock.borrow_mut().set_time((start + 1).into());
+    let fast = BarType::from(format!("{id}-1-SECOND-{source}-INTERNAL").as_str());
+    let slow = BarType::from(format!("{id}-1-MINUTE-{source}-INTERNAL").as_str());
+    for bar_type in [fast, slow] {
+        engine
+            .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                (start + 1).into(),
+                None,
+                None,
+            )))
+            .unwrap();
+    }
+
+    match (source, recorder.borrow().as_slice()) {
+        (PriceType::Mark, [DataCommand::Subscribe(SubscribeCommand::MarkPrices(cmd))]) => {
+            assert_eq!(cmd.instrument_ids, vec![id]);
+        }
+        (PriceType::Index, [DataCommand::Subscribe(SubscribeCommand::IndexPrices(cmd))]) => {
+            assert_eq!(cmd.instrument_ids, vec![id]);
+        }
+        (_, commands) => panic!("Unexpected reference price subscriptions: {commands:?}"),
+    }
+
+    for (ts, raw) in [
+        (start + 1, "100.00000"),
+        (start + 2, "98.00000"),
+        (start + 3, "107.00000"),
+        (close - 1, "102.00000"),
+        (close, "104.00000"),
+        (close + 1, "105.00000"),
+    ] {
+        let value = Price::from(raw);
+        let ts_init = UnixNanos::from(ts);
+        let ts_event = UnixNanos::from(ts - 1);
+        let update = if source == PriceType::Mark {
+            Data::MarkPrice(MarkPriceUpdate::new(id, value, ts_event, ts_init))
+        } else {
+            Data::IndexPrice(IndexPriceUpdate::new(id, value, ts_event, ts_init))
+        };
+
+        engine.process_data(update);
+    }
+
+    advance_clock_and_dispatch(&clock, 2 * second - 1);
+
+    let (first_close, next_open) = expected_boundary;
+
+    let expected = [
+        Bar::new(
+            fast,
+            Price::from("100.00000"),
+            Price::from("107.00000"),
+            Price::from("98.00000"),
+            Price::from(first_close),
+            Quantity::zero(size_precision),
+            close.into(),
+            close.into(),
+        ),
+        Bar::new(
+            fast,
+            Price::from(next_open),
+            Price::from("105.00000"),
+            Price::from(next_open),
+            Price::from("105.00000"),
+            Quantity::zero(size_precision),
+            (close + second).into(),
+            (close + second).into(),
+        ),
+    ];
+
+    assert_eq!(
+        cache.borrow().bars(&fast),
+        Some(vec![expected[1], expected[0]])
+    );
+    assert_eq!(
+        cache.borrow().price(&id, source),
+        Some(Price::from("105.00000"))
+    );
+
+    for (bar_type, remaining) in [(fast, 1), (slow, 2)] {
+        engine.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Bars(
+            UnsubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                (close + second).into(),
+                None,
+                None,
+            ),
+        )));
+        assert_eq!(recorder.borrow().len(), remaining);
+    }
+
+    match (source, &recorder.borrow()[1]) {
+        (PriceType::Mark, DataCommand::Unsubscribe(UnsubscribeCommand::MarkPrices(cmd))) => {
+            assert_eq!(cmd.instrument_ids, vec![id]);
+        }
+        (PriceType::Index, DataCommand::Unsubscribe(UnsubscribeCommand::IndexPrices(cmd))) => {
+            assert_eq!(cmd.instrument_ids, vec![id]);
+        }
+        (_, command) => panic!("Unexpected reference price unsubscribe: {command:?}"),
+    }
+
+    assert_eq!(engine.bar_aggregation_snapshots(id).count(), 0);
+}
+
+#[rstest]
+#[case("MARK")]
+#[case("INDEX")]
+fn test_reference_price_rejects_quantity_based_bars(
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] source: &str,
+    #[values("VOLUME", "VALUE")] aggregation: &str,
+) {
+    let id = InstrumentId::from("AUD/USD.SIM");
+    let target = BarType::from(format!("{id}-1000-{aggregation}-{source}-INTERNAL").as_str());
+    let mut engine = data_engine.borrow_mut();
+
+    let command = SubscribeBars::new(
+        target,
+        None,
+        Some(id.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let e = engine
+        .execute_subscribe(SubscribeCommand::Bars(command))
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!("Cannot aggregate {target}: MARK and INDEX require time aggregation"),
+    );
+    assert_eq!(engine.bar_aggregation_snapshots(id).count(), 0);
+}
+
+#[rstest]
+#[case(BarIntervalType::LeftOpen, "101.00000")]
+#[case(BarIntervalType::RightOpen, "99.00000")]
+fn test_index_bar_warmup_replays_held_updates_after_source_bars(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] interval: BarIntervalType,
+    #[case] expected_open: &str,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let volume = Quantity::zero(audusd_sim.size_precision());
+    let clock = clock();
+    let cache = cache();
+    let opened = 10 * NANOSECONDS_IN_SECOND;
+    let closed = opened + NANOSECONDS_IN_SECOND;
+    clock.borrow_mut().set_time((opened + 1).into());
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(DataEngineConfig {
+            time_bars_interval_type: interval,
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        }),
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let composite =
+        BarType::from(format!("{id}-1-SECOND-INDEX-INTERNAL@1-SECOND-EXTERNAL").as_str());
+    let target = composite.standard();
+    let source = composite.composite();
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [composite.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            source,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            (opened + 1).into(),
+            Some(params),
+        )))
+        .unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            target,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            (opened + 1).into(),
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(switchboard::get_bars_topic(target).into(), handler, None);
+
+    engine.process_data(Data::IndexPrice(IndexPriceUpdate::new(
+        id,
+        Price::from("99.00000"),
+        opened.into(),
+        opened.into(),
+    )));
+
+    let buffered = IndexPriceUpdate::new(
+        id,
+        Price::from("101.00000"),
+        (opened + 5).into(),
+        (opened + 5).into(),
+    );
+
+    engine.process_data(Data::IndexPrice(buffered));
+    assert_eq!(cache.borrow().bar(&target), None);
+
+    let price = Price::from("100.00000");
+
+    let historical = Bar::new(
+        source,
+        price,
+        price,
+        price,
+        price,
+        volume,
+        opened.into(),
+        opened.into(),
+    );
+
+    engine.response(DataResponse::Bars(BarsResponse::new(
+        request_id,
+        client_id,
+        source,
+        vec![historical],
+        None,
+        None,
+        (opened + 7).into(),
+        None,
+    )));
+    assert!(bars.get_messages().is_empty());
+    assert_eq!(cache.borrow().index_price(&id), Some(&buffered));
+
+    let live = IndexPriceUpdate::new(
+        id,
+        Price::from("103.00000"),
+        (opened + 9).into(),
+        (opened + 9).into(),
+    );
+
+    engine.process_data(Data::IndexPrice(live));
+    advance_clock_and_dispatch(&clock, NANOSECONDS_IN_SECOND - 1);
+
+    let expected_open = Price::from(expected_open);
+
+    let expected = Bar::new(
+        target,
+        expected_open,
+        live.value,
+        expected_open,
+        live.value,
+        volume,
+        closed.into(),
+        closed.into(),
+    );
+
+    assert_eq!(bars.get_messages(), vec![expected]);
+    assert_eq!(
+        cache.borrow().bars(&target),
+        Some(vec![
+            expected,
+            Bar {
+                bar_type: target,
+                ..historical
+            }
+        ]),
+    );
+}
+
+#[rstest]
 #[case("BID", "75.50", None)]
 #[case("LAST", "77.50", None)]
 #[case("BID", "75.50", Some("76.125"))]

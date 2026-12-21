@@ -24,7 +24,7 @@ use nautilus_model::{
     data::{Bar, BarType, TradeTick},
     enums::{
         AggressorSide, AssetClass, AvgPxReconciliation, BarAggregation, LiquiditySide, OrderSide,
-        OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
+        OrderStatus, OrderType, PositionSide, PriceType, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{
@@ -1472,6 +1472,15 @@ pub fn parse_futures_position_status_report(
     })
 }
 
+pub(crate) fn ensure_supported_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        "Kraken trade candles do not support {price_type} bars"
+    );
+    Ok(())
+}
+
 /// Converts a Nautilus `BarType` to Kraken Spot API interval (in minutes).
 ///
 /// # Errors
@@ -1480,6 +1489,8 @@ pub fn parse_futures_position_status_report(
 /// - Bar aggregation type is not supported (only Minute, Hour, Day are valid).
 /// - Bar step is not supported for the aggregation type.
 pub fn bar_type_to_spot_interval(bar_type: BarType) -> anyhow::Result<u32> {
+    ensure_supported_bar_price_type(bar_type)?;
+
     let step = bar_type.spec().step.get() as u32;
     let base_interval = match bar_type.spec().aggregation {
         BarAggregation::Minute => 1,
@@ -1502,6 +1513,8 @@ pub fn bar_type_to_spot_interval(bar_type: BarType) -> anyhow::Result<u32> {
 /// - Bar aggregation type is not supported.
 /// - Bar step is not supported for the aggregation type.
 pub fn bar_type_to_futures_resolution(bar_type: BarType) -> anyhow::Result<&'static str> {
+    ensure_supported_bar_price_type(bar_type)?;
+
     let step = bar_type.spec().step.get() as u32;
     match bar_type.spec().aggregation {
         BarAggregation::Minute => match step {
@@ -1996,6 +2009,27 @@ mod tests {
         let result = bar_type_to_spot_interval(bar_type);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Unsupported"));
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_bar_interval_rejects_reference_candles(#[case] price_type: &str) {
+        let spot = BarType::from(format!("BTC/USD.KRAKEN-1-MINUTE-{price_type}-EXTERNAL").as_str());
+        let futures =
+            BarType::from(format!("PI_XBTUSD.KRAKEN-1-MINUTE-{price_type}-EXTERNAL").as_str());
+        let reason = format!("Kraken trade candles do not support {price_type} bars");
+
+        assert_eq!(
+            bar_type_to_spot_interval(spot).unwrap_err().to_string(),
+            reason
+        );
+        assert_eq!(
+            bar_type_to_futures_resolution(futures)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
     }
 
     #[rstest]

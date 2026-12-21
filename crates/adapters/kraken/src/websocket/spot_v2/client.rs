@@ -68,7 +68,7 @@ use crate::{
             KRAKEN_RATE_LIMIT_KEY_ORDER, KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION,
             KRAKEN_SPOT_WS_ORDER_QUOTA, KRAKEN_SPOT_WS_SUBSCRIPTION_QUOTA,
         },
-        parse::normalize_spot_symbol,
+        parse::{ensure_supported_bar_price_type, normalize_spot_symbol},
     },
     config::KrakenDataClientConfig,
     http::{KrakenSpotHttpClient, spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND},
@@ -2217,6 +2217,9 @@ fn to_ws_v2_symbol(symbol: Ustr) -> Ustr {
 
 fn bar_type_to_ws_interval(bar_type: BarType) -> Result<u32, KrakenWsError> {
     const VALID_INTERVALS: [u32; 9] = [1, 5, 15, 30, 60, 240, 1440, 10080, 21600];
+
+    ensure_supported_bar_price_type(bar_type)
+        .map_err(|e| KrakenWsError::SubscriptionError(e.to_string()))?;
 
     let spec = bar_type.spec();
     let step = spec.step.get() as u32;

@@ -67,7 +67,9 @@ use ustr::Ustr;
 use super::{apply_instrument_definitions, instrument_refresh_interval};
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
-    common::{consts::KRAKEN_VENUE, lookup_instrument_in_snapshot},
+    common::{
+        consts::KRAKEN_VENUE, lookup_instrument_in_snapshot, parse::ensure_supported_bar_price_type,
+    },
     config::KrakenDataClientConfig,
     http::{KrakenSpotHttpClient, spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND},
     websocket::{
@@ -1153,6 +1155,8 @@ impl DataClient for KrakenSpotDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             if bar_type.aggregation_source() != AggregationSource::External {
                 log::warn!("Cannot subscribe to {bar_type} bars: only EXTERNAL bars supported");
                 return Ok(());
@@ -1483,6 +1487,7 @@ impl DataClient for KrakenSpotDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_bar_price_type(bar_type)?;
 
         let http = self.http.clone();
         let sender = self.data_sender.clone();

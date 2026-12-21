@@ -126,6 +126,11 @@ pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGra
         bar_type.aggregation_source() == AggregationSource::External,
         "Only EXTERNAL aggregation is supported"
     );
+    anyhow::ensure!(
+        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        "Coinbase candles do not support {} bars",
+        spec.price_type
+    );
 
     let step = spec.step.get();
 
@@ -200,6 +205,8 @@ mod tests {
     #[case("BTC-USD.COINBASE-3-HOUR-LAST-EXTERNAL")]
     #[case("BTC-USD.COINBASE-2-DAY-LAST-EXTERNAL")]
     #[case("BTC-USD.COINBASE-4-HOUR-BID-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-1-MINUTE-MARK-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-1-MINUTE-INDEX-EXTERNAL")]
     #[case("BTC-USD.COINBASE-4-HOUR-LAST-EXTERNAL@1-HOUR-EXTERNAL")]
     fn test_bar_type_to_granularity_unsupported(#[case] bar_type_str: &str) {
         let bar_type = BarType::from(bar_type_str);

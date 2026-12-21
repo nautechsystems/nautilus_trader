@@ -1212,6 +1212,17 @@ fn test_calculate_unrealized_pnl_bar_selection_by_ts_init(
     );
     let position = Position::new(&instrument, fill.into());
 
+    let index_bar_type = BarType::new(
+        instrument.id(),
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Index),
+        AggregationSource::External,
+    );
+
+    cache
+        .add_bar(bar(index_bar_type, 3_660_000_000_000.into(), "1.20000"))
+        .unwrap();
+    assert_eq!(cache.calculate_unrealized_pnl(&position), None);
+
     // 1-minute bar stamped at open: ts_event=3480, ts_init=3540, close=1.00010
     let min_bar_type = BarType::new(
         instrument.id(),
@@ -8825,6 +8836,27 @@ fn test_pool_profilers_when_some(mut cache: Cache, test_pool_profiler: PoolProfi
 fn test_price_when_empty(cache: Cache, audusd_sim: CurrencyPair, #[case] price_type: PriceType) {
     let result = cache.price(&audusd_sim.id, price_type);
     assert!(result.is_none());
+}
+
+#[rstest]
+fn test_index_price_lookup_is_independent_of_bar_closes(mut cache: Cache) {
+    let minute = BarType::from("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL");
+    let hour = BarType::from("AUD/USD.SIM-1-HOUR-INDEX-EXTERNAL");
+    let id = minute.instrument_id();
+    let minute_bar = bar(minute, 4.into(), "1.00010");
+    let hour_bar = bar(hour, 4.into(), "1.00020");
+    cache.add_bars(&[minute_bar, hour_bar]).unwrap();
+    assert_eq!(cache.price(&id, PriceType::Index), None);
+
+    let update = IndexPriceUpdate::new(id, Price::from("1.00030"), 5.into(), 6.into());
+    cache.add_index_price(update).unwrap();
+    let late = bar(minute, 3.into(), "1.00040");
+    cache.add_bar_historical(late).unwrap();
+
+    assert_eq!(cache.bars(&minute), Some(vec![minute_bar, late]));
+    assert_eq!(cache.bars(&hour), Some(vec![hour_bar]));
+    assert_eq!(cache.index_price(&id), Some(&update));
+    assert_eq!(cache.price(&id, PriceType::Index), Some(update.value));
 }
 
 #[rstest]

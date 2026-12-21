@@ -93,8 +93,8 @@ use crate::{
         credential::{Credential, credential_env_vars},
         enums::DeribitEnvironment,
         parse::{
-            extract_server_timestamp, parse_account_state, parse_bars,
-            parse_deribit_instrument_any, parse_order_book, parse_trade_tick,
+            ensure_supported_bar_price_type, extract_server_timestamp, parse_account_state,
+            parse_bars, parse_deribit_instrument_any, parse_order_book, parse_trade_tick,
             use_cost_for_bar_volume,
         },
         urls::get_http_base_url,
@@ -1544,6 +1544,7 @@ impl DeribitHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<Bar>> {
+        ensure_supported_bar_price_type(bar_type)?;
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
@@ -2691,6 +2692,39 @@ mod tests {
         consts::{DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY},
         testing::routed_spot_instrument,
     };
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client = DeribitHttpClient::new(
+            Some("http://127.0.0.1:1".to_string()),
+            DeribitEnvironment::Testnet,
+            1,
+            0,
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(
+                    format!("BTC-PERPETUAL.DERIBIT-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+                ),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Deribit trade candles do not support {price_type} bars")
+        );
+    }
 
     #[rstest]
     #[case::inverse_put(true, OptionKind::Put, "12500", "0.28")]

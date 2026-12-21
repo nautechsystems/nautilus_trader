@@ -2808,6 +2808,42 @@ fn test_write_data_enum_groups_mixed_bar_types() {
 }
 
 #[rstest]
+fn test_parquet_preserves_last_mark_and_index_at_same_timestamp() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+
+    let input = [
+        ("LAST", "1.00001"),
+        ("MARK", "1.00002"),
+        ("INDEX", "1.00003"),
+    ]
+    .map(|(source, close)| {
+        let price = Price::from(close);
+
+        Bar {
+            bar_type: BarType::from(format!("AUD/USD.SIM-1-MINUTE-{source}-EXTERNAL").as_str()),
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            ..create_bar(1_000)
+        }
+    });
+
+    catalog
+        .write_data_enum(&input.map(Data::Bar), None, None, Some(false))
+        .unwrap();
+
+    for bar in input {
+        let result = catalog
+            .bars()
+            .identifiers(vec![bar.bar_type.to_string()])
+            .execute()
+            .unwrap();
+        assert_eq!(result, vec![bar]);
+    }
+}
+
+#[rstest]
 fn test_write_to_parquet_rejects_mixed_bar_types() {
     let (_temp_dir, catalog) = create_temp_catalog();
     let mixed = vec![create_bar(1_000), create_index_bar(2_000)];

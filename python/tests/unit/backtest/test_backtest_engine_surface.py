@@ -1236,6 +1236,59 @@ def test_importable_strategy_processes_bars_trades_and_reference_data() -> None:
     engine.dispose()
 
 
+@pytest.mark.parametrize("book_type", [BookType.L1_MBP, BookType.L2_MBP])
+def test_replay_keeps_reference_bars_separate_from_cached_updates(book_type: BookType) -> None:
+    """
+    Replay different price sources independently at the same timestamp.
+    """
+    instrument = TestInstrumentProvider.audusd_sim()
+
+    sources = (
+        (PriceType.LAST, "0.70000", "100"),
+        (PriceType.MARK, "0.70010", "0"),
+        (PriceType.INDEX, "0.70020", "0"),
+    )
+
+    if book_type == BookType.L2_MBP:
+        sources = sources[-1:]
+
+    bars = []
+    stamp = 1_600_000_010_000_000_000
+
+    for source, close, volume in sources:
+        bar_type = BarType(
+            instrument.id,
+            BarSpecification(1, BarAggregation.MINUTE, source),
+            AggregationSource.EXTERNAL,
+        )
+
+        price = Price.from_str(close)
+        bars.append(
+            Bar(bar_type, price, price, price, price, Quantity.from_str(volume), stamp, stamp),
+        )
+
+    engine = BacktestEngine(BacktestEngineConfig())
+    engine.add_venue(
+        venue=instrument.id.venue,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("100000 USD")],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        book_type=book_type,
+        bar_execution=True,
+    )
+    engine.add_instrument(instrument)
+    engine.add_data(
+        [*bars, IndexPriceUpdate(instrument.id, Price.from_str("0.70030"), stamp + 1, stamp + 1)],
+    )
+    engine.run()
+    for bar in bars:
+        assert engine.cache.bar(bar.bar_type) == bar
+    assert engine.cache.price(instrument.id, PriceType.INDEX) == Price.from_str("0.70030")
+    assert engine.cache.index_price(instrument.id).value == Price.from_str("0.70030")
+    engine.dispose()
+
+
 @pytest.mark.parametrize("shutdown_on_error", [False, True], ids=["continue", "shutdown"])
 def test_strategy_callback_shutdown_reason(shutdown_on_error: bool) -> None:
     """

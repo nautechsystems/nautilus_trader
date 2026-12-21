@@ -37,7 +37,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick},
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookType, MarketStatusAction, OrderSide,
-        OrderType, TimeInForce,
+        OrderType, PriceType, TimeInForce,
     },
     events::{AccountState, OrderDeniedReason},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
@@ -3801,6 +3801,12 @@ impl BinanceFuturesHttpClient {
         );
 
         let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "Binance Futures trade klines do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         let interval = match spec.aggregation {
             BarAggregation::Second => {
@@ -4303,6 +4309,29 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let error = create_test_client()
+            .request_bars(
+                BarType::from(
+                    format!("BTCUSDT-PERP.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+                ),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Binance Futures trade klines do not support {price_type} bars")
+        );
+    }
     use crate::common::{enums::BinanceTradingStatus, failure::classify_futures_http_failure};
 
     #[rstest]

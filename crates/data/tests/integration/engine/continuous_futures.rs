@@ -145,9 +145,13 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
 }
 
 #[rstest]
+#[case("LAST")]
+#[case("MARK")]
+#[case("INDEX")]
 fn test_continuous_future_request_adjusts_external_bars_across_transitions(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[case] price_type: &str,
 ) {
     let _ = stub_msgbus;
     let minute = |value: u64| value * 60_000_000_000;
@@ -171,7 +175,8 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
         &mut data_engine,
     );
 
-    let target_bar_type = BarType::from("ES.GLBX-1-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let target_bar_type =
+        BarType::from(format!("ES.GLBX-1-MINUTE-{price_type}-INTERNAL@1-MINUTE-EXTERNAL").as_str());
     let parent_id = UUID4::new();
     let params = params_from_json(json!({
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
@@ -214,7 +219,7 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
     let parent_id_str = parent_id.to_string();
     assert_eq!(
         child.single_bar_type().unwrap(),
-        BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL")
+        BarType::from(format!("ESH24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
     );
     assert_eq!(
         child
@@ -252,7 +257,7 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
     let child = recorded_bars_request(&recorder, 1);
     assert_eq!(
         child.single_bar_type().unwrap(),
-        BarType::from("ESM24.GLBX-1-MINUTE-LAST-EXTERNAL")
+        BarType::from(format!("ESM24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
     );
     data_engine.response(DataResponse::Bars(BarsResponse::new(
         child.request_id,
@@ -283,7 +288,7 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
     let child = recorded_bars_request(&recorder, 2);
     assert_eq!(
         child.single_bar_type().unwrap(),
-        BarType::from("ESU24.GLBX-1-MINUTE-LAST-EXTERNAL")
+        BarType::from(format!("ESU24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
     );
     data_engine.response(DataResponse::Bars(BarsResponse::new(
         child.request_id,
@@ -317,6 +322,113 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
     let responses = response_saver.get_messages();
     assert_eq!(responses.len(), 1);
     assert_eq!(response_data_count(&responses[0]), Some(3));
+}
+
+#[rstest]
+#[case::wrong_bar_type_in_header("INDEX", "LAST", true, true)]
+#[case::wrong_bar_type_in_row("INDEX", "LAST", false, true)]
+#[case::wrong_bar_type_in_partial_row("INDEX", "LAST", false, false)]
+#[case::index_row_in_last_response("LAST", "INDEX", false, true)]
+fn test_continuous_future_rejects_mismatched_bar_response(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] price_type: &str,
+    #[case] wrong_price_type: &str,
+    #[case] wrong_header: bool,
+    #[case] completed: bool,
+) {
+    let minute = 60_000_000_000;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let esh = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let esm = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let mut engine = DataEngine::new(data_engine_clock_at(2 * minute), Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        Venue::from("GLBX"),
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let parent_id = UUID4::new();
+    let target =
+        BarType::from(format!("ES.GLBX-1-MINUTE-{price_type}-INTERNAL@1-MINUTE-EXTERNAL").as_str());
+    let params = params_from_json(json!({
+        "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
+        "continuous_future_transitions": [{
+            "transition_time_ns": 2 * minute,
+            "pre_instrument_id": esh.to_string(),
+            "post_instrument_id": esm.to_string(),
+            "pre_price": "100.00",
+            "post_price": "95.00"
+        }]
+    }));
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&parent_id, handler);
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            target,
+            Some(UnixNanos::from(minute).to_datetime_utc()),
+            Some(UnixNanos::from(2 * minute).to_datetime_utc()),
+            None,
+            Some(client_id),
+            parent_id,
+            UnixNanos::default(),
+            Some(params),
+        )))
+        .unwrap();
+
+    let child = recorded_bars_request(&recorder, 0);
+    let expected = BarType::from(format!("ESH24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let wrong = BarType::from(format!("ESH24.GLBX-1-MINUTE-{wrong_price_type}-EXTERNAL").as_str());
+    assert_eq!(child.single_bar_type().unwrap(), expected);
+
+    let (header, row_type) = if wrong_header {
+        (wrong, expected)
+    } else {
+        (expected, wrong)
+    };
+
+    let reply = |header, row_type, completed| {
+        DataResponseEnvelope::new(
+            DataResponse::Bars(BarsResponse::new(
+                child.request_id,
+                client_id,
+                header,
+                vec![make_bar(
+                    row_type, "100.00", "101.00", "99.00", "100.50", 0, minute,
+                )],
+                None,
+                None,
+                UnixNanos::from(minute),
+                child.params.clone(),
+            )),
+            completed,
+            None,
+        )
+    };
+
+    engine.response_envelope(reply(header, row_type, completed));
+    if !completed {
+        engine.response_envelope(reply(expected, expected, false));
+        engine.response_envelope(reply(expected, wrong, true));
+    }
+
+    assert_eq!(stub_msgbus.borrow().res_count(), 1);
+    assert_eq!(recorder.borrow().len(), 1);
+    let responses = saver.get_messages();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].correlation_id(), &parent_id);
+    assert!(responses[0].completed());
+    assert!(responses[0].response().is_none());
+    let reason = format!("Continuous future segment response must contain only {expected} bars");
+    assert_eq!(responses[0].failure_reason(), Some(reason.as_str()));
+    assert_eq!(cache.borrow().bar(&expected), None);
+    assert_eq!(cache.borrow().bar(&wrong), None);
+    assert_eq!(cache.borrow().bar(&target.standard()), None);
 }
 
 #[rstest]

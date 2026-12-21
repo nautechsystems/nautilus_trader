@@ -209,7 +209,7 @@ pub struct DataEngine {
     parent_join_request_id: AHashMap<UUID4, UUID4>,
     pending_join_requests: AHashMap<UUID4, RequestJoin>,
     continuous_future_requests: AHashMap<UUID4, ContinuousFutureRequestState>,
-    continuous_future_parent_request_id: AHashMap<UUID4, UUID4>,
+    continuous_future_child_requests: AHashMap<UUID4, (UUID4, ContinuousFutureSource)>,
     continuous_future_subscriptions: AHashMap<BarType, ContinuousFutureSubscriptionState>,
     continuous_future_roller: Option<Rc<ContinuousFutureRoller>>,
     spread_quote_states: AHashMap<InstrumentId, SpreadQuoteState>,
@@ -294,7 +294,7 @@ impl DataEngine {
             parent_join_request_id: AHashMap::new(),
             pending_join_requests: AHashMap::new(),
             continuous_future_requests: AHashMap::new(),
-            continuous_future_parent_request_id: AHashMap::new(),
+            continuous_future_child_requests: AHashMap::new(),
             continuous_future_subscriptions: AHashMap::new(),
             continuous_future_roller: None,
             spread_quote_states: AHashMap::new(),
@@ -595,7 +595,7 @@ impl DataEngine {
         self.parent_join_request_id.clear();
         self.pending_join_requests.clear();
         self.continuous_future_requests.clear();
-        self.continuous_future_parent_request_id.clear();
+        self.continuous_future_child_requests.clear();
     }
 
     /// Disposes the engine, stopping all clients and canceling any timers.
@@ -1703,6 +1703,12 @@ impl DataEngine {
         &mut self,
         req: RequestCommand,
     ) -> anyhow::Result<ClientId> {
+        if let RequestCommand::Bars(command) = &req {
+            for &bar_type in &command.bar_types {
+                bar::ensure_historical_bar_source(bar_type)?;
+            }
+        }
+
         self.inflight_requests
             .insert(*req.request_id(), req.clone());
         let client_id = req.client_id().copied();

@@ -150,13 +150,20 @@ classify each trade. They cannot be aggregated from `QuoteTick` data alone.
 
 ### Types of aggregation
 
-NautilusTrader supports three aggregation inputs:
+Standard internal bars aggregate granular price inputs:
 
-| Input         | Result                                    | Price type             | Syntax requirement  |
-| ------------- | ----------------------------------------- | ---------------------- | ------------------- |
-| `TradeTick`   | Trade-to-bar aggregation.                 | `LAST`                 | No `@` source.      |
-| `QuoteTick`   | Quote-to-bar aggregation.                 | `BID`, `ASK`, or `MID` | No `@` source.      |
-| Smaller `Bar` | Bar-to-bar aggregation into a larger bar. | Target bar price type. | Source follows `@`. |
+| Price type | Input              | Volume per update                 |
+| ---------- | ------------------ | --------------------------------- |
+| `BID`      | `QuoteTick`        | Bid size                          |
+| `ASK`      | `QuoteTick`        | Ask size                          |
+| `MID`      | `QuoteTick`        | Midpoint of the bid and ask sizes |
+| `LAST`     | `TradeTick`        | Trade size                        |
+| `MARK`     | `MarkPriceUpdate`  | Zero                              |
+| `INDEX`    | `IndexPriceUpdate` | Zero                              |
+
+Composite bars aggregate source bars from finer to coarser intervals. The source can be a standard
+bar or the output of another composite aggregation. A composite uses its source's price type and
+aggregates the source OHLC and volume.
 
 ### Bar types
 
@@ -166,9 +173,12 @@ NautilusTrader supports three aggregation inputs:
 - **Bar specification** (`BarSpecification`):
   - `step`: The interval or frequency.
   - `aggregation`: The aggregation method.
-  - `price_type`: The price basis, such as bid, ask, mid, or last.
+  - `price_type`: The price basis, such as `LAST`, `MID`, `MARK`, or `INDEX`.
 - **Aggregation source** (`AggregationSource`): Whether NautilusTrader or an external venue or data
   provider aggregated the bar.
+
+`PriceType::Index` has discriminant `6` and appears as `PriceType.INDEX` in Python. A reader must
+support this variant to decode `INDEX` values and bar types.
 
 The Rust/PyO3 `BarSpecification` validates fixed-subunit time aggregations so bars align cleanly
 with their parent clock or calendar unit:
@@ -187,7 +197,7 @@ nanosecond interval, so an oversized `DAY`, `WEEK`, or `YEAR` step is rejected.
 
 Bar types can also be classified as either *standard* or *composite*:
 
-- **Standard**: Generated from granular market data, such as quote ticks or trade ticks.
+- **Standard**: A single bar specification. Internal standard bars use granular market data.
 - **Composite**: Derived from a finer-grained bar type, such as 5-minute bars aggregated from
   1-minute bars.
 
@@ -242,9 +252,19 @@ The `BarType` string format encodes both the target bar type and, optionally, th
 
 The part after `@` applies only to bar-to-bar aggregation:
 
-- **Without `@`**: Aggregate from `TradeTick` objects for `LAST`, or `QuoteTick` objects for
-  `BID`, `ASK`, or `MID`.
+- **Without `@`**: Aggregate from granular market data when the source is `INTERNAL`.
 - **With `@`**: Aggregate from existing `Bar` objects of the specified source type.
+
+Use time aggregation for internal `MARK` and `INDEX` bars.
+
+- **Live and replay** use the price update's `ts_init` for interval assignment.
+- **Historical aggregation and warmup** require source bars. Pass the standard source to `request_bars()`
+  and list the composite target string in `params["bar_types"]`. Read the generated target bars
+  from the cache. To warm the live aggregation, set `params["update_subscriptions"]` to `True` and
+  issue the request before starting the live subscription.
+- **Continuous futures** requests and subscriptions require external source bars for each contract.
+
+External subscriptions and requests depend on the data provider's supported prices.
 
 #### Trade-to-bar example
 
@@ -289,7 +309,7 @@ def on_start(self) -> None:
     bar_type = BarType.from_str("6EH4.XCME-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL")
     start = self.clock.utc_now() - timedelta(days=30)
 
-    self.request_bars(bar_type, start=start)
+    self.request_bars(bar_type.composite(), start=start, params={"bar_types": [str(bar_type)]})
 
     # Deliver live updates to on_bar
     self.subscribe_bars(bar_type)

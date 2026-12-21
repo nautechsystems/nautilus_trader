@@ -44,7 +44,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::BarType,
-    enums::{AggregationSource, OrderSide, OrderType, PriceType, TimeInForce, TriggerType},
+    enums::{AggregationSource, OrderSide, OrderType, TimeInForce, TriggerType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
@@ -74,8 +74,9 @@ use crate::{
             resolve_trigger_type,
         },
         parse::{
-            bar_spec_to_bybit_interval, extract_base_coin, extract_raw_symbol, map_time_in_force,
-            spot_leverage, spot_market_unit, trigger_direction,
+            bar_spec_to_bybit_interval, ensure_supported_live_bar_price_type, extract_base_coin,
+            extract_raw_symbol, map_time_in_force, spot_leverage, spot_market_unit,
+            trigger_direction,
         },
         rate_limit::{
             BYBIT_OPTION_SUBSCRIPTION_LIMIT, BybitRateLimiter, batch_send_limit, batch_weight,
@@ -1305,12 +1306,8 @@ impl BybitWebSocketClient {
 
         let spec = bar_type.spec();
 
-        if spec.price_type != PriceType::Last {
-            return Err(BybitWsError::ClientError(format!(
-                "Invalid bar type: Bybit bars only support LAST price type, received {}",
-                spec.price_type
-            )));
-        }
+        ensure_supported_live_bar_price_type(bar_type)
+            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
 
         if bar_type.aggregation_source() != AggregationSource::External {
             return Err(BybitWsError::ClientError(format!(
@@ -1340,6 +1337,9 @@ impl BybitWebSocketClient {
 
     /// Unsubscribes from kline/candlestick updates for a specific instrument.
     pub async fn unsubscribe_bars(&self, bar_type: BarType) -> BybitWsResult<()> {
+        ensure_supported_live_bar_price_type(bar_type)
+            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
+
         let spec = bar_type.spec();
         let interval = bar_spec_to_bybit_interval(spec.aggregation, spec.step.get() as u64)
             .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
@@ -2585,6 +2585,25 @@ mod tests {
         assert!(result.is_ok());
         assert!(!gate.lock().is_closed());
         assert_eq!(client.subscriptions.get_reference_count(topic), 2);
+    }
+
+    #[tokio::test]
+    async fn test_unsubscribe_index_bars_preserves_last_subscription() {
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let last_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+        let index_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+        let topic = "kline.1.BTCUSDT".to_string();
+        assert!(client.subscriptions.add_reference(&topic));
+        client.bar_types_cache.insert(topic.clone(), last_type);
+
+        let error = client.unsubscribe_bars(index_type).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: Invalid bar type: Bybit bars only support LAST price type, received INDEX"
+        );
+        assert_eq!(client.subscriptions.get_reference_count(&topic), 1);
+        assert_eq!(client.bar_types_cache.get_cloned(&topic), Some(last_type));
     }
 
     #[tokio::test]

@@ -1592,6 +1592,8 @@ mod tests {
 
     #[rstest]
     #[case::not_last("BID", "1.00", "0.02", "Synthetic trades require a LAST bar")]
+    #[case::mark("MARK", "1.00", "0.02", "Synthetic trades require a LAST bar")]
+    #[case::index("INDEX", "1.00", "0.02", "Synthetic trades require a LAST bar")]
     #[case::zero_increment("LAST", "1.00", "0.00", "Size increment must be positive")]
     #[case::different_precision(
         "LAST",
@@ -2704,16 +2706,29 @@ mod tests {
     }
 
     #[rstest]
-    fn test_json_serialization() {
-        let bar = Bar::default();
+    #[case("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL")]
+    #[case("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL")]
+    #[case("AUD/USD.SIM-1-MINUTE-INDEX-INTERNAL")]
+    fn test_json_serialization(#[case] bar_type: &str) {
+        let bar = Bar {
+            bar_type: BarType::from(bar_type),
+            ..Bar::default()
+        };
+
         let serialized = bar.to_json_bytes().unwrap();
         let deserialized = Bar::from_json_bytes(serialized.as_ref()).unwrap();
         assert_eq!(deserialized, bar);
     }
 
     #[rstest]
-    fn test_msgpack_serialization() {
-        let bar = Bar::default();
+    #[case("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL")]
+    #[case("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL")]
+    fn test_msgpack_serialization(#[case] bar_type: &str) {
+        let bar = Bar {
+            bar_type: BarType::from(bar_type),
+            ..Bar::default()
+        };
+
         let serialized = bar.to_msgpack_bytes().unwrap();
         let deserialized = Bar::from_msgpack_bytes(serialized.as_ref()).unwrap();
         assert_eq!(deserialized, bar);

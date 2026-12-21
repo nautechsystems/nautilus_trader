@@ -76,7 +76,9 @@ use crate::{
             DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_BOOK_DEFAULT_GROUP, DERIBIT_BOOK_VALID_DEPTHS,
             DERIBIT_VENUE,
         },
-        parse::{bar_spec_to_resolution, parse_instrument_kind_currency},
+        parse::{
+            bar_spec_to_resolution, ensure_supported_bar_price_type, parse_instrument_kind_currency,
+        },
     },
     config::DeribitDataClientConfig,
     data_types::{DeribitBookSummary, register_deribit_custom_data},
@@ -1357,6 +1359,8 @@ impl DataClient for DeribitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
             self.validate_public_trades(instrument_id)?;
             let needs_load = self.prepare_subscribe(instrument_id)?;
@@ -1873,6 +1877,8 @@ impl DataClient for DeribitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             let ws = self
                 .ws_client
                 .as_ref()
@@ -2238,6 +2244,7 @@ impl DataClient for DeribitDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_bar_price_type(bar_type)?;
         self.validate_public_trades(bar_type.instrument_id())?;
 
         let http_client = self.http_client.clone();

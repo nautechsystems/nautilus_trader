@@ -53,7 +53,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
     enums::{
         AggregationSource, BarAggregation, BookType, MarketStatusAction, OrderSide, OrderType,
-        TimeInForce,
+        PriceType, TimeInForce,
     },
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
@@ -3374,6 +3374,12 @@ impl BinanceSpotHttpClient {
         );
 
         let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "Binance Spot trade klines do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         let interval = match spec.aggregation {
             BarAggregation::Second if step == 1 => "1s".to_string(),
@@ -4342,6 +4348,38 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client = BinanceSpotHttpClient::new(
+            BinanceEnvironment::Live,
+            nautilus_core::time::get_atomic_clock_realtime(),
+            None,
+            None,
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTCUSDT.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Binance Spot trade klines do not support {price_type} bars")
+        );
+    }
     use crate::spot::http::models::BinancePriceLevel;
 
     #[rstest]

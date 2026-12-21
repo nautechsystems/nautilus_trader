@@ -8795,8 +8795,11 @@ fn test_process_mark_bar_skipped_without_panic(instrument_eth_usdt: InstrumentAn
 }
 
 #[rstest]
-fn test_process_mark_bar_does_not_replace_selected_execution_bar(
+#[case("MARK")]
+#[case("INDEX")]
+fn test_reference_bar_does_not_select_or_replace_execution_bar(
     instrument_eth_usdt: InstrumentAny,
+    #[case] source: &str,
 ) {
     let config = OrderMatchingEngineConfig {
         bar_execution: true,
@@ -8815,8 +8818,11 @@ fn test_process_mark_bar_does_not_replace_selected_execution_bar(
         ts_event: UnixNanos::from(1_000_000_000),
         ts_init: UnixNanos::from(1_000_000_000),
     };
-    let mark_bar = Bar {
-        bar_type: BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-MARK-EXTERNAL"),
+
+    let reference_bar = Bar {
+        bar_type: BarType::from(
+            format!("ETHUSDT-PERP.BINANCE-1-MINUTE-{source}-EXTERNAL").as_str(),
+        ),
         open: Price::from("1400.00"),
         high: Price::from("1410.00"),
         low: Price::from("1390.00"),
@@ -8836,8 +8842,17 @@ fn test_process_mark_bar_does_not_replace_selected_execution_bar(
         ts_init: UnixNanos::from(3_000_000_000),
     };
 
+    engine.process_bar(&Bar {
+        ts_event: 0.into(),
+        ts_init: 0.into(),
+        ..reference_bar
+    });
+
+    assert_eq!(engine.get_core().last, None);
     engine.process_bar(&first_hourly_bar);
-    engine.process_bar(&mark_bar);
+    assert_eq!(engine.get_core().last, Some(Price::from("1505.00")));
+    engine.process_bar(&reference_bar);
+    assert_eq!(engine.get_core().last, Some(Price::from("1505.00")));
     engine.process_bar(&second_hourly_bar);
 
     assert_eq!(engine.get_core().last, Some(Price::from("1605.00")));

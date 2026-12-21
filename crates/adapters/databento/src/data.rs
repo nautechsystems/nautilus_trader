@@ -1136,6 +1136,12 @@ impl DataClient for DatabentoDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        let price_type = bar_type.spec().price_type;
+        anyhow::ensure!(
+            !matches!(price_type, PriceType::Mark | PriceType::Index),
+            "Databento OHLCV does not support {price_type} bars"
+        );
+
         let aggregation = bar_type.spec().aggregation;
         anyhow::ensure!(
             matches!(
@@ -2104,11 +2110,26 @@ mod tests {
     }
 
     #[rstest]
-    fn test_historical_bars_reject_unsupported_aggregation_before_dispatch() {
+    #[case(
+        "ESM4.GLBX-100-TICK-LAST-EXTERNAL",
+        "Unsupported bar aggregation: Tick"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-MARK-EXTERNAL",
+        "Databento OHLCV does not support MARK bars"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-INDEX-EXTERNAL",
+        "Databento OHLCV does not support INDEX bars"
+    )]
+    fn test_historical_bars_reject_unsupported_bar_type_before_dispatch(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+    ) {
         let client = test_data_client();
 
         let request = RequestBars::new(
-            BarType::from("ESM4.GLBX-100-TICK-LAST-EXTERNAL"),
+            BarType::from(bar_type),
             None,
             None,
             None,
@@ -2119,7 +2140,7 @@ mod tests {
         );
         assert_eq!(
             client.request_bars(request).unwrap_err().to_string(),
-            "Unsupported bar aggregation: Tick"
+            reason
         );
         assert!(client.task_handles.is_empty());
     }

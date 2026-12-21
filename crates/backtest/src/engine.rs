@@ -65,7 +65,7 @@ use nautilus_execution::models::fill::FillModelHandle;
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
-    enums::{AccountType, AggregationSource, BarIntervalType, BookType},
+    enums::{AccountType, AggregationSource, BarIntervalType, BookType, PriceType},
     identifiers::{AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     position::Position,
@@ -666,7 +666,7 @@ impl BacktestEngine {
     fn register_data_instrument(
         &mut self,
         item: DataRef<'_>,
-        last_instrument: &mut Option<InstrumentId>,
+        last_instrument: &mut Option<(InstrumentId, bool)>,
     ) {
         if is_defi(item) {
             return;
@@ -678,17 +678,21 @@ impl BacktestEngine {
         }
 
         let instr_id = item.instrument_id();
-
         if matches!(item, DataRef::Instrument(_)) {
-            // Definition-only chunks do not require book data
             self.add_market_data_client_if_not_exists(instr_id.venue);
             return;
         }
 
-        if *last_instrument != Some(instr_id) {
-            self.replay_metadata.has_data.insert(instr_id);
+        if last_instrument.is_none_or(|(id, _)| id != instr_id) {
             self.add_market_data_client_if_not_exists(instr_id.venue);
-            *last_instrument = Some(instr_id);
+            *last_instrument = Some((instr_id, false));
+        }
+
+        if let Some((_, has_data @ false)) = last_instrument
+            && !is_index_reference(item)
+        {
+            self.replay_metadata.has_data.insert(instr_id);
+            *has_data = true;
         }
 
         if item.is_order_book_data() {
@@ -1293,6 +1297,10 @@ impl BacktestEngine {
     }
 
     fn settlement_scope(data: DataRef<'_>) -> SettlementScope {
+        if is_index_reference(data) {
+            return SettlementScope::Data(None);
+        }
+
         match data {
             DataRef::BookDelta(_)
             | DataRef::BookDeltas(_)
@@ -2334,11 +2342,9 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         if matches!(
             data,
-            DataRef::Instrument(_)
-                | DataRef::IndexPrice(_)
-                | DataRef::OptionGreeks(_)
-                | DataRef::Custom(_)
-        ) {
+            DataRef::Instrument(_) | DataRef::OptionGreeks(_) | DataRef::Custom(_)
+        ) || is_index_reference(data)
+        {
             return Ok(());
         }
 
@@ -3512,6 +3518,11 @@ fn is_defi(data: DataRef<'_>) -> bool {
     }
 }
 
+fn is_index_reference(data: DataRef<'_>) -> bool {
+    matches!(data, DataRef::IndexPrice(_))
+        || matches!(data, DataRef::Bar(bar) if bar.bar_type.spec().price_type == PriceType::Index)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, rc::Rc};
@@ -3565,11 +3576,14 @@ mod tests {
         types::{AccountBalance, MarginBalance},
     };
     use nautilus_model::{
-        data::{Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus, QuoteTick},
+        data::{
+            Bar, BarSpecification, BarType, Data, IndexPriceUpdate, InstrumentClose,
+            InstrumentStatus, QuoteTick,
+        },
         enums::{
-            AccountType, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
-            MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
-            PositionSide, TimeInForce, TriggerType,
+            AccountType, BarAggregation, BookType, ContingencyType, InstrumentCloseType,
+            LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus,
+            OrderType, PositionSide, TimeInForce, TriggerType,
         },
         events::{OrderEventAny, order::spec::OrderUpdatedSpec},
         identifiers::{
@@ -5606,6 +5620,131 @@ mod tests {
             cached_order.events().last(),
             Some(OrderEventAny::Filled(_))
         ));
+    }
+
+    #[rstest]
+    fn test_index_references_leave_resting_order_and_execution_book_unchanged(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let id = crypto_perpetual_ethusdt.id;
+        let exchange = &engine.venues[&id.venue];
+
+        let bar = |aggregation, source, price, ts| {
+            let price = Price::from(price);
+
+            Bar::new(
+                BarType::new(
+                    id,
+                    BarSpecification::new(1, aggregation, source),
+                    AggregationSource::External,
+                ),
+                price,
+                price,
+                price,
+                price,
+                Quantity::from("10.000"),
+                ts,
+                ts,
+            )
+        };
+
+        let last = bar(BarAggregation::Hour, PriceType::Last, "1010.00", 1.into());
+        exchange.borrow_mut().process_bar(last).unwrap();
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1000.00"))
+            .build();
+        let order_id = order.client_order_id();
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        send_execution_command(TradingCommand::SubmitOrder(create_submit_order_command(
+            &order,
+        )));
+        engine.drain_command_queues().unwrap();
+
+        let book_before = {
+            let exchange = exchange.borrow();
+            let book = exchange.get_book(id).unwrap();
+
+            (
+                book.best_bid_price(),
+                book.best_ask_price(),
+                book.update_count,
+            )
+        };
+
+        let index = bar(BarAggregation::Minute, PriceType::Index, "990.00", 2.into());
+        exchange.borrow_mut().process_bar(index).unwrap();
+        let mut processed = AHashSet::new();
+
+        for row in [
+            Data::Bar(index),
+            Data::IndexPrice(IndexPriceUpdate::new(
+                id,
+                Price::from("985.00"),
+                3.into(),
+                3.into(),
+            )),
+        ] {
+            let data = DataRef::from(&row);
+            assert!(matches!(
+                BacktestEngine::settlement_scope(data),
+                SettlementScope::Data(None)
+            ));
+            BacktestEngine::route_data_to_exchange(
+                &engine.venues,
+                &mut processed,
+                &engine.kernel.clock,
+                data,
+            )
+            .unwrap();
+        }
+
+        {
+            let exchange = exchange.borrow();
+            let book = exchange.get_book(id).unwrap();
+            assert_eq!(
+                (
+                    book.best_bid_price(),
+                    book.best_ask_price(),
+                    book.update_count
+                ),
+                book_before,
+            );
+        }
+
+        assert_eq!(
+            engine
+                .kernel
+                .cache
+                .borrow()
+                .order(&order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Accepted,
+        );
+
+        let last = bar(BarAggregation::Hour, PriceType::Last, "995.00", 4.into());
+        exchange.borrow_mut().process_bar(last).unwrap();
+        assert_eq!(
+            engine
+                .kernel
+                .cache
+                .borrow()
+                .order(&order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Filled,
+        );
     }
 
     #[rstest]

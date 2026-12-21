@@ -61,7 +61,7 @@ use nautilus_model::{
         Bar, InstrumentClose, InstrumentStatus, OrderBookDeltas, OrderBookDepth, QuoteTick,
         TradeTick,
     },
-    enums::{OmsType, TriggerType},
+    enums::{OmsType, PriceType, TriggerType},
     events::{OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, PositionEvent},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -562,6 +562,10 @@ impl SandboxExecutionClient {
     ///
     /// Returns an error if the instrument is not found in the cache.
     pub fn process_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        if bar.bar_type.spec().price_type == PriceType::Index {
+            return Ok(());
+        }
+
         SandboxInner::drain_inbound(&self.inner);
 
         if !self.config.bar_execution {
@@ -2119,6 +2123,10 @@ impl SandboxInner {
     }
 
     fn on_bar(inner: &Rc<RefCell<Self>>, bar: &Bar) {
+        if bar.bar_type.spec().price_type == PriceType::Index {
+            return;
+        }
+
         Self::drain_inbound(inner);
         inner.borrow_mut().process_bar(bar);
     }

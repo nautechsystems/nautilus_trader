@@ -68,7 +68,7 @@ use nautilus_model::{
     data::{bar::BarType, quote::QuoteTick},
     enums::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
-        TimeInForce,
+        PriceType, TimeInForce,
     },
     events::OrderDeniedReason,
     identifiers::{ClientOrderId, TradeId},
@@ -548,6 +548,11 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
     anyhow::ensure!(
         bar_type.aggregation_source() == AggregationSource::External,
         "Only EXTERNAL aggregation is supported"
+    );
+    anyhow::ensure!(
+        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        "Hyperliquid candles do not support {} bars",
+        spec.price_type
     );
 
     let interval = match spec.aggregation {
@@ -1355,6 +1360,21 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_bar_type_to_interval_rejects_reference_candles(#[case] price_type: &str) {
+        let bar_type = BarType::from(
+            format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+        );
+        let error = bar_type_to_interval(&bar_type).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Hyperliquid candles do not support {price_type} bars")
+        );
+    }
 
     #[rstest]
     fn test_make_fill_trade_id_is_stable() {

@@ -546,10 +546,14 @@ from nautilus_trader.model import PriceType
 # Get the current price by type. Returns Price or None
 price = self.cache.price(
     instrument_id=instrument_id,
-    # Options: BID, ASK, MID, LAST, MARK
+    # Options: BID, ASK, MID, LAST, MARK, INDEX
     price_type=PriceType.MID,
 )
 ```
+
+`PriceType.INDEX` reads the most recently added `IndexPriceUpdate` and returns `None` when no update
+exists. Use `self.cache.bar(bar_type.standard())` to look up the bar for the desired interval,
+then read its `close` if the bar exists. `INDEX` bars publish as bars and have separate cache entries.
 
 #### Bar types
 
@@ -559,7 +563,7 @@ from nautilus_trader.model import AggregationSource, PriceType
 # Get all available bar types for an instrument. Returns list[BarType]
 bar_types = self.cache.bar_types(
     instrument_id=instrument_id,
-    # Options: BID, ASK, MID, LAST, MARK
+    # Options: BID, ASK, MID, LAST, MARK, INDEX
     price_type=PriceType.LAST,
     aggregation_source=AggregationSource.EXTERNAL,
 )

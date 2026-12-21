@@ -209,8 +209,8 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggressorSide, AssetClass, BarAggregation, BookAction, ExerciseStyle,
-        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, RecordFlag,
-        SettlementType, TimeInForce, TriggerType,
+        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, PriceType,
+        RecordFlag, SettlementType, TimeInForce, TriggerType,
     },
     events::account::state::AccountState,
     identifiers::{
@@ -307,6 +307,24 @@ pub fn bybit_interval_to_bar_spec(interval: &str) -> Option<(usize, BarAggregati
         "M" => Some((1, BarAggregation::Month)),
         _ => None,
     }
+}
+
+pub(crate) fn ensure_supported_historical_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        "Bybit historical candles do not support {price_type} bars"
+    );
+    Ok(())
+}
+
+pub(crate) fn ensure_supported_live_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        price_type == PriceType::Last,
+        "Invalid bar type: Bybit bars only support LAST price type, received {price_type}"
+    );
+    Ok(())
 }
 
 /// Converts a Nautilus bar aggregation and step to a Bybit kline interval.

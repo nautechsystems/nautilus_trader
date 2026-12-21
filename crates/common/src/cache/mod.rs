@@ -1476,29 +1476,27 @@ impl Cache {
 
         // Bars closing together rank in the fallback order above, then mid, then the opposite quote
         // side, then by bar type, so the choice never depends on cache iteration order.
-        let bar_rank = |bar: &Bar| {
-            let bar_price_type = bar.bar_type.spec().price_type;
-            if bar_price_type == price_type {
-                0
-            } else {
-                match bar_price_type {
-                    PriceType::Mark => 1,
-                    PriceType::Last => 2,
-                    PriceType::Mid => 3,
-                    PriceType::Bid | PriceType::Ask => 4,
-                }
-            }
-        };
-
         // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
         let bar_close = || {
             self.bars
                 .iter()
                 .filter(|(bar_type, _)| bar_type.instrument_id() == *instrument_id)
-                .filter_map(|(_, bars)| bars.front())
-                .filter(|bar| fallback_is_valid(&bar.close))
-                .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
-                .map(|bar| bar.close)
+                .filter_map(|(bar_type, bars)| {
+                    let rank = match bar_type.spec().price_type {
+                        PriceType::Index => return None,
+                        bar_price_type if bar_price_type == price_type => 0,
+                        PriceType::Mark => 1,
+                        PriceType::Last => 2,
+                        PriceType::Mid => 3,
+                        PriceType::Bid | PriceType::Ask => 4,
+                    };
+
+                    bars.front()
+                        .filter(|bar| fallback_is_valid(&bar.close))
+                        .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
+                })
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, close)| close)
         };
 
         // Use exit price for mark-to-market: longs exit at bid, shorts exit at ask.
@@ -6972,6 +6970,8 @@ impl Cache {
     /// otherwise `p`, rounded half-even if necessary. The fallback applies when the precision
     /// limit or raw range rules out `p + 1`, and when `p` is the maximum float precision (16),
     /// so a midpoint of a float-convertible quote stays float-convertible.
+    ///
+    /// For `Index`, returns the most recently added index price update's value, or `None` if absent.
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
         match price_type {
@@ -7025,6 +7025,7 @@ impl Cache {
             }),
             PriceType::Last => self.trade(instrument_id).map(|trade| trade.price),
             PriceType::Mark => self.mark_price(instrument_id).map(|mark| mark.value),
+            PriceType::Index => self.index_price(instrument_id).map(|index| index.value),
         }
     }
 

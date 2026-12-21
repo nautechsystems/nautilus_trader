@@ -21,7 +21,7 @@ use nautilus_analysis::{Returns, analyzer::Statistic, statistic::PortfolioStatis
 use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
-    msgbus::{self, MessageBus, MessagingSwitchboard, TypedHandler},
+    msgbus::{self, MessageBus, MessagingSwitchboard, TypedHandler, switchboard},
     timer::TimeEventCallback,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, approx_eq, datetime::NANOSECONDS_IN_DAY};
@@ -5100,10 +5100,6 @@ fn test_opening_one_long_position_updates_portfolio_with_bar(
     let mut fill = fill_order(&order);
     fill.position_id = Some(PositionId::new("SSD"));
 
-    // Update the last quote
-    let last = get_bar(&instrument_audusd, 10510.0, 10510.0, 10510.0, 10510.0, 0.0);
-    portfolio.update_bar(&last);
-
     let position = Position::new(&instrument_audusd, fill);
 
     portfolio
@@ -5114,6 +5110,24 @@ fn test_opening_one_long_position_updates_portfolio_with_bar(
 
     let position_opened = get_open_position(&position);
     portfolio.update_position(&PositionEvent::PositionOpened(position_opened));
+
+    let id = instrument_audusd.id();
+    let index_type = BarType::from(format!("{id}-1-MINUTE-INDEX-EXTERNAL").as_str());
+
+    let index = Bar {
+        bar_type: index_type,
+        ts_event: 2.into(),
+        ts_init: 2.into(),
+        ..get_bar(&instrument_audusd, 10000.0, 10000.0, 10000.0, 10000.0, 0.0)
+    };
+
+    msgbus::publish_bar(switchboard::get_bars_topic(index_type), &index);
+    assert_eq!(portfolio.unrealized_pnl(&id), None);
+    assert_eq!(portfolio.net_exposure(&id, None, None, None), None);
+
+    let last = get_bar(&instrument_audusd, 10510.0, 10510.0, 10510.0, 10510.0, 0.0);
+    msgbus::publish_bar(switchboard::get_bars_topic(last.bar_type), &last);
+    msgbus::publish_bar(switchboard::get_bars_topic(index_type), &index);
 
     assert_eq!(
         portfolio

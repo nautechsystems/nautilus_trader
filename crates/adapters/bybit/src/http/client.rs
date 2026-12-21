@@ -110,12 +110,12 @@ use crate::common::{
     models::{BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
     parse::{
         BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
-        make_bybit_symbol, map_time_in_force, parse_account_state, parse_execution_commission,
-        parse_fill_commission, parse_fill_report, parse_funding_rate, parse_inverse_instrument,
-        parse_kline_bar, parse_linear_instrument, parse_millis_timestamp, parse_option_instrument,
-        parse_order_status_report, parse_orderbook, parse_position_status_report,
-        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
-        trigger_direction,
+        ensure_supported_historical_bar_price_type, make_bybit_symbol, map_time_in_force,
+        parse_account_state, parse_execution_commission, parse_fill_commission, parse_fill_report,
+        parse_funding_rate, parse_inverse_instrument, parse_kline_bar, parse_linear_instrument,
+        parse_millis_timestamp, parse_option_instrument, parse_order_status_report,
+        parse_orderbook, parse_position_status_report, parse_spot_instrument, parse_trade_tick,
+        spot_leverage, spot_market_unit, trigger_direction,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -4530,6 +4530,8 @@ impl BybitHttpClient {
         limit: Option<u32>,
         timestamp_on_close: bool,
     ) -> anyhow::Result<Vec<Bar>> {
+        ensure_supported_historical_bar_price_type(bar_type)?;
+
         let instrument_id = bar_type.instrument_id();
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
@@ -5930,6 +5932,32 @@ mod tests {
         let client = client.unwrap();
         assert!(client.base_url().contains("bybit.com"));
         assert!(client.credential().is_none());
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client = BybitHttpClient::new(None, 60, 3, 1000, 10_000, 5_000, None).unwrap();
+        let error = client
+            .request_bars(
+                BybitProductType::Linear,
+                BarType::from(
+                    format!("BTCUSDT-LINEAR.BYBIT-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+                ),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Bybit historical candles do not support {price_type} bars")
+        );
     }
 
     #[rstest]

@@ -62,7 +62,7 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggregationSource, BarAggregation, BookAction, BookType, OrderSide,
-        OrderStatus, OrderType, PositionSide, RecordFlag, TimeInForce, TriggerType,
+        OrderStatus, OrderType, PositionSide, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     events::{AccountState, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
@@ -729,6 +729,29 @@ mod tests {
 
         assert_eq!(coverage, expected);
         assert_eq!(trades.len(), 300);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client =
+            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("OKX historical candles do not support {price_type} bars")
+        );
     }
 
     #[rstest]
@@ -4451,6 +4474,11 @@ impl OKXHttpClient {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
+        );
+        let price_type = bar_type.spec().price_type;
+        anyhow::ensure!(
+            !matches!(price_type, PriceType::Mark | PriceType::Index),
+            "OKX historical candles do not support {price_type} bars"
         );
 
         if let (Some(s), Some(e)) = (start, end) {

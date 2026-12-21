@@ -26,7 +26,8 @@ use nautilus_core::{
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
     enums::{
-        AccountType, AggressorSide, BookType, ExerciseStyle, InstrumentClass, OptionKind, OrderSide,
+        AccountType, AggressorSide, BookType, ExerciseStyle, InstrumentClass, OptionKind,
+        OrderSide, PriceType,
     },
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, TradeId},
@@ -931,6 +932,15 @@ pub fn parse_order_book(
     book.ts_last = ts_init;
 
     Ok(book)
+}
+
+pub(crate) fn ensure_supported_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        "Deribit trade candles do not support {price_type} bars"
+    );
+    Ok(())
 }
 
 /// Converts a Nautilus `BarType` to a Deribit chart resolution.

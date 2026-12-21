@@ -54,9 +54,9 @@ use nautilus_model::{
         order::{BookOrder, OrderId},
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, BookAction, BookType, ContingencyType,
-        InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide,
-        OrderStatus, OrderType, PositionSide, PriceType, RecordFlag, TimeInForce, TriggerType,
+        AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentCloseType,
+        LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus,
+        OrderType, PositionSide, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     events::{
         OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired,
@@ -1473,13 +1473,19 @@ impl OrderMatchingEngine {
     /// Processes a bar and simulates market dynamics by creating synthetic ticks.
     ///
     /// For L1 books with bar execution enabled, generates synthetic trade or quote
-    /// ticks from externally aggregated time bars to drive order matching. External
-    /// non-time bars are skipped with a warning.
+    /// ticks from externally aggregated time bars to drive order matching. Skips external MARK
+    /// and non-time bars with a warning. Ignores INDEX bars.
     ///
     /// # Panics
     ///
     /// Panics if the time-bar step overflows interval arithmetic.
     pub fn process_bar(&mut self, bar: &Bar) {
+        let bar_type = bar.bar_type;
+        let price_type = bar_type.spec().price_type;
+        if price_type == PriceType::Index {
+            return;
+        }
+
         log::debug!("Processing {bar}");
 
         debug_assert!(
@@ -1491,15 +1497,10 @@ impl OrderMatchingEngine {
             "OHLC invariant violated for {bar}"
         );
 
-        // Check if configured for bar execution can only process an L1 book with bars
-        if !self.config.bar_execution || self.book_type != BookType::L1_MBP {
-            return;
-        }
-
-        let bar_type = bar.bar_type;
-
-        // Do not process internally aggregated bars
-        if bar_type.aggregation_source() == AggregationSource::Internal {
+        if !self.config.bar_execution
+            || self.book_type != BookType::L1_MBP
+            || bar_type.is_internally_aggregated()
+        {
             return;
         }
 
@@ -1530,7 +1531,6 @@ impl OrderMatchingEngine {
 
         self.precision_mismatch_streak = 0;
 
-        let price_type = bar_type.spec().price_type;
         if price_type == PriceType::Mark {
             log::warn!(
                 "Cannot process bar for {} with `PriceType::Mark`, mark price bars are not supported for bar execution",
@@ -1581,8 +1581,8 @@ impl OrderMatchingEngine {
                 self.last_bar_ask = Some(bar.to_owned());
                 self.process_quotes_from_bar();
             }
-            PriceType::Mark => {
-                unreachable!("PriceType::Mark bars return before execution bar state updates")
+            PriceType::Mark | PriceType::Index => {
+                unreachable!("Reference price bars return before execution bar state updates")
             }
         }
     }

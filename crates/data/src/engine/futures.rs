@@ -174,17 +174,18 @@ impl DataEngine {
         };
 
         self.apply_continuous_future_adjustment(request_id, &state.request, segment.index)?;
-        let child = self.build_continuous_future_child_request(request_id, &state, segment);
+        let source = state.request.source_for_segment(segment.instrument_id);
+        let child = self.build_continuous_future_child_request(request_id, &state, segment, source);
         if let Some(active) = self.continuous_future_requests.get_mut(&request_id) {
             active.cursor_ns = UnixNanos::from(segment.end_ns.saturating_add(1));
         }
 
         let child_id = *child.request_id();
-        self.continuous_future_parent_request_id
-            .insert(child_id, request_id);
+        self.continuous_future_child_requests
+            .insert(child_id, (request_id, source));
         if let Err(e) = self.execute_request_inner(child) {
             self.inflight_requests.remove(&child_id);
-            self.continuous_future_parent_request_id.remove(&child_id);
+            self.continuous_future_child_requests.remove(&child_id);
             return Err(e);
         }
 
@@ -216,8 +217,8 @@ impl DataEngine {
         request_id: UUID4,
         state: &ContinuousFutureRequestState,
         segment: ContinuousFutureSegment,
+        source: ContinuousFutureSource,
     ) -> RequestCommand {
-        let source = state.request.source_for_segment(segment.instrument_id);
         let start = Some(UnixNanos::from(segment.start_ns).to_datetime_utc());
         let end = Some(UnixNanos::from(segment.end_ns).to_datetime_utc());
         let child_params = Some(
@@ -295,24 +296,37 @@ impl DataEngine {
         &mut self,
         envelope: &DataResponseEnvelope,
     ) -> bool {
-        let Some(&parent_id) = self
-            .continuous_future_parent_request_id
+        let Some(&(parent_id, source)) = self
+            .continuous_future_child_requests
             .get(envelope.correlation_id())
         else {
             return false;
         };
 
+        if envelope.completed() {
+            self.continuous_future_child_requests
+                .remove(envelope.correlation_id());
+        }
+
+        // A rejected segment can still send responses until it completes
+        if !self.continuous_future_requests.contains_key(&parent_id) {
+            return true;
+        }
+
         if let Some(response) = envelope.response() {
             self.response_count += 1;
+
+            if let Err(e) = ensure_continuous_future_response_source(source, response) {
+                self.fail_continuous_future_request(parent_id, e.to_string());
+                return true;
+            }
+
             self.process_continuous_future_payload(parent_id, response);
         }
 
         if !envelope.completed() {
             return true;
         }
-
-        self.continuous_future_parent_request_id
-            .remove(envelope.correlation_id());
 
         if let Some(reason) = envelope.failure_reason() {
             self.fail_continuous_future_request(parent_id, reason.to_owned());
@@ -329,8 +343,6 @@ impl DataEngine {
             return;
         }
 
-        self.continuous_future_parent_request_id
-            .retain(|_, id| *id != parent_id);
         self.cleanup_request_bar_aggregators(&parent_id);
         self.process_response_envelope(DataResponseEnvelope::terminal(parent_id, Some(reason)));
     }
@@ -344,16 +356,6 @@ impl DataEngine {
 
         if let Some(state) = self.continuous_future_requests.get_mut(&parent_id) {
             state.data_count += data_count;
-        }
-
-        if !matches!(
-            resp,
-            DataResponse::Quotes(_) | DataResponse::Trades(_) | DataResponse::Bars(_)
-        ) {
-            log::error!(
-                "Continuous future child response {parent_id} must contain quotes, trades, or bars"
-            );
-            return;
         }
 
         self.handle_response_payload(resp);
@@ -793,17 +795,7 @@ impl DataEngine {
             subs.retain(|registered| !same_subscription(registered, &subscription));
         }
 
-        match subscription {
-            BarAggregatorSubscription::Bar { topic, handler } => {
-                msgbus::unsubscribe_bars(topic.into(), &handler);
-            }
-            BarAggregatorSubscription::Trade { topic, handler } => {
-                msgbus::unsubscribe_trades(topic.into(), &handler);
-            }
-            BarAggregatorSubscription::Quote { topic, handler } => {
-                msgbus::unsubscribe_quotes(topic.into(), &handler);
-            }
-        }
+        subscription.unsubscribe();
     }
 
     fn build_continuous_future_subscribe_command(
@@ -930,6 +922,31 @@ pub(super) struct ContinuousFutureSubscriptionState {
     pub(super) active_source_subscription: Option<BarAggregatorSubscription>,
     next_transition_index: Option<usize>,
     pub(super) timer_name: Option<String>,
+}
+
+fn ensure_continuous_future_response_source(
+    source: ContinuousFutureSource,
+    response: &DataResponse,
+) -> anyhow::Result<()> {
+    match (source, response) {
+        (ContinuousFutureSource::Bars(expected), DataResponse::Bars(bars))
+            if bars.bar_type == expected
+                && bars.data.iter().all(|bar| bar.bar_type == expected) =>
+        {
+            Ok(())
+        }
+        (ContinuousFutureSource::Quotes, DataResponse::Quotes(_))
+        | (ContinuousFutureSource::Trades, DataResponse::Trades(_)) => Ok(()),
+        (ContinuousFutureSource::Bars(expected), _) => {
+            anyhow::bail!("Continuous future segment response must contain only {expected} bars")
+        }
+        (ContinuousFutureSource::Quotes, _) => {
+            anyhow::bail!("Continuous future segment response must contain only quotes")
+        }
+        (ContinuousFutureSource::Trades, _) => {
+            anyhow::bail!("Continuous future segment response must contain only trades")
+        }
+    }
 }
 
 fn same_subscription(a: &BarAggregatorSubscription, b: &BarAggregatorSubscription) -> bool {
