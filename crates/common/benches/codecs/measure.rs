@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{
         Bar, BarType, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
         OptionGreekValues, OptionGreeks, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
-        option_chain::StrikeRange,
+        option_chain::{OptionChainLegSource, StrikeRange},
         stubs::{
             quote_ethusdt_binance, stub_bar, stub_custom_data, stub_delta, stub_deltas,
             stub_depth10, stub_instrument_close, stub_instrument_status, stub_trade_ethusdt_buy,
@@ -1430,7 +1430,8 @@ fn data_subscriptions() -> Vec<(String, SubscribeCommand)> {
             ),
         ] {
             let value = subscription!(OptionChain, SubscribeOptionChain, {series_id: series_id,
-                strike_range: strike_range, snapshot_interval_ms: populated.then_some(250)});
+                strike_range: strike_range, snapshot_interval_ms: populated.then_some(250),
+                leg_source: OptionChainLegSource::Quotes, atm_reference: None});
             cases.push((format!("option_chain_{name}_populated{populated}"), value));
         }
     }

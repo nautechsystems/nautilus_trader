@@ -179,6 +179,8 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::data::greeks::PortfolioGreeks>()?;
     m.add_class::<crate::data::greeks::YieldCurve>()?;
     m.add_class::<crate::data::option_chain::OptionGreeks>()?;
+    m.add_class::<crate::data::option_chain::OptionChainLegSource>()?;
+    m.add_class::<crate::data::option_chain::OptionChainReference>()?;
     m.add_class::<crate::data::option_chain::OptionChainSlice>()?;
     m.add_class::<crate::data::option_chain::OptionStrikeData>()?;
     m.add_class::<crate::python::data::option_chain::PyStrikeRange>()?;

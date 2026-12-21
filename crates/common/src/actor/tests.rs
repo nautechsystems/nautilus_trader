@@ -38,7 +38,7 @@ use nautilus_model::{
         close::InstrumentClose,
         custom::CustomDataTrait,
         greeks::OptionGreekValues,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{OptionChainLegSource, OptionChainSlice, OptionGreeks, StrikeRange},
         stubs::*,
     },
     enums::{
@@ -2001,6 +2001,8 @@ fn test_subscription_facade_sends_exact_command_matrix(
             strike_range.clone(),
             snapshot_interval_ms,
             Some(client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(params.clone()),
         )
         .unwrap();
@@ -2858,6 +2860,8 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             },
             Some(1_009),
             Some(chain_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(chain_params),
         )
         .unwrap();
@@ -3370,6 +3374,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             first_range.clone(),
             Some(1_000),
             Some(first_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -3379,6 +3385,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             second_range,
             Some(2_000),
             Some(second_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -5219,7 +5227,15 @@ fn test_subscribe_and_receive_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -5578,7 +5594,15 @@ fn test_unsubscribe_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -6873,7 +6897,15 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
     actor.subscribe_funding_rates(instrument_id, None, None);
     actor.subscribe_option_greeks(instrument_id, None, None);
     actor
-        .subscribe_option_chain(series_id, strike_range, Some(250), None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            Some(250),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     #[cfg(feature = "defi")]
@@ -9488,6 +9520,8 @@ fn test_option_chain_zero_interval_has_no_side_effects(
                 },
                 Some(750),
                 Some(client_id),
+                OptionChainLegSource::Quotes,
+                None,
                 Some(params.clone()),
             )
             .unwrap();
@@ -9496,7 +9530,15 @@ fn test_option_chain_zero_interval_has_no_side_effects(
     }
 
     let error = actor
-        .subscribe_option_chain(series_id, StrikeRange::Fixed(vec![]), Some(0), None, None)
+        .subscribe_option_chain(
+            series_id,
+            StrikeRange::Fixed(vec![]),
+            Some(0),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap_err();
     assert_eq!(
         error.to_string(),

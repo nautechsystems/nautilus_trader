@@ -832,7 +832,7 @@ fn test_reset_stops_spread_quote_timer_and_removes_leg_handlers(
     );
 }
 
-fn generic_futures_spread() -> FuturesSpread {
+pub(super) fn generic_futures_spread() -> FuturesSpread {
     let mut spread = futures_spread_es();
     spread.id = generic_futures_spread_id();
     spread
@@ -842,7 +842,7 @@ fn generic_futures_spread_id() -> InstrumentId {
     InstrumentId::from("(1)ESM4___((1))ESU4.GLBX")
 }
 
-fn generic_futures_spread_legs() -> (InstrumentId, InstrumentId) {
+pub(super) fn generic_futures_spread_legs() -> (InstrumentId, InstrumentId) {
     (
         InstrumentId::from("ESM4.GLBX"),
         InstrumentId::from("ESU4.GLBX"),

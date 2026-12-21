@@ -18,7 +18,10 @@ use std::{collections::hash_map::Entry, fmt::Debug, mem::discriminant};
 use anyhow::Context;
 use jiff::tz::TimeZone;
 use nautilus_common::{
-    messages::data::{SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices},
+    messages::data::{
+        QuoteRouting, SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices,
+        quote_routing,
+    },
     msgbus::{self, MStr, Topic, TypedHandler},
     timer::TimeEventHandler,
 };
@@ -524,6 +527,14 @@ impl DataEngine {
             return;
         }
 
+        if self
+            .continuous_future_subscriptions
+            .contains_key(&bar_type.standard())
+        {
+            self.unsubscribe_continuous_future_bars(cmd);
+            return;
+        }
+
         let retained = self
             .subscriptions_bar_aggregation
             .get(&bar_type.standard())
@@ -568,11 +579,11 @@ impl DataEngine {
                         .remove(&bar_type.standard())
                         && let Some(source) = subscription.source
                     {
-                        self.execute(DataCommand::Unsubscribe(source.into_unsubscribe(
-                            UUID4::new(),
+                        self.release_source_subscription(
+                            source,
                             command.ts_init,
                             Some(command.command_id),
-                        )));
+                        );
                     }
                 }
                 Err(e) => log::error!("Error stopping bar aggregator for {bar_type}: {e}"),
@@ -827,14 +838,25 @@ impl DataEngine {
             .is_some_and(|aggregator| aggregator.borrow().is_running())
             && self.bar_aggregator_handlers.contains_key(&key)
         {
-            // The aggregator owns one synthetic feed until its last subscriber leaves.
+            // Engine-owned sources have one owner per bar aggregator.
             if !bar_type.instrument_id().is_synthetic()
                 && let Some(source_command) = self
                     .subscriptions_bar_aggregation
                     .get(&bar_type.standard())
                     .and_then(|subscription| subscription.source.clone())
             {
-                self.execute(DataCommand::Subscribe(source_command));
+                if let SubscribeCommand::Quotes(quotes) = &source_command
+                    && quote_routing(
+                        &quotes.instrument_ids,
+                        quotes.client_id.as_ref(),
+                        quotes.params.as_ref(),
+                        &self.cache.borrow(),
+                    )? == QuoteRouting::Spread
+                {
+                    self.subscribe_spread_quotes(quotes, false);
+                } else {
+                    self.retry_source_subscription(source_command);
+                }
             }
 
             log::debug!("Reusing running bar aggregator for {bar_type}");

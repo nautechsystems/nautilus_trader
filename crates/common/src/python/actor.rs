@@ -39,7 +39,9 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        option_chain::{OptionChainSlice, OptionGreeks},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks,
+        },
     },
     enums::BookType,
     identifiers::{
@@ -1951,7 +1953,11 @@ impl PyDataActor {
     }
 
     #[pyo3(name = "subscribe_option_chain")]
-    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, params=None))]
+    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, *, leg_source=None, atm_reference=None, params=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the actor subscription API"
+    )]
     fn py_subscribe_option_chain(
         &mut self,
         py: Python<'_>,
@@ -1959,6 +1965,8 @@ impl PyDataActor {
         strike_range: PyStrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: Option<OptionChainLegSource>,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Py<PyDict>>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
@@ -1969,6 +1977,8 @@ impl PyDataActor {
             strike_range.inner,
             snapshot_interval_ms,
             client_id,
+            leg_source.unwrap_or_default(),
+            atm_reference,
             params,
         )
         .map_err(to_pyvalue_err)?;

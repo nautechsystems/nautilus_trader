@@ -34,7 +34,11 @@
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
 use nautilus_backtest::{
-    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig},
+    config::{
+        BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
+        SimulatedVenueConfig,
+    },
+    engine::BacktestEngine,
     node::BacktestNode,
 };
 use nautilus_common::actor::DataActor;
@@ -42,13 +46,17 @@ use nautilus_core::UnixNanos;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        NautilusDataType, QuoteTick,
+        Bar, BarSpecification, BarType, Data, IndexPriceUpdate, NautilusDataType, QuoteTick,
         greeks::OptionGreekValues,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks, StrikeRange,
+        },
     },
-    enums::{AccountType, BookType, OmsType, OptionKind},
+    enums::{
+        AccountType, AggregationSource, BarAggregation, BookType, OmsType, OptionKind, PriceType,
+    },
     identifiers::{InstrumentId, OptionSeriesId, StrategyId, Symbol, Venue},
-    instruments::{CryptoOption, Instrument, InstrumentAny},
+    instruments::{CryptoOption, IndexInstrument, Instrument, InstrumentAny},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_persistence::{
@@ -258,6 +266,8 @@ struct ChainSubscriber {
     series_id: OptionSeriesId,
     strike_range: StrikeRange,
     snapshot_interval_ms: Option<u64>,
+    leg_source: OptionChainLegSource,
+    atm_reference: Option<OptionChainReference>,
     received: Rc<RefCell<Vec<OptionChainSlice>>>,
 }
 
@@ -278,6 +288,8 @@ impl ChainSubscriber {
             series_id,
             strike_range,
             snapshot_interval_ms,
+            leg_source: OptionChainLegSource::Quotes,
+            atm_reference: None,
             received,
         }
     }
@@ -292,6 +304,8 @@ impl DataActor for ChainSubscriber {
             self.strike_range.clone(),
             self.snapshot_interval_ms,
             None,
+            self.leg_source,
+            self.atm_reference,
             None,
         )
         .unwrap();
@@ -425,7 +439,7 @@ fn assert_contents_trace_inputs(
     for slice in slices {
         for (_, data) in slice.calls.iter().chain(slice.puts.iter()) {
             assert!(
-                quotes.contains(&data.quote),
+                quotes.contains(&data.quote.expect("expected a replayed quote")),
                 "every slice quote must be a replayed input, found {:?}",
                 data.quote,
             );
@@ -442,8 +456,14 @@ fn assert_contents_trace_inputs(
     let last = slices.last().expect("expected at least one slice");
     let call = last.get_call(&strike).expect("expected a call entry");
     let put = last.get_put(&strike).expect("expected a put entry");
-    assert_eq!(call.quote.instrument_id, call_id);
-    assert_eq!(put.quote.instrument_id, put_id);
+    assert_eq!(
+        call.quote.expect("expected a call quote").instrument_id,
+        call_id
+    );
+    assert_eq!(
+        put.quote.expect("expected a put quote").instrument_id,
+        put_id
+    );
 
     let call_greeks = call.greeks.expect("expected call greeks");
     assert!(
@@ -488,11 +508,11 @@ fn test_raw_mode_oneshot_publishes_one_slice_per_update() {
         .unwrap();
 
     let call = last.get_call(&strike).expect("expected a call entry");
-    assert_eq!(&call.quote, last_call_quote);
+    assert_eq!(call.quote.as_ref(), Some(last_call_quote));
     assert_eq!(call.greeks.expect("expected call greeks").delta, 0.55);
 
     let put = last.get_put(&strike).expect("expected a put entry");
-    assert_eq!(&put.quote, last_put_quote);
+    assert_eq!(put.quote.as_ref(), Some(last_put_quote));
     assert_eq!(put.greeks.expect("expected put greeks").delta, -0.45);
 }
 
@@ -546,4 +566,243 @@ fn test_thinned_mode_streaming_matches_oneshot_across_chunk_boundaries() {
 
     // Chunked replay assembles the same input-derived quotes and greeks as oneshot
     assert_contents_trace_inputs(&slices, &quotes, &greeks, call_id, put_id);
+}
+
+#[rstest]
+#[case::distinct_timestamps(1, true)]
+#[case::reference_first(0, true)]
+#[case::trades_first(0, false)]
+fn test_option_chain_replays_synthetic_trades_with_zero_volume_reference_bars(
+    #[case] trade_offset: u64,
+    #[case] reference_first: bool,
+    #[values(PriceType::Index, PriceType::Last)] price_type: PriceType,
+) {
+    const MINUTE_NS: u64 = 60_000_000_000;
+
+    let venue = Venue::new("DERIBIT");
+    let index_id = InstrumentId::from("BTC-INDEX.DERIBIT");
+    let index = InstrumentAny::IndexInstrument(
+        IndexInstrument::builder()
+            .instrument_id(index_id)
+            .raw_symbol(Symbol::from("BTC-INDEX"))
+            .currency(Currency::USD())
+            .price_precision(3)
+            .size_precision(0)
+            .price_increment(Price::from("0.001"))
+            .size_increment(Quantity::from("1"))
+            .ts_event(0.into())
+            .ts_init(0.into())
+            .build()
+            .unwrap(),
+    );
+    let options = ["49000.000", "50000.000", "51000.000"]
+        .map(|strike| make_btc_option(strike, OptionKind::Call));
+    let strikes = ["49000", "50000", "51000"].map(Price::from);
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::new(10.0, Currency::from("BTC"))])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&index).unwrap();
+    for instrument in &options {
+        engine.add_instrument(instrument).unwrap();
+    }
+
+    let external_minute = |id, price_type| {
+        BarType::new(
+            id,
+            BarSpecification::new(1, BarAggregation::Minute, price_type),
+            AggregationSource::External,
+        )
+    };
+
+    let index_bar_type = external_minute(index_id, price_type);
+
+    let reference_bar = |open: &str, close: &str, minute: u64| {
+        let open = Price::from(open);
+        let close = Price::from(close);
+        Data::Bar(Bar::new(
+            index_bar_type,
+            open,
+            open.max(close),
+            open.min(close),
+            close,
+            Quantity::from("0"),
+            (BASE_TS + (minute - 1) * MINUTE_NS).into(),
+            (BASE_TS + minute * MINUTE_NS).into(),
+        ))
+    };
+
+    let option_trade = |leg: usize, price: &str, elapsed_ns| {
+        let option = &options[leg];
+        let price = Price::from(price);
+        let ts = UnixNanos::from(BASE_TS + elapsed_ns);
+        let trades = Bar::new(
+            external_minute(option.id(), PriceType::Last),
+            price,
+            price,
+            price,
+            price,
+            option.size_increment(),
+            ts,
+            ts,
+        )
+        .to_trade_ticks(option.size_increment())
+        .unwrap();
+        assert_eq!(trades.len(), 1);
+        trades[0]
+    };
+
+    let received = Rc::new(RefCell::new(Vec::new()));
+
+    let range = StrikeRange::AtmRelative {
+        strikes_above: 0,
+        strikes_below: 1,
+    };
+
+    let mut subscriber = ChainSubscriber::new(series_id(), range, None, Rc::clone(&received));
+    subscriber.leg_source = OptionChainLegSource::Trades;
+    subscriber.atm_reference = Some(OptionChainReference::Bar {
+        bar_type: index_bar_type,
+    });
+
+    engine.add_strategy(subscriber).unwrap();
+
+    let cached_index = IndexPriceUpdate::new(
+        index_id,
+        Price::from("49075.000"),
+        BASE_TS.into(),
+        BASE_TS.into(),
+    );
+
+    let before_first_bar = option_trade(1, "47.125", MINUTE_NS / 2);
+
+    let option = &options[0];
+    let elapsed = BASE_TS + MINUTE_NS + 1;
+    let path_trades = Bar::new(
+        external_minute(option.id(), PriceType::Last),
+        Price::from("83.125"),
+        Price::from("85.250"),
+        Price::from("82.125"),
+        Price::from("84.875"),
+        Quantity::from("0.4"),
+        (elapsed - 1).into(),
+        elapsed.into(),
+    )
+    .to_trade_ticks(option.size_increment())
+    .unwrap();
+    assert_eq!(
+        path_trades.iter().map(|t| t.price).collect::<Vec<_>>(),
+        ["83.125", "85.250", "82.125", "84.875"].map(Price::from)
+    );
+    let close_trade = *path_trades.last().unwrap();
+    let after_first_bar = option_trade(1, "92.375", MINUTE_NS + 2);
+
+    let second_close = reference_bar("49000.000", "51000.000", 2);
+    let departing_trade = option_trade(0, "120.625", 2 * MINUTE_NS + trade_offset);
+    let entering_trade = option_trade(2, "140.875", 2 * MINUTE_NS + 2 * trade_offset);
+
+    let second_close_data = if reference_first {
+        [
+            second_close,
+            Data::Trade(departing_trade),
+            Data::Trade(entering_trade),
+        ]
+    } else {
+        [
+            Data::Trade(departing_trade),
+            Data::Trade(entering_trade),
+            second_close,
+        ]
+    };
+
+    let next_trade = option_trade(2, "141.250", 2 * MINUTE_NS + 3);
+
+    engine
+        .add_data(
+            [
+                Data::IndexPrice(cached_index),
+                Data::Trade(before_first_bar),
+                reference_bar("51000.000", "50000.000", 1),
+            ]
+            .into_iter()
+            .chain(path_trades.iter().copied().map(Data::Trade))
+            .chain([Data::Trade(after_first_bar)])
+            .chain(second_close_data)
+            .chain([Data::Trade(next_trade)])
+            .collect(),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let mut expected: Vec<_> = path_trades
+        .iter()
+        .map(|&trade| (strikes[1], vec![(strikes[0], trade)], trade.ts_init))
+        .collect();
+    expected.push((
+        strikes[1],
+        vec![(strikes[0], close_trade), (strikes[1], after_first_bar)],
+        after_first_bar.ts_init,
+    ));
+
+    if !reference_first {
+        expected.push((
+            strikes[1],
+            vec![(strikes[0], departing_trade), (strikes[1], after_first_bar)],
+            departing_trade.ts_init,
+        ));
+    }
+
+    expected.push((
+        strikes[2],
+        vec![(strikes[1], after_first_bar)],
+        UnixNanos::from(BASE_TS + 2 * MINUTE_NS),
+    ));
+
+    if reference_first {
+        expected.push((
+            strikes[2],
+            vec![(strikes[1], after_first_bar), (strikes[2], entering_trade)],
+            entering_trade.ts_init,
+        ));
+    }
+
+    expected.push((
+        strikes[2],
+        vec![(strikes[1], after_first_bar), (strikes[2], next_trade)],
+        next_trade.ts_init,
+    ));
+
+    let slices = received.borrow();
+    assert_eq!(slices.len(), expected.len());
+
+    for (slice, (atm, entries, available_at)) in slices.iter().zip(expected) {
+        assert_eq!(slice.atm_strike, Some(atm));
+        assert_eq!(slice.ts_init, available_at);
+        assert_eq!(slice.put_count(), 0);
+        assert_eq!(slice.call_count(), entries.len());
+
+        for (strike, trade) in entries {
+            let entry = slice.get_call(&strike).unwrap();
+            assert_eq!(entry.trade, Some(trade));
+            assert_eq!(entry.quote, None);
+            assert_eq!(entry.greeks, None);
+        }
+    }
+
+    let cache = engine.kernel().cache.borrow();
+    assert_eq!(cache.index_price(&index_id), Some(&cached_index));
+    assert_eq!(cache.trade(&index_id), None);
 }

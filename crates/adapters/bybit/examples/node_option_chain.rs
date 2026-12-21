@@ -47,7 +47,7 @@ use nautilus_common::{
 };
 use nautilus_live::node::LiveNode;
 use nautilus_model::{
-    data::option_chain::{OptionChainSlice, StrikeRange},
+    data::option_chain::{OptionChainLegSource, OptionChainSlice, StrikeRange},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, TraderId},
     instruments::{Instrument, any::InstrumentAny},
 };
@@ -170,6 +170,8 @@ impl DataActor for OptionChainTester {
             strike_range,
             SNAPSHOT_INTERVAL_MS,
             Some(client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )?;
 
@@ -190,7 +192,9 @@ impl DataActor for OptionChainTester {
 
         // Log each strike with call/put quotes and greeks
         for strike in slice.strikes() {
-            let call_info = slice.get_call(&strike).map(|d| {
+            let call_info = slice.get_call(&strike).and_then(|d| {
+                let quote = d.quote?;
+
                 let greeks_str = d.greeks.as_ref().map_or("-".to_string(), |g| {
                     format!(
                         "d={:.3} g={:.5} v={:.2} iv={:.1}%",
@@ -200,13 +204,16 @@ impl DataActor for OptionChainTester {
                         g.mark_iv.unwrap_or(0.0) * 100.0
                     )
                 });
-                format!(
+
+                Some(format!(
                     "bid={} ask={} [{}]",
-                    d.quote.bid_price, d.quote.ask_price, greeks_str
-                )
+                    quote.bid_price, quote.ask_price, greeks_str
+                ))
             });
 
-            let put_info = slice.get_put(&strike).map(|d| {
+            let put_info = slice.get_put(&strike).and_then(|d| {
+                let quote = d.quote?;
+
                 let greeks_str = d.greeks.as_ref().map_or("-".to_string(), |g| {
                     format!(
                         "d={:.3} g={:.5} v={:.2} iv={:.1}%",
@@ -216,10 +223,11 @@ impl DataActor for OptionChainTester {
                         g.mark_iv.unwrap_or(0.0) * 100.0
                     )
                 });
-                format!(
+
+                Some(format!(
                     "bid={} ask={} [{}]",
-                    d.quote.bid_price, d.quote.ask_price, greeks_str
-                )
+                    quote.bid_price, quote.ask_price, greeks_str
+                ))
             });
 
             log::info!(

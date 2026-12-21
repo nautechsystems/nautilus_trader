@@ -1707,6 +1707,7 @@ fn test_continuous_future_time_bar_close_order_matches_actual_source(
 fn test_continuous_future_subscription_transition_swaps_source(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[values(false, true)] backtest_override: bool,
 ) {
     let _ = stub_msgbus;
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
@@ -1746,6 +1747,36 @@ fn test_continuous_future_subscription_transition_swaps_source(
         .expect("expected pre-transition bar in cache");
     assert_eq!(pre_bar.open, Price::from("105.00"));
 
+    let backtest_recorder = Rc::new(RefCell::new(Vec::new()));
+
+    if backtest_override {
+        let backtest = ClientId::from("BACKTEST");
+        let mut engine = data_engine.borrow_mut();
+        register_mock_client(
+            Rc::clone(&test_clock),
+            Rc::clone(&cache),
+            backtest,
+            pre_id.venue,
+            None,
+            &backtest_recorder,
+            &mut engine,
+        );
+
+        let independent = SubscribeTrades::new(
+            pre_id,
+            Some(backtest),
+            Some(pre_id.venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        engine.execute(DataCommand::Subscribe(SubscribeCommand::Trades(
+            independent,
+        )));
+    }
+
     let events = test_clock
         .borrow_mut()
         .advance_time(UnixNanos::from(transition_ns), true);
@@ -1754,8 +1785,10 @@ fn test_continuous_future_subscription_transition_swaps_source(
         handler.callback.call(handler.event);
     }
 
-    // Recorder now has unsub(pre) and sub(post)
-    assert_eq!(recorder.borrow().len(), 3);
+    assert_eq!(
+        recorder.borrow().len(),
+        if backtest_override { 2 } else { 3 }
+    );
 
     let DataCommand::Unsubscribe(UnsubscribeCommand::Trades(unsub)) = recorder.borrow()[1].clone()
     else {
@@ -1767,15 +1800,21 @@ fn test_continuous_future_subscription_transition_swaps_source(
 
     assert_eq!(unsub.single_instrument_id().unwrap(), pre_id);
 
-    let DataCommand::Subscribe(SubscribeCommand::Trades(sub2)) = recorder.borrow()[2].clone()
-    else {
-        panic!(
-            "expected child SubscribeTrades, was {:?}",
-            recorder.borrow()[2]
-        );
+    let post_recorder = if backtest_override {
+        assert_eq!(backtest_recorder.borrow().len(), 2);
+        &backtest_recorder
+    } else {
+        &recorder
+    };
+
+    let post_commands = post_recorder.borrow();
+
+    let Some(DataCommand::Subscribe(SubscribeCommand::Trades(sub2))) = post_commands.last() else {
+        panic!("expected a child trade subscription for the post segment");
     };
 
     assert_eq!(sub2.single_instrument_id().unwrap(), post_id);
+    drop(post_commands);
 
     // Trade in the post segment now publishes a bar with no adjustment for the final
     // segment, BACKWARD_SPREAD cumulative offset is zero.
@@ -1784,6 +1823,28 @@ fn test_continuous_future_subscription_transition_swaps_source(
         .process_data(Data::Trade(make_trade(post_id, "110.00", 1, "post-1", 11)));
     let post_bar = cache.borrow().bar(&target_bar_type).copied().unwrap();
     assert_eq!(post_bar.open, Price::from("110.00"));
+
+    let release = UnsubscribeBars::new(
+        target_bar_type,
+        Some(client_id),
+        Some(Venue::from("GLBX")),
+        UUID4::new(),
+        UnixNanos::from(12),
+        None,
+        None,
+    );
+
+    let mut engine = data_engine.borrow_mut();
+    engine.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Bars(release)));
+    assert!(matches!(
+        post_recorder.borrow().last(),
+        Some(DataCommand::Unsubscribe(UnsubscribeCommand::Trades(cmd)))
+            if cmd.instrument_ids == [post_id]
+    ));
+    assert_eq!(
+        engine.subscribed_trades(),
+        &[pre_id][..usize::from(backtest_override)]
+    );
 }
 
 #[rstest]

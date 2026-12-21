@@ -65,11 +65,11 @@ greeks = catalog.query_option_greeks()
 ```
 
 During replay, persisted Greeks reach a subscribed actor or strategy through the same `on_option_greeks`
-handler used for live data. They also feed option-chain aggregation.
+handler used for live data.
 
-When a strategy subscribes to an `OptionChainSlice`, the backtest data engine joins replayed `OptionGreeks`
-with replayed `QuoteTick` BBO updates for each option instrument. The `underlying_price` field seeds ATM
-selection, and `delta` supports delta-based strike selection through `StrikeRange.delta(target, tolerance)`.
+When a strategy subscribes to an option chain, the backtest data engine attaches replayed `OptionGreeks`
+in the selected convention to leg quotes and trades when available. The `underlying_price` field drives ATM selection when the subscription
+uses the default reference. The `delta` field supports strike selection through `StrikeRange.delta(target, tolerance)`.
 
 ### Core schema versus custom data
 

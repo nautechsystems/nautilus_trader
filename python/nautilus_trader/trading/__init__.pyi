@@ -842,6 +842,9 @@ class Strategy:
         strike_range: model.StrikeRange,
         snapshot_interval_ms: int | None = None,
         client_id: model.ClientId | None = None,
+        *,
+        leg_source: model.OptionChainLegSource | None = None,
+        atm_reference: model.OptionChainReference | None = None,
         params: dict | None = None,
     ) -> None: ...
     def unsubscribe_data(

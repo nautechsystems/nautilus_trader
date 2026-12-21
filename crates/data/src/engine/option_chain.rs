@@ -133,7 +133,10 @@ impl DataEngine {
 
         let managers: Vec<_> = managers
             .iter()
-            .filter(|(_, manager)| !manager.borrow().is_bootstrapped())
+            .filter(|(_, manager)| {
+                let manager = manager.borrow();
+                !manager.is_bootstrapped() && !manager.has_reference()
+            })
             .map(|(owner_id, manager)| (*owner_id, Rc::clone(manager)))
             .collect();
 
@@ -419,7 +422,8 @@ impl DataEngine {
 
         // For dynamic strike ranges, request a reference price from the adapter
         // to enable instant bootstrap without waiting for the first WebSocket tick.
-        if !matches!(cmd.strike_range, StrikeRange::Fixed(_))
+        if cmd.atm_reference.is_none()
+            && !matches!(cmd.strike_range, StrikeRange::Fixed(_))
             && let Some(client_id) = self
                 .get_client(cmd.client_id.as_ref(), Some(&series_id.venue))
                 .map(|c| c.client_id)
@@ -679,7 +683,96 @@ impl DataEngine {
             .entry(series_id)
             .or_default()
             .insert(cmd.owner_id(), Rc::clone(&manager_rc));
+
+        let command = manager_rc
+            .borrow_mut()
+            .reference_command()
+            .and_then(Option::take);
+
+        if let Some(command) = command {
+            match self.subscribe_option_chain_reference(command) {
+                Ok(acquired) => {
+                    *manager_rc.borrow_mut().reference_command().unwrap() = acquired;
+                }
+                Err(e) => {
+                    manager_rc.borrow_mut().unregister_reference_handler();
+                    log::error!(
+                        "Failed to subscribe to option-chain reference for {series_id}: {e}"
+                    );
+                }
+            }
+        }
+
         Some(manager_rc)
+    }
+
+    fn subscribe_option_chain_reference(
+        &mut self,
+        mut command: SubscribeCommand,
+    ) -> anyhow::Result<Option<SubscribeCommand>> {
+        {
+            let cache = self.cache.borrow();
+            command.validate_routing(&cache)?;
+            if let SubscribeCommand::Quotes(_) | SubscribeCommand::Trades(_) = &command
+                && let Some(id) = command.instrument_ids().and_then(|ids| ids.first())
+                && id.is_synthetic()
+            {
+                cache.try_synthetic(id)?;
+            }
+        }
+
+        if let SubscribeCommand::Bars(bars) = &command {
+            let bar_type = bars.single_bar_type()?;
+            let key = bar_type.standard();
+            let continuous = self.continuous_future_subscriptions.get(&key);
+            let active_bar_type = match continuous {
+                Some(active) => Some(active.target_bar_type),
+                None => self
+                    .subscriptions_bar_aggregation
+                    .get(&key)
+                    .map(|active| active.command.single_bar_type())
+                    .transpose()?,
+            };
+
+            if let Some(active_bar_type) = active_bar_type {
+                anyhow::ensure!(
+                    bar_type == active_bar_type,
+                    "Cannot use {bar_type} as an option-chain reference with active bar aggregation {active_bar_type}",
+                );
+            }
+
+            if continuous.is_some() {
+                return Ok(Some(command));
+            }
+        }
+
+        let Some(mut wire_command) = self.prepare_subscribe_member(&command)? else {
+            return Ok(Some(command));
+        };
+
+        let Some(client) = self.get_command_client(None, wire_command.venue()) else {
+            log::debug!(
+                "Waiting for option-chain reference data without a client route: venue={:?}",
+                wire_command.venue(),
+            );
+            return Ok(None);
+        };
+
+        let client_id = Some(client.client_id());
+
+        for command in [&mut command, &mut wire_command] {
+            match command {
+                SubscribeCommand::Quotes(cmd) => cmd.client_id = client_id,
+                SubscribeCommand::Trades(cmd) => cmd.client_id = client_id,
+                SubscribeCommand::MarkPrices(cmd) => cmd.client_id = client_id,
+                SubscribeCommand::IndexPrices(cmd) => cmd.client_id = client_id,
+                SubscribeCommand::Bars(cmd) => cmd.client_id = client_id,
+                _ => unreachable!("option-chain reference command"),
+            }
+        }
+
+        client.execute_subscribe_with_retained(wire_command, command.clone(), true);
+        Ok(Some(command))
     }
 
     fn create_option_chain_manager_with_greeks_bootstrap(
@@ -857,14 +950,18 @@ impl DataEngine {
             self.unsubscribe_option_chain_feed(&command);
         }
 
+        self.drain_deferred_commands();
+
         log::info!("Unsubscribed option chain for {series_id}, owner={owner_id}");
     }
 
     fn unsubscribe_option_chain_feed(&mut self, command: &UnsubscribeCommand) {
-        if let Some(client_id) = command.client_id()
-            && let Some(client) = self.clients.get_mut(client_id)
-        {
-            client.execute_unsubscribe(command);
+        if let Some(client_id) = command.client_id() {
+            if let Some(client) = self.clients.get_mut(client_id) {
+                client.execute_unsubscribe(command);
+            }
+        } else if let Err(e) = self.prepare_unsubscribe_member(command) {
+            log::warn!("Failed to release engine-owned option-chain feed: {e}");
         }
     }
 
@@ -905,7 +1002,9 @@ impl DataEngine {
             .iter()
             .flat_map(|(series_id, managers)| {
                 managers.iter().filter_map(move |(owner_id, manager)| {
-                    (manager.borrow().client_id() == Some(client_id))
+                    manager
+                        .borrow()
+                        .uses_client(client_id)
                         .then_some((*series_id, *owner_id))
                 })
             })

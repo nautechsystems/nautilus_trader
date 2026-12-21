@@ -11,6 +11,7 @@ Released on TBD (UTC).
 - Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
 - Added `Bar::to_trade_ticks` with Python bindings to convert LAST bars into synthetic trades
 - Added `INDEX` bar prices and time bar aggregation from mark and index price updates
+- Added trade-based option chains with moving ATM references from instrument prices or completed bars
 - Added Bybit paginated unified account transaction logs in Rust and Python (#5907), thanks @salbang
 - Added Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
@@ -42,6 +43,10 @@ Released on TBD (UTC).
 - Changed `PriceType` to include `Index`. Handle the variant in exhaustive matches
 - Changed `LogEvent` to include `SetTraderId`. Handle the variant in exhaustive matches
 - Changed `PoolProfilerComparison` for fee growth and tokens owed. Handle `FeeAccountingMismatch` in exhaustive matches
+- Changed `OptionStrikeData` to allow trade-only legs. Use `quote: Some(quote)` and `trade: None` in quote-only literals
+- Changed `subscribe_option_chain` to take `leg_source` and `atm_reference`. Pass `OptionChainLegSource::Quotes`, `None`
+- Changed `SubscribeOptionChain` literals to require `leg_source` and `atm_reference`
+- Changed Python `subscribe_option_chain` to require `params` by keyword
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions

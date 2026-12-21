@@ -36,7 +36,9 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks, StrikeRange,
+        },
     },
     enums::BookType,
     identifiers::{ActorId, ClientId, ComponentId, InstrumentId, OptionSeriesId, TraderId, Venue},
@@ -2263,22 +2265,29 @@ pub trait DataActor {
     /// Subscribe to streaming [`OptionChainSlice`] snapshots for the option `series_id`.
     ///
     /// Repeated subscriptions to the same series retain the first configuration.
-    /// Unsubscribe before changing the range, interval, client, or parameters.
+    /// Unsubscribe before changing the subscription.
     ///
-    /// A requested reference price can seed ATM for a dynamic range. Forward prices in the
-    /// selected Greeks convention update ATM. See [`SubscribeOptionChain::greeks_convention`]
-    /// for the default and accepted values.
+    /// The leg price source selects quotes, trades, or both. When an explicit ATM reference
+    /// is selected, it controls ATM independently of the option legs and venue Greeks.
+    /// Otherwise, a requested reference price can seed ATM and forward prices in the selected
+    /// Greeks convention update it. See [`SubscribeOptionChain::greeks_convention`].
     ///
     /// # Errors
     ///
     /// Returns an error if the snapshot interval is zero or the Greeks convention parameter
     /// is invalid.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the subscription configuration"
+    )]
     fn subscribe_option_chain(
         &mut self,
         series_id: OptionSeriesId,
         strike_range: StrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: OptionChainLegSource,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Params>,
     ) -> anyhow::Result<()>
     where
@@ -2303,6 +2312,8 @@ pub trait DataActor {
             strike_range,
             snapshot_interval_ms,
             client_id,
+            leg_source,
+            atm_reference,
             params,
         )
     }
@@ -5834,11 +5845,13 @@ impl DataActorCore {
         strike_range: StrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: OptionChainLegSource,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Params>,
     ) -> anyhow::Result<()> {
         self.check_registered();
 
-        let subscribe = SubscribeOptionChain::new(
+        let mut subscribe = SubscribeOptionChain::new(
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -5848,6 +5861,9 @@ impl DataActorCore {
             Some(series_id.venue),
             params,
         )?;
+
+        subscribe.leg_source = leg_source;
+        subscribe.atm_reference = atm_reference;
 
         if self.add_option_chain_subscription(topic, handler, subscribe.clone()) {
             self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::OptionChain(

@@ -16,22 +16,21 @@
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
     Instrument, InstrumentAny, InstrumentId, Params, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
-    SpreadQuoteHandler, SubscribeCommand, SubscribeQuotes, TypedHandler, UUID4, UnsubscribeCommand,
-    UnsubscribeQuotes, log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs,
-    switchboard,
+    SpreadQuoteHandler, SubscribeCommand, SubscribeQuotes, TypedHandler, UUID4, UnsubscribeQuotes,
+    log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs, switchboard,
 };
 
 impl DataEngine {
-    pub(super) fn subscribe_spread_quotes(&mut self, cmd: &SubscribeQuotes) {
+    pub(super) fn subscribe_spread_quotes(&mut self, cmd: &SubscribeQuotes, acquire: bool) {
         let instrument_id = cmd
             .single_instrument_id()
             .expect("spread quote routing has one instrument per member");
 
         if let Some(state) = self.spread_quote_states.get_mut(&instrument_id) {
-            state.owners += 1;
+            state.owners += usize::from(acquire);
             let sources = state.sources.clone();
             for source in sources {
-                self.execute(DataCommand::Subscribe(source));
+                self.retry_source_subscription(source);
             }
 
             return;
@@ -143,7 +142,6 @@ impl DataEngine {
                 aggregator,
                 handlers,
                 owners: 1,
-                command: cmd.clone(),
                 sources: source_commands.clone(),
             },
         );
@@ -168,30 +166,20 @@ impl DataEngine {
             return;
         }
 
-        let Some((subscribe, leg_ids)) = self.stop_spread_quote_aggregation(instrument_id) else {
+        let Some(sources) = self.stop_spread_quote_aggregation(instrument_id) else {
             return;
         };
 
-        for leg_id in leg_ids {
-            let unsubscribe = UnsubscribeQuotes::new(
-                leg_id,
-                subscribe.client_id,
-                subscribe.venue,
-                UUID4::new(),
-                cmd.ts_init,
-                Some(subscribe.command_id),
-                subscribe.params.clone(),
-            );
-            self.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
-                unsubscribe,
-            )));
+        for source in sources {
+            let correlation_id = source.correlation_id();
+            self.release_source_subscription(source, cmd.ts_init, correlation_id);
         }
     }
 
     pub(super) fn stop_spread_quote_aggregation(
         &mut self,
         spread_instrument_id: InstrumentId,
-    ) -> Option<(SubscribeQuotes, Vec<InstrumentId>)> {
+    ) -> Option<Vec<SubscribeCommand>> {
         let Some(state) = self.spread_quote_states.remove(&spread_instrument_id) else {
             log::warn!("Cannot stop spread quote aggregation: no state for {spread_instrument_id}");
             return None;
@@ -200,14 +188,12 @@ impl DataEngine {
         state.aggregator.borrow_mut().stop_timer();
         state.aggregator.borrow_mut().set_running(false);
 
-        let mut leg_ids = Vec::with_capacity(state.handlers.len());
         for (leg_id, handler) in state.handlers {
             let topic = switchboard::get_quotes_topic(leg_id);
             msgbus::unsubscribe_quotes(topic.into(), &handler);
-            leg_ids.push(leg_id);
         }
 
-        Some((state.command, leg_ids))
+        Some(state.sources)
     }
 }
 
@@ -238,6 +224,5 @@ pub(super) struct SpreadQuoteState {
     pub(super) aggregator: Rc<RefCell<SpreadQuoteAggregator>>,
     handlers: Vec<(InstrumentId, TypedHandler<QuoteTick>)>,
     owners: usize,
-    command: SubscribeQuotes,
     sources: Vec<SubscribeCommand>,
 }

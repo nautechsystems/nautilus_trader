@@ -20,14 +20,35 @@ use pyo3::prelude::*;
 
 use crate::{
     data::{
-        QuoteTick,
+        BarType, QuoteTick, TradeTick,
         greeks::OptionGreekValues,
-        option_chain::{OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange},
+        option_chain::{
+            OptionChainReference, OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange,
+        },
     },
-    enums::GreeksConvention,
+    enums::{GreeksConvention, PriceType},
     identifiers::{InstrumentId, OptionSeriesId},
     types::Price,
 };
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl OptionChainReference {
+    /// Selects a market data price for the instrument.
+    #[staticmethod]
+    fn price(instrument_id: InstrumentId, price_type: PriceType) -> Self {
+        Self::Price {
+            instrument_id,
+            price_type,
+        }
+    }
+
+    /// Selects the close of a completed bar.
+    #[staticmethod]
+    fn bar(bar_type: BarType) -> Self {
+        Self::Bar { bar_type }
+    }
+}
 
 /// Python wrapper for `StrikeRange` (complex enum).
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
@@ -237,17 +258,35 @@ impl OptionGreeks {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl OptionStrikeData {
-    /// Combined quote and Greeks data for a single strike in an option chain.
+    /// Observed market data for a single strike in an option chain.
     #[new]
-    #[pyo3(signature = (quote, greeks=None))]
-    fn py_new(quote: QuoteTick, greeks: Option<OptionGreeks>) -> Self {
-        Self { quote, greeks }
+    #[pyo3(signature = (quote=None, greeks=None, *, trade=None))]
+    fn py_new(
+        quote: Option<QuoteTick>,
+        greeks: Option<OptionGreeks>,
+        trade: Option<TradeTick>,
+    ) -> PyResult<Self> {
+        if quote.is_none() && trade.is_none() {
+            return Err(to_pyvalue_err("A strike requires a quote or trade"));
+        }
+
+        Ok(Self {
+            quote,
+            trade,
+            greeks,
+        })
     }
 
     #[getter]
     #[pyo3(name = "quote")]
-    fn py_quote(&self) -> QuoteTick {
+    fn py_quote(&self) -> Option<QuoteTick> {
         self.quote
+    }
+
+    #[getter]
+    #[pyo3(name = "trade")]
+    fn py_trade(&self) -> Option<TradeTick> {
+        self.trade
     }
 
     #[getter]
@@ -258,8 +297,8 @@ impl OptionStrikeData {
 
     fn __repr__(&self) -> String {
         format!(
-            "OptionStrikeData(quote={}, greeks={:?})",
-            self.quote, self.greeks
+            "OptionStrikeData(quote={:?}, trade={:?}, greeks={:?})",
+            self.quote, self.trade, self.greeks
         )
     }
 }
