@@ -39,6 +39,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
+use futures_util::future::OptionFuture;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
     clients::DataClient,
@@ -81,6 +82,7 @@ use crate::{
     data::DeribitDataClient,
     data_types::DeribitBookSummary,
     http::models::DeribitProductType,
+    websocket::error::DeribitWsError,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -204,6 +206,7 @@ struct TestServerState {
     subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
     auth_request_count: Arc<AtomicUsize>,
+    auth_response_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     disconnect_trigger: Arc<AtomicBool>,
     // When true, public/get_instrument responds with a JSON-RPC error,
     // exercising the lazy-load HTTP-failure path.
@@ -721,6 +724,9 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     }
                     Some("public/auth") => {
                         state.auth_request_count.fetch_add(1, Ordering::Relaxed);
+                        let gate = state.auth_response_gate.lock().await.take();
+                        let _ = OptionFuture::from(gate).await;
+
                         if state.fail_auth.load(Ordering::SeqCst) {
                             let auth_error = json!({
                                 "jsonrpc": "2.0",
@@ -1081,15 +1087,28 @@ async fn test_data_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::public(false, false)]
+#[case::authenticated(true, false)]
+#[case::reauthentication_failed(true, true)]
 #[tokio::test]
-async fn test_data_connect_waits_for_replacement_socket() {
+async fn test_data_connect_waits_for_replacement_socket(
+    #[case] authenticated: bool,
+    #[case] fail_reauth: bool,
+) {
     let (addr, state) = start_test_server().await.unwrap();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let mut config = create_test_config(addr);
     config.update_instruments_interval_mins = 0;
+    if authenticated {
+        config.api_key = Some("test_api_key".into());
+        config.api_secret = Some("test_api_secret".into());
+    }
+
     let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    assert!(!client.is_connected());
     client.connect().await.unwrap();
+    assert!(client.is_connected());
     wait_until_async(
         || async { *state.connection_count.lock().await == 1 },
         TEST_TIMEOUT,
@@ -1108,40 +1127,47 @@ async fn test_data_connect_waits_for_replacement_socket() {
     )
     .await;
 
-    let attempts_while_down = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+    assert!(!client.is_connected());
+    assert!(client.is_disconnected());
 
-    {
-        let connect_again = client.connect();
-        let mut connect_again = std::pin::pin!(connect_again);
-        tokio::select! {
-            biased;
-            result = connect_again.as_mut() => {
-                panic!("connect returned while the socket was down: {result:?}");
-            }
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
-        assert_eq!(
-            state.ws_upgrade_attempts.load(Ordering::SeqCst),
-            attempts_while_down
-        );
-        assert_eq!(*state.connection_count.lock().await, 0);
+    let (release_auth, auth_gate) = tokio::sync::oneshot::channel();
+    *state.auth_response_gate.lock().await = Some(auth_gate);
+    state.fail_auth.store(fail_reauth, Ordering::SeqCst);
 
+    let result = {
+        let mut connect_again = std::pin::pin!(client.connect());
+        assert!(futures_util::poll!(connect_again.as_mut()).is_pending());
         state.disconnect_trigger.store(false, Ordering::SeqCst);
         state.hold_ws_upgrades.store(false, Ordering::SeqCst);
-        let result = tokio::time::timeout(Duration::from_secs(12), connect_again).await;
-        assert!(
-            result.is_ok(),
-            "timed out waiting for the replacement socket, attempts={}, connections={}",
-            state.ws_upgrade_attempts.load(Ordering::SeqCst),
-            *state.connection_count.lock().await
-        );
-        let result = result.unwrap();
-        assert!(
-            result.is_ok(),
-            "replacement wait failed: {result:?}, attempts={}, connections={}",
-            state.ws_upgrade_attempts.load(Ordering::SeqCst),
-            *state.connection_count.lock().await
-        );
+
+        if authenticated {
+            tokio::select! {
+                biased;
+                result = connect_again.as_mut() => panic!("connect returned before authentication: {result:?}"),
+                () = wait_until_async(
+                    || async { state.auth_request_count.load(Ordering::Relaxed) == 2 },
+                    TEST_TIMEOUT,
+                ) => {},
+            }
+            assert!(
+                futures_util::poll!(connect_again.as_mut()).is_pending(),
+                "connect returned before authentication"
+            );
+            release_auth.send(()).unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(12), connect_again)
+            .await
+            .unwrap()
+    };
+
+    if fail_reauth {
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<DeribitWsError>(),
+            Some(DeribitWsError::Authentication(reason)) if reason == "WebSocket re-authentication failed"
+        ));
+    } else {
+        result.unwrap();
     }
 
     wait_until_async(
@@ -1149,8 +1175,18 @@ async fn test_data_connect_waits_for_replacement_socket() {
         TEST_TIMEOUT,
     )
     .await;
-    assert!(client.is_connected());
+    assert_eq!(
+        state.ws_upgrade_attempts.load(Ordering::SeqCst),
+        attempts_after_connect + 1
+    );
+    assert_eq!(client.is_connected(), !fail_reauth);
     client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        TEST_TIMEOUT,
+    )
+    .await;
 }
 
 #[rstest]

@@ -79,7 +79,7 @@ use nautilus_deribit::{
         client::DeribitHttpClient,
         models::{DeribitCurrency, DeribitProductType},
     },
-    websocket::enums::DeribitWsMethod,
+    websocket::{enums::DeribitWsMethod, error::DeribitWsError},
 };
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -1443,7 +1443,9 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, client.account_id());
+    assert!(!client.is_connected());
     client.connect().await.unwrap();
+    assert!(client.is_connected());
     wait_until_async(
         || async { *state.connection_count.lock().await == 1 },
         Duration::from_secs(10),
@@ -1462,7 +1464,8 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
     )
     .await;
 
-    let attempts_while_down = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+    assert!(!client.is_connected());
+
     let initial_subscriptions = state.subscriptions.lock().await.len();
     let (release_auth, auth_gate) = tokio::sync::oneshot::channel();
     let (release_subscription, subscription_gate) = tokio::sync::oneshot::channel();
@@ -1473,21 +1476,8 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
         .store(omit_portfolio_ack, Ordering::Relaxed);
 
     {
-        let connect_again = client.connect();
-        let mut connect_again = std::pin::pin!(connect_again);
-        tokio::select! {
-            biased;
-            result = connect_again.as_mut() => {
-                panic!("connect returned while the socket was down: {result:?}");
-            }
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
-        assert_eq!(
-            state.ws_upgrade_attempts.load(Ordering::SeqCst),
-            attempts_while_down
-        );
-        assert_eq!(*state.connection_count.lock().await, 0);
-
+        let mut connect_again = std::pin::pin!(client.connect());
+        assert!(futures_util::poll!(connect_again.as_mut()).is_pending());
         state.disconnect_trigger.store(false, Ordering::SeqCst);
         state.hold_ws_upgrades.store(false, Ordering::SeqCst);
 
@@ -1496,13 +1486,12 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
             result = connect_again.as_mut() => panic!("connect returned before authentication: {result:?}"),
             () = wait_until_async(
                 || async { state.auth_request_count.load(Ordering::Relaxed) == 2 },
-                Duration::from_secs(5),
+                Duration::from_secs(10),
             ) => {},
         }
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), connect_again.as_mut())
-                .await
-                .is_err()
+            futures_util::poll!(connect_again.as_mut()).is_pending(),
+            "connect returned before authentication"
         );
         release_auth.send(()).unwrap();
 
@@ -1510,29 +1499,27 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
             biased;
             result = connect_again.as_mut() => panic!("connect returned before private subscriptions: {result:?}"),
             () = wait_until_async(
-                || async { state.subscriptions.lock().await.len() > initial_subscriptions },
+                || async { state.subscriptions.lock().await.len() == initial_subscriptions + 3 },
                 Duration::from_secs(5),
             ) => {},
         }
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), connect_again.as_mut())
-                .await
-                .is_err()
+            futures_util::poll!(connect_again.as_mut()).is_pending(),
+            "connect returned before private subscription acknowledgments"
         );
         release_subscription.send(()).unwrap();
 
+        let result = tokio::time::timeout(Duration::from_secs(15), connect_again)
+            .await
+            .expect("repeated connect exceeded its deadline");
+
         if omit_portfolio_ack {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), connect_again)
-                    .await
-                    .is_err(),
-                "connect returned with only order and trade acknowledgments"
-            );
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<DeribitWsError>(),
+                Some(DeribitWsError::Timeout(reason)) if reason == "WebSocket session did not become ready"
+            ));
         } else {
-            tokio::time::timeout(Duration::from_secs(8), connect_again)
-                .await
-                .expect("timed out waiting for the replacement socket")
-                .unwrap();
+            result.unwrap();
         }
     }
 
@@ -1541,8 +1528,18 @@ async fn test_exec_connect_waits_for_replacement_socket(#[case] omit_portfolio_a
         Duration::from_secs(10),
     )
     .await;
-    assert!(client.is_connected());
+    assert_eq!(
+        state.ws_upgrade_attempts.load(Ordering::SeqCst),
+        attempts_after_connect + 1
+    );
+    assert_eq!(client.is_connected(), !omit_portfolio_ack);
     client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(10),
+    )
+    .await;
 }
 
 #[rstest]

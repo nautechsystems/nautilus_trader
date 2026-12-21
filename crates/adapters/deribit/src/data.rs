@@ -869,7 +869,11 @@ impl DataClient for DeribitDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.session_established.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::Acquire)
+            && self
+                .ws_client
+                .as_ref()
+                .is_some_and(DeribitWebSocketClient::is_session_ready)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -877,16 +881,18 @@ impl DataClient for DeribitDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected() && self.session_tasks.is_open() && self.command_tasks.is_open() {
-            // Wait for the shared client's replacement instead of opening another socket
-            let Some(ws) = self.ws_client.as_ref() else {
+        if self.session_established.load(Ordering::Acquire)
+            && self.session_tasks.is_open()
+            && self.command_tasks.is_open()
+        {
+            let Some(ws_client) = self.ws_client.as_ref() else {
                 anyhow::bail!("WebSocket client not initialized");
             };
 
-            return ws
-                .await_transport_active()
+            return ws_client
+                .await_session_ready()
                 .await
-                .context("WebSocket failed to become active");
+                .context("WebSocket failed to become ready");
         }
 
         self.prepare_task_groups().await?;
@@ -921,56 +927,40 @@ impl DataClient for DeribitDataClient {
         let mark_price_subs = self.mark_price_subs.clone();
         let index_price_subs = self.index_price_subs.clone();
         let option_greeks_subs = self.option_greeks_subs.clone();
-        let ws = self.ws_client_mut()?;
-        ws.set_mark_price_subs(mark_price_subs);
-        ws.set_index_price_subs(index_price_subs);
-        ws.set_option_greeks_subs(option_greeks_subs);
 
-        // Connect WebSocket and wait until active
-        ws.connect().await.context("failed to connect WebSocket")?;
-        let activation_result = async {
-            ws.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS)
+        let session_result = async {
+            let ws_client = self.ws_client_mut()?;
+            ws_client.set_mark_price_subs(mark_price_subs);
+            ws_client.set_index_price_subs(index_price_subs);
+            ws_client.set_option_greeks_subs(option_greeks_subs);
+            ws_client
+                .connect()
+                .await
+                .context("failed to connect WebSocket")?;
+            ws_client
+                .wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS)
                 .await
                 .context("WebSocket failed to become active")?;
 
             // Authenticate if credentials are configured (required for raw streams)
-            if ws.has_credentials() {
-                ws.authenticate_session(DERIBIT_DATA_SESSION_NAME)
+            if ws_client.has_credentials() {
+                ws_client
+                    .authenticate_session(DERIBIT_DATA_SESSION_NAME)
                     .await
                     .context("failed to authenticate WebSocket")?;
                 log_debug!("WebSocket authenticated");
             }
+
+            let stream = ws_client.stream()?;
+            self.spawn_stream_task(stream)?;
+            self.spawn_instrument_refresh()?;
+            self.ws_client_mut()?.await_session_ready().await?;
+
             Ok::<(), anyhow::Error>(())
         }
         .await;
 
-        if let Err(e) = activation_result {
-            if let Err(teardown_error) = self.teardown_partial_connect().await {
-                return Err(e.context(format!(
-                    "Deribit data startup teardown failed: {teardown_error}"
-                )));
-            }
-            return Err(e);
-        }
-
-        // Get the stream and spawn processing task
-        let stream_result = self.ws_client_mut().and_then(|ws| Ok(ws.stream()?));
-        let stream = match stream_result {
-            Ok(stream) => stream,
-            Err(e) => {
-                if let Err(teardown_error) = self.teardown_partial_connect().await {
-                    return Err(e.context(format!(
-                        "Deribit data startup teardown failed: {teardown_error}"
-                    )));
-                }
-                return Err(e);
-            }
-        };
-
-        if let Err(e) = self
-            .spawn_stream_task(stream)
-            .and_then(|()| self.spawn_instrument_refresh())
-        {
+        if let Err(e) = session_result {
             if let Err(teardown_error) = self.teardown_partial_connect().await {
                 return Err(e.context(format!(
                     "Deribit data startup teardown failed: {teardown_error}"

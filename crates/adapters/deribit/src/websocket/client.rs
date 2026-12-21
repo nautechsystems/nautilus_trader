@@ -413,54 +413,66 @@ impl DeribitWebSocketClient {
         &self.cancellation_token
     }
 
-    /// Waits up to [`TRANSPORT_ACTIVE_TIMEOUT_SECS`] for the existing transport to become active.
-    ///
-    /// Does not open a socket.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the transport does not become active within that timeout.
-    pub(crate) async fn await_transport_active(&self) -> DeribitWsResult<()> {
-        if self.is_active() {
-            return Ok(());
+    pub(crate) fn is_session_ready(&self) -> bool {
+        if !self.is_active() || self.signal.load(Ordering::Relaxed) {
+            return false;
         }
 
-        self.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS).await
+        let Some(session) = &self.private_session else {
+            return !self.has_credentials() && self.account_id.is_none();
+        };
+
+        let epoch = session.transport_epoch.load(Ordering::Acquire);
+        let authenticated =
+            *session.authentication.borrow() == PrivateAuthentication::Authenticated(epoch);
+
+        authenticated
+            && self.is_authenticated()
+            && (self.account_id.is_none() || self.private_subscriptions_confirmed())
+            && self.is_active()
+            && session.transport_epoch.load(Ordering::Acquire) == epoch
     }
 
-    pub(crate) async fn await_private_session(&self) -> DeribitWsResult<()> {
-        let session = self.private_session.as_ref().ok_or_else(|| {
-            DeribitWsError::ClientError(
-                "Private WebSocket transport is not initialized".to_string(),
-            )
-        })?;
-
+    pub(crate) async fn await_session_ready(&self) -> DeribitWsResult<()> {
         let timeout = Duration::from_secs_f64(TRANSPORT_ACTIVE_TIMEOUT_SECS);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out =
+            || DeribitWsError::Timeout("WebSocket session did not become ready".to_string());
 
-        tokio::time::timeout(timeout, async {
-            loop {
-                if self.private_session_ready(session) {
-                    return;
+        tokio::time::timeout_at(deadline, async {
+            while !self.is_session_ready() {
+                if self.is_closed() || self.signal.load(Ordering::Relaxed) {
+                    return Err(DeribitWsError::NotConnected);
+                }
+
+                if self.private_session.as_ref().is_some_and(|session| {
+                    let epoch = session.transport_epoch.load(Ordering::Acquire);
+                    let failed =
+                        *session.authentication.borrow() == PrivateAuthentication::Failed(epoch);
+
+                    failed
+                        && self.is_active()
+                        && session.transport_epoch.load(Ordering::Acquire) == epoch
+                }) {
+                    return Err(DeribitWsError::Authentication(
+                        "WebSocket re-authentication failed".to_string(),
+                    ));
                 }
 
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+
+            if tokio::time::Instant::now() >= deadline {
+                Err(timed_out())
+            } else {
+                Ok(())
+            }
         })
         .await
-        .map_err(|_| {
-            DeribitWsError::Timeout("Private WebSocket session did not become ready".to_string())
-        })
+        .map_err(|_| timed_out())?
     }
 
-    fn private_session_ready(&self, session: &PrivateSession) -> bool {
-        let epoch = session.transport_epoch.load(Ordering::Acquire);
-        if *session.authentication.borrow() != PrivateAuthentication::Authenticated(epoch)
-            || !self.is_active()
-            || !self.is_authenticated()
-        {
-            return false;
-        }
-
+    fn private_subscriptions_confirmed(&self) -> bool {
         let confirmed = self.subscriptions_state.confirmed();
         [
             USER_ORDERS_CHANNEL,
@@ -473,8 +485,7 @@ impl DeribitWebSocketClient {
             confirmed
                 .get(&Ustr::from(channel))
                 .is_some_and(|symbols| symbols.contains(&Ustr::from(symbol.unwrap_or_default())))
-        }) && self.is_active()
-            && session.transport_epoch.load(Ordering::Acquire) == epoch
+        })
     }
 
     /// Waits until the client is active or timeout expires.
@@ -965,7 +976,7 @@ impl DeribitWebSocketClient {
         transport: &WebSocketClient,
         handler: DeribitWsFeedHandler,
     ) -> DeribitWsFeedHandler {
-        if self.account_id.is_none() || self.credential.is_none() {
+        if !self.has_credentials() {
             self.private_session = None;
             return handler;
         }
@@ -986,7 +997,7 @@ impl DeribitWebSocketClient {
     ) -> anyhow::Result<(WebSocketClient, SocketMessages)> {
         let state_sink = self.socket_control.as_ref().map(SocketControl::sink);
 
-        if self.account_id.is_some() && self.credential.is_some() {
+        if self.has_credentials() {
             let (handler, rx) = channel_epoch_message_handler();
             let transport = WebSocketClient::epoch_builder()
                 .config(config)
@@ -2722,36 +2733,76 @@ mod tests {
     }
 
     #[rstest]
-    fn test_private_session_rejects_previous_socket_acknowledgments() {
-        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
-
+    #[case::data(false)]
+    #[case::execution(true)]
+    fn test_session_ready_rejects_previous_socket_acknowledgments(#[case] execution: bool) {
+        let mut client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (authentication, status) =
             tokio::sync::watch::channel(PrivateAuthentication::Authenticated(0));
-
-        let session = PrivateSession {
+        client.private_session = Some(PrivateSession {
             transport_epoch: Arc::new(AtomicU64::new(1)),
             authentication: status,
-        };
+        });
 
         client
             .connection_mode
             .load()
             .store(ConnectionMode::Active.as_u8(), Ordering::Release);
         client.auth_tracker.succeed();
-        for channel in [
-            USER_ORDERS_CHANNEL,
-            USER_TRADES_CHANNEL,
-            USER_PORTFOLIO_CHANNEL,
-        ] {
-            client.subscriptions_state.mark_subscribe(channel);
-            client.subscriptions_state.confirm_subscribe(channel);
+        if execution {
+            client.set_account_id(AccountId::from("DERIBIT-001"));
+            for channel in [
+                USER_ORDERS_CHANNEL,
+                USER_TRADES_CHANNEL,
+                USER_PORTFOLIO_CHANNEL,
+            ] {
+                client.subscriptions_state.mark_subscribe(channel);
+                client.subscriptions_state.confirm_subscribe(channel);
+            }
         }
 
-        assert!(!client.private_session_ready(&session));
+        assert!(!client.is_session_ready());
 
         authentication.send_replace(PrivateAuthentication::Authenticated(1));
 
-        assert!(client.private_session_ready(&session));
+        assert!(client.is_session_ready());
+    }
+
+    #[rstest]
+    #[case::disconnect(ConnectionMode::Disconnect)]
+    #[case::closed(ConnectionMode::Closed)]
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_for_session_ready_rejects_terminal_transport(#[case] mode: ConnectionMode) {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        client
+            .connection_mode
+            .load()
+            .store(mode.as_u8(), Ordering::Release);
+
+        assert!(matches!(
+            client.await_session_ready().await,
+            Err(DeribitWsError::NotConnected)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_for_session_ready_rejects_late_recovery() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let mode = client.connection_mode.load();
+        mode.store(ConnectionMode::Reconnect.as_u8(), Ordering::Release);
+        let mut ready = std::pin::pin!(client.await_session_ready());
+        assert!(futures_util::poll!(ready.as_mut()).is_pending());
+
+        let elapsed =
+            Duration::from_secs_f64(TRANSPORT_ACTIVE_TIMEOUT_SECS) + Duration::from_millis(1);
+        tokio::time::advance(elapsed).await;
+        mode.store(ConnectionMode::Active.as_u8(), Ordering::Release);
+
+        assert!(matches!(
+            ready.await,
+            Err(DeribitWsError::Timeout(reason)) if reason == "WebSocket session did not become ready"
+        ));
     }
 
     #[rstest]

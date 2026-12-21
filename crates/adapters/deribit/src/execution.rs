@@ -302,13 +302,6 @@ impl DeribitExecutionClient {
             return Ok(false);
         }
 
-        if !self.ws_client.is_active() {
-            self.ws_client
-                .await_transport_active()
-                .await
-                .context("WebSocket failed to become active")?;
-        }
-
         let account_missing = self.core.cache().account(&self.core.account_id).is_none();
         if account_missing {
             self.initialize_account().await?;
@@ -326,7 +319,7 @@ impl DeribitExecutionClient {
             self.load_account_instruments(false).await;
         }
 
-        self.ws_client.await_private_session().await?;
+        self.ws_client.await_session_ready().await?;
 
         Ok(true)
     }
@@ -908,7 +901,7 @@ impl DeribitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeribitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.session_established()
+        self.core.session_established() && self.ws_client.is_session_ready()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1102,11 +1095,10 @@ impl ExecutionClient for DeribitExecutionClient {
             }
 
             log::debug!("Subscribed to user order, trade, and portfolio updates");
-            self.ws_client.await_private_session().await?;
-
             // Spawn stream handler to dispatch WebSocket messages to the execution engine
             let stream = self.ws_client.stream()?;
             self.spawn_stream_handler(stream)?;
+            self.ws_client.await_session_ready().await?;
             self.start_delivery_timer()?;
 
             Ok::<(), anyhow::Error>(())

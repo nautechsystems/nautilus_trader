@@ -976,6 +976,17 @@ This session-based approach allows:
 - Isolated failure domains (data auth failure does not affect execution).
 - Clear audit trail in Deribit's session logs.
 
+### Connection readiness
+
+`is_connected()` requires an active WebSocket. When credentials are configured, the data client also
+requires successful authentication on that socket. The execution client requires authentication and
+confirmation of the order, trade, and portfolio subscriptions. If re-authentication fails, public
+feeds can resume while the credentialed client remains unready.
+
+A repeated `connect()` uses the existing session. After any required account or instrument bootstrap,
+it waits up to 10 seconds for WebSocket readiness. It returns an error if the transport closes,
+re-authentication exhausts its retries, or the wait times out.
+
 ### Best practices
 
 The adapter follows Deribit's
@@ -1148,12 +1159,10 @@ See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-his
 position as flat.
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
-account to appear in the engine cache. Connect fails if the account is still missing. If the private
-WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
-confirm its order, trade, and portfolio subscriptions.
+account to appear in the engine cache. Connect fails if the account is still missing.
 
-Once the replacement private WebSocket connects, the execution client can defer reduce-only orders
-until that connection authenticates. It rejects an unsent order if the connection drops or
+After the private WebSocket reconnects, the execution client can defer reduce-only orders
+until the replacement socket authenticates. It rejects an unsent order if the connection drops or
 re-authentication fails after its retries or times out.
 During [live node shutdown](../concepts/live.md#submission-recovery-at-shutdown), `delay_post_stop`
 limits when the client can dispatch deferred orders. The client rejects orders still waiting at
@@ -1166,9 +1175,10 @@ not fetch missing definitions.
 
 After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
 even if they are cached. A new connection after stop also reloads the instruments needed by current
-account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
-disconnected. A connected client keeps its definitions to decode order and fill updates and
-republishes retained account definitions missing from the engine cache on the next connect.
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches when the client
+has no established session. A client that retains its session keeps its definitions to decode
+order and fill updates. It republishes retained account definitions missing from the engine cache
+on the next connect.
 
 ### Production configuration
 
