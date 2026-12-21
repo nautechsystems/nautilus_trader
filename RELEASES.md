@@ -11,15 +11,17 @@ Released on TBD (UTC).
 - Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
 - Added `Bar::to_trade_ticks` with Python bindings to convert LAST bars into synthetic trades
 - Added `INDEX` bar prices and time bar aggregation from mark and index price updates
-- Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Bybit paginated unified account transaction logs in Rust and Python (#5907), thanks @salbang
+- Added Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
+- Added Hyperliquid builder dex allowlist for perpetual execution and reconciliation (#5928), thanks @rannamets
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
 - Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
 - Added Lighter Core binary options limit and market order execution and taker-delay handling
 - Added Lighter Core binary options collateral accounting and zero-fee settlement fill parsing
 - Added Lighter Core binary options position reporting, reconciliation, and collateral reserve sync
 - Added Lighter integrator fee ticks to reported fill commission calculations across markets
-- Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
+- Added Lighter Core opt-in binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
@@ -44,6 +46,8 @@ Released on TBD (UTC).
 - Changed live startup and `ExecutionManager` to reject origin conflicts. Check cached IDs and config, thanks @Tickwhiz
 - Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
 - Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` and `RequestNotSent` in exhaustive matches
+- Changed Hyperliquid execution config literals. Set `perp_dexes` to `None` for all dexes (#5928), thanks @rannamets
+- Changed Kalshi `KalshiWsMessage` to add `EventFinalized`. Update exhaustive matches (#5927), thanks @wangschien
 - Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
 - Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
 - Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
@@ -71,6 +75,7 @@ Released on TBD (UTC).
 - Fixed node disposal skipping remaining components after hook failures and swallowing cleanup errors
 - Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
 - Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
+- Fixed live reconciliation skipping later fills after trade corrections (#5942), thanks @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
 - Fixed synthetic bid and ask prices for formulas such as spreads and ratios
@@ -78,6 +83,8 @@ Released on TBD (UTC).
 - Fixed internal bar aggregation failing to start for synthetic instruments
 - Fixed `RIGHT_OPEN` backtest time bars including ticks at the close (#4681)
 - Fixed live time bars mixing ticks across intervals when timer and data dispatch are out of order
+- Fixed live time bars reaching indicators before historical bars during actor warmup (#5903), thanks @madebymlai
+- Fixed grouped data requests completing before queued warmup bars finished replaying (#5953), thanks @madebymlai
 - Fixed synthetic formulas treating numeric component IDs as constants
 - Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
 - Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
@@ -97,15 +104,25 @@ Released on TBD (UTC).
 - Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
+- Fixed Bybit reconciliation missing older working orders outside the lookback window (#5920), thanks @yutianjiang39
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Databento failing to log Python callback errors mistaken for `asyncio.CancelledError`
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
-- Fixed duplicate fills and lost venue trade IDs and fees for Lighter orders filled during mass-status collection
+- Fixed Hyperliquid reconciliation inferring fills at the limit price for untracked orders (#5917), thanks @imbolc
+- Fixed Hyperliquid reconnects duplicating subscriptions or restoring topics pending removal (#5896), thanks @imbolc
+- Fixed Hyperliquid unrelated WebSocket errors resetting compact order books (#5950), thanks @imbolc
+- Fixed Kalshi recovery attributing fills to the wrong orders (#5891), thanks @wangschien
+- Fixed Kalshi lifecycle sequence gaps caused by `event_finalized` messages (#5927), thanks @wangschien
+- Fixed Kalshi WebSocket connections failing to detect silent peers (#5955), thanks @wangschien
+- Fixed Kalshi ticker subscription rejections interrupting unrelated order books (#5956), thanks @wangschien
+- Fixed Kalshi recovery delaying fill notices and disconnect handling during HTTP reads (#5988), thanks @wangschien
+- Fixed Kraken Futures submission handling for confirmed refusals and ambiguous outcomes (#5960), thanks @zhaow-de
+- Fixed Lighter duplicate fills and lost venue trade IDs and fees for orders filled during mass-status collection
 - Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
 - Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
-- Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
+- Fixed OKX rejected reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
-- Fixed failed Polymarket data requests remaining pending (#5883), thanks for reporting @SaneSanders
+- Fixed Polymarket failed data requests remaining pending (#5883), thanks for reporting @SaneSanders
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 - Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
 - Fixed Binance Spot losing trade IDs and fees when status precedes fills, thanks for reporting @oxarbitrage
@@ -121,6 +138,8 @@ Released on TBD (UTC).
 - Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
 - Fixed Polymarket fill reports and mass status dropping fills in window boundary seconds
 - Fixed Polymarket backtests crediting legacy maker rebates on Gamma-derived instruments
+- Fixed Polymarket dropping taker fills with maker matches when the top-level price is 0 or 1 (#5951), thanks @SoYuCry
+- Fixed Polymarket recovery rejecting confirmed buy fills above the signed quantity (#5962), thanks @SoYuCry
 
 ### Internal Improvements
 
@@ -128,6 +147,9 @@ Released on TBD (UTC).
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
 - Optimized order book snapshot export, market-by-order deletion, and price grouping
+- Optimized Kalshi open-only order status reports by fetching only resting orders (#5958), thanks @wangschien
+- Optimized Kalshi targeted order status reports with direct venue order ID lookups (#5959), thanks @wangschien
+- Optimized Polymarket WebSocket market decoding and price grid checks (#5965), thanks @imbolc
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4
