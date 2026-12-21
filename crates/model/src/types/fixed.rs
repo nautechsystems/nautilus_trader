@@ -869,7 +869,11 @@ pub fn mantissa_exponent_to_fixed_i128(
     };
 
     let scale_after_rounding = frac_digits.min(precision_i16);
-    let scale_exp = target_scale - scale_after_rounding;
+    let scale_exp = (target_scale - scale_after_rounding).cast_unsigned();
+    if scale_exp == 0 {
+        return Ok(mantissa);
+    }
+
     if scale_exp > 38 {
         return Err(CorrectnessError::PredicateViolation {
             message: format!(
@@ -878,14 +882,16 @@ pub fn mantissa_exponent_to_fixed_i128(
         });
     }
 
-    if scale_exp >= 0 {
-        mantissa.checked_mul(10_i128.pow(u32::from(scale_exp.cast_unsigned())))
-    } else {
-        Some(mantissa / 10_i128.pow(u32::from((-scale_exp).cast_unsigned())))
-    }
-    .ok_or_else(|| CorrectnessError::PredicateViolation {
-        message: "Overflow when scaling mantissa to fixed precision".to_string(),
-    })
+    let scale = POWERS_OF_10.get(usize::from(scale_exp)).map_or_else(
+        || 10_i128.pow(u32::from(scale_exp)),
+        |&scale| i128::from(scale),
+    );
+
+    mantissa
+        .checked_mul(scale)
+        .ok_or_else(|| CorrectnessError::PredicateViolation {
+            message: "Overflow when scaling mantissa to fixed precision".to_string(),
+        })
 }
 
 pub(crate) fn mantissa_exponent_to_raw_checked<R>(
