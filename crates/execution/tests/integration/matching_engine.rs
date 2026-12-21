@@ -27068,6 +27068,7 @@ fn test_reduce_only_oto_exit_flattening_position_cancels_entry_remainder(
         engine_config(),
     );
     submit_orders(&mut engine, account_id, orders.to_vec());
+
     let exit_price = if stop { "50.00" } else { "3000.00" };
 
     run_with_dispatch(&mut engine, deferred, |engine| {
@@ -27132,6 +27133,7 @@ fn test_reduce_only_oto_exit_flattening_position_with_exit_on_another_instrument
         .build();
     let (mut engine, cache, _handler) = bracket_engine(&instrument, engine_config());
     cache.borrow_mut().add_instrument(other.clone()).unwrap();
+
     let mut other_engine = CachingEngine {
         engine: OrderMatchingEngine::new(
             other.clone(),
@@ -27147,6 +27149,7 @@ fn test_reduce_only_oto_exit_flattening_position_with_exit_on_another_instrument
         ),
         cache: cache.clone(),
     };
+
     let matching_orders = MatchingOrders::default();
     engine.set_matching_orders(matching_orders.clone());
     other_engine.set_matching_orders(matching_orders.clone());
@@ -27170,11 +27173,11 @@ fn test_reduce_only_oto_exit_flattening_position_with_exit_on_another_instrument
     route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
     submit_exit_on_another_instrument(&mut other_engine, &cache, account_id, None);
     route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
-
     if cancel_other_exit {
         other_engine.process_cancel(&cancel_bracket_order(&other, BRACKET_TP_ID), account_id);
         route_oto_releases(&matching_orders, &mut engine, &mut other_engine);
     }
+
     add_then_remove_liquidity(
         &mut engine,
         &instrument,
@@ -27217,10 +27220,12 @@ fn test_reduce_only_oto_exit_flattening_position_releases_unfilled_liquidity(
         TimeInForce::Gtc,
         true,
     );
+
     let config = OrderMatchingEngineConfig {
         liquidity_consumption: true,
         ..engine_config()
     };
+
     let (mut engine, cache, handler) = bracket_margin_engine(
         &instrument_eth_usdt,
         orders[0].account_id().unwrap(),
@@ -27245,6 +27250,7 @@ fn test_reduce_only_oto_exit_flattening_position_releases_unfilled_liquidity(
             ))
             .unwrap();
     }
+
     submit_orders(&mut engine, account_id, orders.to_vec());
     assert_bracket_entry(&cache.borrow(), OrderStatus::Canceled, "4.000");
 
@@ -27266,6 +27272,7 @@ fn test_reduce_only_oto_exit_flattening_position_releases_unfilled_liquidity(
             _ => None,
         })
         .collect::<Vec<_>>();
+
     assert_eq!(
         fills,
         vec![(Quantity::from("6.000"), Price::from("3001.00"))]
@@ -27312,10 +27319,12 @@ fn test_reduce_only_oto_exit_flattening_position_keeps_child_liquidity_consumed(
         .parent_order_id(entry_id)
         .submit(true)
         .build();
+
     let config = OrderMatchingEngineConfig {
         liquidity_consumption: true,
         ..engine_config()
     };
+
     let (mut engine, cache, handler) = bracket_margin_engine(
         &instrument_eth_usdt,
         account_id,
@@ -27340,6 +27349,7 @@ fn test_reduce_only_oto_exit_flattening_position_keeps_child_liquidity_consumed(
             ))
             .unwrap();
     }
+
     submit_orders(&mut engine, account_id, vec![entry, add, exit]);
     assert_bracket_entry(&cache.borrow(), OrderStatus::Canceled, "4.000");
 
@@ -27361,6 +27371,7 @@ fn test_reduce_only_oto_exit_flattening_position_keeps_child_liquidity_consumed(
             _ => None,
         })
         .collect::<Vec<_>>();
+
     assert_eq!(
         fills,
         vec![(Quantity::from("7.000"), Price::from("3001.00"))]
@@ -27397,10 +27408,12 @@ fn test_reduce_only_oto_exit_flattening_position_releases_triggered_entry_liquid
         .parent_order_id(entry_id)
         .submit(true)
         .build();
+
     let config = OrderMatchingEngineConfig {
         liquidity_consumption: true,
         ..engine_config()
     };
+
     let (mut engine, cache, handler) = bracket_margin_engine(
         &instrument_eth_usdt,
         account_id,
@@ -27431,6 +27444,7 @@ fn test_reduce_only_oto_exit_flattening_position_releases_triggered_entry_liquid
             ))
             .unwrap();
     }
+
     submit_orders(&mut engine, account_id, vec![entry, tp]);
 
     let deltas = vec![
@@ -27482,6 +27496,7 @@ fn test_reduce_only_oto_exit_flattening_position_releases_triggered_entry_liquid
             _ => None,
         })
         .collect::<Vec<_>>();
+
     assert_eq!(
         fills,
         vec![(Quantity::from("6.000"), Price::from("3001.00"))]
@@ -27571,11 +27586,13 @@ fn test_reduce_only_oto_exit_flattening_position_returns_unused_trade_volume(
         .linked_order_ids(vec![ClientOrderId::from(BRACKET_SL_ID)])
         .submit(true)
         .build();
+
     let config = OrderMatchingEngineConfig {
         trade_execution: true,
         queue_position: true,
         ..engine_config()
     };
+
     let (mut engine, cache, handler) = bracket_margin_engine(
         &instrument_eth_usdt,
         account_id,
@@ -27617,6 +27634,7 @@ fn test_reduce_only_oto_exit_flattening_position_returns_unused_trade_volume(
     ));
 
     let summary = event_summary(&handler);
+
     let fills = get_order_event_handler_messages(&handler)
         .into_iter()
         .filter_map(|event| match event {
@@ -27624,6 +27642,7 @@ fn test_reduce_only_oto_exit_flattening_position_returns_unused_trade_volume(
             _ => None,
         })
         .collect::<Vec<_>>();
+
     assert_eq!(
         fills,
         vec![
@@ -27637,6 +27656,103 @@ fn test_reduce_only_oto_exit_flattening_position_returns_unused_trade_volume(
         "{summary:?}"
     );
     assert_bracket_entry(&cache.borrow(), OrderStatus::Canceled, "10.000");
+}
+
+#[rstest]
+fn test_partial_reduce_only_market_exit_cancels_oto_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[values(false, true)] deferred: bool,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let entry = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("1501.00"))
+        .quantity(Quantity::from("10.000"))
+        .client_order_id(entry_id)
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .submit(true)
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+
+    let account_id = entry.account_id().unwrap();
+
+    let config = OrderMatchingEngineConfig {
+        liquidity_consumption: true,
+        ..engine_config()
+    };
+
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        account_id,
+        oms_type,
+        BookType::L2_MBP,
+        config,
+    );
+    engine
+        .process_order_book_delta(&book_delta(
+            &instrument_eth_usdt,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1490.00",
+            "2.000",
+            1,
+        ))
+        .unwrap();
+    submit_orders(&mut engine, account_id, vec![entry, exit]);
+    clear_order_event_handler_messages(&handler);
+
+    let asks = [("1500.00", "4.000", 2), ("1501.00", "6.000", 3)]
+        .into_iter()
+        .map(|(price, size, id)| {
+            book_delta(
+                &instrument_eth_usdt,
+                BookAction::Add,
+                OrderSide::Sell,
+                price,
+                size,
+                id,
+            )
+        })
+        .collect();
+
+    let deltas = OrderBookDeltas::new(instrument_eth_usdt.id(), asks);
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_order_book_deltas(&deltas).unwrap();
+    });
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.client_order_id, fill.last_qty)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (entry_id, Quantity::from("4.000")),
+            (exit_id, Quantity::from("2.000")),
+        ],
+    );
+    let cache = cache.borrow();
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+    let positions = cache.positions(None, Some(&instrument_eth_usdt.id()), None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].side, PositionSide::Long);
+    assert_eq!(positions[0].quantity, Quantity::from("2.000"));
 }
 
 // A market-to-limit exit that rests its remainder after a partial fill keeps the entry working,
@@ -27693,6 +27809,7 @@ fn test_reduce_only_oto_market_to_limit_exit_resting_keeps_entry_working(
             ))
             .unwrap();
     }
+
     submit_orders(&mut engine, account_id, vec![entry, exit]);
 
     let summary = event_summary(&handler);
@@ -27712,10 +27829,12 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
     #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
 ) {
     let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+
     let (first_id, pending_id) = (
         ClientOrderId::from(BRACKET_SL_ID),
         ClientOrderId::from(BRACKET_TP_ID),
     );
+
     let entry = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument_eth_usdt.id())
         .side(OrderSide::Buy)
@@ -27726,6 +27845,7 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
         .linked_order_ids(vec![first_id, pending_id])
         .submit(true)
         .build();
+
     let exit = |id, price| {
         OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument_eth_usdt.id())
@@ -27738,6 +27858,7 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
             .submit(true)
             .build()
     };
+
     let orders = vec![
         entry,
         exit(first_id, "1490.00"),
@@ -27759,6 +27880,7 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
         account_id: Some(account_id),
         ..Default::default()
     };
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingUpdate(pending))

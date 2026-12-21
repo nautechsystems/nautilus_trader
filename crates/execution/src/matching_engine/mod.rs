@@ -5950,10 +5950,13 @@ impl OrderMatchingEngine {
         let exits_closed = parent.linked_order_ids().is_some_and(|ids| {
             ids.iter().all(|id| {
                 self.order_snapshot(*id).is_some_and(|child| {
+                    // A deferred fill reaches the snapshot before it changes the cached status
+                    let was_released = child.filled_qty().non_zero()
+                        || (child.is_open() && !Self::is_awaiting_release(&child));
+
                     self.contingent_order_is_closed(&child)
                         || (child.instrument_id() == self.instrument.id()
-                            && child.is_open()
-                            && !Self::is_awaiting_release(&child)
+                            && was_released
                             && !self.is_resting_market_to_limit(&child, exit)
                             && !self.core.order_exists(*id))
                 })
