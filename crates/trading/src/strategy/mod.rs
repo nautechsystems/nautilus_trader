@@ -359,13 +359,18 @@ pub trait Strategy: DataActor {
     /// `client_id` is omitted. After dispatch, modifications go through risk even if the
     /// execution client has yet to acknowledge the order.
     ///
-    /// A supplied quantity counts as an update while the order is pending update,
-    /// even when the quantity is unchanged. For a closed or pending-cancel order,
-    /// an otherwise valid modification returns `Ok(())` without sending a command.
+    /// A supplied `quantity`, `price`, or `trigger_price` counts as an update if it differs from
+    /// the order's current value. A supplied quantity also counts while the order is pending
+    /// update, even when it is unchanged.
+    ///
+    /// The strategy checks for an update before the closed and pending-cancel checks. For a
+    /// closed or pending-cancel order, an otherwise valid modification logs a warning and
+    /// returns successfully without sending a command.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    ///
     /// - The strategy is not registered or the order is absent from the cache.
     /// - The order type does not support a supplied limit or trigger price.
     /// - No supplied value counts as an update.
