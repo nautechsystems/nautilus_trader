@@ -103,7 +103,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     reports::{FillReport, OrderStatusReport},
-    types::{AccountBalance, Currency, Money, Price, Quantity},
+    types::{AccountBalance, Currency, CurrencyLookupError, Money, Price, Quantity},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use nautilus_trading::{
@@ -182,6 +182,7 @@ struct TestServerState {
     order_lookup_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     open_orders_response_gate: ResponseGate,
     user_trades_result: Arc<tokio::sync::Mutex<Value>>,
+    unfiltered_instrument_trades: Arc<AtomicBool>,
     positions_result: Arc<tokio::sync::Mutex<Option<Value>>>,
     positions_response_gate: ResponseGate,
     instrument_requests: Arc<AtomicUsize>,
@@ -885,12 +886,15 @@ async fn user_trades_response(
                 .and_then(|value| value.get("instrument_name"))
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
-            trades.retain(|trade| {
-                trade
-                    .get("instrument_name")
-                    .and_then(|value| value.as_str())
-                    == Some(instrument_name)
-            });
+
+            if !state.unfiltered_instrument_trades.load(Ordering::Relaxed) {
+                trades.retain(|trade| {
+                    trade
+                        .get("instrument_name")
+                        .and_then(|value| value.as_str())
+                        == Some(instrument_name)
+                });
+            }
         } else if let Some(currency) = params
             .as_ref()
             .and_then(|value| value.get("currency"))
@@ -5185,11 +5189,25 @@ async fn test_disconnected_reset_drops_stale_websocket_instrument() {
 }
 
 #[rstest]
+#[case::amount_out_of_range(None)]
+#[case::blank_currency(Some(""))]
+#[case::unknown_currency(Some("UNREGISTERED-FEE"))]
 #[tokio::test]
-async fn test_commission_failure_fails_direct_targeted_and_mass_status_then_recovers() {
+async fn test_commission_failure_fails_direct_targeted_and_mass_status_then_recovers(
+    #[case] fee_currency: Option<&str>,
+) {
     let (addr, state) = start_test_server().await.unwrap();
+
+    let mut invalid_trade = if let Some(code) = fee_currency {
+        let mut trade = bad_btc_trade(CORRECTED_FEE);
+        trade["fee_currency"] = json!(code);
+        trade
+    } else {
+        bad_btc_trade(UNREPRESENTABLE_FEE)
+    };
+
     *state.user_trades_result.lock().await =
-        trades_result(&[valid_btc_trade(), bad_btc_trade(UNREPRESENTABLE_FEE)]);
+        trades_result(&[valid_btc_trade(), invalid_trade.clone()]);
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("DERIBIT-001"));
     client.connect().await.expect("connect");
@@ -5227,7 +5245,20 @@ async fn test_commission_failure_fails_direct_targeted_and_mass_status_then_reco
     assert_valid_fill(&targeted_other[0]);
 
     for error in [direct_error, targeted_error, mass_error] {
-        assert_commission_failure(&error);
+        if let Some(code) = fee_currency {
+            assert_eq!(
+                error.to_string(),
+                "failed to parse trade BTC-BAD for BTC-PERPETUAL",
+            );
+            assert_eq!(
+                error.downcast_ref::<CurrencyLookupError>(),
+                Some(&CurrencyLookupError::UnknownCode {
+                    code: code.to_owned()
+                }),
+            );
+        } else {
+            assert_commission_failure(&error);
+        }
     }
 
     while let Ok(event) = rx.try_recv() {
@@ -5274,15 +5305,25 @@ async fn test_commission_failure_fails_direct_targeted_and_mass_status_then_reco
     assert_eq!(targeted.len(), 1);
     assert_corrected_fill(&targeted[0]);
     let fills = mass_status.fill_reports();
+    assert_eq!(fills.len(), 2);
     assert_eq!(fills.get(&bad_order).expect("corrected mass fill").len(), 1);
     assert_corrected_fill(&fills[&bad_order][0]);
-    assert_eq!(
-        fills
-            .get(&VenueOrderId::from("BTC-ORDER-VALID"))
-            .expect("valid mass fill")
-            .len(),
-        1
-    );
+    let valid = &fills[&VenueOrderId::from("BTC-ORDER-VALID")];
+    assert_eq!(valid.len(), 1);
+    assert_valid_fill(&valid[0]);
+
+    invalid_trade["instrument_name"] = json!("BTC-27DEC24");
+    *state.user_trades_result.lock().await = trades_result(&[valid_btc_trade(), invalid_trade]);
+    state
+        .unfiltered_instrument_trades
+        .store(true, Ordering::Relaxed);
+    let filtered = client
+        .generate_fill_reports(fill_command(Some(instrument_id), None))
+        .await
+        .expect("trades for a different instrument must be omitted");
+
+    assert_eq!(filtered.len(), 1);
+    assert_valid_fill(&filtered[0]);
 
     client.disconnect().await.expect("disconnect");
 }

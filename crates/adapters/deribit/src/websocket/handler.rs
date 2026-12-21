@@ -4457,6 +4457,101 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blank("")]
+    #[case::unknown("UNREGISTERED-FEE")]
+    #[tokio::test]
+    async fn invalid_trade_fee_currency_leaves_tracked_fill_available_for_replay(
+        #[case] fee_currency: &str,
+    ) {
+        let mut handler = routing_test_handler();
+        let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        let venue_order_id = VenueOrderId::from("ETH-584830574");
+        let trade_id = TradeId::from("ETH-2696068");
+
+        let context = OrderContext {
+            client_order_id,
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id,
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            accepted: false,
+            last_order_signature: None,
+        };
+
+        handler
+            .submitted_order_contexts
+            .insert(client_order_id, context);
+
+        let corrected_trade = trade_data();
+        let mut invalid_trade = corrected_trade.clone();
+        invalid_trade["fee_currency"] = serde_json::json!(fee_currency);
+        let mut other_trade = corrected_trade.clone();
+        other_trade["order_id"] = serde_json::json!("ETH-584830575");
+        other_trade["trade_id"] = serde_json::json!("ETH-2696069");
+        other_trade["label"] = serde_json::json!("");
+        let update = subscription(
+            "user.trades.any.any.raw",
+            &serde_json::json!([invalid_trade, other_trade]),
+        );
+        handler.process_raw_message(&update).await;
+
+        let Some(NautilusWsMessage::FillReports(reports)) = handler.pending_outgoing.pop_front()
+        else {
+            panic!("expected a fill for the valid trade");
+        };
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].trade_id, TradeId::from("ETH-2696069"));
+        assert!(handler.pending_outgoing.is_empty());
+        assert!(!handler.emitted_trades.contains(&(venue_order_id, trade_id)));
+        assert!(!handler.order_contexts.contains_key(&venue_order_id));
+        assert!(
+            !handler
+                .terminal_order_contexts
+                .contains_key(&venue_order_id)
+        );
+        assert!(!handler.submitted_order_contexts[&client_order_id].accepted);
+
+        let replay = subscription(
+            "user.trades.any.any.raw",
+            &serde_json::json!([corrected_trade]),
+        );
+        handler.process_raw_message(&replay).await;
+        handler.process_raw_message(&replay).await;
+
+        assert!(matches!(
+            handler.pending_outgoing.pop_front(),
+            Some(NautilusWsMessage::OrderAccepted(event))
+                if event.client_order_id == client_order_id
+                    && event.venue_order_id == venue_order_id
+        ));
+
+        let Some(NautilusWsMessage::OrderFilled(fill)) = handler.pending_outgoing.pop_front()
+        else {
+            panic!("expected a fill for the corrected trade");
+        };
+
+        assert_eq!(fill.client_order_id, client_order_id);
+        assert_eq!(fill.venue_order_id, venue_order_id);
+        assert_eq!(fill.trade_id, trade_id);
+        assert_eq!(fill.instrument_id, instrument_id);
+        assert_eq!(fill.order_side, OrderSide::Buy);
+        assert_eq!(fill.last_qty, Quantity::from("2"));
+        assert_eq!(fill.last_px, Price::from("203.8"));
+        assert_eq!(fill.commission, Some(Money::from("0.00073602 USDT")));
+        assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+        assert!(handler.pending_outgoing.is_empty());
+        assert!(handler.emitted_trades.contains(&(venue_order_id, trade_id)));
+        assert!(
+            handler
+                .terminal_order_contexts
+                .contains_key(&venue_order_id)
+        );
+    }
+
+    #[rstest]
     #[case::response_first(false)]
     #[case::subscription_first(true)]
     #[tokio::test]

@@ -949,7 +949,7 @@ pub fn parse_user_trade_msg(
     };
 
     // Get fee currency from the fee_currency field
-    let fee_currency = Currency::from(&msg.fee_currency);
+    let fee_currency = msg.fee_currency.parse::<Currency>()?;
     let commission = Money::from_decimal(msg.fee, fee_currency)?;
 
     let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
