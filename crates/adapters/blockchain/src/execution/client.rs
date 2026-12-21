@@ -573,10 +573,9 @@ impl BlockchainExecutionClient {
             .erc20_contract
             .balance_of(token_address, &self.wallet_address)
             .await?;
-        let token_balance = TokenBalance::new(amount, token);
 
-        // TODO: Use price oracle here and cache, to get the latest price then convert to USD
-        // then use token_balance.set_amount_usd(amount_usd) to set the amount_usd value.
+        // Wallet refresh records token amounts and leaves `amount_usd` unset
+        let token_balance = TokenBalance::new(amount, token);
 
         Ok(token_balance)
     }

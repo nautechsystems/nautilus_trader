@@ -123,7 +123,9 @@ impl ConfiguredContract {
     }
 }
 
-/// Convert an IB contract into JSON metadata suitable for instrument `info["contract"]`.
+/// Converts an IB contract into JSON metadata suitable for instrument `info["contract"]`.
+///
+/// The metadata includes `comboLegsDescrip` and omits `comboLegs` and `deltaNeutralContract`.
 #[must_use]
 pub fn contract_to_json_value(contract: &Contract) -> Value {
     serde_json::json!({
@@ -165,10 +167,10 @@ fn security_type_to_code(security_type: &SecurityType) -> String {
     )
 }
 
-/// Parse IB contract from JSON dictionary.
+/// Parses an IB contract from a JSON object.
 ///
-/// This function parses a JSON object (dictionary) representing an `IBContract`
-/// and converts it to a rust-ibapi Contract struct.
+/// Reads `comboLegsDescrip`, ignores `comboLegs` and `deltaNeutralContract`, and returns
+/// an empty `combo_legs` list and `None` for `delta_neutral_contract`.
 ///
 /// # Errors
 ///
@@ -271,8 +273,8 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
         security_id: get_str("secId"),
         last_trade_date: None,
         combo_legs_description: get_str("comboLegsDescrip"),
-        combo_legs: Vec::new(),       // TODO: Parse combo_legs if needed
-        delta_neutral_contract: None, // TODO: Parse delta_neutral_contract if needed
+        combo_legs: Vec::new(),
+        delta_neutral_contract: None,
         issuer_id: get_str("issuerId"),
         description: get_str("description"),
     })
@@ -460,6 +462,7 @@ pub fn parse_contracts_from_json_array(json_str: &str) -> anyhow::Result<Vec<Con
 
 #[cfg(test)]
 mod tests {
+    use ibapi::contracts::{ComboLeg, DeltaNeutralContract};
     use rstest::rstest;
     use serde_json::json;
 
@@ -495,5 +498,52 @@ mod tests {
             parse_contract_from_json(&spec).unwrap().contract_id,
             expected
         );
+    }
+
+    #[rstest]
+    fn test_contract_metadata_omits_structured_combo_fields() {
+        let leg = ComboLeg {
+            contract_id: 1001,
+            ratio: 1,
+            exchange: "SMART".to_string(),
+            ..ComboLeg::default()
+        };
+
+        let delta_neutral_contract = DeltaNeutralContract {
+            contract_id: 1002,
+            delta: 0.25,
+            price: 173.75,
+        };
+
+        let contract = Contract {
+            security_type: SecurityType::Spread,
+            combo_legs_description: "Option spread".to_string(),
+            combo_legs: vec![leg],
+            delta_neutral_contract: Some(delta_neutral_contract),
+            ..Contract::default()
+        };
+
+        let metadata = contract_to_json_value(&contract);
+
+        assert_eq!(metadata["comboLegsDescrip"], "Option spread");
+        assert!(metadata.get("comboLegs").is_none());
+        assert!(metadata.get("deltaNeutralContract").is_none());
+    }
+
+    #[rstest]
+    fn test_parse_contract_from_json_ignores_structured_combo_fields() {
+        let spec = json!({
+            "secType": "BAG",
+            "symbol": "SPY",
+            "comboLegsDescrip": "Option spread",
+            "comboLegs": [{"conId": 1001, "ratio": 1, "action": "BUY", "exchange": "SMART"}],
+            "deltaNeutralContract": {"conId": 1002, "delta": 0.25, "price": 173.75},
+        });
+
+        let contract = parse_contract_from_json(&spec).unwrap();
+
+        assert_eq!(contract.combo_legs_description, "Option spread");
+        assert!(contract.combo_legs.is_empty());
+        assert_eq!(contract.delta_neutral_contract, None);
     }
 }
