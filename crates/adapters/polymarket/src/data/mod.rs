@@ -16,15 +16,20 @@
 //! Live market data client implementation for the Polymarket adapter.
 
 mod auto_load;
+mod book_changes;
 mod dispatch;
 mod effective_deltas;
 mod instruments;
 mod lifecycle;
+mod new_market;
 mod requests;
+mod resolution;
 mod runtime;
 mod subscriptions;
 mod tick_recovery;
 
+#[cfg(test)]
+mod test_fixtures;
 #[cfg(test)]
 mod test_logging;
 

@@ -755,3 +755,3925 @@ fn record_auto_load_outcomes(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Duration as StdDuration},
+    };
+
+    use ahash::AHashSet;
+    use axum::{
+        Router,
+        extract::{RawQuery, State, ws::WebSocketUpgrade},
+        response::Json,
+        routing::get,
+    };
+    use nautilus_common::{
+        clients::DataClient,
+        live::dst::time::Instant,
+        messages::{
+            DataEvent,
+            data::{
+                RequestCustomData, RequestInstrument, SubscribeBookDeltas,
+                SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeQuotes,
+                UnsubscribeInstrumentStatus,
+            },
+        },
+        testing::wait_until_async,
+    };
+    use nautilus_core::{Params, UUID4, UnixNanos};
+    use nautilus_model::{
+        data::{Data as NautilusData, DataType, QuoteTick},
+        enums::{BookType, InstrumentCloseType, MarketStatusAction},
+        identifiers::PositionId,
+        instruments::{Instrument, InstrumentAny},
+        orderbook::OrderBook,
+        types::{Price, Quantity},
+    };
+    use parking_lot::Mutex;
+    use rstest::rstest;
+    use serde_json::{Value, from_str, from_value};
+    use ustr::Ustr;
+
+    use super::super::{
+        PolymarketDataClient,
+        dispatch::handle_market_message,
+        instruments::{apply_live_instrument, cache_instrument_unchecked},
+        test_fixtures::*,
+    };
+    use crate::{
+        common::consts::POLYMARKET_VENUE,
+        http::gamma::parse_markets_with_transient,
+        resolve::{
+            RESOLVE_REQUEST_TYPE_NAME, ResolveApplyResult, apply_condition_resolution,
+            upsert_resolve_watch_entry_from_instrument,
+        },
+    };
+
+    fn gamma_market_fixture_for(
+        condition_id: &str,
+        yes_token_id: &str,
+        no_token_id: &str,
+        closed: bool,
+    ) -> Value {
+        let mut value = gamma_market_recheck_fixture_value();
+        value["conditionId"] = Value::String(condition_id.to_string());
+        value["clobTokenIds"] = Value::String(
+            serde_json::to_string(&[yes_token_id, no_token_id]).expect("serialize token ids"),
+        );
+        value["closed"] = Value::Bool(closed);
+        value
+    }
+
+    #[rstest]
+    #[case(Some("v3"))]
+    #[case(None)]
+    #[case(Some("unknown"))]
+    #[tokio::test]
+    async fn unsupported_market_is_terminal(
+        #[case] version: Option<&str>,
+        #[values(false, true)] auto_load: bool,
+        #[values(false, true)] empty_ids: bool,
+        #[values(false, true)] closed: bool,
+    ) {
+        let mut market = gamma_market_recheck_fixture_value();
+        market["version"] = serde_json::json!(version);
+        market["closed"] = closed.into();
+        if empty_ids {
+            market["clobTokenIds"] = "[]".into();
+        }
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.subscriptions.subscribe_new_markets = true;
+        let ctx = make_client_ws_ctx(&client);
+
+        if auto_load {
+            let instrument_id = fixture_yes_instrument_id();
+            client.subscriptions.active_quote_subs.insert(instrument_id);
+            client.queue_pending_load(instrument_id);
+        } else {
+            handle_market_message(
+                make_new_market_with_condition("unsupported", TEST_CONDITION_ID, true),
+                &ctx,
+            );
+        }
+
+        wait_until_async(
+            || async {
+                !state.queries.lock().is_empty()
+                    && !client.auto_load_scheduled.load(Ordering::Acquire)
+                    && ctx.new_market_inflight_keys.is_empty()
+                    && client.tasks.all_finished()
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(state.queries.lock().len(), 1);
+        assert!(client.instruments.load().is_empty());
+        assert!(client.subscriptions.token_meta.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case(Some("v2"))]
+    #[case(None)]
+    #[case(Some("unknown"))]
+    #[tokio::test]
+    async fn unsupported_market_from_closed_probe_is_terminal(
+        #[case] version: Option<&str>,
+        #[values(false, true)] empty_ids: bool,
+    ) {
+        let mut market = gamma_market_recheck_fixture_value();
+        market["version"] = serde_json::json!(version);
+        market["closed"] = true.into();
+        if empty_ids {
+            market["clobTokenIds"] = "[]".into();
+        }
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        let instrument_id = fixture_yes_instrument_id();
+        client.subscriptions.active_quote_subs.insert(instrument_id);
+        client.queue_pending_load(instrument_id);
+
+        wait_until_async(
+            || async {
+                !state.queries.lock().is_empty()
+                    && !client.auto_load_scheduled.load(Ordering::Acquire)
+                    && client.tasks.all_finished()
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(state.queries.lock().len(), 2);
+        assert!(client.instruments.load().is_empty());
+        assert!(client.subscriptions.token_meta.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[derive(Clone)]
+    struct ExpiredAutoLoadServerState {
+        queries: Arc<Mutex<Vec<ExpiredAutoLoadQuery>>>,
+        open_response: Value,
+        closed_response: Value,
+        market_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    }
+
+    async fn handle_expired_auto_load_markets(
+        RawQuery(raw_query): RawQuery,
+        State(state): State<ExpiredAutoLoadServerState>,
+    ) -> Json<Value> {
+        let condition_ids = query_param(raw_query.clone(), "condition_ids");
+        let closed = query_param(raw_query, "closed");
+        state.queries.lock().push(ExpiredAutoLoadQuery {
+            condition_ids,
+            closed: closed.clone(),
+        });
+
+        if closed.as_deref() == Some("true") {
+            Json(state.closed_response)
+        } else {
+            Json(state.open_response)
+        }
+    }
+
+    async fn handle_expired_auto_load_markets_keyset(
+        raw_query: RawQuery,
+        state: State<ExpiredAutoLoadServerState>,
+    ) -> Json<Value> {
+        let Json(markets) = handle_expired_auto_load_markets(raw_query, state).await;
+        Json(serde_json::json!({"markets": markets}))
+    }
+
+    async fn handle_expired_auto_load_market_upgrade(
+        ws: WebSocketUpgrade,
+        State(state): State<ExpiredAutoLoadServerState>,
+    ) -> axum::response::Response {
+        ws.on_upgrade(move |socket| record_json_ws_payloads(socket, state.market_payloads))
+    }
+
+    async fn start_expired_auto_load_test_server(state: ExpiredAutoLoadServerState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failed");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = Router::new()
+            .route("/markets", get(handle_expired_auto_load_markets))
+            .route(
+                "/markets/keyset",
+                get(handle_expired_auto_load_markets_keyset),
+            )
+            .route("/ws/market", get(handle_expired_auto_load_market_upgrade))
+            .with_state(state);
+
+        tokio::spawn(async move { axum::serve(listener, router).await.expect("serve failed") });
+        addr
+    }
+
+    #[rstest]
+    #[case::quotes(false)]
+    #[case::book_deltas(true)]
+    #[tokio::test]
+    async fn auto_load_data_subscription_caches_before_ws_subscribe(#[case] deltas: bool) {
+        let state = TestServerState::default();
+        let market = gamma_market_recheck_fixture_value();
+        *state.gamma_response.lock().await = Some(serde_json::json!([market.clone()]));
+        let addr = start_mock_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let instrument_id = fixture_yes_instrument_id();
+        let instruments = client.instruments.clone();
+        *state.market_cache_probe.lock() = Some(Arc::new(move || {
+            instruments.load().contains_key(&instrument_id)
+        }));
+
+        assert_eq!(client.ws_client.connection_count(), 0);
+
+        let result = if deltas {
+            client.subscribe_book_deltas(SubscribeBookDeltas::new(
+                instrument_id,
+                BookType::L2_MBP,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                true,
+                None,
+                None,
+            ))
+        } else {
+            client.subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        };
+
+        result.expect("subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { !state.market_payloads.lock().await.is_empty() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let emitted_instrument = tokio::time::timeout(StdDuration::from_secs(1), async {
+            loop {
+                match data_rx.recv().await {
+                    Some(DataEvent::Data(NautilusData::Instrument(instrument)))
+                        if instrument.id() == instrument_id =>
+                    {
+                        return instrument;
+                    }
+                    Some(_) => {}
+                    None => panic!("data event channel closed before instrument publication"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for instrument publication");
+
+        let payloads = state.market_payloads.lock().await.clone();
+        let cache_at_connect = state.market_cache_at_connect.lock().clone();
+        let cached_instrument = client
+            .instruments
+            .load()
+            .get(&instrument_id)
+            .cloned()
+            .expect("instrument should be cached");
+        client
+            .ws_client
+            .disconnect()
+            .await
+            .expect("disconnect failed");
+
+        assert_eq!(emitted_instrument.raw_symbol().as_str(), TEST_TOKEN_ID_YES);
+        assert_eq!(cached_instrument.raw_symbol().as_str(), TEST_TOKEN_ID_YES);
+
+        for instrument in [&emitted_instrument, &cached_instrument] {
+            let InstrumentAny::BinaryOption(binary) = instrument else {
+                unreachable!()
+            };
+
+            assert_eq!(binary.event_id.map(|id| id.as_str()), Some("260654"));
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    binary
+                        .info
+                        .as_ref()
+                        .unwrap()
+                        .get_str("gamma_market")
+                        .unwrap()
+                )
+                .unwrap(),
+                market
+            );
+        }
+
+        assert_eq!(
+            client
+                .subscriptions
+                .active_delta_subs
+                .contains(&instrument_id),
+            deltas
+        );
+        assert_eq!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id),
+            !deltas
+        );
+        assert!(
+            !client
+                .subscriptions
+                .order_books
+                .contains_key(&instrument_id)
+        );
+        assert_eq!(cache_at_connect, vec![true]);
+        assert_eq!(
+            payloads,
+            vec![serde_json::json!({
+                "assets_ids": [TEST_TOKEN_ID_YES],
+                "type": "market",
+                "initial_dump": true,
+            })],
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_reports_closed_receiver_and_keeps_instruments() {
+        if super::super::test_logging::run_in_isolated_process() {
+            return;
+        }
+
+        let _capture = super::super::test_logging::capture_logs().await;
+        let state = TestServerState::default();
+        *state.gamma_response.lock().await =
+            Some(serde_json::json!([gamma_market_recheck_fixture_value()]));
+        let addr = start_mock_server(state).await;
+        let (mut client, data_rx) = create_test_client(addr);
+        drop(data_rx);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        client.ws_client.disconnect().await.unwrap();
+
+        let expected_ids =
+            AHashSet::from_iter([fixture_yes_instrument_id(), fixture_no_instrument_id()]);
+        let cached_ids = client
+            .instruments
+            .load()
+            .keys()
+            .copied()
+            .collect::<AHashSet<_>>();
+        let mut errors = super::super::test_logging::messages()
+            .into_iter()
+            .filter_map(|(level, message)| (level == log::Level::Error).then_some(message))
+            .collect::<Vec<_>>();
+        errors.sort();
+        let mut expected_errors = expected_ids
+            .iter()
+            .map(|id| format!("Failed to emit auto-loaded instrument {id}: channel closed"))
+            .collect::<Vec<_>>();
+        expected_errors.sort();
+
+        assert_eq!(cached_ids, expected_ids);
+        assert_eq!(errors, expected_errors);
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_closed_future_instrument_retires_without_retrying() {
+        let filter_calls = Arc::new(AtomicUsize::new(0));
+
+        let state = ExpiredAutoLoadServerState {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            open_response: serde_json::json!([]),
+            closed_response: serde_json::json!([gamma_market_future_closed_fixture_value()]),
+            market_payloads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+
+        let addr = start_expired_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        let filter_calls_clone = filter_calls.clone();
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "count-calls",
+            move |_| {
+                filter_calls_clone.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )));
+
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 3;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("subscribe_quotes should queue auto-load");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&instrument_id)
+                        && client.subscriptions.pending_auto_loads.lock().is_empty()
+                        && !client.auto_load_scheduled.load(Ordering::Acquire)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(
+            *state.queries.lock(),
+            vec![
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+            ],
+        );
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
+        assert!(data_rx.try_recv().is_err());
+        assert!(state.market_payloads.lock().await.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_closed_condition_retires_live_sibling_instrument() {
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+            vec![ScriptedAutoLoadReply::delayed(
+                serde_json::json!([gamma_market_future_closed_fixture_value()]),
+                Duration::from_millis(200),
+            )],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let sibling = instruments_from_gamma_fixture(gamma_market_recheck_fixture_value())
+            .into_iter()
+            .find(|instrument| instrument.id() == fixture_no_instrument_id())
+            .expect("No sibling instrument");
+        let sibling_id = sibling.id();
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &sibling,
+        );
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                sibling_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("cached sibling subscription");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { !state.market_payloads.lock().await.is_empty() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client.subscriptions.active_delta_subs.insert(sibling_id);
+        client.subscriptions.active_trade_subs.insert(sibling_id);
+        client
+            .subscriptions
+            .book_sync
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                sibling_id,
+                Instant::now(),
+            );
+        client
+            .subscriptions
+            .order_books
+            .insert(sibling_id, OrderBook::new(sibling_id, BookType::L2_MBP));
+        client.subscriptions.last_quotes.insert(
+            sibling_id,
+            QuoteTick::new(
+                sibling_id,
+                Price::from("0.49"),
+                Price::from("0.51"),
+                Quantity::from("1"),
+                Quantity::from("1"),
+                UnixNanos::default(),
+                UnixNanos::default(),
+            ),
+        );
+
+        let requested_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                requested_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("missing sibling subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() >= 2 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client
+            .subscriptions
+            .pending_auto_loads
+            .lock()
+            .insert(sibling_id);
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&requested_id)
+                        && !client.subscriptions.active_quote_subs.contains(&sibling_id)
+                        && !client.instruments.load().contains_key(&sibling_id)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(!client.subscriptions.active_quote_subs.contains(&sibling_id));
+        assert!(!client.subscriptions.active_delta_subs.contains(&sibling_id));
+        assert!(!client.subscriptions.active_trade_subs.contains(&sibling_id));
+        assert!(!client.instruments.load().contains_key(&sibling_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+        assert!(!client.subscriptions.order_books.contains_key(&sibling_id));
+        assert!(!client.subscriptions.last_quotes.contains_key(&sibling_id));
+        assert!(!client.subscriptions.book_sync.book_gated(sibling_id));
+        assert!(
+            !client
+                .subscriptions
+                .pending_auto_loads
+                .lock()
+                .contains(&sibling_id)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+
+        let query_count = state.queries.lock().len();
+        let payload_count = state.market_payloads.lock().await.len();
+
+        for instrument_id in [requested_id, sibling_id] {
+            let _ = client.subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ));
+        }
+
+        // Quiet period: terminal resubscriptions must not enqueue a later auto-load or WS payload.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(state.queries.lock().len(), query_count,);
+        assert_eq!(state.market_payloads.lock().await.len(), payload_count);
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&requested_id)
+        );
+        assert!(!client.subscriptions.active_quote_subs.contains(&sibling_id));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_normal_response_explicit_closed_is_terminal() {
+        let filter_calls = Arc::new(AtomicUsize::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_future_closed_fixture_value()
+            ]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        let filter_calls_clone = filter_calls.clone();
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "count-calls",
+            move |_| {
+                filter_calls_clone.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )));
+
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 3;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("missing closed instrument subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&instrument_id)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[ExpiredAutoLoadQuery {
+                condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                closed: None,
+            }],
+        );
+        assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(state.market_payloads.lock().await.is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_filtered_closed_resolution_subscription_clears_intent() {
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_future_closed_fixture_value()
+            ]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "reject-all",
+            |_| false,
+        )));
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("status subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            !client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+    }
+
+    #[rstest]
+    #[case::no_retry_budget(0)]
+    #[case::retries_available(2)]
+    #[tokio::test]
+    async fn auto_load_filtered_quote_subscription_stops_without_error(#[case] max_retries: u32) {
+        if super::super::test_logging::run_in_isolated_process() {
+            return;
+        }
+
+        let _capture = super::super::test_logging::capture_logs().await;
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_recheck_fixture_value()
+            ]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "reject-all",
+            |_| false,
+        )));
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = max_retries;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("quote subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let logs = super::super::test_logging::messages();
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[ExpiredAutoLoadQuery {
+                condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                closed: None,
+            }],
+        );
+        assert!(logs.iter().any(|(level, message)| {
+            *level == log::Level::Debug
+                && message == &format!("Auto-loaded instrument {instrument_id} filtered out")
+        }));
+        assert!(
+            !logs.iter().any(|(level, _)| *level == log::Level::Error),
+            "Unexpected ERROR logs: {logs:?}",
+        );
+        assert!(!client.subscriptions.has_intent(instrument_id));
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(client.subscriptions.pending_auto_loads.lock().is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(state.market_payloads.lock().await.is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::cached_sibling(false, false)]
+    #[case::cached_during_load(true, false)]
+    #[case::cached_during_cleanup(true, true)]
+    #[tokio::test]
+    async fn auto_load_filter_rejection_preserves_explicitly_loaded_sibling(
+        #[case] load_in_flight: bool,
+        #[case] cleanup_in_progress: bool,
+    ) {
+        let market = gamma_market_recheck_fixture_value();
+
+        let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let first_reply = if load_in_flight {
+            ScriptedAutoLoadReply::gated(serde_json::json!([market.clone()]), reply_release.clone())
+        } else {
+            ScriptedAutoLoadReply::ok(serde_json::json!([market.clone()]))
+        };
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                first_reply,
+                ScriptedAutoLoadReply::ok(serde_json::json!([market])),
+            ],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        let sibling_id = fixture_no_instrument_id();
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "reject-no",
+            move |instrument| instrument.id() != sibling_id,
+        )));
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let reconcile_mutex = client.subscriptions.ws_sub_mutex.clone();
+        let reconcile_guard = if cleanup_in_progress {
+            Some(reconcile_mutex.lock().await)
+        } else {
+            None
+        };
+
+        if load_in_flight {
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    sibling_id,
+                    Some(client.client_id),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .expect("missing sibling subscription should auto-load");
+            wait_until_async(
+                || {
+                    let state = state.clone();
+                    async move { state.queries.lock().len() == 1 }
+                },
+                StdDuration::from_secs(3),
+            )
+            .await;
+        }
+
+        if cleanup_in_progress {
+            reply_release.add_permits(1);
+            wait_until_async(
+                || {
+                    let client = &client;
+                    async move { !client.subscriptions.active_quote_subs.contains(&sibling_id) }
+                },
+                StdDuration::from_secs(3),
+            )
+            .await;
+        }
+
+        client
+            .request_instrument(RequestInstrument::new(
+                sibling_id,
+                None,
+                None,
+                Some(client.client_id),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .expect("explicit sibling request should bypass filters");
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.instruments.contains_key(&sibling_id) }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let sibling = client
+            .instruments
+            .get_cloned(&sibling_id)
+            .expect("cached sibling");
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                sibling_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("cached sibling subscription");
+        drop(reconcile_guard);
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    client
+                        .subscriptions
+                        .ws_open_tokens
+                        .contains(&Ustr::from(TEST_TOKEN_ID_NO))
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        if load_in_flight {
+            reply_release.add_permits(1);
+        } else {
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    fixture_yes_instrument_id(),
+                    Some(client.client_id),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .expect("Yes subscription should auto-load");
+        }
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(client.instruments.get_cloned(&sibling_id), Some(sibling));
+        assert!(client.subscriptions.active_quote_subs.contains(&sibling_id));
+        assert!(
+            client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+        assert!(
+            client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+        assert!(
+            client
+                .instruments
+                .contains_key(&fixture_yes_instrument_id())
+        );
+        assert_eq!(state.queries.lock().len(), 2);
+        client.disconnect().await.expect("disconnect data client");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_filtered_open_resolution_subscription_clears_intent(
+        #[values(false, true)] superseded: bool,
+    ) {
+        let mut market = gamma_market_recheck_fixture_value();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let payload = serde_json::json!([market.clone()]);
+        let reply = if superseded {
+            ScriptedAutoLoadReply::gated(payload, release.clone())
+        } else {
+            ScriptedAutoLoadReply::ok(payload)
+        };
+
+        let state = ScriptedAutoLoadServerState::new(vec![reply], vec![]);
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        let expiry = "2099-12-01T00:00:00Z".parse().unwrap();
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "reject-current",
+            move |instrument| superseded && instrument.expiration_ns() != Some(expiry),
+        )));
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("status subscription should queue auto-load");
+
+        if superseded {
+            wait_until_async(
+                || async { !state.queries.lock().is_empty() },
+                StdDuration::from_secs(3),
+            )
+            .await;
+            market["endDate"] = serde_json::json!("2099-12-01T00:00:00Z");
+            let current =
+                parse_markets_with_transient(&[from_value(market).unwrap()], UnixNanos::from(25)).0;
+            let instrument = current
+                .iter()
+                .find(|instrument| instrument.id() == instrument_id)
+                .unwrap();
+            cache_instrument_unchecked(
+                &client.instruments,
+                &client.subscriptions.token_meta,
+                instrument,
+            );
+            release.add_permits(1);
+        }
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            !client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+        assert_eq!(
+            client
+                .instruments
+                .get_cloned(&instrument_id)
+                .and_then(|instrument| instrument.expiration_ns()),
+            superseded.then_some(expiry),
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_positive_closed_probe_retains_resolution_watch() {
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_future_closed_fixture_value()
+            ]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("missing closed instrument status subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+            ],
+        );
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+
+        let ws_ctx = make_client_ws_ctx(&client);
+        handle_market_message(
+            make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
+            &ws_ctx,
+        );
+
+        let status = tokio::time::timeout(StdDuration::from_secs(2), async {
+            loop {
+                match data_rx.recv().await {
+                    Some(DataEvent::Data(NautilusData::InstrumentStatus(status)))
+                        if status.instrument_id == instrument_id =>
+                    {
+                        return status;
+                    }
+                    Some(_) => {}
+                    None => panic!("data event channel closed before resolution status"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for resolution status");
+
+        assert_eq!(status.instrument_id, instrument_id);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_closed_resolution_subscription_waits_for_strict_outcome() {
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_future_closed_fixture_value()
+            ]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client_with_new_markets(addr, true);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("missing closed instrument status subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { !state.market_payloads.lock().await.is_empty() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+
+        let ws_ctx = make_client_ws_ctx(&client);
+        handle_market_message(
+            make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
+            &ws_ctx,
+        );
+
+        let status = tokio::time::timeout(StdDuration::from_secs(2), async {
+            loop {
+                match data_rx.recv().await {
+                    Some(DataEvent::Data(NautilusData::InstrumentStatus(status)))
+                        if status.instrument_id == instrument_id =>
+                    {
+                        return status;
+                    }
+                    Some(_) => {}
+                    None => panic!("data event channel closed before resolution status"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for resolution status");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_instrument_status_subs
+                        .contains(&instrument_id)
+                }
+            },
+            StdDuration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(status.instrument_id, instrument_id);
+        assert!(
+            !client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn market_resolved_applies_between_transient_auto_load_attempts() {
+        let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let market = gamma_market_recheck_fixture_value();
+        let mut transient = gamma_market_future_closed_fixture_value();
+        transient["clobTokenIds"] = Value::String("[]".to_string());
+        let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                transient_reply.clone(),
+                ScriptedAutoLoadReply::gated(
+                    serde_json::json!([market.clone()]),
+                    reply_release.clone(),
+                ),
+            ],
+            vec![transient_reply],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 1;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+        let instruments = instruments_from_gamma_fixture(market);
+        let sibling = instruments
+            .iter()
+            .find(|instrument| instrument.id() == fixture_no_instrument_id())
+            .expect("No sibling instrument")
+            .clone();
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &sibling,
+        );
+        upsert_resolve_watch_entry_from_instrument(
+            &client.resolve_poll_watchlist,
+            &sibling,
+            PositionId::new("P-PENDING-SIBLING"),
+        );
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("status subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() == 3 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 2);
+        assert!(
+            !client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+
+        let ws_ctx = make_client_ws_ctx(&client);
+        handle_market_message(
+            make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
+            &ws_ctx,
+        );
+
+        let events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
+            count_instrument_close_events(events) == 1
+        })
+        .await;
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { !client.pending_resolutions.contains_key(TEST_CONDITION_ID) }
+            },
+            StdDuration::from_secs(2),
+        )
+        .await;
+
+        assert!(
+            matches!(events.as_slice(), [DataEvent::Data(NautilusData::InstrumentStatus(status)), DataEvent::Data(NautilusData::InstrumentClose(close))]
+            if status.instrument_id == sibling.id() && close.instrument_id == sibling.id()
+                && close.close_price.as_decimal() == rust_decimal::Decimal::ZERO)
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+
+        reply_release.add_permits(1);
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(2),
+        )
+        .await;
+
+        let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            matches!(events.as_slice(), [DataEvent::Data(NautilusData::Instrument(_)), DataEvent::Data(NautilusData::InstrumentStatus(status))]
+            if status.instrument_id == instrument_id && status.action == MarketStatusAction::Close)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(client.deferred_resolutions.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_resolution_watch_insert_rechecks_intent_under_owner_lock() {
+        let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([gamma_market_recheck_fixture_value()]),
+                reply_release.clone(),
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("status subscription should queue auto-load");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { !state.queries.lock().is_empty() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let owner_lock = client.resolve_watch_apply_mutex.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::sync_channel(1);
+
+        let lock_thread = std::thread::spawn(move || {
+            let _guard = owner_lock.lock();
+            locked_tx.send(()).expect("report owner lock acquired");
+            unlock_rx.recv().expect("wait to release owner lock");
+        });
+
+        locked_rx
+            .recv_timeout(StdDuration::from_secs(1))
+            .expect("owner lock should be acquired");
+
+        reply_release.add_permits(1);
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.instruments.load().contains_key(&instrument_id) }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client
+            .subscriptions
+            .active_instrument_status_subs
+            .remove(&instrument_id);
+        unlock_tx.send(()).expect("release owner lock");
+        lock_thread.join().expect("owner lock thread");
+        wait_until_async(
+            || {
+                let client = &client;
+                async move { client.tasks.all_finished() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            !client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_old_resolution_context() {
+        let state = ScriptedAutoLoadServerState::new(vec![], vec![]);
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        let instrument = instrument_from_gamma_fixture(gamma_market_recheck_fixture_value());
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &instrument,
+        );
+        subscribe_test_resolution(&mut client, instrument.id());
+        let old_ctx = client.resolution_context();
+
+        client.reset_client();
+        let result =
+            apply_condition_resolution(&old_ctx, TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "Yes").await;
+
+        assert_eq!(result, ResolveApplyResult::Ignored);
+        assert!(old_ctx.pending_resolutions.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.subscriptions.closed_condition_ids.lock().is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn reset_rejects_old_instrument_publication() {
+        let mut client = make_local_test_client();
+        let old_ctx = make_client_ws_ctx(&client);
+        let instrument = instrument_from_gamma_fixture(gamma_market_recheck_fixture_value());
+        let mut published = false;
+
+        client.reset_client();
+        let applied = apply_live_instrument(
+            &old_ctx.subscriptions.closed_condition_ids,
+            &old_ctx.instrument_update_state.lock(),
+            &old_ctx.instruments,
+            &old_ctx.subscriptions.token_meta,
+            true,
+            &instrument,
+            |_| published = true,
+        );
+
+        assert!(!applied);
+        assert!(!published);
+        assert!(old_ctx.instruments.is_empty());
+        assert!(client.instruments.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reset_isolates_delayed_auto_load_generation() {
+        let old_reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::gated(
+                    serde_json::json!([gamma_market_future_closed_fixture_value()]),
+                    old_reply_release.clone(),
+                ),
+                ScriptedAutoLoadReply::ok(serde_json::json!(
+                    [gamma_market_recheck_fixture_value()]
+                )),
+            ],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let instrument_id = fixture_yes_instrument_id();
+
+        let subscribe = |client: &mut PolymarketDataClient| {
+            client.subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        };
+
+        subscribe(&mut client).expect("old-generation subscription");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() == 1 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client.reset_client();
+        client
+            .await_tasks_with_timeout(Duration::from_secs(1))
+            .await
+            .expect("old auto-load generation drained");
+        client
+            .tasks
+            .start_generation()
+            .expect("new auto-load generation");
+        client.cancellation_token = client.tasks.cancellation_token();
+        subscribe(&mut client).expect("new-generation subscription");
+        wait_until_async(
+            || {
+                let client = &client;
+                let state = state.clone();
+                async move {
+                    state.queries.lock().len() == 2
+                        && client.instruments.load().contains_key(&instrument_id)
+                        && client
+                            .subscriptions
+                            .active_quote_subs
+                            .contains(&instrument_id)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        while data_rx.try_recv().is_ok() {}
+
+        old_reply_release.add_permits(1);
+        // Quiet period: cancellation may drop the old HTTP request before the gated server handler
+        // completes, and the detached task has no completion handle. Allow any stale mutation or
+        // publication to become observable before asserting isolation.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(
+            !client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(
+            !client
+                .subscriptions
+                .pending_auto_loads
+                .lock()
+                .contains(&instrument_id)
+        );
+        assert!(data_rx.try_recv().is_err());
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 1);
+        assert_eq!(state.queries.lock().len(), 2,);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reset_isolates_closed_application_after_http_completion() {
+        let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([gamma_market_future_closed_fixture_value()]),
+                reply_release.clone(),
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("old-generation subscription");
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() == 1 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let old_pending = client.subscriptions.pending_auto_loads.clone();
+        let (pending_locked_tx, pending_locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (pending_release_tx, pending_release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let pending_lock_thread = std::thread::spawn(move || {
+            let _guard = old_pending.lock();
+            pending_locked_tx
+                .send(())
+                .expect("signal pending auto-load gate");
+            pending_release_rx
+                .recv()
+                .expect("release pending auto-load gate");
+        });
+
+        pending_locked_rx
+            .recv_timeout(StdDuration::from_secs(3))
+            .expect("pending auto-load gate");
+        let old_closed_condition_ids = client.subscriptions.closed_condition_ids.clone();
+        reply_release.add_permits(1);
+        wait_until_async(
+            || {
+                let closed_condition_ids = old_closed_condition_ids.clone();
+                async move { closed_condition_ids.lock().contains(TEST_CONDITION_ID) }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client.reset_client();
+        let new_instrument = instrument_from_gamma_fixture(gamma_market_recheck_fixture_value());
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &new_instrument,
+        );
+        client.subscriptions.active_quote_subs.insert(instrument_id);
+        pending_release_tx
+            .send(())
+            .expect("release pending auto-load gate");
+        pending_lock_thread
+            .join()
+            .expect("pending auto-load gate thread");
+        // Quiet period: the detached old-generation task has no completion handle. Give its
+        // cancellation branch time to run before checking that no old cache mutation crossed reset.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+    }
+
+    #[rstest]
+    #[case::transient("[]")]
+    #[case::malformed("not-json")]
+    #[tokio::test]
+    async fn auto_load_unusable_closed_market_skips_hydration_retry(#[case] token_ids: &str) {
+        let mut closed_unusable = gamma_market_future_closed_fixture_value();
+        closed_unusable["clobTokenIds"] = Value::String(token_ids.to_string());
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                closed_unusable.clone()
+            ]))],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                closed_unusable
+            ]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 2;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("unusable closed market subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&instrument_id)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+            ],
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(state.market_payloads.lock().await.is_empty());
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::status(true, false)]
+    #[case::close(false, true)]
+    #[case::both(true, true)]
+    #[tokio::test]
+    async fn auto_load_applies_fetched_resolution_without_polling(
+        #[case] status_intent: bool,
+        #[case] close_intent: bool,
+        #[values(false, true)] positive_probe: bool,
+        #[values("future", "stale", "missing")] expiration: &str,
+    ) {
+        let mut market = if expiration == "stale" {
+            gamma_market_expired_fixture_value()
+        } else {
+            gamma_market_future_closed_fixture_value()
+        };
+
+        market["closed"] = Value::Bool(true);
+        market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
+        if expiration == "missing" {
+            for key in ["endDate", "endDateIso"] {
+                market[key] = Value::Null;
+            }
+
+            market["events"] = serde_json::json!([]);
+        }
+
+        let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
+
+        let state = if positive_probe {
+            ScriptedAutoLoadServerState::new(
+                vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+                vec![reply],
+            )
+        } else {
+            ScriptedAutoLoadServerState::new(vec![reply], vec![])
+        };
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_max_retries = 0;
+
+        let instrument_ids = [
+            fixture_yes_instrument_id(),
+            fixture_instrument_id(TEST_CONDITION_ID, TEST_TOKEN_ID_NO),
+        ];
+
+        for instrument_id in instrument_ids {
+            if status_intent {
+                client
+                    .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                        instrument_id,
+                        Some(client.client_id),
+                        None,
+                        UUID4::new(),
+                        UnixNanos::default(),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+            }
+
+            if close_intent {
+                client
+                    .subscribe_instrument_close(SubscribeInstrumentClose::new(
+                        instrument_id,
+                        Some(client.client_id),
+                        None,
+                        UUID4::new(),
+                        UnixNanos::default(),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+            }
+        }
+
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(
+            apply_condition_resolution(
+                &client.resolution_context(),
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                "Yes"
+            )
+            .await,
+            ResolveApplyResult::Ignored,
+        );
+        let ws_ctx = make_client_ws_ctx(&client);
+        handle_market_message(
+            make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
+            &ws_ctx,
+        );
+
+        let mut statuses = Vec::new();
+        let mut closes = Vec::new();
+
+        while let Ok(event) = data_rx.try_recv() {
+            match event {
+                DataEvent::Data(NautilusData::InstrumentStatus(status)) => statuses.push(status),
+                DataEvent::Data(NautilusData::InstrumentClose(close)) => closes.push(close),
+                _ => {}
+            }
+        }
+
+        assert_eq!(statuses.len(), usize::from(status_intent) * 2);
+        assert_eq!(closes.len(), usize::from(close_intent) * 2);
+
+        if status_intent {
+            assert_eq!(
+                statuses
+                    .iter()
+                    .map(|status| status.instrument_id)
+                    .collect::<AHashSet<_>>(),
+                AHashSet::from_iter(instrument_ids)
+            );
+        }
+
+        if close_intent {
+            assert_eq!(
+                closes
+                    .iter()
+                    .map(|close| close.instrument_id)
+                    .collect::<AHashSet<_>>(),
+                AHashSet::from_iter(instrument_ids)
+            );
+        }
+
+        for status in statuses {
+            assert!(instrument_ids.contains(&status.instrument_id));
+            assert_eq!(status.action, MarketStatusAction::Close);
+        }
+
+        for close in closes {
+            let expected = if close.instrument_id == instrument_ids[0] {
+                rust_decimal::Decimal::ONE
+            } else {
+                rust_decimal::Decimal::ZERO
+            };
+
+            assert_eq!(close.close_price.as_decimal(), expected);
+            assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
+        }
+
+        assert_eq!(
+            state.queries.lock().len(),
+            if positive_probe { 2 } else { 1 }
+        );
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .is_empty()
+        );
+        assert!(client.subscriptions.active_instrument_close_subs.is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+    }
+
+    #[rstest]
+    #[case::closed_reply(true)]
+    #[case::stale_open_reply(false)]
+    #[tokio::test]
+    async fn auto_load_resolution_preserves_pending_valid_sibling(#[case] closed_reply: bool) {
+        let mut resolved = gamma_market_future_closed_fixture_value();
+        resolved["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+        let sibling_reply = if closed_reply {
+            resolved.clone()
+        } else {
+            gamma_market_recheck_fixture_value()
+        };
+
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([resolved])),
+                ScriptedAutoLoadReply::gated(serde_json::json!([sibling_reply]), release.clone()),
+            ],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        // Zero debounce would let the auto-load task drain between the paired
+        // resolution subscribes and misalign the positional scripted replies.
+        client.config.auto_load_debounce_ms = 100;
+        client.config.auto_load_max_retries = 0;
+        client.connect().await.unwrap();
+        let guard = client.subscriptions.ws_sub_mutex.clone().lock_owned().await;
+        subscribe_test_resolution(&mut client, fixture_yes_instrument_id());
+        wait_until_async(
+            || async { client.pending_resolutions.contains_key(TEST_CONDITION_ID) },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        subscribe_test_resolution(&mut client, fixture_no_instrument_id());
+        wait_until_async(
+            || async { state.queries.lock().len() == 2 },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        drop(guard);
+
+        let mut events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
+            count_instrument_close_events(events) == 1
+        })
+        .await;
+
+        assert_eq!(count_instrument_close_events(&events), 1);
+
+        release.add_permits(1);
+        events.extend(
+            collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
+                count_instrument_close_events(events) == 1
+            })
+            .await,
+        );
+
+        client.disconnect().await.unwrap();
+
+        let mut closes = events
+            .iter()
+            .filter_map(|event| match event {
+                DataEvent::Data(NautilusData::InstrumentClose(close)) => Some((
+                    close.instrument_id,
+                    close.close_price.as_decimal(),
+                    close.close_type,
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        closes.sort_unstable_by_key(|close| close.0);
+        let mut expected = vec![
+            (
+                fixture_yes_instrument_id(),
+                rust_decimal::Decimal::ONE,
+                InstrumentCloseType::ContractExpired,
+            ),
+            (
+                fixture_no_instrument_id(),
+                rust_decimal::Decimal::ZERO,
+                InstrumentCloseType::ContractExpired,
+            ),
+        ];
+        expected.sort_unstable_by_key(|close| close.0);
+
+        assert_eq!(closes, expected);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, DataEvent::Data(NautilusData::InstrumentStatus(_))))
+                .count(),
+            2
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .is_empty()
+        );
+        assert!(client.subscriptions.active_instrument_close_subs.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+    }
+
+    #[rstest]
+    #[case::invalid_tick(true, false)]
+    #[case::missing_token(false, true)]
+    #[case::filtered(false, false)]
+    #[tokio::test]
+    async fn auto_load_resolution_does_not_promote_unadmitted_intent(
+        #[case] invalid_tick: bool,
+        #[case] missing_token: bool,
+        #[values(false, true)] positive_probe: bool,
+    ) {
+        let mut market = gamma_market_future_closed_fixture_value();
+        market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+        if invalid_tick {
+            market["orderPriceMinTickSize"] = serde_json::json!(0);
+        }
+
+        let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
+
+        let state = if positive_probe {
+            ScriptedAutoLoadServerState::new(
+                vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+                vec![reply],
+            )
+        } else {
+            ScriptedAutoLoadServerState::new(vec![reply.clone()], vec![reply])
+        };
+
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_max_retries = 0;
+        let filter_calls = Arc::new(AtomicUsize::new(0));
+        let calls = filter_calls.clone();
+        client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
+            "reject-all",
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+        )));
+
+        let instrument_id = if missing_token {
+            fixture_instrument_id(TEST_CONDITION_ID, "MISSING_TOKEN")
+        } else {
+            fixture_yes_instrument_id()
+        };
+
+        subscribe_test_resolution(&mut client, instrument_id);
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(data_rx.try_recv().is_err());
+        assert_eq!(
+            filter_calls.load(Ordering::SeqCst),
+            usize::from(!invalid_tick && !missing_token)
+        );
+        assert!(client.instruments.is_empty());
+        assert!(client.subscriptions.token_meta.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(client.pending_resolutions.is_empty());
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert_eq!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id),
+            invalid_tick || missing_token
+        );
+        assert_eq!(
+            client
+                .subscriptions
+                .active_instrument_close_subs
+                .contains(&instrument_id),
+            invalid_tick || missing_token
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_resolution_settles_existing_owner_not_missing_sibling(
+        #[values(false, true)] position_owned: bool,
+        #[values(false, true)] invalid_tick: bool,
+    ) {
+        let mut market = gamma_market_future_closed_fixture_value();
+        market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+        let instrument = instrument_from_gamma_fixture(market.clone());
+        if invalid_tick {
+            market["orderPriceMinTickSize"] = serde_json::json!(0);
+        }
+
+        let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
+        let state = ScriptedAutoLoadServerState::new(vec![reply.clone()], vec![reply]);
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_max_retries = 0;
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &instrument,
+        );
+
+        if position_owned {
+            upsert_resolve_watch_entry_from_instrument(
+                &client.resolve_poll_watchlist,
+                &instrument,
+                PositionId::new("P-ADMITTED"),
+            );
+        } else {
+            subscribe_test_resolution(&mut client, instrument.id());
+        }
+
+        subscribe_test_resolution(
+            &mut client,
+            fixture_instrument_id(TEST_CONDITION_ID, "MISSING_TOKEN"),
+        );
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        let mut statuses = Vec::new();
+        let mut closes = Vec::new();
+
+        while let Ok(event) = data_rx.try_recv() {
+            match event {
+                DataEvent::Data(NautilusData::InstrumentStatus(status)) => statuses.push(status),
+                DataEvent::Data(NautilusData::InstrumentClose(close)) => closes.push(close),
+                _ => {}
+            }
+        }
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].instrument_id, instrument.id());
+        assert_eq!(statuses[0].action, MarketStatusAction::Close);
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].instrument_id, instrument.id());
+        assert_eq!(
+            closes[0].close_price.as_decimal(),
+            rust_decimal::Decimal::ONE
+        );
+        assert_eq!(closes[0].close_type, InstrumentCloseType::ContractExpired);
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .is_empty()
+        );
+        assert!(client.subscriptions.active_instrument_close_subs.is_empty());
+        assert!(client.pending_resolutions.is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unusable_closed_auto_load_preserves_explicit_manual_resolution() {
+        let mut unusable = gamma_market_future_closed_fixture_value();
+        unusable["clobTokenIds"] = Value::String("[]".to_string());
+        let mut resolved = gamma_market_future_closed_fixture_value();
+        resolved["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([unusable.clone()])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([resolved])),
+            ],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([unusable]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+        subscribe_test_resolution(&mut client, instrument_id);
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(client.instruments.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(data_rx.try_recv().is_err());
+
+        let params = Params::new(
+            [(
+                "condition_id".to_string(),
+                Value::String(TEST_CONDITION_ID.to_string()),
+            )]
+            .into(),
+        );
+
+        client
+            .request_data(RequestCustomData::new(
+                client.client_id,
+                DataType::new(RESOLVE_REQUEST_TYPE_NAME, None, None),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                Some(params),
+            ))
+            .unwrap();
+
+        let events = collect_events_until(&mut data_rx, StdDuration::from_secs(5), |events| {
+            events.iter().any(is_resolve_response)
+        })
+        .await;
+
+        assert_eq!(count_instrument_close_events(&events), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, DataEvent::Data(NautilusData::InstrumentStatus(_))))
+                .count(),
+            1
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .is_empty()
+        );
+        assert!(client.subscriptions.active_instrument_close_subs.is_empty());
+    }
+
+    #[rstest]
+    #[case::ctf("v1", true)]
+    #[case::v2_closed("v2", true)]
+    #[case::v2_resolved("v2", false)]
+    #[tokio::test]
+    async fn closed_auto_load_retries_transient_hydration_and_applies_resolution(
+        #[case] version: &str,
+        #[case] closed: bool,
+    ) {
+        let mut transient = gamma_market_future_closed_fixture_value();
+        let mut hydrated = gamma_market_future_closed_fixture_value();
+        hydrated["closed"] = serde_json::json!(closed);
+        hydrated["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+        transient["version"] = serde_json::json!(version);
+        hydrated["version"] = serde_json::json!(version);
+
+        if version == "v2" {
+            transient["positionIds"] = serde_json::json!([]);
+            hydrated["positionIds"] = from_str(hydrated["clobTokenIds"].as_str().unwrap()).unwrap();
+            hydrated["clobTokenIds"] = serde_json::json!("[\"101\",\"202\"]");
+            transient["resolutionStatus"] = serde_json::json!("active");
+            hydrated["resolutionStatus"] = serde_json::json!("resolved");
+        } else {
+            transient["clobTokenIds"] = Value::String("[]".to_string());
+        }
+
+        let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
+        let hydration_release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                transient_reply.clone(),
+                ScriptedAutoLoadReply::gated(
+                    serde_json::json!([hydrated]),
+                    hydration_release.clone(),
+                ),
+            ],
+            vec![transient_reply],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        // Zero debounce would let the auto-load task drain between the paired
+        // resolution subscribes and misalign the positional scripted replies.
+        client.config.auto_load_debounce_ms = 100;
+        client.config.auto_load_max_retries = 1;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        subscribe_test_resolution(&mut client, instrument_id);
+        wait_until_async(
+            || async { state.queries.lock().len() == 3 },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 2);
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_close_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+
+        hydration_release.add_permits(1);
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        let statuses = events
+            .iter()
+            .filter_map(|event| match event {
+                DataEvent::Data(NautilusData::InstrumentStatus(status)) => Some(status),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        let closes = events
+            .iter()
+            .filter_map(|event| match event {
+                DataEvent::Data(NautilusData::InstrumentClose(close)) => Some(close),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].instrument_id, instrument_id);
+        assert_eq!(statuses[0].action, MarketStatusAction::Close);
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].instrument_id, instrument_id);
+        assert_eq!(
+            closes[0].close_price.as_decimal(),
+            rust_decimal::Decimal::ONE
+        );
+        assert_eq!(closes[0].close_type, InstrumentCloseType::ContractExpired);
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+            ],
+        );
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.pending_resolutions.is_empty());
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .is_empty()
+        );
+        assert!(client.subscriptions.active_instrument_close_subs.is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_auto_load_retry_exhaustion_retains_resolution_intents() {
+        let mut transient = gamma_market_future_closed_fixture_value();
+        transient["clobTokenIds"] = Value::String("[]".to_string());
+        let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![transient_reply.clone(), transient_reply.clone()],
+            vec![transient_reply.clone(), transient_reply],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        // Zero debounce would let the auto-load task drain between the paired
+        // resolution subscribes and misalign the positional scripted replies.
+        client.config.auto_load_debounce_ms = 100;
+        client.config.auto_load_max_retries = 1;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        subscribe_test_resolution(&mut client, instrument_id);
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: Some("true".to_string()),
+                },
+            ],
+        );
+        assert!(data_rx.try_recv().is_err());
+        assert!(client.instruments.is_empty());
+        assert!(client.subscriptions.token_meta.is_empty());
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+        assert!(client.subscriptions.ws_open_tokens.is_empty());
+        assert!(client.pending_resolutions.is_empty());
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_instrument_close_subs
+                .contains(&instrument_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_load_resolution_cancellation_clears_pending_barrier() {
+        let mut market = gamma_market_future_closed_fixture_value();
+        market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        let guard = client.subscriptions.ws_sub_mutex.clone().lock_owned().await;
+        subscribe_test_resolution(&mut client, fixture_yes_instrument_id());
+        wait_until_async(
+            || async { client.pending_resolutions.contains_key(TEST_CONDITION_ID) },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        client.tasks.abort();
+        client
+            .await_tasks_with_timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(guard);
+
+        assert!(client.pending_resolutions.is_empty());
+        assert!(
+            !client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+
+        while let Ok(event) = data_rx.try_recv() {
+            assert!(!matches!(
+                event,
+                DataEvent::Data(
+                    NautilusData::InstrumentStatus(_) | NautilusData::InstrumentClose(_)
+                )
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolution_unsubscribe_does_not_subscribe_quotes_before_auto_load() {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([gamma_market_recheck_fixture_value()]),
+                release.clone(),
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        let instrument_id = fixture_yes_instrument_id();
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        wait_until_async(
+            || async { !state.queries.lock().is_empty() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client
+            .unsubscribe_instrument_status(&UnsubscribeInstrumentStatus::new(
+                instrument_id,
+                Some(client.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        wait_until_async(
+            || async { client.tasks.len() == 1 },
+            StdDuration::from_secs(3),
+        )
+        .await;
+        let subscribed_before_load = !state.market_payloads.lock().await.is_empty();
+        release.add_permits(1);
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(!subscribed_before_load);
+        assert!(client.instruments.contains_key(&instrument_id));
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id)
+        );
+        assert!(client.resolve_poll_watchlist.read().is_empty());
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn closure_refresh_closed_wins_stale_auto_load_open(#[case] open_completes_last: bool) {
+        let open_reply = if open_completes_last {
+            ScriptedAutoLoadReply::delayed(
+                serde_json::json!([gamma_market_expired_fixture_value()]),
+                Duration::from_millis(200),
+            )
+        } else {
+            ScriptedAutoLoadReply::ok(serde_json::json!([gamma_market_expired_fixture_value()]))
+        };
+
+        let mut closed_market = gamma_market_expired_fixture_value();
+        closed_market["closed"] = Value::Bool(true);
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                open_reply,
+                ScriptedAutoLoadReply::ok(serde_json::json!([closed_market])),
+            ],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let mut carried = instrument_from_gamma_fixture(gamma_market_expired_fixture_value());
+        if let InstrumentAny::BinaryOption(binary) = &mut carried {
+            binary.expiration_ns = UnixNanos::from(1);
+            crate::filters::set_market_closed(binary, false);
+        }
+
+        let instrument_id = carried.id();
+        client.instruments.insert(instrument_id, carried);
+        client.subscriptions.active_quote_subs.insert(instrument_id);
+        client.queue_pending_load(instrument_id);
+
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { !state.queries.lock().is_empty() }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        if !open_completes_last {
+            wait_until_async(
+                || {
+                    let client = &client;
+                    async move {
+                        client
+                            .subscriptions
+                            .token_meta
+                            .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+                    }
+                },
+                StdDuration::from_secs(3),
+            )
+            .await;
+
+            while data_rx.try_recv().is_ok() {}
+        }
+
+        crate::data::instruments::refresh_expired_market_closure(
+            client.provider.http_client(),
+            &client.instruments,
+            &client.data_sender,
+            UnixNanos::from(u64::MAX),
+            &client.subscriptions,
+            None,
+            client.clock,
+        )
+        .await
+        .expect("closure refresh");
+        client
+            .subscriptions
+            .retire_condition(TEST_CONDITION_ID, [instrument_id], None)
+            .await;
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.completed_replies.load(Ordering::SeqCst) == 2 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .contains(TEST_CONDITION_ID)
+        );
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(
+            !client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+
+        while let Ok(event) = data_rx.try_recv() {
+            if let DataEvent::Data(NautilusData::Instrument(instrument)) = event {
+                assert_ne!(crate::filters::market_closed(&instrument), Some(false));
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_open_condition_retries_when_requested_token_is_missing() {
+        const MISSING_TOKEN: &str =
+            "99999999999999999999999999999999999999999999999999999999999999999";
+        let market = gamma_market_recheck_fixture_value();
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([market.clone()])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market.clone()])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market])),
+            ],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 2;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+
+        let instrument_id = fixture_instrument_id(TEST_CONDITION_ID, MISSING_TOKEN);
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("missing token subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() >= 3 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert_eq!(
+            state.queries.lock().as_slice(),
+            &[
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+                ExpiredAutoLoadQuery {
+                    condition_ids: Some(TEST_CONDITION_ID.to_string()),
+                    closed: None,
+                },
+            ],
+        );
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(MISSING_TOKEN))
+        );
+    }
+
+    #[rstest]
+    #[case::absent(false)]
+    #[case::unusable_tokens(true)]
+    #[tokio::test]
+    async fn auto_load_unclassifiable_condition_remains_unknown_through_retry_budget(
+        #[case] unusable_tokens: bool,
+    ) {
+        let normal_response = if unusable_tokens {
+            let mut market = gamma_market_recheck_fixture_value();
+            market["clobTokenIds"] = Value::String("[]".to_string());
+            serde_json::json!([market])
+        } else {
+            serde_json::json!([])
+        };
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(normal_response.clone()),
+                ScriptedAutoLoadReply::ok(normal_response.clone()),
+                ScriptedAutoLoadReply::ok(normal_response),
+            ],
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([])),
+            ],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 2;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("subscribe_quotes should queue auto-load");
+
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() >= 6 }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let queries = state.queries.lock().clone();
+        assert_eq!(queries.len(), 6);
+
+        for (index, query) in queries.iter().enumerate() {
+            assert_eq!(query.condition_ids.as_deref(), Some(TEST_CONDITION_ID));
+            assert_eq!(query.closed.as_deref(), (index % 2 == 1).then_some("true"));
+        }
+
+        assert!(
+            client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(state.market_payloads.lock().await.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_applies_open_closed_and_unknown_per_condition() {
+        const OPEN_CONDITION: &str =
+            "0x1111111111111111111111111111111111111111111111111111111111111111";
+        const CLOSED_CONDITION: &str =
+            "0x2222222222222222222222222222222222222222222222222222222222222222";
+        const UNKNOWN_CONDITION: &str =
+            "0x3333333333333333333333333333333333333333333333333333333333333333";
+        const OPEN_TOKEN: &str =
+            "11111111111111111111111111111111111111111111111111111111111111111";
+        const CLOSED_TOKEN: &str =
+            "22222222222222222222222222222222222222222222222222222222222222222";
+        const UNKNOWN_TOKEN: &str =
+            "33333333333333333333333333333333333333333333333333333333333333333";
+
+        let open_market = gamma_market_fixture_for(
+            OPEN_CONDITION,
+            OPEN_TOKEN,
+            "11111111111111111111111111111111111111111111111111111111111111112",
+            false,
+        );
+        let closed_market = gamma_market_fixture_for(
+            CLOSED_CONDITION,
+            CLOSED_TOKEN,
+            "22222222222222222222222222222222222222222222222222222222222222223",
+            true,
+        );
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([open_market])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([])),
+            ],
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([closed_market])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([])),
+            ],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 1;
+        client.config.auto_load_retry_delay_initial_secs = 0.0;
+        client.config.auto_load_retry_delay_max_secs = 0.0;
+
+        let open_id = fixture_instrument_id(OPEN_CONDITION, OPEN_TOKEN);
+        let closed_id = fixture_instrument_id(CLOSED_CONDITION, CLOSED_TOKEN);
+        let unknown_id = fixture_instrument_id(UNKNOWN_CONDITION, UNKNOWN_TOKEN);
+        // Stage all misses before the auto-load task exists; a partial drain
+        // would misalign the positional scripted replies.
+        for instrument_id in [open_id, closed_id, unknown_id] {
+            client.subscriptions.active_quote_subs.insert(instrument_id);
+            client
+                .subscriptions
+                .pending_auto_loads
+                .lock()
+                .insert(instrument_id);
+        }
+
+        client.queue_pending_load(open_id);
+
+        wait_until_async(
+            || {
+                let client = &client;
+                let state = state.clone();
+                async move {
+                    state.queries.lock().len() == 4
+                        && client.instruments.load().contains_key(&open_id)
+                        && client
+                            .subscriptions
+                            .closed_condition_ids
+                            .lock()
+                            .contains(CLOSED_CONDITION)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let queries = state.queries.lock().clone();
+        assert_eq!(queries.len(), 4);
+        assert_eq!(queries[2].condition_ids.as_deref(), Some(UNKNOWN_CONDITION));
+        assert_eq!(queries[2].closed, None);
+        assert_eq!(queries[3].condition_ids.as_deref(), Some(UNKNOWN_CONDITION));
+        assert_eq!(queries[3].closed.as_deref(), Some("true"));
+
+        assert!(client.subscriptions.active_quote_subs.contains(&open_id));
+        assert!(client.instruments.load().contains_key(&open_id));
+        assert!(
+            client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(OPEN_TOKEN))
+        );
+
+        assert!(!client.subscriptions.active_quote_subs.contains(&closed_id));
+        assert!(!client.instruments.load().contains_key(&closed_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(CLOSED_TOKEN))
+        );
+
+        assert!(client.subscriptions.active_quote_subs.contains(&unknown_id));
+        assert!(!client.instruments.load().contains_key(&unknown_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(UNKNOWN_TOKEN))
+        );
+
+        client
+            .ws_client
+            .disconnect()
+            .await
+            .expect("disconnect failed");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn auto_load_closed_probe_failure_preserves_open_condition() {
+        const OPEN_CONDITION: &str =
+            "0x4444444444444444444444444444444444444444444444444444444444444444";
+        const UNKNOWN_CONDITION: &str =
+            "0x5555555555555555555555555555555555555555555555555555555555555555";
+        const OPEN_TOKEN: &str =
+            "44444444444444444444444444444444444444444444444444444444444444444";
+        const UNKNOWN_TOKEN: &str =
+            "55555555555555555555555555555555555555555555555555555555555555555";
+
+        let open_market = gamma_market_fixture_for(
+            OPEN_CONDITION,
+            OPEN_TOKEN,
+            "44444444444444444444444444444444444444444444444444444444444444446",
+            false,
+        );
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([open_market]))],
+            vec![ScriptedAutoLoadReply::failed(); 4],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 100;
+        client.config.auto_load_max_retries = 0;
+
+        let open_id = fixture_instrument_id(OPEN_CONDITION, OPEN_TOKEN);
+        let unknown_id = fixture_instrument_id(UNKNOWN_CONDITION, UNKNOWN_TOKEN);
+        for instrument_id in [open_id, unknown_id] {
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    instrument_id,
+                    Some(client.client_id),
+                    Some(*POLYMARKET_VENUE),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .expect("subscribe_quotes should queue auto-load");
+        }
+
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(15),
+        )
+        .await;
+
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 5);
+        assert!(state.closed_replies.lock().is_empty());
+
+        assert!(client.subscriptions.active_quote_subs.contains(&open_id));
+        assert!(client.instruments.load().contains_key(&open_id));
+        assert!(
+            client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(OPEN_TOKEN))
+        );
+        assert!(client.subscriptions.active_quote_subs.contains(&unknown_id));
+        assert!(!client.instruments.load().contains_key(&unknown_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(UNKNOWN_TOKEN))
+        );
+
+        client
+            .ws_client
+            .disconnect()
+            .await
+            .expect("disconnect failed");
+    }
+
+    #[rstest]
+    #[case::stale_open_completes_last(true)]
+    #[case::closed_completes_last(false)]
+    #[tokio::test]
+    async fn auto_load_closed_wins_concurrent_completion_order(#[case] open_completes_last: bool) {
+        const CONDITION: &str =
+            "0x6666666666666666666666666666666666666666666666666666666666666666";
+        const TOKEN: &str = "66666666666666666666666666666666666666666666666666666666666666666";
+        let open_market = gamma_market_fixture_for(
+            CONDITION,
+            TOKEN,
+            "66666666666666666666666666666666666666666666666666666666666666667",
+            false,
+        );
+        let closed_market = gamma_market_fixture_for(
+            CONDITION,
+            TOKEN,
+            "66666666666666666666666666666666666666666666666666666666666666667",
+            true,
+        );
+        let release_last = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let (open_replies, closed_replies, queries_before_second_load) = if open_completes_last {
+            (
+                vec![
+                    ScriptedAutoLoadReply::gated(
+                        serde_json::json!([open_market]),
+                        release_last.clone(),
+                    ),
+                    ScriptedAutoLoadReply::ok(serde_json::json!([])),
+                ],
+                vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                    closed_market
+                ]))],
+                1,
+            )
+        } else {
+            (
+                vec![
+                    ScriptedAutoLoadReply::ok(serde_json::json!([])),
+                    ScriptedAutoLoadReply::ok(serde_json::json!([open_market])),
+                ],
+                vec![ScriptedAutoLoadReply::gated(
+                    serde_json::json!([closed_market]),
+                    release_last.clone(),
+                )],
+                2,
+            )
+        };
+
+        let state = ScriptedAutoLoadServerState::new(open_replies, closed_replies);
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let gamma = gated_gamma_client(addr);
+        let (mut client, mut data_rx) = create_test_client_with_gamma(addr, gamma, false);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_instrument_id(CONDITION, TOKEN);
+
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("subscribe_quotes should queue auto-load");
+
+        wait_until_async(
+            || {
+                let state = state.clone();
+                async move { state.queries.lock().len() >= queries_before_second_load }
+            },
+            StdDuration::from_secs(5),
+        )
+        .await;
+
+        client.queue_pending_load(instrument_id);
+
+        wait_until_async(
+            || async {
+                if open_completes_last {
+                    client
+                        .subscriptions
+                        .closed_condition_ids
+                        .lock()
+                        .contains(CONDITION)
+                        && !client
+                            .subscriptions
+                            .active_quote_subs
+                            .contains(&instrument_id)
+                } else {
+                    client
+                        .instruments
+                        .get_cloned(&instrument_id)
+                        .is_some_and(|instrument| {
+                            crate::filters::market_closed(&instrument) == Some(false)
+                        })
+                }
+            },
+            StdDuration::from_secs(5),
+        )
+        .await;
+
+        release_last.add_permits(1);
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    client
+                        .subscriptions
+                        .closed_condition_ids
+                        .lock()
+                        .contains(CONDITION)
+                        && !client
+                            .subscriptions
+                            .active_quote_subs
+                            .contains(&instrument_id)
+                        && !client.instruments.load().contains_key(&instrument_id)
+                        && client.tasks.all_finished()
+                }
+            },
+            StdDuration::from_secs(5),
+        )
+        .await;
+
+        let closed_filters = if open_completes_last {
+            [None, None, Some("true")]
+        } else {
+            [None, Some("true"), None]
+        };
+
+        let expected_queries = closed_filters.map(|closed| ExpiredAutoLoadQuery {
+            condition_ids: Some(CONDITION.to_string()),
+            closed: closed.map(str::to_string),
+        });
+
+        assert_eq!(state.queries.lock().as_slice(), expected_queries);
+        assert_eq!(
+            state.completed_replies.load(Ordering::SeqCst),
+            expected_queries.len()
+        );
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TOKEN))
+        );
+        assert!(
+            !client
+                .subscriptions
+                .ws_open_tokens
+                .contains(&Ustr::from(TOKEN))
+        );
+        let payloads = state.market_payloads.lock().await.clone();
+
+        if open_completes_last {
+            assert!(payloads.is_empty());
+        }
+
+        let published = std::iter::from_fn(|| data_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                DataEvent::Data(NautilusData::Instrument(instrument))
+                    if instrument.id() == instrument_id =>
+                {
+                    Some(crate::filters::market_closed(&instrument))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        if open_completes_last {
+            assert!(published.is_empty());
+        } else {
+            assert_eq!(published, vec![Some(false), Some(true)]);
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn remembered_closed_condition_rejects_later_subscription() {
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                gamma_market_future_closed_fixture_value()
+            ]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+        let instrument_id = fixture_yes_instrument_id();
+
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("initial subscription should queue auto-load");
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&instrument_id)
+                        && !client.instruments.load().contains_key(&instrument_id)
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let query_count = state.queries.lock().len();
+
+        let _ = client.subscribe_quotes(SubscribeQuotes::new(
+            instrument_id,
+            Some(client.client_id),
+            Some(*POLYMARKET_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        // Quiet period: a terminal resubscription must not enqueue a delayed auto-load.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(state.queries.lock().len(), query_count,);
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(state.market_payloads.lock().await.is_empty());
+    }
+
+    #[rstest]
+    #[case::position_only(false)]
+    #[case::position_and_resolution(true)]
+    #[tokio::test]
+    async fn closed_watchlisted_metadata_stays_retired_on_resubscribe(
+        #[case] resolution_intents: bool,
+    ) {
+        let closed_market = gamma_market_future_closed_fixture_value();
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
+                closed_market.clone()
+            ]))],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, mut data_rx) =
+            create_test_client_with_new_markets(addr, resolution_intents);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let instruments = instruments_from_gamma_fixture(closed_market);
+        let instrument = instruments
+            .iter()
+            .find(|instrument| instrument.id() == fixture_yes_instrument_id())
+            .expect("Yes instrument");
+        let sibling = instruments
+            .iter()
+            .find(|instrument| instrument.id() == fixture_no_instrument_id())
+            .expect("No instrument");
+        let instrument_id = instrument.id();
+        let sibling_id = sibling.id();
+
+        for (instrument, position_id) in [
+            (instrument, "P-CLOSED-WATCH-YES"),
+            (sibling, "P-CLOSED-WATCH-NO"),
+        ] {
+            cache_instrument_unchecked(
+                &client.instruments,
+                &client.subscriptions.token_meta,
+                instrument,
+            );
+            upsert_resolve_watch_entry_from_instrument(
+                &client.resolve_poll_watchlist,
+                instrument,
+                PositionId::new(position_id),
+            );
+        }
+
+        if resolution_intents {
+            client
+                .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                    instrument_id,
+                    Some(client.client_id),
+                    Some(*POLYMARKET_VENUE),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .expect("status intent");
+            client
+                .subscribe_instrument_close(SubscribeInstrumentClose::new(
+                    sibling_id,
+                    Some(client.client_id),
+                    Some(*POLYMARKET_VENUE),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .expect("close intent");
+            wait_until_async(
+                || {
+                    let client = &client;
+                    async move {
+                        client
+                            .subscriptions
+                            .ws_open_tokens
+                            .contains(&Ustr::from(TEST_TOKEN_ID_YES))
+                            && client
+                                .subscriptions
+                                .ws_open_tokens
+                                .contains(&Ustr::from(TEST_TOKEN_ID_NO))
+                    }
+                },
+                StdDuration::from_secs(3),
+            )
+            .await;
+        }
+
+        for id in [instrument_id, sibling_id] {
+            client.subscriptions.active_quote_subs.insert(id);
+            client.subscriptions.active_delta_subs.insert(id);
+            client.subscriptions.active_trade_subs.insert(id);
+            client
+                .subscriptions
+                .book_sync
+                .request_recovery_if_subscribed(
+                    &client.subscriptions.active_delta_subs,
+                    id,
+                    Instant::now(),
+                );
+            client
+                .subscriptions
+                .order_books
+                .insert(id, OrderBook::new(id, BookType::L2_MBP));
+            client.subscriptions.last_quotes.insert(
+                id,
+                QuoteTick::new(
+                    id,
+                    Price::from("0.41"),
+                    Price::from("0.59"),
+                    Quantity::from("3"),
+                    Quantity::from("5"),
+                    UnixNanos::from(7),
+                    UnixNanos::from(11),
+                ),
+            );
+        }
+
+        client.queue_pending_load(instrument_id);
+
+        wait_until_async(
+            || {
+                let client = &client;
+                async move {
+                    !client
+                        .subscriptions
+                        .active_quote_subs
+                        .contains(&instrument_id)
+                        && !client.subscriptions.active_quote_subs.contains(&sibling_id)
+                        && client.subscriptions.token_meta.is_empty()
+                        && client.subscriptions.order_books.is_empty()
+                        && client.subscriptions.last_quotes.is_empty()
+                }
+            },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(client.instruments.load().contains_key(&sibling_id));
+        assert!(
+            client
+                .resolve_poll_watchlist
+                .read()
+                .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+        assert!(!client.subscriptions.active_delta_subs.contains(&sibling_id));
+        assert!(!client.subscriptions.active_trade_subs.contains(&sibling_id));
+
+        assert_eq!(
+            client
+                .subscriptions
+                .active_instrument_status_subs
+                .contains(&instrument_id),
+            resolution_intents
+        );
+        assert_eq!(
+            client
+                .subscriptions
+                .active_instrument_close_subs
+                .contains(&sibling_id),
+            resolution_intents
+        );
+        let watch = client
+            .resolve_poll_watchlist
+            .read()
+            .get(&TEST_CONDITION_ID.to_string())
+            .cloned()
+            .expect("retained settlement watch");
+        assert_eq!(watch.tracked.len(), 2);
+
+        for (token, id, position) in [
+            (TEST_TOKEN_ID_YES, instrument_id, "P-CLOSED-WATCH-YES"),
+            (TEST_TOKEN_ID_NO, sibling_id, "P-CLOSED-WATCH-NO"),
+        ] {
+            let tracked = &watch.tracked[token];
+            assert_eq!(tracked.instrument_id, id);
+            assert_eq!(tracked.has_data_subscription, resolution_intents);
+            assert_eq!(
+                tracked.open_position_ids,
+                AHashSet::from_iter([PositionId::new(position)])
+            );
+            assert_eq!(
+                client
+                    .subscriptions
+                    .ws_open_tokens
+                    .contains(&Ustr::from(token)),
+                resolution_intents
+            );
+            assert!(!client.subscriptions.active_quote_subs.contains(&id));
+            assert!(!client.subscriptions.active_delta_subs.contains(&id));
+            assert!(!client.subscriptions.active_trade_subs.contains(&id));
+            assert!(
+                !client
+                    .subscriptions
+                    .token_meta
+                    .contains_key(&Ustr::from(token))
+            );
+            assert!(!client.subscriptions.order_books.contains_key(&id));
+            assert!(!client.subscriptions.last_quotes.contains_key(&id));
+            assert!(!client.subscriptions.book_sync.book_gated(id));
+            assert!(!client.subscriptions.pending_auto_loads.lock().contains(&id));
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
+        assert_eq!(count_instrument_close_events(&events), 0);
+
+        let query_count = state.queries.lock().len();
+
+        for instrument_id in [instrument_id, sibling_id] {
+            let _ = client.subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id),
+                Some(*POLYMARKET_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ));
+        }
+
+        // Quiet period: retained settlement metadata must not trigger a delayed live reload.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(state.queries.lock().len(), query_count,);
+        assert!(client.instruments.load().contains_key(&instrument_id));
+        assert!(client.instruments.load().contains_key(&sibling_id));
+        assert!(
+            !client
+                .subscriptions
+                .active_quote_subs
+                .contains(&instrument_id)
+        );
+        assert!(!client.subscriptions.active_quote_subs.contains(&sibling_id));
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_YES))
+        );
+        assert!(
+            !client
+                .subscriptions
+                .token_meta
+                .contains_key(&Ustr::from(TEST_TOKEN_ID_NO))
+        );
+        assert_eq!(
+            client.subscriptions.ws_open_tokens.len(),
+            if resolution_intents { 2 } else { 0 }
+        );
+    }
+
+    #[rstest]
+    #[case::closed_probe_failure(false)]
+    #[case::normal_query_failure(true)]
+    #[tokio::test]
+    async fn auto_load_successful_chunks_survive_failed_chunk(#[case] normal_query_failure: bool) {
+        const FIRST_CONDITION: &str =
+            "0x0000000000000000000000000000000000000000000000000000000000000001";
+        const LAST_CONDITION: &str =
+            "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        const FIRST_TOKEN: &str =
+            "77777777777777777777777777777777777777777777777777777777777777777";
+        const LAST_TOKEN: &str =
+            "88888888888888888888888888888888888888888888888888888888888888888";
+        let first_market = gamma_market_fixture_for(
+            FIRST_CONDITION,
+            FIRST_TOKEN,
+            "77777777777777777777777777777777777777777777777777777777777777778",
+            false,
+        );
+        let last_market = gamma_market_fixture_for(
+            LAST_CONDITION,
+            LAST_TOKEN,
+            "88888888888888888888888888888888888888888888888888888888888888889",
+            false,
+        );
+        let mut open_replies = vec![ScriptedAutoLoadReply::ok(serde_json::json!([first_market]))];
+        let closed_replies = if normal_query_failure {
+            open_replies.extend(vec![ScriptedAutoLoadReply::failed(); 4]);
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))]
+        } else {
+            open_replies.push(ScriptedAutoLoadReply::ok(serde_json::json!([last_market])));
+            vec![ScriptedAutoLoadReply::failed(); 4]
+        };
+
+        let state = ScriptedAutoLoadServerState::new(open_replies, closed_replies);
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut client, _data_rx) = create_test_client(addr);
+        client.config.auto_load_debounce_ms = 0;
+        client.config.auto_load_max_retries = 0;
+
+        let first_id = fixture_instrument_id(FIRST_CONDITION, FIRST_TOKEN);
+        let last_id = fixture_instrument_id(LAST_CONDITION, LAST_TOKEN);
+        let mut instrument_ids = vec![first_id, last_id];
+
+        for index in 2..=100 {
+            let condition_id = format!("0x{index:064x}");
+            let token_id = (9_000_000_u64 + index).to_string();
+            instrument_ids.push(fixture_instrument_id(&condition_id, &token_id));
+        }
+
+        // Stage all misses before the auto-load task exists; a partial drain
+        // would misalign the positional scripted replies.
+        for instrument_id in instrument_ids {
+            client.subscriptions.active_quote_subs.insert(instrument_id);
+            client
+                .subscriptions
+                .pending_auto_loads
+                .lock()
+                .insert(instrument_id);
+        }
+
+        client.queue_pending_load(first_id);
+
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            StdDuration::from_secs(15),
+        )
+        .await;
+
+        assert_eq!(state.completed_replies.load(Ordering::SeqCst), 6);
+        assert!(state.open_replies.lock().is_empty());
+        assert!(state.closed_replies.lock().is_empty());
+        assert!(client.instruments.load().contains_key(&first_id));
+        assert!(client.subscriptions.active_quote_subs.contains(&first_id));
+        assert!(client.subscriptions.active_quote_subs.contains(&last_id));
+        assert_eq!(
+            client.instruments.load().contains_key(&last_id),
+            !normal_query_failure
+        );
+
+        client
+            .ws_client
+            .disconnect()
+            .await
+            .expect("disconnect failed");
+    }
+}
