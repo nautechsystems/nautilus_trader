@@ -61,7 +61,10 @@ use nautilus_model::{
             option_contract_appl, option_spread,
         },
     },
-    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{
+        Order, OrderAny, OrderTestBuilder,
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+    },
     position::Position,
     stubs::TestDefault,
     types::{
@@ -3347,80 +3350,62 @@ fn test_rejected_endpoint_then_topic_republishes_existing_account_state_once(
     assert_eq!(captured.as_slice(), &[cash_account_state]);
 }
 
-//TODO: FIX: It should return an error
 #[rstest]
-fn test_exceed_free_balance_single_currency_raises_account_balance_negative_exception(
+#[case::single_currency(Some(Currency::USD()))]
+#[case::multi_currency(None)]
+fn test_cash_fill_exceeding_balance_records_error(
     mut portfolio: Portfolio,
-    cash_account_state: AccountState,
+    mut cash_account_state: AccountState,
     instrument_audusd: InstrumentAny,
+    #[case] base_currency: Option<Currency>,
 ) {
+    let account_id = cash_account_state.account_id;
+    cash_account_state.base_currency = base_currency;
     portfolio.update_account(&cash_account_state);
 
-    let mut order = OrderTestBuilder::new(OrderType::Market)
+    let cache = portfolio.cache();
+    cache
+        .borrow_mut()
+        .account_mut(&account_id)
+        .unwrap()
+        .set_calculate_account_state(true);
+
+    let order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument_audusd.id())
         .side(OrderSide::Buy)
         .quantity(Quantity::from("1000000.000"))
         .build();
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
 
-    portfolio
-        .cache()
+    cache
         .borrow_mut()
-        .add_order(order.clone(), None, None, false)
+        .add_order(order, None, None, false)
         .unwrap();
+    let order = cache.borrow_mut().update_order(&submitted).unwrap();
+    assert_eq!(portfolio.balance_error(), None);
 
-    let submitted = submit_order(&order);
-    order.apply(OrderEventAny::Submitted(submitted)).unwrap();
-
-    portfolio.update_order(&OrderEventAny::Submitted(submitted));
-
-    let fill = fill_order(&order);
-    order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
-    portfolio.update_order(&OrderEventAny::Filled(fill));
-}
-
-// TODO: It should return an error
-#[rstest]
-fn test_exceed_free_balance_multi_currency_raises_account_balance_negative_exception(
-    mut portfolio: Portfolio,
-    cash_account_state: AccountState,
-    instrument_audusd: InstrumentAny,
-) {
-    portfolio.update_account(&cash_account_state);
-
-    let account = portfolio
-        .cache()
-        .borrow_mut()
-        .account_for_venue(&Venue::test_default())
-        .unwrap()
-        .clone();
-
-    // Create Order
-    let mut order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_audusd.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("3.0"))
+    let fill = OrderFilledTestBuilder::new(&order, &instrument_audusd)
+        .trade_id(TradeId::new("T-OVERDRAW"))
+        .last_px(Price::from("2.00000"))
+        .without_commission()
         .build();
+    cache.borrow_mut().update_order(&fill).unwrap();
+    let endpoint = MessagingSwitchboard::portfolio_update_order();
+    msgbus::send_order_event(endpoint, fill);
 
-    portfolio
-        .cache()
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .unwrap();
-
-    let submitted = submit_order(&order);
-    order.apply(OrderEventAny::Submitted(submitted)).unwrap();
-    portfolio.update_order(&OrderEventAny::Submitted(submitted));
+    let cache = cache.borrow();
+    let account = cache.account(&account_id).unwrap();
 
     assert_eq!(
-        account
-            .balances()
-            .iter()
-            .next()
-            .unwrap()
-            .1
-            .total
-            .as_decimal(),
-        dec!(1525000.00)
+        portfolio.balance_error(),
+        Some(format!(
+            "Cannot update cash account balance for fill T-OVERDRAW: Cash account balance would \
+             become negative: -475000.00 USD (borrowing not allowed for {account_id})"
+        ))
+    );
+    assert_eq!(
+        account.balances().into_values().collect::<Vec<_>>(),
+        cash_account_state.balances
     );
 }
 

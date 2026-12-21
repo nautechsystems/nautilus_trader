@@ -308,11 +308,10 @@ impl BlockchainDataClientCore {
 
         // Initialize the chain and register the Dex exchanges in the cache.
         self.cache.initialize_chain().await;
-        // Import the cached blockchain data.
+
+        // The `sync-blocks` command handles historical block backfill
         self.cache.connect(from_block).await?;
-        // TODO disable block syncing for now as we don't have timestamps yet configured
-        // Sync the remaining blocks which are missing.
-        // self.sync_blocks(Some(from_block), None).await?;
+
         for dex in self.config.dex_ids.clone() {
             self.register_dex_exchange(dex).await?;
             self.sync_exchange_pools(&dex, from_block, None, false)
@@ -566,7 +565,6 @@ impl BlockchainDataClientCore {
         };
         let has_more_ranges = sync_ranges.len() > 1;
 
-        // Query table max blocks to detect last blocks to use batch insert before that, then COPY command.
         let last_block_across_pool_events_table = self
             .cache
             .get_pool_event_tables_last_block(&pool_identifier)
@@ -661,7 +659,7 @@ impl BlockchainDataClientCore {
             Vec::with_capacity(EVENT_BATCH_SIZE);
         let mut flash_batch: Vec<PoolFlash> = Vec::with_capacity(EVENT_BATCH_SIZE);
 
-        // Track when we've moved beyond stale data and can use COPY
+        // Force one flush when replay passes the last cached event block
         let mut beyond_stale_data = last_block_across_pool_events_table
             .is_none_or(|tables_max| effective_from_block > tables_max);
 
@@ -765,13 +763,12 @@ impl BlockchainDataClientCore {
                 anyhow::bail!("unexpected event signature {event_signature} for log {log:?}");
             }
 
-            // Check if we've moved beyond stale data (transition point for strategy change)
             if !beyond_stale_data
                 && last_block_across_pool_events_table
                     .is_some_and(|table_max| block_number > table_max)
             {
                 log::debug!(
-                    "Crossed beyond stale data at block {block_number} - flushing current batches with ON CONFLICT, then switching to COPY"
+                    "Passed the cached event range at block {block_number}, flushing pending batches"
                 );
 
                 // Flush all batches with ON CONFLICT to handle any remaining duplicates
@@ -790,7 +787,6 @@ impl BlockchainDataClientCore {
                 .await?;
 
                 beyond_stale_data = true;
-                log::debug!("Switched to COPY mode - future batches will use COPY command");
             } else {
                 // Process batches when they reach batch size
                 self.flush_event_batches(
@@ -802,7 +798,7 @@ impl BlockchainDataClientCore {
                     &mut protocol_update_batch,
                     &mut protocol_collect_batch,
                     &mut flash_batch,
-                    false, // TODO temporary dont use copy command
+                    false,
                     false,
                 )
                 .await?;

@@ -180,9 +180,8 @@ impl RiskEngine {
         msgbus::subscribe_order_events(
             "events.order.*".into(),
             TypedHandler::from(move |event: &OrderEventAny| {
-                // Risk-generated events can publish while `execute` still owns the engine,
-                // and processing is observational, so skipping reentrant events is safe.
-                // TODO: Revisit this if order-event processing gains stateful behavior
+                // Risk can publish while `execute` holds the mutable borrow.
+                // Skipping these events affects only the event count and debug log.
                 if let Some(rc) = weak_order_events.upgrade()
                     && let Ok(mut engine) = rc.try_borrow_mut()
                 {
@@ -395,7 +394,7 @@ impl RiskEngine {
         self.handle_command(command);
     }
 
-    /// Processes an order event for risk monitoring and state updates.
+    /// Counts an order event and logs it when debug logging is enabled.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "message bus dispatch passes owned order events"
@@ -504,7 +503,7 @@ impl RiskEngine {
         self.command_count
     }
 
-    /// Returns the total count of order events received by the engine.
+    /// Returns the number of order and position events processed since the last reset.
     #[must_use]
     pub const fn event_count(&self) -> u64 {
         self.event_count

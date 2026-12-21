@@ -2516,7 +2516,8 @@ impl DataClient for OKXDataClient {
             let ws = self.public_ws()?.clone();
             self.spawn_ws(
                 async move {
-                    ws.unsubscribe_trades(instrument_id, false) // TODO: Aggregated trades?
+                    // Match the public trades channel selected on subscribe
+                    ws.unsubscribe_trades(instrument_id, false)
                         .await
                         .context("trades unsubscribe")
                 },
