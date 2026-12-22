@@ -225,13 +225,22 @@ Only `Cargo.toml` and `src/lib.rs` are universal crate boundaries. Add the other
 adapter needs them:
 
 - Put symbols, credentials, URLs, shared enums, and shared parsing under `common/`.
-- Put transport models, typed requests, signing, and HTTP clients under `http/`.
-- Put frames, messages, subscription state, routing, and WebSocket clients under `websocket/`.
+- Put transport models, typed requests, signing, and HTTP clients under `http/`. Define venue request and
+  response bodies in `models.rs` and query parameters in `query.rs`.
+- Put frames, messages, subscription state, routing, and WebSocket clients under `websocket/`. Define venue
+  frames and messages in `messages.rs`.
 - Implement live data and execution traits in `data.rs` and `execution.rs`. If the venue exposes materially
   different protocols, use product submodules as an alternative.
 - Keep PyO3 projection code under `python/`.
 - Organize integration tests by public boundary or product. Do not force all adapters into the
   same filenames.
+
+Define venue wire types in these modules regardless of visibility, and import them into clients, handlers,
+and parsers. Put wire models shared across transports under `common/`. Product submodules keep the same
+split. For other protocols, such as raw TCP streams, define wire types in a dedicated module beside the client
+that uses them. A partial struct that only probes a payload may stay local to the function that uses it.
+
+Keep adapter-internal types, such as handler commands and dispatch state, in the module that owns them.
 
 Product-specific splits are legitimate when product families have different protocols. A shared
 client can also span distinct endpoints when request and state semantics remain common. Match the
@@ -284,17 +293,19 @@ documentation phase. Omit phases and steps that do not apply to the adapter.
 
 ### Phase 1: Build the protocol core
 
-| Step | Component             | Work                                                                                                                            |
-| ---- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| 1.1  | HTTP error types      | Model transport, HTTP status, venue, parsing, and validation failures. Classify retryability when supported.                    |
-| 1.2  | HTTP client           | Implement endpoint resolution and typed requests, plus credentials, signing, rate limits, retries, and pagination as needed.    |
-| 1.3  | HTTP API models       | Define typed requests and responses, commonly under `http/` or its product-specific modules.                                    |
-| 1.4  | HTTP parsing          | Convert venue responses to domain types at deterministic boundaries in `http/parse.rs` or `common/parse.rs`.                    |
-| 1.5  | WebSocket error types | Model connection, protocol, and parsing failures, plus authentication and command failures when applicable.                     |
-| 1.6  | WebSocket client      | Implement lifecycle and shutdown, plus authentication, heartbeat, subscription state, and reconnection when applicable.         |
-| 1.7  | WebSocket messages    | Define frames and messages under `websocket/` or product-specific modules. Include acknowledgements and venue errors as needed. |
-| 1.8  | WebSocket parsing     | Decode each frame once, convert domain events, and route data or execution messages by typed identity.                          |
-| 1.9  | Protocol tests        | Prove fixtures, canonical requests, applicable signing vectors, lifecycle, and raw exchanges with mock peers.                   |
+| Step | Component             | Work                                                                                                                         |
+| ---- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 1.1  | HTTP error types      | Model transport, HTTP status, venue, parsing, and validation failures. Classify retryability when supported.                 |
+| 1.2  | HTTP client           | Implement endpoint resolution and typed requests, plus credentials, signing, rate limits, retries, and pagination as needed. |
+| 1.3  | HTTP API models       | Define typed requests and responses.                                                                                         |
+| 1.4  | HTTP parsing          | Convert venue responses to domain types at deterministic boundaries in `http/parse.rs` or `common/parse.rs`.                 |
+| 1.5  | WebSocket error types | Model connection, protocol, and parsing failures, plus authentication and command failures when applicable.                  |
+| 1.6  | WebSocket client      | Implement lifecycle and shutdown, plus authentication, heartbeat, subscription state, and reconnection when applicable.      |
+| 1.7  | WebSocket messages    | Define frames and messages. Include acknowledgements and venue errors as needed.                                             |
+| 1.8  | WebSocket parsing     | Decode each frame once, convert domain events, and route data or execution messages by typed identity.                       |
+| 1.9  | Protocol tests        | Prove fixtures, canonical requests, applicable signing vectors, lifecycle, and raw exchanges with mock peers.                |
+
+Place the types from steps 1.3 and 1.7 as described in [Structure of an adapter](#structure-of-an-adapter).
 
 **Exit**: The crate compiles, protocol fixtures parse, applicable signing vectors pass, and mock or
 controlled requests complete any required authentication and exchange raw venue messages.
@@ -2258,7 +2269,7 @@ Reconnection must restore protocol state, not only the socket:
 - Preserve in-flight execution state needed to correlate late responses or reconciliation.
 
 Support both WebSocket control frames and venue text heartbeats when applicable. Let the shared client handle
-protocol control frames. Keep application heartbeat messages in the venue handler.
+protocol control frames. Handle application heartbeat messages in the venue handler.
 
 #### Reconnect ownership
 
