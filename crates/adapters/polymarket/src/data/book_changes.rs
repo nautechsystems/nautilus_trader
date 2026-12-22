@@ -679,7 +679,7 @@ fn apply_price_change(
     ) {
         (Ok(bid), Ok(ask)) => (bid, ask),
         (Err(e), _) | (_, Err(e)) => {
-            log::warn!("Book for {instrument_id} crossed with an invalid venue top: {e}");
+            log::warn!("Book for {instrument_id} locked or crossed with an invalid venue top: {e}");
             return deltas;
         }
     };
@@ -4052,7 +4052,7 @@ mod tests {
             (BookAction::Delete, OrderSide::Buy, "0.31", "0.00"),
             (BookAction::Delete, OrderSide::Buy, "0.30", "0.00"),
         ],
-        false,
+        (Some("0.29"), Some("0.30")),
     )]
     #[case::ask_side_cross(
         ("0.34", PolymarketOrderSide::Buy, "3", Some("0.34"), Some("0.35")),
@@ -4061,7 +4061,7 @@ mod tests {
             (BookAction::Delete, OrderSide::Sell, "0.33", "0.00"),
             (BookAction::Delete, OrderSide::Sell, "0.34", "0.00"),
         ],
-        false,
+        (Some("0.34"), Some("0.35")),
     )]
     #[case::locked_book(
         ("0.31", PolymarketOrderSide::Sell, "2", Some("0.30"), Some("0.31")),
@@ -4069,38 +4069,71 @@ mod tests {
             (BookAction::Update, OrderSide::Sell, "0.31", "2.00"),
             (BookAction::Delete, OrderSide::Buy, "0.31", "0.00"),
         ],
-        false,
+        (Some("0.30"), Some("0.31")),
+    )]
+    #[case::locked_book_ask_side(
+        ("0.33", PolymarketOrderSide::Buy, "2", Some("0.33"), Some("0.34")),
+        vec![
+            (BookAction::Update, OrderSide::Buy, "0.33", "2.00"),
+            (BookAction::Delete, OrderSide::Sell, "0.33", "0.00"),
+        ],
+        (Some("0.33"), Some("0.34")),
+    )]
+    #[case::locked_book_empty_bid_side(
+        ("0.31", PolymarketOrderSide::Sell, "2", Some("0"), Some("0.31")),
+        vec![
+            (BookAction::Update, OrderSide::Sell, "0.31", "2.00"),
+            (BookAction::Delete, OrderSide::Buy, "0.31", "0.00"),
+            (BookAction::Delete, OrderSide::Buy, "0.30", "0.00"),
+            (BookAction::Delete, OrderSide::Buy, "0.29", "0.00"),
+        ],
+        (None, Some("0.31")),
+    )]
+    #[case::locked_book_empty_ask_side(
+        ("0.33", PolymarketOrderSide::Buy, "2", Some("0.33"), Some("1")),
+        vec![
+            (BookAction::Update, OrderSide::Buy, "0.33", "2.00"),
+            (BookAction::Delete, OrderSide::Sell, "0.33", "0.00"),
+            (BookAction::Delete, OrderSide::Sell, "0.34", "0.00"),
+            (BookAction::Delete, OrderSide::Sell, "0.35", "0.00"),
+        ],
+        (Some("0.33"), None),
+    )]
+    #[case::locked_equal_top(
+        ("0.31", PolymarketOrderSide::Sell, "2", Some("0.31"), Some("0.31")),
+        vec![(BookAction::Update, OrderSide::Sell, "0.31", "2.00")],
+        (Some("0.31"), Some("0.31")),
     )]
     #[case::locked_crossed_top(
         ("0.31", PolymarketOrderSide::Sell, "2", Some("0.36"), Some("0.34")),
         vec![(BookAction::Update, OrderSide::Sell, "0.31", "2.00")],
-        false,
+        (Some("0.31"), Some("0.31")),
     )]
     #[case::locked_top_without_lock_price(
         ("0.31", PolymarketOrderSide::Sell, "2", Some("0.30"), Some("0.33")),
         vec![(BookAction::Update, OrderSide::Sell, "0.31", "2.00")],
-        false,
+        (Some("0.31"), Some("0.31")),
     )]
     #[case::locked_one_sided_top(
         ("0.31", PolymarketOrderSide::Sell, "2", None, Some("0.31")),
         vec![(BookAction::Update, OrderSide::Sell, "0.31", "2.00")],
-        false,
+        (Some("0.31"), Some("0.31")),
     )]
     #[case::invalid_top(
         ("0.30", PolymarketOrderSide::Sell, "7", Some("invalid"), Some("0.30")),
         vec![(BookAction::Update, OrderSide::Sell, "0.30", "7.00")],
-        true,
+        (Some("0.31"), Some("0.30")),
     )]
     #[case::missing_top(
         ("0.30", PolymarketOrderSide::Sell, "7", None, None),
         vec![(BookAction::Update, OrderSide::Sell, "0.30", "7.00")],
-        true,
+        (Some("0.31"), Some("0.30")),
     )]
 
     fn price_change_prunes_levels_beyond_own_asset_top(
         #[case] change: (&str, PolymarketOrderSide, &str, Option<&str>, Option<&str>),
         #[case] expected: Vec<(BookAction, OrderSide, &str, &str)>,
-        #[case] crossed: bool,
+        #[case] expected_top: (Option<&str>, Option<&str>),
     ) {
         let market = "0xMARKET";
         let asset_id = "0xTOKEN_PRUNE";
@@ -4246,7 +4279,8 @@ mod tests {
                 RecordFlag::F_LAST as u8,
             )]
         );
-        assert_eq!(is_crossed(&book), crossed);
+        assert_eq!(book.best_bid_price(), expected_top.0.map(Price::from));
+        assert_eq!(book.best_ask_price(), expected_top.1.map(Price::from));
     }
 
     #[rstest]
