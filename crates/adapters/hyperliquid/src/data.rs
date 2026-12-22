@@ -839,23 +839,19 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
-                                    let removed_books = book_sync
-                                        .retain_instruments(|id| ws_client.has_book_stream(id));
-                                    if !removed_books.is_empty() {
-                                        let mut health = stream_health.lock();
-                                        for instrument_id in removed_books {
-                                            health.unsubscribe(
-                                                MarketDataChannel::Deltas,
-                                                instrument_id,
-                                            );
-                                            health.unsubscribe(
-                                                MarketDataChannel::Depth,
-                                                instrument_id,
-                                            );
-                                        }
-                                    }
+                                    book_sync.retain_instruments(|id| {
+                                        !ws_client.is_skipped_expired_book(id)
+                                    });
                                     stream_health.lock().retain(|channel, instrument_id| {
-                                        channel != MarketDataChannel::Quote || ws_client.has_quote_stream(&instrument_id)
+                                        match channel {
+                                            MarketDataChannel::Deltas
+                                            | MarketDataChannel::Depth => {
+                                                !ws_client.is_skipped_expired_book(&instrument_id)
+                                            }
+                                            MarketDataChannel::Quote => {
+                                                !ws_client.is_skipped_expired_quote(&instrument_id)
+                                            }
+                                        }
                                     });
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,

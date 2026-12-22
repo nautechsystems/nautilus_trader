@@ -5656,3 +5656,132 @@ async fn advance_refresh_clock(duration: Duration) {
     tokio::time::resume();
     tokio::task::yield_now().await;
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames() {
+    use nautilus_model::{
+        enums::AssetClass,
+        identifiers::Symbol,
+        instruments::{BinaryOption, InstrumentAny},
+        types::{Currency, Quantity},
+    };
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.stale_stream_receive_timeout_secs = 1;
+    config.stream_health_check_interval_secs = 1;
+    config.stale_stream_warning_cooldown_secs = 60;
+    config.stale_stream_recovery_enabled = true;
+    config.stale_stream_recovery_cooldown_secs = 1;
+    config.stale_stream_max_targeted_resubscribes = u32::MAX;
+    config.book_snapshot_timeout_secs = 1;
+
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config))
+        .unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let live_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let expired_id = InstrumentId::from("EXPIRED-OUTCOME.HYPERLIQUID");
+    let expired_coin = Symbol::from("#999990");
+
+    // Register an already-expired HIP-4 BinaryOption in the client's instrument cache
+    let expired_inst = InstrumentAny::BinaryOption(
+        BinaryOption::builder()
+            .instrument_id(expired_id)
+            .raw_symbol(expired_coin)
+            .asset_class(AssetClass::Alternative)
+            .currency(Currency::USDC())
+            .activation_ns(UnixNanos::from(1_000_000_000))
+            .expiration_ns(UnixNanos::from(1_600_000_000_000_000_000))
+            .price_precision(5)
+            .size_precision(0)
+            .price_increment(Price::from("0.00001"))
+            .size_increment(Quantity::from("1"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap(),
+    );
+    client.ws_client.cache_instrument(expired_inst);
+
+    client
+        .subscribe_book_deltas(book_deltas_subscription(live_id))
+        .unwrap();
+    wait_for_book_deltas(&mut rx).await;
+
+    client
+        .subscribe_book_deltas(book_deltas_subscription(expired_id))
+        .unwrap();
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            expired_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    // Wait for initial subscriptions to reach the mock server
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move {
+                let subs = state.subscriptions.lock().await;
+                subs.iter().any(|s| s.to_string().contains("#999990"))
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Clear recorded frames before triggering reconnect
+    state.subscriptions.lock().await.clear();
+    state.unsubscriptions.lock().await.clear();
+
+    let handle = registry
+        .handle(
+            *HYPERLIQUID_CLIENT_ID,
+            Ustr::from("hyperliquid-data-streams"),
+        )
+        .unwrap();
+    let reconnect = handle.request_reconnect();
+    assert_eq!(reconnect, SocketReconnectRequestOutcome::Accepted);
+
+    // Wait for live BTC book replay on the replacement socket
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { count_l2_book(&state.subscriptions.lock().await) >= 1 }
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Allow both stale_stream_receive_timeout (1s) and book_snapshot_timeout (1s) to expire
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    let post_subs = state.subscriptions.lock().await.clone();
+    let post_unsubs = state.unsubscriptions.lock().await.clone();
+
+    assert!(
+        !post_subs.iter().any(|s| s.to_string().contains("#999990")),
+        "expired HIP-4 outcome should not be resubscribed after reconnect, got: {post_subs:?}",
+    );
+    assert!(
+        !post_unsubs
+            .iter()
+            .any(|u| u.to_string().contains("#999990")),
+        "expired HIP-4 outcome should not receive unsubscribe frames on replacement socket, got: {post_unsubs:?}",
+    );
+}

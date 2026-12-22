@@ -106,10 +106,6 @@ pub(crate) struct BookStreamRegistry {
 }
 
 impl BookStreamRegistry {
-    pub(crate) fn contains_key(&self, coin: &Ustr) -> bool {
-        self.streams.contains_key(coin)
-    }
-
     /// Records a logical use of the coin's book stream.
     pub(crate) fn register(
         &self,

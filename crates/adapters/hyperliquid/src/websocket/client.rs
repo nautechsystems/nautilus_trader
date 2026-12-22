@@ -162,6 +162,7 @@ pub struct HyperliquidWebSocketClient {
     trade_streams: TradeStreamRegistry,
     trade_stream_lock: Arc<Mutex<()>>,
     quote_streams: Arc<DashMap<Ustr, ()>>,
+    skipped_expired_topics: Arc<DashMap<String, ()>>,
     instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     cache_tx: Arc<Mutex<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     bar_types: Arc<AtomicMap<String, BarType>>,
@@ -200,6 +201,7 @@ impl Clone for HyperliquidWebSocketClient {
             trade_streams: self.trade_streams.clone(),
             trade_stream_lock: Arc::clone(&self.trade_stream_lock),
             quote_streams: Arc::clone(&self.quote_streams),
+            skipped_expired_topics: Arc::clone(&self.skipped_expired_topics),
             instruments: Arc::clone(&self.instruments),
             cache_tx: Arc::clone(&self.cache_tx),
             bar_types: Arc::clone(&self.bar_types),
@@ -277,6 +279,7 @@ impl HyperliquidWebSocketClient {
             trade_streams: TradeStreamRegistry::default(),
             trade_stream_lock: Arc::new(Mutex::new(())),
             quote_streams: Arc::new(DashMap::new()),
+            skipped_expired_topics: Arc::new(DashMap::new()),
             instruments: Arc::new(AtomicMap::new()),
             cache_tx: Arc::new(Mutex::new(cmd_tx.clone())),
             bar_types: Arc::new(AtomicMap::new()),
@@ -435,6 +438,7 @@ impl HyperliquidWebSocketClient {
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let quote_streams = Arc::clone(&self.quote_streams);
+        let skipped_expired_topics = Arc::clone(&self.skipped_expired_topics);
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
         let connection_permit = Arc::clone(&self.connection_permit);
@@ -474,14 +478,11 @@ impl HyperliquidWebSocketClient {
                         continue;
                     };
 
-                    if is_expired_outcome_subscription(
-                        &subscription,
-                        &instruments_guard,
-                        now_ns,
-                    ) {
+                    if is_expired_outcome_subscription(&subscription, &instruments_guard, now_ns) {
                         log::warn!(
                             "Skipping resubscription to expired HIP-4 outcome: topic={topic}"
                         );
+                        skipped_expired_topics.insert(topic.clone(), ());
                         subscriptions.mark_unsubscribe(&topic);
                         subscriptions.confirm_unsubscribe(&topic);
                         rate_limits.release_subscription(client_id, &topic);
@@ -514,7 +515,6 @@ impl HyperliquidWebSocketClient {
                         break;
                     }
                 }
-
             };
 
             loop {
@@ -766,6 +766,7 @@ impl HyperliquidWebSocketClient {
         self.trade_streams = TradeStreamRegistry::default();
         self.trade_stream_lock = Arc::new(Mutex::new(()));
         self.quote_streams = Arc::new(DashMap::new());
+        self.skipped_expired_topics = Arc::new(DashMap::new());
         self.instruments = Arc::new(AtomicMap::new());
         let (cache_tx, _) = tokio::sync::mpsc::unbounded_channel();
         self.cache_tx = Arc::new(Mutex::new(cache_tx));
@@ -1744,19 +1745,35 @@ impl HyperliquidWebSocketClient {
         self.subscriptions.len()
     }
 
-    pub(crate) fn has_book_stream(&self, instrument_id: &InstrumentId) -> bool {
-        self.get_instrument(instrument_id)
-            .is_some_and(|instrument| {
-                self.book_streams
-                    .contains_key(&instrument.raw_symbol().inner())
-            })
-    }
-
     pub(crate) fn has_quote_stream(&self, instrument_id: &InstrumentId) -> bool {
         self.get_instrument(instrument_id)
             .is_some_and(|instrument| {
                 self.quote_streams
                     .contains_key(&instrument.raw_symbol().inner())
+            })
+    }
+
+    pub(crate) fn is_skipped_expired_book(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                let coin = instrument.raw_symbol().inner();
+                let sub = SubscriptionRequest::L2Book {
+                    coin,
+                    n_sig_figs: None,
+                    mantissa: None,
+                };
+                let topic = super::handler::subscription_to_key(&sub);
+                self.skipped_expired_topics.contains_key(&topic)
+            })
+    }
+
+    pub(crate) fn is_skipped_expired_quote(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                let coin = instrument.raw_symbol().inner();
+                let sub = SubscriptionRequest::Bbo { coin };
+                let topic = super::handler::subscription_to_key(&sub);
+                self.skipped_expired_topics.contains_key(&topic)
             })
     }
 
@@ -2536,6 +2553,10 @@ impl HyperliquidWebSocketClient {
         match self.book_streams.release(&coin, stream_use) {
             BookStreamRelease::Unsubscribe(options) => {
                 let subscription = self.book_subscription(coin, options);
+                let topic = super::handler::subscription_to_key(&subscription);
+                if self.skipped_expired_topics.remove(&topic).is_some() {
+                    return Ok(());
+                }
 
                 self.send_unsubscription(cmd_tx, subscription)?;
             }
@@ -2563,7 +2584,7 @@ impl HyperliquidWebSocketClient {
 
         self.quote_streams.remove(&coin);
 
-        if !self.subscriptions.all_topics().iter().any(|t| t == &topic) {
+        if self.skipped_expired_topics.remove(&topic).is_some() {
             return Ok(());
         }
 
@@ -5490,20 +5511,38 @@ pub(crate) mod tests {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *ws_client.cmd_tx.write().await = cmd_tx;
 
-        // Simulate local quote_streams entry remaining after reconnect purged the topic
+        // Simulate a topic skipped as expired during reconnect replay
+        let topic =
+            crate::websocket::handler::subscription_to_key(&SubscriptionRequest::Bbo { coin });
         ws_client.quote_streams.insert(coin, ());
+        ws_client.skipped_expired_topics.insert(topic.clone(), ());
         assert!(ws_client.has_quote_stream(&instrument.id()));
+
+        ws_client
+            .unsubscribe_quotes(instrument.id())
+            .await
+            .expect("unsubscribe_quotes should succeed cleanly for skipped topic");
+
+        assert!(!ws_client.has_quote_stream(&instrument.id()));
+        assert!(!ws_client.skipped_expired_topics.contains_key(&topic));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "should not send Unsubscribe command for a skipped expired topic"
+        );
+
+        // A live quote not marked skipped must still emit Unsubscribe even if not yet in SubscriptionState
+        ws_client.quote_streams.insert(coin, ());
         assert!(ws_client.subscriptions.all_topics().is_empty());
 
         ws_client
             .unsubscribe_quotes(instrument.id())
             .await
-            .expect("unsubscribe_quotes should succeed cleanly");
+            .expect("unsubscribe_quotes should succeed for live queued quote");
 
         assert!(!ws_client.has_quote_stream(&instrument.id()));
         assert!(
-            cmd_rx.try_recv().is_err(),
-            "should not send Unsubscribe command when topic is absent from SubscriptionState"
+            cmd_rx.try_recv().is_ok(),
+            "should send Unsubscribe command for a live quote not marked skipped"
         );
     }
 }
