@@ -682,9 +682,19 @@ async fn test_terminal_replay_uses_bounded_catalog_backfill(
     within(client.disconnect()).await.unwrap();
 }
 
-#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
-#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+#[cfg(all(feature = "simulation", madsim))]
+#[rstest]
+fn test_backfill_end_bounds_next_backfill() {
+    run_scoped_simulation(check_backfill_end_bounds_next_backfill());
+}
+
+#[cfg(not(all(feature = "simulation", madsim)))]
+#[tokio::test]
 async fn test_backfill_end_bounds_next_backfill() {
+    check_backfill_end_bounds_next_backfill().await;
+}
+
+async fn check_backfill_end_bounds_next_backfill() {
     let (listener, stream_addr) = bind_peer(STREAM_PEER_PORT).await;
     let (catalog, catalog_addr) = bind_peer(CATALOG_PEER_PORT).await;
     let (mut client, mut events) = create_client(&stream_addr, Some(&catalog_addr));
