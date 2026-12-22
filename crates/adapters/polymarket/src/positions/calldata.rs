@@ -273,9 +273,10 @@ pub(super) fn parse_condition_id_v2(condition_id: &str) -> Result<FixedBytes<31>
         ));
     }
 
-    if !matches!(bytes[0], 1 | 2) {
+    // 4 is the directional module (thresholds, buckets): the Router resolves it from the condition ID
+    if !matches!(bytes[0], 1 | 2 | 4) {
         return Err(Error::bad_request(
-            "V2 position operations require BinaryModule or NegRiskModule",
+            "V2 position operations require BinaryModule, NegRiskModule or DirectionalModule",
         ));
     }
 
@@ -397,7 +398,7 @@ mod tests {
         #[case] operation: &str,
         #[case] signature: &str,
         #[values(false, true)] padded: bool,
-        #[values(1_u8, 2_u8)] module: u8,
+        #[values(1_u8, 2_u8, 4_u8)] module: u8,
     ) {
         let native = format!("0x{module:02x}{}", "23".repeat(30));
 
@@ -436,6 +437,7 @@ mod tests {
     #[case("0xzz")]
     #[case("0x0111111111111111111111111111111111111111111111111111111111111101")]
     #[case("0x0311111111111111111111111111111111111111111111111111111111111100")]
+    #[case("0x0511111111111111111111111111111111111111111111111111111111111100")]
     fn test_encode_v2_rejects_invalid_condition(#[case] condition_id: &str) {
         assert!(encode_split_position_v2(condition_id, dec!(1)).is_err());
         assert!(encode_merge_positions_v2(condition_id, dec!(1)).is_err());
