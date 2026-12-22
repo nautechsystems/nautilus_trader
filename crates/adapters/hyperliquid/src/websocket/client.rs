@@ -1746,6 +1746,7 @@ impl HyperliquidWebSocketClient {
         self.subscriptions.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn has_quote_stream(&self, instrument_id: &InstrumentId) -> bool {
         self.get_instrument(instrument_id)
             .is_some_and(|instrument| {
