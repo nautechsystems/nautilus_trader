@@ -1402,7 +1402,7 @@ pub enum GreeksConvention {
     )
 )]
 pub enum OtoTriggerMode {
-    /// Release child order(s) pro-rata to each partial fill (default).
+    /// Release child order(s) after the first partial fill of the parent (default).
     #[default]
     Partial = 0,
     /// Release child order(s) only once the parent is fully filled.

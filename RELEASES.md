@@ -119,6 +119,7 @@ Released on TBD (UTC).
 - Fixed `BetPosition` realized PnL when reversing a position
 - Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
 - Fixed simulated bracket entries refilling without exits after their exits close (#5945), thanks @JoanDuarte
+- Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
 - Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout

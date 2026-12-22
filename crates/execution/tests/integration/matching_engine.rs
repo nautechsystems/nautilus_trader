@@ -28213,7 +28213,7 @@ fn test_reduce_only_oto_market_to_limit_exit_resting_keeps_entry_working(
 }
 
 // An exit awaiting release with a modify pending keeps the entry working while a sibling exit
-// released before it flattens the position
+// released before it closes part of the position
 #[rstest]
 fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_working(
     instrument_eth_usdt: InstrumentAny,
@@ -28238,12 +28238,13 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
         .submit(true)
         .build();
 
-    let exit = |id, price| {
+    let exit = |id, price, time_in_force| {
         OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument_eth_usdt.id())
             .side(OrderSide::Sell)
             .price(Price::from(price))
             .quantity(Quantity::from("10.000"))
+            .time_in_force(time_in_force)
             .reduce_only(true)
             .client_order_id(id)
             .parent_order_id(entry_id)
@@ -28253,12 +28254,12 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
 
     let orders = vec![
         entry,
-        exit(first_id, "1490.00"),
-        exit(pending_id, "3000.00"),
+        exit(first_id, "1490.00", TimeInForce::Ioc),
+        exit(pending_id, "3000.00", TimeInForce::Gtc),
     ];
     let (mut engine, cache, handler) = bracket_margin_engine(
         &instrument_eth_usdt,
-        account_id,
+        orders[0].account_id().unwrap(),
         oms_type,
         BookType::L2_MBP,
         engine_config(),
@@ -28278,14 +28279,14 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
         .update_order(&OrderEventAny::PendingUpdate(pending))
         .unwrap();
 
-    // The entry fills 4, then the first exit releases and flattens the position
+    // The entry fills 4, then the first exit releases, sells 2 and cancels its remainder
     engine
         .process_order_book_delta(&book_delta(
             &instrument_eth_usdt,
             BookAction::Add,
             OrderSide::Buy,
             "1490.00",
-            "20.000",
+            "2.000",
             1,
         ))
         .unwrap();
@@ -28301,7 +28302,1086 @@ fn test_reduce_only_oto_exit_awaiting_release_with_pending_modify_keeps_entry_wo
     let summary = event_summary(&handler);
     let cache = cache.borrow();
     assert_bracket_entry(&cache, OrderStatus::PartiallyFilled, "4.000");
-    assert!(cache.order(&first_id).unwrap().is_closed(), "{summary:?}");
+    assert_eq!(
+        cache.order(&first_id).unwrap().status(),
+        OrderStatus::Canceled,
+        "{summary:?}"
+    );
+    assert!(cache.order(&pending_id).unwrap().is_open(), "{summary:?}");
+}
+
+// An exit canceled or rejected with quantity unfilled takes the entry's remainder with it
+#[rstest]
+fn test_reduce_only_oto_exit_closing_unfilled_cancels_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[values(false, true)] deferred: bool,
+    #[values(
+        ("1490.00", TimeInForce::Ioc, OrderStatus::Canceled, "2.000"),
+        ("1495.00", TimeInForce::Ioc, OrderStatus::Canceled, "0.000"),
+        ("1490.00", TimeInForce::Fok, OrderStatus::Canceled, "0.000"),
+        ("1490.00", TimeInForce::Gtc, OrderStatus::Rejected, "0.000")
+    )]
+    exit: (&str, TimeInForce, OrderStatus, &str),
+    #[values(false, true)] triggered: bool,
+) {
+    let (exit_price, time_in_force, exit_status, exit_filled) = exit;
+    let exit_id = ClientOrderId::from(BRACKET_SL_ID);
+
+    // The stop exit rests on release and triggers once the bid falls
+    let mut exit = OrderTestBuilder::new(if triggered {
+        OrderType::StopLimit
+    } else {
+        OrderType::Limit
+    });
+
+    exit.instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from(exit_price))
+        .quantity(Quantity::from("10.000"))
+        .time_in_force(time_in_force)
+        .post_only(exit_status == OrderStatus::Rejected)
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(ClientOrderId::from(BRACKET_ENTRY_ID))
+        .submit(true);
+
+    if triggered {
+        exit.trigger_price(Price::from("1496.00"));
+    }
+
+    let orders = vec![oto_entry(&instrument_eth_usdt, vec![exit_id]), exit.build()];
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        oms_type,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, orders);
+
+    let bid = |action, price, size, order_id| {
+        book_delta(
+            &instrument_eth_usdt,
+            action,
+            OrderSide::Buy,
+            price,
+            size,
+            order_id,
+        )
+    };
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine
+            .process_order_book_delta(&bid(BookAction::Add, "1490.00", "2.000", 1))
+            .unwrap();
+
+        if triggered {
+            engine
+                .process_order_book_delta(&bid(BookAction::Add, "1498.00", "2.000", 2))
+                .unwrap();
+        }
+
+        add_then_remove_liquidity(
+            engine,
+            &instrument_eth_usdt,
+            OrderSide::Sell,
+            "1500.00",
+            "4.000",
+            3,
+        );
+
+        if triggered {
+            engine
+                .process_order_book_delta(&bid(BookAction::Delete, "1498.00", "2.000", 2))
+                .unwrap();
+        }
+
+        add_then_remove_liquidity(
+            engine,
+            &instrument_eth_usdt,
+            OrderSide::Sell,
+            "1500.00",
+            "6.000",
+            4,
+        );
+    });
+
+    let summary = event_summary(&handler);
+    let cache = cache.borrow();
+    let exit = cache.order(&exit_id).unwrap();
+    assert_eq!(exit.status(), exit_status, "{summary:?}");
+    assert_eq!(
+        exit.filled_qty(),
+        Quantity::from(exit_filled),
+        "{summary:?}"
+    );
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+}
+
+// An exit rejected on release cancels the entry's remainder unless another exit still works
+#[rstest]
+#[case::position_flattened(
+    [("1490.00", OrderStatus::Filled), ("3000.00", OrderStatus::Rejected)],
+    false,
+    (OrderStatus::Canceled, "4.000")
+)]
+#[case::both_rejected([("1490.00", OrderStatus::Rejected); 2], true, (OrderStatus::Canceled, "4.000"))]
+#[case::later_exit_working(
+    [("1490.00", OrderStatus::Rejected), ("3000.00", OrderStatus::Accepted)],
+    true,
+    (OrderStatus::Filled, "10.000")
+)]
+#[case::earlier_exit_working(
+    [("3000.00", OrderStatus::Accepted), ("1490.00", OrderStatus::Rejected)],
+    true,
+    (OrderStatus::Filled, "10.000")
+)]
+fn test_reduce_only_oto_exit_rejected_on_release_leaves_entry_working_only_with_exits(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[values(false, true)] deferred: bool,
+    #[case] exits: [(&str, OrderStatus); 2],
+    #[case] post_only: bool,
+    #[case] expected_entry: (OrderStatus, &str),
+) {
+    let exit_ids = [BRACKET_SL_ID, BRACKET_TP_ID].map(ClientOrderId::from);
+    let mut orders = vec![oto_entry(&instrument_eth_usdt, exit_ids.to_vec())];
+    orders.extend(
+        exit_ids
+            .into_iter()
+            .zip(exits)
+            .map(|(exit_id, (price, _))| {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(instrument_eth_usdt.id())
+                    .side(OrderSide::Sell)
+                    .price(Price::from(price))
+                    .quantity(Quantity::from("10.000"))
+                    .post_only(post_only)
+                    .reduce_only(true)
+                    .client_order_id(exit_id)
+                    .parent_order_id(ClientOrderId::from(BRACKET_ENTRY_ID))
+                    .submit(true)
+                    .build()
+            }),
+    );
+
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        oms_type,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, orders);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine
+            .process_order_book_delta(&book_delta(
+                &instrument_eth_usdt,
+                BookAction::Add,
+                OrderSide::Buy,
+                "1490.00",
+                "20.000",
+                1,
+            ))
+            .unwrap();
+
+        for (size, order_id) in [("4.000", 2), ("6.000", 3)] {
+            add_then_remove_liquidity(
+                engine,
+                &instrument_eth_usdt,
+                OrderSide::Sell,
+                "1500.00",
+                size,
+                order_id,
+            );
+        }
+    });
+
+    let summary = event_summary(&handler);
+    let cache = cache.borrow();
+    let statuses = exit_ids.map(|id| cache.order(&id).unwrap().status());
+    assert_eq!(statuses, exits.map(|(_, status)| status), "{summary:?}");
+    let (entry_status, entry_filled) = expected_entry;
+    assert_bracket_entry(&cache, entry_status, entry_filled);
+}
+
+// The queue allocation an entry leaves when its exit cancels it goes to the next order in the
+// queue, whether the entry's fills all applied or some were still to come
+#[rstest]
+#[case::fills_applied(FillModelHandle::new(TwoTierFillModel::default()), "1500.00")]
+#[case::fills_unapplied(two_level_fill_model(), "1499.00")]
+fn test_reduce_only_oto_exit_flattening_position_releases_queue_allocation(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+    #[case] fill_model: FillModelHandle,
+    #[case] fill_price: &str,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+
+    let buy = |client_order_id, quantity: &str| {
+        let mut order = OrderTestBuilder::new(OrderType::Limit);
+        order
+            .instrument_id(instrument_eth_usdt.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("1500.00"))
+            .quantity(Quantity::from(quantity))
+            .client_order_id(client_order_id)
+            .submit(true);
+        order
+    };
+
+    let entry = buy(entry_id, "16.000")
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("16.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+
+    let (ahead_id, second_id, third_id) = (
+        ClientOrderId::from("O-AHEAD"),
+        ClientOrderId::from("O-SECOND"),
+        ClientOrderId::from("O-THIRD"),
+    );
+
+    let config = OrderMatchingEngineConfig {
+        trade_execution: true,
+        queue_position: true,
+        ..engine_config()
+    };
+
+    let (mut engine, _cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        oms_type,
+        BookType::L1_MBP,
+        config,
+    );
+    engine.set_fill_model(fill_model);
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Price::from("1501.00"),
+        Quantity::from("5.000"),
+        Quantity::from("20.000"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    ));
+    submit_orders(
+        &mut engine,
+        account_id,
+        vec![
+            buy(ahead_id, "12.000").build(),
+            entry,
+            exit,
+            buy(second_id, "4.000").build(),
+            buy(third_id, "4.000").build(),
+        ],
+    );
+    clear_order_event_handler_messages(&handler);
+
+    // The trade clears the 5 displayed ahead, then allocates 12 to the first order and 16 to the
+    // entry
+    engine.process_trade_tick(&TradeTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Quantity::from("33.000"),
+        AggressorSide::Sell,
+        TradeId::new("1"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if ![ahead_id, exit_id].contains(&fill.client_order_id) => {
+                Some((fill.client_order_id, fill.last_qty, fill.last_px))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let fill_price = Price::from(fill_price);
+    assert_eq!(
+        fills,
+        vec![
+            (entry_id, Quantity::from("10.000"), fill_price),
+            (second_id, Quantity::from("4.000"), fill_price),
+            (third_id, Quantity::from("2.000"), fill_price),
+        ],
+        "{:?}",
+        event_summary(&handler)
+    );
+}
+
+// Volume an entry leaves goes no further than its queue allows: an entry priced ahead of the trade
+// held no allocation there, and displayed size still fills before an order queued deeper
+#[rstest]
+#[case::entry_not_queued("1500.01", "40.000", ["35.000"; 2], "40.000")]
+#[case::order_queued_deeper("1500.00", "16.000", ["5.000", "20.000"], "25.000")]
+fn test_reduce_only_oto_exit_releasing_queue_allocation_keeps_displayed_queue_ahead(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] entry_price: &str,
+    #[case] entry_quantity: &str,
+    #[case] bid_sizes: [&str; 2],
+    #[case] trade_size: &str,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let second_id = ClientOrderId::from("O-SECOND");
+
+    let buy = |client_order_id, price: &str, quantity: &str| {
+        let mut order = OrderTestBuilder::new(OrderType::Limit);
+        order
+            .instrument_id(instrument_eth_usdt.id())
+            .side(OrderSide::Buy)
+            .price(Price::from(price))
+            .quantity(Quantity::from(quantity))
+            .client_order_id(client_order_id)
+            .submit(true);
+        order
+    };
+
+    let entry = buy(entry_id, entry_price, entry_quantity)
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(entry_quantity))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+    let second = buy(second_id, "1500.00", "10.000").build();
+
+    let config = OrderMatchingEngineConfig {
+        queue_position: true,
+        trade_execution: true,
+        ..engine_config()
+    };
+
+    let (mut engine, _cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L1_MBP,
+        config,
+    );
+    engine.set_fill_model(FillModelHandle::new(TwoTierFillModel::default()));
+    for (bid_size, orders) in bid_sizes.into_iter().zip([vec![entry, exit], vec![second]]) {
+        engine.process_quote_tick(&QuoteTick::new(
+            instrument_eth_usdt.id(),
+            Price::from("1500.00"),
+            Price::from("1500.05"),
+            Quantity::from(bid_size),
+            Quantity::from("20.000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        ));
+        submit_orders(&mut engine, account_id, orders);
+    }
+
+    engine.process_trade_tick(&TradeTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Quantity::from(trade_size),
+        AggressorSide::Sell,
+        TradeId::new("1"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id != exit_id => {
+                Some((fill.client_order_id, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (entry_id, Quantity::from("10.000")),
+            (second_id, Quantity::from("5.000")),
+        ],
+        "{:?}",
+        event_summary(&handler)
+    );
+}
+
+// Another order that flattens the position cancels the exits, and with them the entry's remainder
+#[rstest]
+fn test_order_flattening_position_cancels_exits_and_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let orders = bracket_orders(
+        &instrument_eth_usdt,
+        "10.000",
+        "1500.00",
+        TimeInForce::Gtc,
+        true,
+    );
+    let flatten = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("1510.00"))
+        .quantity(Quantity::from("4.000"))
+        .client_order_id(ClientOrderId::from("O-FLATTEN"))
+        .submit(true)
+        .build();
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, orders.to_vec());
+    submit_orders(&mut engine, account_id, vec![flatten]);
+    for (side, price, size, order_id) in [
+        (OrderSide::Sell, "1500.00", "4.000", 1),
+        (OrderSide::Buy, "1510.00", "4.000", 2),
+        (OrderSide::Sell, "1500.00", "6.000", 3),
+    ] {
+        run_with_dispatch(&mut engine, deferred, |engine| {
+            add_then_remove_liquidity(engine, &instrument_eth_usdt, side, price, size, order_id);
+        });
+    }
+
+    let cache = cache.borrow();
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+    assert_bracket_exits(&cache, &handler, OrderStatus::Canceled, "4.000");
+}
+
+// An exit canceled without a fill once it triggers, or once an amend makes it marketable, takes the
+// entry's remainder with it, whether no position remains for it to reduce or it has no market
+#[rstest]
+#[case::no_position(true, false)]
+#[case::no_position_amended(true, true)]
+#[case::no_market(false, false)]
+fn test_reduce_only_oto_exit_closing_on_match_cancels_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] flattened: bool,
+    #[case] amended: bool,
+) {
+    let exit_id = ClientOrderId::from(BRACKET_SL_ID);
+
+    let exit = OrderTestBuilder::new(if amended {
+        OrderType::Limit
+    } else {
+        OrderType::StopMarket
+    })
+    .instrument_id(instrument_eth_usdt.id())
+    .side(OrderSide::Sell)
+    .price(Price::from("1600.00"))
+    .trigger_price(Price::from("1400.00"))
+    .trigger_type(TriggerType::MarkPrice)
+    .quantity(Quantity::from("10.000"))
+    .reduce_only(true)
+    .client_order_id(exit_id)
+    .parent_order_id(ClientOrderId::from(BRACKET_ENTRY_ID))
+    .submit(true)
+    .build();
+
+    let flatten = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("1510.00"))
+        .quantity(Quantity::from("4.000"))
+        .client_order_id(ClientOrderId::from("O-FLATTEN"))
+        .submit(true)
+        .build();
+    let orders = vec![oto_entry(&instrument_eth_usdt, vec![exit_id]), exit];
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        orders[0].account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, orders);
+    if flattened {
+        submit_orders(&mut engine, account_id, vec![flatten]);
+    }
+
+    // The flattening fill arrives before the cache holds the position, so the exit keeps resting
+    run_with_dispatch(&mut engine, true, |engine| {
+        for (side, price, order_id) in [
+            (OrderSide::Sell, "1500.00", 1),
+            (OrderSide::Buy, "1510.00", 2),
+        ] {
+            add_then_remove_liquidity(engine, &instrument_eth_usdt, side, price, "4.000", order_id);
+        }
+    });
+
+    assert!(cache.borrow().order(&exit_id).unwrap().is_open());
+
+    run_with_dispatch(&mut engine, true, |engine| {
+        if flattened {
+            engine
+                .process_order_book_delta(&book_delta(
+                    &instrument_eth_usdt,
+                    BookAction::Add,
+                    OrderSide::Buy,
+                    "1390.00",
+                    "20.000",
+                    3,
+                ))
+                .unwrap();
+        }
+
+        if amended {
+            let command = modify_order(&instrument_eth_usdt, exit_id, None, Some("1390.00"));
+            engine.process_modify(&command, account_id);
+        } else {
+            engine.process_mark_price(&MarkPriceUpdate::new(
+                instrument_eth_usdt.id(),
+                Price::from("1400.00"),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            ));
+        }
+    });
+
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.order(&exit_id).unwrap().status(),
+        OrderStatus::Canceled,
+        "{:?}",
+        event_summary(&handler)
+    );
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+}
+
+// The exit is rejected during the entry's first fill, before the entry's remainder rests
+#[rstest]
+fn test_market_to_limit_oto_entry_remainder_canceled_when_first_fill_closes_exits(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+    #[values(false, true)] exit_first: bool,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let entry = OrderTestBuilder::new(OrderType::MarketToLimit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .client_order_id(entry_id)
+        .submit(true)
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("1490.00"))
+        .quantity(Quantity::from("10.000"))
+        .post_only(true)
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+
+    for (side, price, size, order_id) in [
+        (OrderSide::Buy, "1495.00", "20.000", 1),
+        (OrderSide::Sell, "1500.00", "4.000", 2),
+    ] {
+        engine
+            .process_order_book_delta(&book_delta(
+                &instrument_eth_usdt,
+                BookAction::Add,
+                side,
+                price,
+                size,
+                order_id,
+            ))
+            .unwrap();
+    }
+
+    let mut orders = vec![entry, exit];
+    if exit_first {
+        orders.reverse();
+    }
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        submit_orders(engine, account_id, orders);
+    });
+
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.order(&exit_id).unwrap().status(),
+        OrderStatus::Rejected,
+        "{:?}",
+        event_summary(&handler)
+    );
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+}
+
+// An emulated exit counts as working until its release arrives as a submission, here rejected
+#[rstest]
+fn test_reduce_only_oto_emulated_exit_rejected_on_submission_cancels_entry_remainder(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let entry = oto_entry(&instrument_eth_usdt, vec![exit_id]);
+    let mut exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("1490.00"))
+        .quantity(Quantity::from("4.000"))
+        .post_only(true)
+        .reduce_only(true)
+        .emulation_trigger(TriggerType::Default)
+        .client_order_id(exit_id)
+        .parent_order_id(entry.client_order_id())
+        .build();
+    apply_released_status(&mut exit, Price::from("1490.00"));
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    cache_order(&engine.cache, &exit);
+    submit_orders(&mut engine, account_id, vec![entry]);
+    for (side, price, order_id) in [
+        (OrderSide::Buy, "1495.00", 1),
+        (OrderSide::Sell, "1500.00", 2),
+    ] {
+        engine
+            .process_order_book_delta(&book_delta(
+                &instrument_eth_usdt,
+                BookAction::Add,
+                side,
+                price,
+                "4.000",
+                order_id,
+            ))
+            .unwrap();
+    }
+
+    assert_bracket_entry(&cache.borrow(), OrderStatus::PartiallyFilled, "4.000");
+
+    let submitted = TestOrderEventStubs::submitted(&exit, account_id);
+    exit = cache.borrow_mut().update_order(&submitted).unwrap();
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_order(&mut exit, account_id);
+    });
+
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.order(&exit_id).unwrap().status(),
+        OrderStatus::Rejected,
+        "{:?}",
+        event_summary(&handler)
+    );
+    assert_bracket_entry(&cache, OrderStatus::Canceled, "4.000");
+}
+
+// Amending an exit down to its filled quantity removes it on request, as canceling it does
+#[rstest]
+fn test_reduce_only_oto_exit_amended_to_filled_quantity_keeps_entry_working(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+    #[values(None, Some("1400.00"))] price: Option<&str>,
+) {
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let entry = oto_entry(&instrument_eth_usdt, vec![exit_id]);
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("1600.00"))
+        .quantity(Quantity::from("10.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry.client_order_id())
+        .submit(true)
+        .build();
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    submit_orders(&mut engine, account_id, vec![entry, exit]);
+
+    for (side, price, size, order_id) in [
+        (OrderSide::Sell, "1500.00", "4.000", 1),
+        (OrderSide::Buy, "1600.00", "2.000", 2),
+    ] {
+        add_then_remove_liquidity(
+            &mut engine,
+            &instrument_eth_usdt,
+            side,
+            price,
+            size,
+            order_id,
+        );
+    }
+
+    // Rests below both orders, so only the amended price crosses it
+    engine
+        .process_order_book_delta(&book_delta(
+            &instrument_eth_usdt,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1450.00",
+            "20.000",
+            3,
+        ))
+        .unwrap();
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        let command = modify_order(&instrument_eth_usdt, exit_id, Some("2.000"), price);
+        engine.process_modify(&command, account_id);
+    });
+
+    let cache = cache.borrow();
+    let exit = cache.order(&exit_id).unwrap();
+    assert!(exit.is_closed(), "{:?}", event_summary(&handler));
+    assert_eq!(exit.filled_qty(), Quantity::from("2.000"));
+    assert_bracket_entry(&cache, OrderStatus::PartiallyFilled, "4.000");
+}
+
+// An exit on another instrument does not decide whether the entry keeps its remainder
+#[rstest]
+fn test_market_to_limit_oto_entry_rests_after_exit_on_another_instrument_rejected(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let entry = OrderTestBuilder::new(OrderType::MarketToLimit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .client_order_id(entry_id)
+        .submit(true)
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(InstrumentId::from("BTCUSDT-PERP.BINANCE"))
+        .side(OrderSide::Sell)
+        .price(Price::from("1600.00"))
+        .quantity(Quantity::from("10.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+    let (mut engine, cache, _handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+    cache_order(&engine.cache, &exit);
+    let rejected = OrderEventAny::Rejected(
+        OrderRejectedSpec::builder()
+            .trader_id(exit.trader_id())
+            .strategy_id(exit.strategy_id())
+            .instrument_id(exit.instrument_id())
+            .client_order_id(exit_id)
+            .account_id(account_id)
+            .build(),
+    );
+    cache.borrow_mut().update_order(&rejected).unwrap();
+
+    engine
+        .process_order_book_delta(&book_delta(
+            &instrument_eth_usdt,
+            BookAction::Add,
+            OrderSide::Sell,
+            "1500.00",
+            "4.000",
+            1,
+        ))
+        .unwrap();
+    submit_orders(&mut engine, account_id, vec![entry]);
+
+    assert!(cache.borrow().order(&entry_id).unwrap().is_open());
+    assert!(engine.order_exists(entry_id));
+}
+
+// A canceled order that held no unused volume takes none that a later order releases
+#[rstest]
+fn test_reduce_only_oto_exit_releasing_queue_allocation_skips_canceled_order(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let ahead_id = ClientOrderId::from("O-AHEAD");
+    let canceled_id = ClientOrderId::from("O-CANCELED");
+    let last_id = ClientOrderId::from("O-LAST");
+
+    let buy =
+        |client_order_id, quantity: &str, contingency: Option<(ContingencyType, ClientOrderId)>| {
+            let mut order = OrderTestBuilder::new(OrderType::Limit);
+            order
+                .instrument_id(instrument_eth_usdt.id())
+                .side(OrderSide::Buy)
+                .price(Price::from("1500.00"))
+                .quantity(Quantity::from(quantity))
+                .client_order_id(client_order_id)
+                .submit(true);
+
+            if let Some((contingency_type, linked_id)) = contingency {
+                order
+                    .contingency_type(contingency_type)
+                    .linked_order_ids(vec![linked_id]);
+            }
+
+            order.build()
+        };
+
+    let ahead = buy(
+        ahead_id,
+        "10.000",
+        Some((ContingencyType::Oco, canceled_id)),
+    );
+    let entry = buy(entry_id, "16.000", Some((ContingencyType::Oto, exit_id)));
+    let canceled = buy(
+        canceled_id,
+        "10.000",
+        Some((ContingencyType::Oco, ahead_id)),
+    );
+    let last = buy(last_id, "6.000", None);
+    let exit = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("16.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+
+    let config = OrderMatchingEngineConfig {
+        queue_position: true,
+        trade_execution: true,
+        ..engine_config()
+    };
+
+    let (mut engine, _cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Hedging,
+        BookType::L1_MBP,
+        config,
+    );
+    engine.set_fill_model(FillModelHandle::new(TwoTierFillModel::default()));
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Price::from("1501.00"),
+        Quantity::from("5.000"),
+        Quantity::from("20.000"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    ));
+    submit_orders(
+        &mut engine,
+        account_id,
+        vec![ahead, entry, exit, canceled, last],
+    );
+    engine.process_trade_tick(&TradeTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Quantity::from("31.000"),
+        AggressorSide::Sell,
+        TradeId::new("1"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id != exit_id => {
+                Some((fill.client_order_id, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (ahead_id, Quantity::from("10.000")),
+            (entry_id, Quantity::from("10.000")),
+            (last_id, Quantity::from("6.000")),
+        ],
+        "{:?}",
+        event_summary(&handler)
+    );
+}
+
+// A working order the trade first reaches with no volume still fills, so the volume released past it
+// excludes its quantity
+#[rstest]
+fn test_reduce_only_oto_exit_releasing_queue_allocation_counts_working_order_without_share(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let entry_id = ClientOrderId::from(BRACKET_ENTRY_ID);
+    let exit_id = ClientOrderId::from(BRACKET_TP_ID);
+    let second_id = ClientOrderId::from("O-SECOND");
+    let third_id = ClientOrderId::from("O-THIRD");
+    let fourth_id = ClientOrderId::from("O-FOURTH");
+
+    let buy = |client_order_id, quantity: &str| {
+        let mut order = OrderTestBuilder::new(OrderType::Limit);
+        order
+            .instrument_id(instrument_eth_usdt.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("1500.00"))
+            .quantity(Quantity::from(quantity))
+            .client_order_id(client_order_id)
+            .submit(true);
+        order
+    };
+
+    let entry = buy(entry_id, "16.000")
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("16.000"))
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+
+    let config = OrderMatchingEngineConfig {
+        queue_position: true,
+        trade_execution: true,
+        ..engine_config()
+    };
+
+    let (mut engine, _cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        entry.account_id().unwrap(),
+        OmsType::Hedging,
+        BookType::L1_MBP,
+        config,
+    );
+    engine.set_fill_model(FillModelHandle::new(TwoTierFillModel::default()));
+    for (bid_size, orders) in [
+        ("5.000", vec![entry, exit]),
+        ("10.000", vec![buy(second_id, "4.000").build()]),
+        (
+            "25.000",
+            vec![
+                buy(third_id, "4.000").build(),
+                buy(fourth_id, "5.000").build(),
+            ],
+        ),
+    ] {
+        engine.process_quote_tick(&QuoteTick::new(
+            instrument_eth_usdt.id(),
+            Price::from("1500.00"),
+            Price::from("1501.00"),
+            Quantity::from(bid_size),
+            Quantity::from("20.000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        ));
+        submit_orders(&mut engine, account_id, orders);
+    }
+
+    engine.process_trade_tick(&TradeTick::new(
+        instrument_eth_usdt.id(),
+        Price::from("1500.00"),
+        Quantity::from("35.000"),
+        AggressorSide::Sell,
+        TradeId::new("1"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id != exit_id => {
+                Some((fill.client_order_id, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (entry_id, Quantity::from("10.000")),
+            (second_id, Quantity::from("4.000")),
+            (third_id, Quantity::from("4.000")),
+            (fourth_id, Quantity::from("1.000")),
+        ],
+        "{:?}",
+        event_summary(&handler)
+    );
+}
+
+fn two_level_fill_model() -> FillModelHandle {
+    let instrument_id = crypto_perpetual_ethusdt().id();
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    for (side, price, size, order_id) in [
+        (OrderSide::Buy, "1498.00", "20.000", 1),
+        (OrderSide::Sell, "1499.00", "10.000", 2),
+        (OrderSide::Sell, "1500.00", "10.000", 3),
+    ] {
+        book.add(
+            BookOrder::new(side, Price::from(price), Quantity::from(size), order_id),
+            0,
+            order_id,
+            UnixNanos::default(),
+        );
+    }
+
+    FillModelHandle::new(SyntheticLimitFillModel { book })
 }
 
 // Full trigger holds the exits for a complete fill, which a cancel or an IOC remainder rules out;

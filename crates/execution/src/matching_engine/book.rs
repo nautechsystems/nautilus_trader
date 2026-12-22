@@ -963,7 +963,7 @@ impl OrderMatchingEngine {
 
                 // An entry left with nothing consumed would still mark its level during a snapshot
                 if entry.consumed == 0 {
-                    self.l3_consumption.orders.shift_remove(&key);
+                    self.l3_consumption.orders.swap_remove(&key);
                 }
             }
         }
