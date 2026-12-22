@@ -696,8 +696,11 @@ impl OrderMatchingEngine {
 
         let client_order_id = order.client_order_id();
 
-        // Block fills for L1 orders pending a deferred snapshot
-        if self.queue_pending.contains_key(&client_order_id) {
+        // Block fills while an L1 order's deferred snapshot is pending at its current price
+        if let Some(&pending_price_raw) = self.queue_pending.get(&client_order_id)
+            && let Some(order_price) = order.price()
+            && order_price.raw() == pending_price_raw
+        {
             return None;
         }
 
@@ -3311,10 +3314,18 @@ impl OrderMatchingEngine {
         };
 
         self.sync_core_entry(&refreshed, reset_priority);
-        let reset_queue = match self.config.order_priority_reset_policy {
-            OrderPriorityResetPolicy::PriceChange => price_changed && refreshed.is_open(),
-            _ => reset_priority && !refreshed.is_closed(),
-        };
+
+        // Gate on the core's entry, not the cached status, which may still be `Submitted`: only an
+        // order resting in the limit book has a queue position, not a closed or untriggered one.
+        let rests_as_limit = self
+            .core
+            .get_order(refreshed.client_order_id())
+            .is_some_and(RestingOrder::is_limit);
+        let reset_queue = rests_as_limit
+            && match self.config.order_priority_reset_policy {
+                OrderPriorityResetPolicy::PriceChange => price_changed,
+                _ => reset_priority,
+            };
 
         if reset_queue
             && self.config.queue_position

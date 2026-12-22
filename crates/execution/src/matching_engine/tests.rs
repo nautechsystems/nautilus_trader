@@ -15,7 +15,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -33,7 +33,7 @@ use nautilus_model::{
         MarketStatus, MarketStatusAction, OmsType, OptionKind, OrderSide, OrderStatus, OrderType,
         PositionSide, RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
-    events::{OrderEventAny, OrderEventType, OrderReleased},
+    events::{OrderEventAny, OrderEventType, OrderReleased, order::spec::OrderPendingUpdateSpec},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{
         Instrument, InstrumentAny,
@@ -45,12 +45,16 @@ use nautilus_model::{
     },
     orderbook::OrderBook,
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
-    types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, quantity::QuantityRaw},
+    types::{
+        Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, price::PriceRaw,
+        quantity::QuantityRaw,
+    },
 };
 use proptest::prelude::*;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use strum::IntoEnumIterator;
 
 use super::{
     BarTickSizes, OrderFilled, OrderMatchingEngine, Position, PositionId, PostMatchOrderAction,
@@ -3585,6 +3589,420 @@ fn test_modify_order_priority_reset(
     let expected_fills = vec![(expected_ids[0], price, Quantity::from("1.000"))];
 
     assert_eq!(fills, expected_fills);
+}
+
+// The trigger an amended order has, as it stands before the amend
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AmendedTrigger {
+    // The order type has no trigger
+    None,
+    // A trailing order whose trigger the venue has not yet set
+    Unset,
+    Armed,
+    Fired,
+}
+
+impl AmendedTrigger {
+    fn of(order: &OrderAny) -> Self {
+        match (order.is_triggered(), order.trigger_price()) {
+            (None, _) => Self::None,
+            (Some(true), _) => Self::Fired,
+            (Some(false), None) => Self::Unset,
+            (Some(false), Some(_)) => Self::Armed,
+        }
+    }
+}
+
+// A modify: the limit price moved to a level behind the touch on the order's side (level 0 is the
+// touch), the trigger moved one level further from the touch, or the quantity increased
+#[derive(Clone, Copy, Debug)]
+enum QueueAmend {
+    Price(u32),
+    Trigger,
+    QuantityIncrease,
+}
+
+// The limit rests this many levels behind the touch, so the price amends move it toward the touch,
+// to it, or away from it
+const QUEUE_AMEND_RESTING_LEVEL: u32 = 2;
+// The trigger is behind every limit the amends set, as a buy limit-if-touched needs its trigger at
+// or below its limit
+const QUEUE_AMEND_TRIGGER_LEVEL: u32 = QUEUE_AMEND_RESTING_LEVEL + 2;
+
+fn queue_amends() -> impl Iterator<Item = QueueAmend> {
+    (0..=QUEUE_AMEND_RESTING_LEVEL + 1)
+        .filter(|level| *level != QUEUE_AMEND_RESTING_LEVEL)
+        .map(QueueAmend::Price)
+        .chain([QueueAmend::Trigger, QueueAmend::QuantityIncrease])
+}
+
+// One order to amend: the book, the side, the order type, whether it is built with a trigger price,
+// whether its trigger is fired before the amend, and the amend
+#[derive(Clone, Copy, Debug)]
+struct QueueAmendCase {
+    book_type: BookType,
+    side: OrderSide,
+    order_type: OrderType,
+    with_trigger: bool,
+    fire: bool,
+    amend: QueueAmend,
+}
+
+// What one case showed: the order left the engine before the amend, the amend does not apply to
+// it, or the amend ran and left the queue entry the law expects (whether the order queued)
+enum QueueAmendOutcome {
+    NotHeld(OrderStatus),
+    NotApplicable,
+    Checked(AmendedTrigger, bool),
+}
+
+// The price `level` whole units behind the touch on the side's own side of the book
+fn queue_amend_level(engine: &OrderMatchingEngine, side: OrderSide, level: u32) -> Price {
+    let level = f64::from(level);
+
+    match side {
+        OrderSide::Buy => {
+            let bid = engine.best_bid_price().unwrap();
+            Price::new(bid.as_f64() - level, bid.precision)
+        }
+        _ => {
+            let ask = engine.best_ask_price().unwrap();
+            Price::new(ask.as_f64() + level, ask.precision)
+        }
+    }
+}
+
+// Every field an order type may read is set, so each type takes what it needs. The quantity is
+// more than the 10 displayed, so a market-to-limit order leaves a remainder resting as a limit.
+// The orders trigger on the last price and no trade prints, so a trigger fires only when the
+// engine is told to fire it, and a trailing trigger the venue sets awaits a last price
+fn build_queue_amend_order(
+    engine: &OrderMatchingEngine,
+    order_type: OrderType,
+    side: OrderSide,
+    with_trigger: bool,
+) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ClientOrderId::from("O-QUEUE-AMEND"))
+        .side(side)
+        .quantity(Quantity::from("15.000"))
+        .price(queue_amend_level(engine, side, QUEUE_AMEND_RESTING_LEVEL))
+        .trigger_type(TriggerType::LastPrice)
+        .trailing_offset(dec!(1))
+        .limit_offset(dec!(1))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .submit(true);
+
+    if with_trigger {
+        builder.trigger_price(queue_amend_level(engine, side, QUEUE_AMEND_TRIGGER_LEVEL));
+    }
+    builder.build()
+}
+
+// A queue engine with the policy, and 10 displayed at a 100 bid and a 101 ask
+fn queue_amend_engine(
+    book_type: BookType,
+    policy: OrderPriorityResetPolicy,
+) -> (OrderMatchingEngine, Rc<RefCell<Cache>>) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument, book_type);
+    engine.config.order_priority_reset_policy = policy;
+
+    let instrument_id = engine.instrument.id();
+    let (bid, ask, size) = (
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("10.000"),
+    );
+
+    if book_type == BookType::L1_MBP {
+        engine.process_quote_tick(&QuoteTick::new(
+            instrument_id,
+            bid,
+            ask,
+            size,
+            size,
+            1.into(),
+            1.into(),
+        ));
+    } else {
+        for (order_id, (side, price)) in (1..).zip([(OrderSide::Buy, bid), (OrderSide::Sell, ask)])
+        {
+            let delta = OrderBookDelta::new(
+                instrument_id,
+                BookAction::Add,
+                BookOrder::new(side, price, size, order_id),
+                0,
+                order_id,
+                1.into(),
+                1.into(),
+            );
+            engine.process_order_book_delta(&delta).unwrap();
+        }
+    }
+
+    (engine, cache)
+}
+
+// The price of the order's queue entry, whether it waits behind an L1 touch or counts the size
+// ahead of it
+fn queue_entry_price(
+    engine: &OrderMatchingEngine,
+    client_order_id: ClientOrderId,
+) -> Option<PriceRaw> {
+    engine
+        .queue_pending
+        .get(&client_order_id)
+        .copied()
+        .or_else(|| {
+            engine
+                .queue_ahead_total
+                .get(&client_order_id)
+                .map(|&(price_raw, _)| price_raw)
+        })
+}
+
+// Submits the order, fires its trigger if the case asks, then amends it as a strategy does, marking
+// it pending update in the cache first. With deferred events the engine's events reach the cache
+// only after the amend; a fired order's trigger is fired by the market, after its earlier events
+// have reached the cache
+fn run_queue_amend_case(
+    case: QueueAmendCase,
+    policy: OrderPriorityResetPolicy,
+    defer_events: bool,
+) -> Result<QueueAmendOutcome, String> {
+    let QueueAmendCase {
+        book_type,
+        side,
+        order_type,
+        with_trigger,
+        fire,
+        amend,
+    } = case;
+    let account_id = AccountId::from("SIM-001");
+    let (mut engine, cache) = queue_amend_engine(book_type, policy);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let handler_events = Rc::clone(&events);
+    let handler_cache = Rc::clone(&cache);
+    engine.set_event_handler(Rc::new(move |event: OrderEventAny| {
+        if !defer_events && let Ok(mut cache) = handler_cache.try_borrow_mut() {
+            let _ = cache.update_order(&event);
+        }
+        handler_events.borrow_mut().push(event);
+    }));
+
+    let mut delivered = 0;
+    let deliver = |delivered: &mut usize| {
+        if defer_events {
+            for event in &events.borrow()[*delivered..] {
+                let _ = cache.borrow_mut().update_order(event);
+            }
+        }
+        *delivered = events.borrow().len();
+    };
+
+    let mut order = build_queue_amend_order(&engine, order_type, side, with_trigger);
+    let client_order_id = order.client_order_id();
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    if fire {
+        deliver(&mut delivered);
+        engine.trigger_stop_order(client_order_id);
+        deliver(&mut delivered);
+    }
+
+    if !engine.core.order_exists(client_order_id) {
+        deliver(&mut delivered);
+        let status = cache.borrow().order(&client_order_id).unwrap().status();
+        return Ok(QueueAmendOutcome::NotHeld(status));
+    }
+
+    let before = cache.borrow().order(&client_order_id).unwrap().clone();
+    let trigger = AmendedTrigger::of(&before);
+    let (quantity, price, trigger_price) = match amend {
+        QueueAmend::Price(level) if before.price().is_some() => {
+            (None, Some(queue_amend_level(&engine, side, level)), None)
+        }
+        QueueAmend::Trigger if trigger == AmendedTrigger::Armed => (
+            None,
+            None,
+            Some(queue_amend_level(
+                &engine,
+                side,
+                QUEUE_AMEND_TRIGGER_LEVEL + 1,
+            )),
+        ),
+        QueueAmend::QuantityIncrease => (
+            Some(before.quantity() + Quantity::from("1.000")),
+            None,
+            None,
+        ),
+        _ => return Ok(QueueAmendOutcome::NotApplicable),
+    };
+
+    let command_id = UUID4::new();
+    let mut pending_update = OrderPendingUpdateSpec::builder()
+        .trader_id(before.trader_id())
+        .strategy_id(before.strategy_id())
+        .instrument_id(before.instrument_id())
+        .client_order_id(client_order_id)
+        .maybe_account_id(before.account_id())
+        .maybe_venue_order_id(before.venue_order_id())
+        .build();
+    pending_update.causation_id = Some(command_id);
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending_update))
+        .unwrap();
+
+    let entry_before = queue_entry_price(&engine, client_order_id);
+    let amend_events = events.borrow().len();
+    engine.process_modify(
+        &ModifyOrder::new(
+            before.trader_id(),
+            None,
+            before.strategy_id(),
+            before.instrument_id(),
+            client_order_id,
+            before.venue_order_id(),
+            quantity,
+            price,
+            trigger_price,
+            command_id,
+            2.into(),
+            None,
+            None,
+        ),
+        account_id,
+    );
+    let entry = queue_entry_price(&engine, client_order_id);
+    let updated = events.borrow()[amend_events..]
+        .iter()
+        .any(|event| matches!(event, OrderEventAny::Updated(_)));
+    deliver(&mut delivered);
+    let after = cache.borrow().order(&client_order_id).unwrap().clone();
+
+    // The policy's reset, as its variants document it
+    let price_changed =
+        after.price() != before.price() || after.trigger_price() != before.trigger_price();
+    let reset = updated
+        && match policy {
+            OrderPriorityResetPolicy::PriceChange => price_changed,
+            OrderPriorityResetPolicy::PriceOrQuantityIncrease => {
+                price_changed || after.quantity() > before.quantity()
+            }
+            OrderPriorityResetPolicy::AnyModify => true,
+        };
+
+    // The law: an order rests in the book as a limit while it is open, has a limit price and has
+    // fired any trigger it has. A reset queues such an order at its price, and no other order
+    let rests_as_limit = !after.is_closed() && after.is_triggered().unwrap_or(true);
+    let expected = if reset {
+        after
+            .price()
+            .filter(|_| rests_as_limit)
+            .map(|price| price.raw())
+    } else {
+        entry_before
+    };
+
+    if entry == expected {
+        Ok(QueueAmendOutcome::Checked(trigger, expected.is_some()))
+    } else {
+        Err(format!(
+            "{book_type:?} {side:?} {order_type:?} {trigger:?} {amend:?}: queue entry {entry:?}, \
+             expected {expected:?} (status {:?}, reset {reset})",
+            after.status()
+        ))
+    }
+}
+
+// Which orders hold a queue position after a modify: only an order resting in the book as a limit.
+// The cases are every order type in each trigger state the engine leaves it in, on each side and
+// book type, under each modify that may reset the queue. A modify the policy does not reset leaves
+// the queue as it was. With deferred events the submit and the modify reach the engine before
+// `OrderAccepted` reaches the cache, as with `use_message_queue=false`
+#[rstest]
+fn test_modify_queue_position_only_while_resting_as_limit(
+    #[values(
+        OrderPriorityResetPolicy::PriceChange,
+        OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+        OrderPriorityResetPolicy::AnyModify
+    )]
+    policy: OrderPriorityResetPolicy,
+    #[values(false, true)] defer_events: bool,
+) {
+    let mut checked: BTreeMap<(String, AmendedTrigger), (usize, usize)> = BTreeMap::new();
+    let mut not_held: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+
+    for book_type in BookType::iter() {
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            for order_type in OrderType::iter() {
+                // An order type with a trigger is amended armed and fired, and one whose trigger
+                // the venue trails also before the venue sets it
+                let (engine, _) = queue_amend_engine(book_type, policy);
+                let probe = build_queue_amend_order(&engine, order_type, side, true);
+                let mut setups = vec![(true, false)];
+
+                if probe.is_triggered().is_some() {
+                    setups.push((true, true));
+
+                    if probe.trailing_offset().is_some() {
+                        setups.push((false, false));
+                    }
+                }
+
+                for (with_trigger, fire) in setups {
+                    for amend in queue_amends() {
+                        let case = QueueAmendCase {
+                            book_type,
+                            side,
+                            order_type,
+                            with_trigger,
+                            fire,
+                            amend,
+                        };
+
+                        match run_queue_amend_case(case, policy, defer_events) {
+                            Ok(QueueAmendOutcome::Checked(trigger, queued)) => {
+                                let cases = checked
+                                    .entry((order_type.to_string(), trigger))
+                                    .or_default();
+                                cases.0 += 1;
+                                cases.1 += usize::from(queued);
+                            }
+                            Ok(QueueAmendOutcome::NotHeld(status)) => {
+                                *not_held
+                                    .entry((order_type.to_string(), format!("{status:?}")))
+                                    .or_default() += 1;
+                            }
+                            Ok(QueueAmendOutcome::NotApplicable) => {}
+                            Err(failure) => failures.push(failure),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ((order_type, trigger), (cases, queued)) in &checked {
+        println!("{order_type} {trigger:?}: {cases} cases checked, {queued} queued");
+    }
+
+    for ((order_type, status), cases) in &not_held {
+        println!("{order_type}: {status} before the amend, so not amended, in {cases} cases");
+    }
+
+    assert!(!checked.is_empty());
+    assert!(
+        failures.is_empty(),
+        "{} cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[rstest]

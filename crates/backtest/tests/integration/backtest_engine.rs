@@ -9572,6 +9572,209 @@ fn test_add_venue_with_queue_position(crypto_perpetual_ethusdt: CryptoPerpetual)
     assert_eq!(engine.get_result().iterations, 1);
 }
 
+// Submits a limit, or a stop-limit triggered at the touch on the last price, and amends its limit
+// to the touch in the same callback
+struct AmendToTouchOnQuote {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    // The resting limit and the touch on the order's side
+    prices: (Price, Price),
+    with_trigger: bool,
+    submitted: bool,
+    fills: Rc<RefCell<Vec<OrderFilled>>>,
+}
+
+impl AmendToTouchOnQuote {
+    fn new(
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        prices: (Price, Price),
+        with_trigger: bool,
+        fills: Rc<RefCell<Vec<OrderFilled>>>,
+    ) -> Self {
+        Self {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("AMEND-TOUCH-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+            instrument_id,
+            side,
+            prices,
+            with_trigger,
+            submitted: false,
+            fills,
+        }
+    }
+}
+
+nautilus_strategy!(AmendToTouchOnQuote, {
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.fills.borrow_mut().push(event.clone());
+    }
+});
+
+impl Debug for AmendToTouchOnQuote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(AmendToTouchOnQuote)).finish()
+    }
+}
+
+impl DataActor for AmendToTouchOnQuote {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        Ok(())
+    }
+
+    fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        if self.submitted {
+            return Ok(());
+        }
+        self.submitted = true;
+
+        let (resting, touch) = self.prices;
+        let quantity = Quantity::from("1.000");
+        let client_order_id = ClientOrderId::from("O-AMEND-TOUCH");
+        let order = if self.with_trigger {
+            self.order().stop_limit(
+                self.instrument_id,
+                self.side,
+                quantity,
+                resting,
+                touch,
+                Some(TriggerType::LastPrice),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(client_order_id),
+            )
+        } else {
+            self.order().limit(
+                self.instrument_id,
+                self.side,
+                quantity,
+                resting,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(client_order_id),
+            )
+        };
+        self.submit_order(order, None, None, None)?;
+        self.modify_order(client_order_id, None, Some(touch), None, None, None)
+    }
+}
+
+// An order amended in the callback that submits it queues at its new limit only while it rests in
+// the book as a limit. Through the message queue the amend reaches the engine after
+// `OrderAccepted` reaches the cache, and without it before. A limit amended to the touch waits
+// behind the 10 displayed there and fills once they have traded. An untriggered stop-limit amended
+// to a limit at the touch does not rest in the book, so the trade that triggers it fills it. Each
+// case is (side, (resting limit, touch on the order's side), aggressor)
+#[rstest]
+#[case::buy(OrderSide::Buy, ("99.00", "100.00"), AggressorSide::Sell)]
+#[case::sell(OrderSide::Sell, ("102.00", "101.00"), AggressorSide::Buy)]
+fn test_queue_position_after_amend_in_submit_callback(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] side: OrderSide,
+    #[case] prices: (&str, &str),
+    #[case] aggressor_side: AggressorSide,
+    #[values(false, true)] with_trigger: bool,
+    #[values(false, true)] use_message_queue: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USDT")])
+                .bar_execution(false)
+                .trade_execution(true)
+                .queue_position(true)
+                .use_message_queue(use_message_queue)
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let (resting, touch) = prices;
+    let touch = Price::from(touch);
+    let fills = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(AmendToTouchOnQuote::new(
+            instrument_id,
+            side,
+            (Price::from(resting), touch),
+            with_trigger,
+            Rc::clone(&fills),
+        ))
+        .unwrap();
+
+    let ts = |second: u64| UnixNanos::from(second * 1_000_000_000);
+    let size = Quantity::from("10.000");
+    let trade = |second: u64, quantity: &str| {
+        Data::Trade(TradeTick::new(
+            instrument_id,
+            touch,
+            Quantity::from(quantity),
+            aggressor_side,
+            TradeId::new(format!("T-{second}")),
+            ts(second),
+            ts(second),
+        ))
+    };
+    let data = vec![
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            size,
+            size,
+            ts(1),
+            ts(1),
+        )),
+        trade(2, "5.000"),
+        trade(3, "10.000"),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let fill_second = if with_trigger { 2 } else { 3 };
+    let actual: Vec<_> = fills
+        .borrow()
+        .iter()
+        .map(|fill| (fill.last_px, fill.last_qty, fill.ts_event))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![(touch, Quantity::from("1.000"), ts(fill_second))]
+    );
+}
+
 struct CloseOnStop {
     core: StrategyCore,
     instrument_id: InstrumentId,
