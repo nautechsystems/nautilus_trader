@@ -48,6 +48,8 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
+#[cfg(feature = "python")]
+use super::registry::registration_identity;
 use super::{
     Actor,
     binding::DataActorBinding,
@@ -7048,10 +7050,13 @@ impl DataActorCore {
     // Returns whether groups that await the last queued replay need a group step behind it
     #[cfg(feature = "python")]
     pub(crate) fn claim_group_step(&self) -> bool {
+        let Some(registration) = registration_identity(&self.actor_id.inner()) else {
+            return false;
+        };
         let replayed_through = self.bar_warmup.replayed_through();
         self.requests
             .borrow_mut()
-            .claim_group_step(replayed_through)
+            .claim_group_step(replayed_through, registration)
     }
 
     // Returns the handlers of the cleared requests, whose destruction can run author code
@@ -7230,12 +7235,13 @@ fn handle_released_bar<T>(actor: &mut T, replay: &BarReplay)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    if let Some((bar, current)) = actor.core().bar_warmup.take_replay(replay) {
+    if let Some((bar, current)) = actor.core().bar_warmup.begin_replay(replay) {
         let stale = actor.core().stale_delivery;
         if !current {
             actor.core_mut().stale_delivery = true;
         }
         actor.handle_bar(&bar);
+        actor.core().bar_warmup.finish_replay(replay);
 
         // The groups below see the staleness of this callback, not of the bar
         actor.core_mut().stale_delivery = stale;

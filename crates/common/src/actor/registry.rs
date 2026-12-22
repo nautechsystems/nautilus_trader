@@ -416,6 +416,12 @@ impl Registration {
     }
 }
 
+// Each registration has its own identity, including when the same allocation registers again
+#[cfg(feature = "python")]
+pub(super) fn registration_identity(id: &Ustr) -> Option<Rc<()>> {
+    Registration::find(id).map(|registration| registration.identity)
+}
+
 // Matches by address because an actor's ID can change after registration
 pub(super) fn advance_lifecycle(address: *const ()) {
     let _ = ACTOR_REGISTRY.try_with(|registry| {

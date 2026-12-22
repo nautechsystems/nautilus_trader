@@ -82,7 +82,8 @@ impl Drop for ReplayRange {
 pub(crate) struct BarWarmupBuffer(Rc<RefCell<WarmupState>>);
 
 /// The holds by bar type, the held bars of all of them in publication order, and the released bars
-/// awaiting replay. Each bar records the count of actor lifecycle transitions when it arrived.
+/// awaiting or in replay. Each bar records the count of actor lifecycle transitions when it
+/// arrived.
 #[derive(Debug, Default)]
 struct WarmupState {
     holds: AHashMap<BarType, Hold>,
@@ -118,6 +119,7 @@ struct Released {
     lifecycle: u64,
     publication: u64,
     id: u64,
+    delivering: bool,
 }
 
 impl BarWarmupBuffer {
@@ -390,7 +392,7 @@ impl BarWarmupBuffer {
         self.0.borrow().replayed_through
     }
 
-    /// Returns whether released bars await a queued replay.
+    /// Returns whether a queued replay has bars left, including the bar whose hooks are running.
     pub(crate) fn replay_queued(&self) -> bool {
         let state = self.0.borrow();
         state
@@ -399,14 +401,24 @@ impl BarWarmupBuffer {
             .is_some_and(|bar| bar.id <= state.replayed_through)
     }
 
-    pub(crate) fn take_replay(&self, replay: &BarReplay) -> Option<(Bar, bool)> {
+    // The bar being delivered stays first in line, so the replay stays queued through its hooks
+    pub(crate) fn begin_replay(&self, replay: &BarReplay) -> Option<(Bar, bool)> {
         let mut state = self.0.borrow_mut();
+        let state = &mut *state;
         let bar = state
             .released
-            .front()
+            .front_mut()
             .filter(|bar| (replay.0.first..=replay.0.last).contains(&bar.id))?;
-        let next = (bar.bar, bar.lifecycle == state.lifecycle);
-        state.released.pop_front();
+        bar.delivering = true;
+        Some((bar.bar, bar.lifecycle == state.lifecycle))
+    }
+
+    // Ends the delivery of the front bar, unless a clear in its hooks already removed it
+    pub(crate) fn finish_replay(&self, replay: &BarReplay) {
+        let mut state = self.0.borrow_mut();
+        if state.released.front().is_some_and(|bar| bar.delivering) {
+            state.released.pop_front();
+        }
 
         if state
             .released
@@ -415,8 +427,6 @@ impl BarWarmupBuffer {
         {
             dispatch::repeat_current();
         }
-
-        Some(next)
     }
 
     /// Returns the next released bar that has no replay queued, and whether it arrived after the
@@ -439,7 +449,8 @@ impl BarWarmupBuffer {
         ))
     }
 
-    /// Drops the bars held or awaiting replay for `bar_type`, and keeps holding.
+    /// Drops the bars held or awaiting replay for `bar_type`, and keeps holding. A bar in delivery
+    /// stays until its delivery ends, so the replay stays queued through the rest of its hooks.
     pub(super) fn drop_held(&self, bar_type: BarType) {
         let mut state = self.0.borrow_mut();
         let state = &mut *state;
@@ -450,7 +461,7 @@ impl BarWarmupBuffer {
         }
         state
             .released
-            .retain(|released| released.bar.bar_type != bar_type);
+            .retain(|released| released.delivering || released.bar.bar_type != bar_type);
     }
 
     /// Records a lifecycle transition of the actor.
@@ -499,6 +510,7 @@ impl WarmupState {
             lifecycle,
             publication,
             id: self.next_id,
+            delivering: false,
         }
     }
 }
