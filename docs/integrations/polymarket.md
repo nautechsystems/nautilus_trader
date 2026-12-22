@@ -2698,11 +2698,25 @@ the book until the consumed levels are removed.
 A book delta subscription keeps a local book from its first accepted snapshot. When a legacy
 `price_change` batch leaves that book crossed, with a bid above an ask, the adapter appends deletes
 for the bids above that asset's `best_bid` and the asks below its `best_ask`. The emitted batch then
-leaves the book uncrossed, and the venue's later removals of those levels delete nothing. Batches
-that leave the book uncrossed, including a book locked at one price, pass through unchanged.
+leaves the book uncrossed, and the venue's later removals of those levels delete nothing.
 
-A missing `best_bid` or `best_ask` leaves its side unpruned, and an invalid one skips pruning. The
-adapter logs a warning whenever normalization leaves the local book crossed.
+A level that changes sides at the same price can arrive as one update on the new side, with no removal
+for the old side. The book is then locked, with its best bid equal to its best ask. The adapter appends
+the same deletes for a locked book only when:
+
+- The message reports both `best_bid` and `best_ask`.
+- `best_bid` is below `best_ask`.
+- One of them equals the locked price.
+
+Otherwise, the batch passes through unchanged and the book stays locked. Batches that leave the best bid
+below the best ask also pass through unchanged.
+
+A `best_bid` of `0` or a `best_ask` of `1` counts as a reported price here: that side is empty at the
+venue, so the adapter deletes all of its levels.
+
+For a crossed book, a missing `best_bid` or `best_ask` leaves its side unpruned. An invalid price skips
+pruning for both crossed and locked books. The adapter logs a warning whenever the local book stays
+locked or crossed, except when a missing price leaves a locked book unchanged.
 
 On the legacy feed, each consecutive hash group emits its normalized deltas with `F_LAST` on its
 final record. A change or an empty value in the incremental hash does not trigger recovery.

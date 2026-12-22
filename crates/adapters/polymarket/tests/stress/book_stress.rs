@@ -589,6 +589,7 @@ impl StressVenue for Polymarket {
     fn self_check() {
         check_wire_oracle();
         check_book_burst();
+        check_same_price_side_flip();
         check_oracle_samples();
         check_pending_book_capacity();
         check_sequenced_oracle();
@@ -1325,33 +1326,44 @@ fn apply_price_changes<'a>(
 
     let last = previous?;
     if last["epoch"].is_null() {
-        prune_crossed(book, last);
+        prune_beyond_top(book, last);
     }
 
     Some((last, position_ambiguous))
 }
 
-fn prune_crossed(book: &mut WireBook, change: &Value) {
-    if !book
+// Mirrors the adapter: a crossed book prunes beyond the reported top, and a locked book does so
+// only when that top is coherent and keeps the lock price on one side
+fn prune_beyond_top(book: &mut WireBook, change: &Value) {
+    let Some((&bid, &ask)) = book
         .bids
         .last_key_value()
         .zip(book.asks.first_key_value())
-        .is_some_and(|((bid, _), (ask, _))| bid > ask)
-    {
+        .map(|((bid, _), (ask, _))| (bid, ask))
+    else {
+        return;
+    };
+
+    let top = |key: &str| change[key].as_str().and_then(|s| Decimal::from_str(s).ok());
+    let (best_bid, best_ask) = (top("best_bid"), top("best_ask"));
+
+    if bid == ask {
+        let coherent = best_bid.zip(best_ask).is_some_and(|(top_bid, top_ask)| {
+            top_bid < top_ask && (top_bid == bid || top_ask == bid)
+        });
+
+        if !coherent {
+            return;
+        }
+    } else if bid < ask {
         return;
     }
 
-    if let Some(top) = change["best_bid"]
-        .as_str()
-        .and_then(|s| Decimal::from_str(s).ok())
-    {
+    if let Some(top) = best_bid {
         book.bids.retain(|price, _| *price <= top);
     }
 
-    if let Some(top) = change["best_ask"]
-        .as_str()
-        .and_then(|s| Decimal::from_str(s).ok())
-    {
+    if let Some(top) = best_ask {
         book.asks.retain(|price, _| *price >= top);
     }
 }
@@ -1482,6 +1494,71 @@ fn check_book_burst() {
             );
         }
     }
+}
+
+fn check_same_price_side_flip() {
+    let wire = PolymarketWire::default();
+    let mut connection = PolymarketConnection {
+        wire,
+        epoch: 1,
+        tokens: HashSet::from(["11".to_string()]),
+        books: HashMap::new(),
+        position: (0, false),
+    };
+    let price = |value: &str| Decimal::from_str(value).unwrap();
+    let top = |connection: &PolymarketConnection| {
+        let book = &connection.books["11"];
+        (
+            book.bids.last_key_value().map(|(price, _)| *price),
+            book.asks.first_key_value().map(|(price, _)| *price),
+        )
+    };
+    let flip = |timestamp: &str, best_bid: &str, best_ask: &str| {
+        json!({
+            "event_type": "price_change",
+            "market": "0xm",
+            "timestamp": timestamp,
+            "price_changes": [{
+                "asset_id": "11", "price": "0.002", "side": "SELL", "size": "144.49",
+                "hash": "h", "best_bid": best_bid, "best_ask": best_ask,
+            }],
+        })
+    };
+    let book = |timestamp: &str| {
+        json!({
+            "event_type": "book",
+            "market": "0xm",
+            "asset_id": "11",
+            "timestamp": timestamp,
+            "bids": [{"price": "0.001", "size": "100"}, {"price": "0.002", "size": "5.51"}],
+            "asks": [{"price": "0.004", "size": "50"}],
+        })
+    };
+
+    // The old-side removal never arrives, so the reported top identifies the stale bid
+    connection.apply(&book("1"));
+    connection.apply(&flip("2", "0.001", "0.002"));
+    assert_eq!(
+        top(&connection),
+        (Some(price("0.001")), Some(price("0.002")))
+    );
+    assert_eq!(
+        connection.books["11"].asks.get(&price("0.002")),
+        Some(&price("144.49"))
+    );
+    assert_eq!(
+        connection.books["11"].asks.get(&price("0.004")),
+        Some(&price("50"))
+    );
+
+    // A crossed reported top cannot tell which side is stale, so the lock remains
+    connection.apply(&book("3"));
+    connection.apply(&flip("4", "0.004", "0.001"));
+    assert_eq!(
+        top(&connection),
+        (Some(price("0.002")), Some(price("0.002")))
+    );
+    assert_eq!(connection.books["11"].asks.len(), 2);
 }
 
 fn check_oracle_samples() {
