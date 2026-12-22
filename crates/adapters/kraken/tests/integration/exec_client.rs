@@ -11747,8 +11747,8 @@ async fn test_futures_post_submit_lookup_failure_is_resolved_by_later_stream_acc
 }
 
 /// An update of a trailing stop placed outside the client, taken from Kraken's documented
-/// `open_orders_snapshot`, reaches the engine as a stop-market order at its current trigger, and
-/// Kraken's documented cancel frame, which names only the order ID, closes it.
+/// `open_orders_snapshot`, reaches the engine as an accepted stop-market order at its current
+/// trigger, and Kraken's documented cancel frame, which names only the order ID, closes it.
 #[rstest]
 #[tokio::test]
 async fn test_futures_external_trailing_stop_reports_as_a_stop_market_order_until_canceled() {
@@ -11782,16 +11782,20 @@ async fn test_futures_external_trailing_stop_reports_as_a_stop_market_order_unti
             );
             assert_eq!(
                 (
+                    report.order_status,
                     report.order_type,
                     report.trigger_price,
                     report.trigger_type,
                     report.time_in_force,
+                    report.post_only,
                 ),
                 (
+                    OrderStatus::Accepted,
                     OrderType::StopMarket,
                     Some(Price::from("3200.1")),
                     Some(TriggerType::MarkPrice),
                     TimeInForce::Gtc,
+                    false,
                 ),
             );
         }
