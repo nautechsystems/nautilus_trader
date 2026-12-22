@@ -378,6 +378,45 @@ mod tests {
     }
 
     #[rstest]
+    fn test_observe_counts_fill_without_side() {
+        let mut tracker = QueuePriorityTracker::default();
+
+        // An opening auction fill has no side and a different price
+        let mut fill = record(1, b'F', 0, 5);
+        fill.side = b'N' as c_char;
+        fill.price = 1;
+
+        assert_eq!(tracker.observe(&record(1, b'A', dbn::flags::LAST, 5)), None);
+        assert_eq!(tracker.observe(&fill), None);
+        assert_eq!(
+            tracker.observe(&record(1, b'M', dbn::flags::LAST, 5)),
+            Some(5)
+        );
+    }
+
+    #[rstest]
+    fn test_observe_ignores_fill_of_unknown_order() {
+        let mut tracker = QueuePriorityTracker::default();
+
+        assert_eq!(tracker.observe(&record(1, b'F', 0, 5)), None);
+        assert_eq!(tracker.observe(&record(1, b'A', 0, 5)), None);
+        // The fill came before the order was known, so it doesn't count
+        assert_eq!(tracker.observe(&record(1, b'M', dbn::flags::LAST, 5)), None);
+    }
+
+    #[rstest]
+    fn test_observe_clear_forgets_fills() {
+        let mut tracker = QueuePriorityTracker::default();
+
+        assert_eq!(tracker.observe(&record(1, b'A', dbn::flags::LAST, 5)), None);
+        assert_eq!(tracker.observe(&record(1, b'F', 0, 5)), None);
+        assert_eq!(tracker.observe(&record(1, b'R', 0, 5)), None);
+        assert_eq!(tracker.observe(&record(1, b'A', 0, 5)), None);
+        // The clear dropped the earlier fill
+        assert_eq!(tracker.observe(&record(1, b'M', dbn::flags::LAST, 5)), None);
+    }
+
+    #[rstest]
     fn test_split_update() {
         let flags = dbn::flags::LAST | dbn::flags::BAD_TS_RECV;
         let msg = record(1, b'M', flags, 10);
