@@ -222,6 +222,46 @@ fn test_pending_fills_exclude_instruments_without_positions(
 }
 
 #[rstest]
+fn test_iterate_purges_pending_fill_after_position_acknowledgement() {
+    let (mut engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+    let mut order = post_match_limit_order();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+
+    let instrument = engine.instrument.clone();
+    let cache = engine.cache.clone();
+    let position_id = PositionId::from("POSITION-001");
+    engine.set_event_handler(Rc::new(move |event| {
+        let mut cache = cache.borrow_mut();
+        cache.update_order(&event).unwrap();
+
+        let OrderEventAny::Filled(mut fill) = event else {
+            panic!("Expected limit fill")
+        };
+
+        fill.position_id = Some(position_id);
+        let position = Position::new(&instrument, fill);
+        cache.add_position(&position, OmsType::Netting).unwrap();
+    }));
+
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        order.price().unwrap(),
+        order.quantity(),
+        AggressorSide::NoAggressor,
+        TradeId::from("MATCH"),
+        2.into(),
+        2.into(),
+    ));
+
+    let cache = engine.cache.borrow();
+    assert_eq!(
+        cache.position(&position_id).unwrap().quantity,
+        order.quantity()
+    );
+    assert!(engine.pending_fills.is_empty());
+}
+
+#[rstest]
 fn test_pending_fills_wait_for_position_acknowledgement(
     #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
     #[values(OrderSide::Buy, OrderSide::Sell)] closing_side: OrderSide,

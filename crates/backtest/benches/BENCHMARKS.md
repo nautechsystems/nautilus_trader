@@ -205,6 +205,8 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-16 | Simulated L1 queue updates              |      1.25% replay spread | 4.66% more high-precision replay time  | Rejected               |
 | 2026-12-21 | Replay timestamp reuse                  |    95% CIs, <5% slowdown | No clear preloaded gain                | Rejected               |
 | 2026-12-21 | L1 book level replacement               |        Fresh-copy 95% CI | 12.21% less preloaded replay time      | Retained               |
+| 2026-12-23 | In-place replay heap update             |    95% CIs, <5% slowdown | No clear preloaded typed replay gain   | Rejected               |
+| 2026-12-23 | Matching engine cleanup                 |    95% CIs, <5% slowdown | 5.97% less preloaded passive time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1333,6 +1335,64 @@ TEST_DATA_ROOT_PATH="$PWD" CRITERION_HOME="$RUN_DIR" RAYON_NUM_THREADS=1 \
     taskset -c 30 setarch "$(uname -m)" -R "$COPY" --bench --noplot \
     --warm-up-time 0.18 --measurement-time 0.50 --sample-size 20 --nresamples 3000 "$cases"
 ```
+
+### 2026-12-23: Replay heap and matching engine trials
+
+#### Rejected replay heap update
+
+The candidate updates the earliest stream in place with `BinaryHeap::peek_mut`. In 12 blocks, preloaded
+typed replay takes 3.29% longer. Preloaded legacy replay takes 4.38% longer even though its single stream
+bypasses the heap update. The comparison cannot isolate the cause of the slowdown.
+
+#### Matching engine cleanup
+
+Preloaded passive limit orders with legacy input take 5.97% less time in an independent 12-block comparison
+(14.687 ms to 13.811 ms), confirming the 5.47% reduction in the first six blocks.
+
+Resting orders keep the matching engine active even when it has no order state to purge. Before and after
+matching, the engine skips five cleanup passes when all their collections are empty. In `gprofng` profiles
+of this workload, cleanup drops from 8.47% to 1.57% of `BacktestEngine::run` CPU time.
+
+Substituting a third baseline copy for the candidate shows no clear change for passive limit orders.
+Preloaded legacy replay without orders bypasses cleanup. Its first two comparisons cannot rule out a
+5% slowdown. Three identical copies also show a shift on this short workload that disappears on repeat.
+A separate 24-block comparison with the candidate narrows the interval to [-2.50%, +2.39%].
+
+#### Comparison method and controls
+
+A change qualifies only if its gain exceeds measurement noise and the control intervals exclude a 5% slowdown.
+The table shows percentage changes for preloaded canonical workloads. A/A compares identical baseline copies.
+
+| Trial          | Workload       | Blocks |  Time change (95% CI) |    A/A change (95% CI) |        A/A range |
+| -------------- | -------------- | -----: | --------------------: | ---------------------: | ---------------: |
+| Heap           | Typed replay   |      6 | +1.31% [-1.78, +4.54] | -6.39% [-13.21, +0.22] |  [-20.86, +6.82] |
+| Heap           | Typed replay   |     12 | +3.29% [+1.40, +5.36] |  +0.17% [-1.42, +1.84] |   [-4.33, +5.08] |
+| Heap           | Legacy replay  |     12 | +4.38% [+2.15, +6.73] |  +0.63% [-1.24, +2.68] |   [-5.22, +8.40] |
+| Cleanup        | Legacy passive |      6 | -5.47% [-6.68, -4.57] |  -0.86% [-1.74, +0.07] |   [-2.61, +0.77] |
+| Cleanup        | Legacy passive |     12 | -5.97% [-6.86, -5.21] |  -0.83% [-2.34, +0.65] |   [-6.17, +3.62] |
+| Third baseline | Legacy passive |     12 | +0.83% [-0.54, +2.30] |  -0.52% [-1.88, +1.04] |   [-4.08, +6.14] |
+| Cleanup        | Legacy replay  |      6 | +1.68% [-1.83, +5.19] |  -1.17% [-5.86, +3.78] |  [-10.45, +9.48] |
+| Cleanup        | Legacy replay  |     12 | +2.29% [-1.02, +5.47] |  -1.06% [-4.12, +2.43] |  [-9.91, +13.21] |
+| Third baseline | Legacy replay  |     12 | +3.00% [+0.22, +6.23] |  -0.77% [-2.98, +1.64] |   [-6.06, +5.98] |
+| Baseline rerun | Legacy replay  |     12 | -0.21% [-1.40, +1.05] |  -1.64% [-5.02, +1.64] |  [-10.13, +4.89] |
+| Cleanup        | Legacy replay  |     24 | +0.00% [-2.50, +2.39] |  -1.08% [-4.68, +2.11] | [-26.52, +11.40] |
+
+- **Build.** Separate clean standard-precision `bench-lto` builds use Rust 1.100.1 and baseline
+  `b9aa9d4189f33046856e0f1c6d46c8cbdce05870`.
+- **Host.** Both local comparisons run on CPU 36 of a Threadripper 9980X with Linux 7.0.0-44-generic,
+  the `powersave` governor, and ASLR enabled.
+- **Timing.** The [fresh-copy blocks](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies)
+  balance all six run orders. Each copy uses a 1-second warm-up, a 2-second measurement target, and 15 samples
+  per case. Times use geometric means of Criterion medians, pooling both baseline copies. Intervals use
+  50,000 whole-block resamples.
+- **Verification.** Canonical result and reference exports match the baseline byte for byte within each
+  precision mode.
+
+| Engine build            | SHA-256                                                            | ELF build ID                               |
+| ----------------------- | ------------------------------------------------------------------ | ------------------------------------------ |
+| Baseline                | `55fc14cfd957d5a9ed09149de1deab43b7463fda2adc942b3dc6b94300f62902` | `bbdda51aea7648f3f868965ced750d3c3cbce8ff` |
+| Heap update             | `6b6ff02aad8559a17ca75dd586e8dc1709727bd9c4bf7e807557799539cb5c73` | `1d68bab4a29f650cbf5a2701e9c1827ff11d1dcc` |
+| Matching engine cleanup | `550c2fd78e19193c09256b9a41e86bc570141be25a403a837697cdeaf3d723fe` | `b67db8ae1a0e7901c8c2427ef57dccb963dab46a` |
 
 ## v1.231.0 and v2 comparison
 

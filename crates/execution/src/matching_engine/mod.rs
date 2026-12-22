@@ -3999,11 +3999,7 @@ impl OrderMatchingEngine {
         }
 
         // TODO implement correct clock fixed time setting self.clock.set_time(ts_now);
-        self.purge_closed_cached_filled_qty();
-        self.purge_applied_updates();
-        self.purge_applied_fills();
-        self.purge_applied_rejections();
-        self.purge_applied_oto_terminals();
+        self.purge_applied_order_state();
 
         self.expire_gtd_orders(timestamp_ns);
         self.process_trade_queue(aggressor_side);
@@ -4051,6 +4047,14 @@ impl OrderMatchingEngine {
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
         self.check_instrument_expiration(timestamp_ns, self.config.defer_option_settlement, &[]);
+        self.purge_applied_order_state();
+    }
+
+    fn purge_applied_order_state(&mut self) {
+        if self.has_nothing_to_purge() {
+            return;
+        }
+
         self.purge_closed_cached_filled_qty();
         self.purge_applied_updates();
         self.purge_applied_fills();
@@ -6576,11 +6580,7 @@ impl OrderMatchingEngine {
     fn has_nothing_to_match(&self, timestamp_ns: UnixNanos) -> bool {
         self.core.is_empty()
             && self.post_match_order_ids.is_empty()
-            && self.pending_fills.is_empty()
-            && self.orders.cached_filled_qty.borrow().is_empty()
-            && self.orders.pending_updates.borrow().is_empty()
-            && self.orders.rejected_oto_parent_ids.borrow().is_empty()
-            && self.orders.closed_oto_order_ids.borrow().is_empty()
+            && self.has_nothing_to_purge()
             && self.target_bid.is_none()
             && self.target_ask.is_none()
             && self.target_last.is_none()
@@ -6589,6 +6589,14 @@ impl OrderMatchingEngine {
                 .instrument
                 .expiration_ns()
                 .is_none_or(|expiration_ns| timestamp_ns < expiration_ns)
+    }
+
+    fn has_nothing_to_purge(&self) -> bool {
+        self.pending_fills.is_empty()
+            && self.orders.cached_filled_qty.borrow().is_empty()
+            && self.orders.pending_updates.borrow().is_empty()
+            && self.orders.rejected_oto_parent_ids.borrow().is_empty()
+            && self.orders.closed_oto_order_ids.borrow().is_empty()
     }
 
     fn purge_closed_cached_filled_qty(&self) {
