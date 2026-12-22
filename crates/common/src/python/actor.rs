@@ -9698,6 +9698,8 @@ class BarWarmupActor:
         self.events.append(("response", response.completed, response.failure_reason))
         for hook in AFTER_RESPONSE:
             hook()
+    def on_signal(self, signal):
+        self.events.append(("signal", signal.value))
 
 class BarWarmupIndicator:
     initialized = True
@@ -9738,6 +9740,25 @@ def install_retry(actor, bar_type, events):
             events.append(("retry", str(error)))
 
     AFTER_RESPONSE.append(retry)
+
+def join_on_response(actor, request_ids, events):
+    def join():
+        # Joins from the response that completes the last of the requests
+        if any(actor.is_pending_request(request_id) for request_id in request_ids):
+            return
+        AFTER_RESPONSE.clear()
+        actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
+        actor.publish_signal("joined", "sent")
+
+    actor.subscribe_signal("joined")
+    AFTER_RESPONSE.append(join)
+
+def join_on_live(actor, request_ids, events):
+    def join():
+        AFTER_LIVE.clear()
+        actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
+
+    AFTER_LIVE.append(join)
 
 def released(first, last):
     return [(kind, minute) for minute in range(first, last + 1) for kind in ("indicator", "live")]
@@ -10404,7 +10425,42 @@ def released(first, last):
     }
 
     #[rstest]
+    #[case::bar("bar", 2, "[('response', True, None), ('indicator', 4), ('live', 4)]")]
+    #[case::join_then_signal_from_response_hook(
+        "response_join",
+        4,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('response', True, None), \
+         ('join', True), ('signal', 'sent')]"
+    )]
+    #[case::unrelated_response_after_join(
+        "unrelated_response",
+        4,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_from_replayed_bar(
+        "bar_join",
+        4,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('indicator', 5), ('live', 5), \
+         ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_waits_for_later_replay(
+        "second_replay",
+        6,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('live', 4), ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_then_signal_from_later_replay_response(
+        "second_replay_signal",
+        7,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('live', 4), ('response', True, None), ('join', True), ('response', True, None), \
+         ('join', True), ('signal', 'sent')]"
+    )]
     fn test_python_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar(
+        #[case] scenario: &str,
+        #[case] callbacks: usize,
+        #[case] expected: &str,
         clock: Rc<RefCell<VirtualClock>>,
         cache: Rc<RefCell<Cache>>,
         trader_id: TraderId,
@@ -10412,21 +10468,72 @@ def released(first, last):
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let (actor, _module, events) =
+            let (actor, module, events) =
                 start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
             let request_id = request_python_warmup_bars(py, &actor, bar_type);
+            let mut requests = vec![request_id];
+            let mut bars = vec![python_warmup_bar(bar_type, 4)];
+
+            match scenario {
+                "response_join" => {
+                    module
+                        .getattr("join_on_response")
+                        .unwrap()
+                        .call1((actor.bind(py), vec![request_id.to_string()], &events))
+                        .unwrap();
+                }
+                "unrelated_response" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    let unrelated = actor
+                        .bind(py)
+                        .call_method1("request_bars", (bar_type,))
+                        .unwrap();
+                    requests.push(unrelated.extract::<String>().unwrap().parse().unwrap());
+                }
+                "bar_join" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    module
+                        .getattr("join_on_live")
+                        .unwrap()
+                        .call1((actor.bind(py), vec![request_id.to_string()], &events))
+                        .unwrap();
+                    bars.push(python_warmup_bar(bar_type, 5));
+                }
+                "second_replay" | "second_replay_signal" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    let other = BarType::from_str("NZD/USD.SIM-1-MINUTE-LAST-EXTERNAL").unwrap();
+                    actor
+                        .bind(py)
+                        .call_method1("subscribe_bars", (other,))
+                        .unwrap();
+                    let other_request = request_python_warmup_bars(py, &actor, other);
+
+                    if scenario == "second_replay_signal" {
+                        module
+                            .getattr("join_on_response")
+                            .unwrap()
+                            .call1((actor.bind(py), vec![other_request.to_string()], &events))
+                            .unwrap();
+                    }
+                    requests.push(other_request);
+                    bars.push(python_warmup_bar(other, 4));
+                }
+                _ => {}
+            }
             let queued_delivery = QueuedCallbackScope::enter();
 
-            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
-            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
-            let drained = drain_callbacks(2);
+            for bar in &bars {
+                msgbus::publish_bar(get_bars_topic(bar.bar_type), bar);
+            }
+
+            for request_id in requests {
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            }
+            let drained = drain_callbacks(callbacks);
             drop(queued_delivery);
 
             assert_eq!(drained, Ok(false));
-            assert_eq!(
-                events.repr().unwrap().to_string(),
-                "[('response', True, None), ('indicator', 4), ('live', 4)]"
-            );
+            assert_eq!(events.repr().unwrap().to_string(), expected);
         });
     }
 

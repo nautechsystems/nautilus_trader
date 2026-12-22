@@ -28,6 +28,9 @@ pub(super) struct RequestLifecycle {
     ready: VecDeque<UUID4>,
     generation: Rc<()>,
     depth: Rc<Cell<usize>>,
+    // The last release ID replayed ahead of the newest queued group step
+    #[cfg(feature = "python")]
+    group_step_after: u64,
 }
 
 impl RequestLifecycle {
@@ -145,6 +148,13 @@ impl RequestLifecycle {
         !self.ready.is_empty()
     }
 
+    // Returns `false` when a group step is already queued behind the replay. That step delivers
+    // every group ready when it runs, and runs only after the replay ends
+    #[cfg(feature = "python")]
+    pub(super) fn claim_group_step(&mut self, replayed_through: u64) -> bool {
+        std::mem::replace(&mut self.group_step_after, replayed_through) != replayed_through
+    }
+
     pub(super) fn next_group_response(
         &mut self,
     ) -> Option<(
@@ -201,6 +211,8 @@ impl Clone for RequestLifecycle {
             ready: self.ready.clone(),
             generation: Rc::new(()),
             depth: Rc::default(),
+            #[cfg(feature = "python")]
+            group_step_after: 0,
         }
     }
 }

@@ -603,12 +603,16 @@ fn queue_response<T>(
     }
 }
 
-// Queues the delivery of the ready groups behind the replay they wait for. The terminal envelope
-// only names the origin request and reaches no hook
+// Queues the delivery of the ready groups behind the replay they wait for, unless a group step
+// pending behind that replay delivers them. The terminal envelope only names the origin request
+// and reaches no hook
 fn queue_groups<T>(actor: &T, origin: ResponseScope, request_id: UUID4)
 where
     T: DataActor + HookOwner + Debug + 'static,
 {
+    if !actor.core().claim_group_step() {
+        return;
+    }
     let actor_id = actor.core().actor_id().inner();
     let instance = actor.instance();
     let envelope = DataResponseEnvelope::terminal(request_id, None);

@@ -7045,6 +7045,15 @@ impl DataActorCore {
         self.bar_warmup.replay_queued() && self.requests.borrow().has_ready_groups()
     }
 
+    // Returns whether groups that await the last queued replay need a group step behind it
+    #[cfg(feature = "python")]
+    pub(crate) fn claim_group_step(&self) -> bool {
+        let replayed_through = self.bar_warmup.replayed_through();
+        self.requests
+            .borrow_mut()
+            .claim_group_step(replayed_through)
+    }
+
     // Returns the handlers of the cleared requests, whose destruction can run author code
     fn clear_pending_requests(&self) -> Vec<TypedHandler<DataResponseEnvelope>> {
         self.bar_warmup.clear();

@@ -384,6 +384,12 @@ impl BarWarmupBuffer {
         })))
     }
 
+    /// Returns the last release ID a queued replay covers.
+    #[cfg(feature = "python")]
+    pub(super) fn replayed_through(&self) -> u64 {
+        self.0.borrow().replayed_through
+    }
+
     /// Returns whether released bars await a queued replay.
     pub(crate) fn replay_queued(&self) -> bool {
         let state = self.0.borrow();
