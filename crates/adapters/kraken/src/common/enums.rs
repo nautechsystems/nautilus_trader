@@ -407,6 +407,9 @@ pub enum KrakenFuturesOrderType {
     #[serde(rename = "stop_loss")]
     #[strum(serialize = "stop_loss")]
     StopLoss,
+    #[serde(rename = "trailing_stop")]
+    #[strum(serialize = "trailing_stop")]
+    TrailingStop,
     #[serde(rename = "unknown")]
     Unknown,
 }
@@ -903,6 +906,8 @@ impl From<KrakenFuturesOrderType> for OrderType {
             KrakenFuturesOrderType::Stop | KrakenFuturesOrderType::StopLower => Self::StopMarket,
             KrakenFuturesOrderType::TakeProfit => Self::MarketIfTouched,
             KrakenFuturesOrderType::StopLoss => Self::StopMarket,
+            // Reported at its current trigger, as reconciliation rebuilds a Spot trailing stop
+            KrakenFuturesOrderType::TrailingStop => Self::StopMarket,
             KrakenFuturesOrderType::Unknown => {
                 log::warn!(
                     "KrakenFuturesOrderType::Unknown received from venue, defaulting to Market"
@@ -1108,6 +1113,7 @@ mod tests {
     #[case("\"stop\"", KrakenFuturesOrderType::StopLower)]
     #[case("\"take_profit\"", KrakenFuturesOrderType::TakeProfit)]
     #[case("\"stop_loss\"", KrakenFuturesOrderType::StopLoss)]
+    #[case("\"trailing_stop\"", KrakenFuturesOrderType::TrailingStop)]
     #[case("\"unknown\"", KrakenFuturesOrderType::Unknown)]
     fn test_futures_order_type_deserialization(
         #[case] raw: &str,

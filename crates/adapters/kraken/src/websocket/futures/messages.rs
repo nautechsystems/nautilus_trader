@@ -515,6 +515,7 @@ pub struct KrakenFuturesFillsDelta {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::enums::OrderType;
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
@@ -692,6 +693,31 @@ mod tests {
             snapshot.orders[0].order_type,
             KrakenFuturesOrderType::StopLower
         );
+    }
+
+    /// Kraken's documented `open_orders_snapshot` parses, a trailing stop included, which reports
+    /// as a stop at its current trigger.
+    #[rstest]
+    fn test_deserialize_open_orders_snapshot_with_trailing_stop() {
+        let json =
+            include_str!("../../../test_data/ws_futures_open_orders_snapshot_trailing_stop.json");
+        let snapshot: KrakenFuturesOpenOrdersSnapshot = serde_json::from_str(json).unwrap();
+
+        let order_types: Vec<OrderType> = snapshot
+            .orders
+            .iter()
+            .map(|order| OrderType::from(order.order_type))
+            .collect();
+        assert_eq!(
+            order_types,
+            vec![
+                OrderType::StopMarket,
+                OrderType::StopMarket,
+                OrderType::Limit
+            ],
+        );
+        assert_eq!(snapshot.orders[1].stop_price, Some(dec!(3200.1)));
+        assert_eq!(snapshot.orders[1].trigger_signal.as_deref(), Some("mark"));
     }
 
     #[rstest]

@@ -857,8 +857,8 @@ An in-scope open order or position that cannot be resolved to an instrument or p
 fails the read on both clients. Omitting it would tell reconciliation that the venue
 never held that order or position.
 
-Futures makes one exception: an untouched reduce-only stop or take-profit can have no
-unfilled size until it fires. If its contract has no open position from which to size
+Futures makes one exception: an untouched reduce-only stop, trailing stop, or take-profit can
+have no unfilled size until it fires. If its contract has no open position from which to size
 it, the read skips the order and its history rows with a warning and marks the set
 incomplete. A failed open-position read fails the order read too. A single-order status
 lookup for that trigger fails while it is skipped, so reconciliation defers it.
@@ -1316,6 +1316,10 @@ take these values as follows:
 
 A resting post-only order adopted from a report that does not state it keeps `GTC` and not post-only: no later
 report changes an adopted order's time in force or post-only flag.
+
+The order feed's own example also carries a `trailing_stop` order. The adapter submits no Futures trailing stops, but
+another client can, and a delta for one reports a `STOP_MARKET` order at its `stop_price`, the current trigger, as
+Spot reconciliation rebuilds a trailing stop as a stop.
 
 #### Order history and pricing
 

@@ -8997,7 +8997,8 @@ enum UnsizedTrigger {
 /// An untouched reduce-only trigger the venue lists without an unfilled size takes its size from
 /// the open position on its contract. With none it has no size to report, so the read skips it,
 /// its history rows with it, and leaves the set incomplete rather than failing every futures order
-/// read; when the open positions read fails, its size is unknown and the read fails.
+/// read; when the open positions read fails, its size is unknown and the read fails. A trailing stop
+/// is such a trigger.
 #[rstest]
 #[case::flat_contract(None, false, UnsizedTrigger::Skipped)]
 #[case::flat_contract_with_a_history_row(None, true, UnsizedTrigger::Skipped)]
@@ -9016,12 +9017,19 @@ async fn test_futures_mass_status_skips_an_unsized_trigger_only_on_a_flat_contra
     #[case] positions_fixture: Option<&str>,
     #[case] history_row: bool,
     #[case] expected: UnsizedTrigger,
+    #[values(
+        ("take_profit", OrderType::MarketIfTouched),
+        ("trailing_stop", OrderType::StopMarket)
+    )]
+    trigger: (&str, OrderType),
 ) {
+    let (kraken_type, order_type) = trigger;
     let (client, _rx, _cache, state) =
         connected_client_with_command_responses(CommandResponses::default()).await;
-    *state.futures_open_orders_json.lock().await = Some(load_test_data(
-        "http_futures_open_orders_unsized_trigger.json",
-    ));
+    let open_orders = load_test_data("http_futures_open_orders_unsized_trigger.json")
+        .replace(r#""take_profit""#, &format!(r#""{kraken_type}""#));
+    assert!(open_orders.contains(&format!(r#""orderType": "{kraken_type}""#)));
+    *state.futures_open_orders_json.lock().await = Some(open_orders);
 
     if let Some(fixture) = positions_fixture {
         *state.futures_open_positions_json.lock().await = Some(load_test_data(fixture));
@@ -9059,7 +9067,14 @@ async fn test_futures_mass_status_skips_an_unsized_trigger_only_on_a_flat_contra
             let report = order_reports
                 .get(&VenueOrderId::from("V-TRIGGER"))
                 .expect("the sized trigger is reported");
-            assert_eq!(report.quantity, Quantity::from(quantity));
+            assert_eq!(
+                (
+                    report.quantity,
+                    report.order_type,
+                    report.trigger_price.map(|price| price.as_decimal()),
+                ),
+                (Quantity::from(quantity), order_type, Some(dec!(30000))),
+            );
         }
         UnsizedTrigger::FailsTheRead => {
             let error =
@@ -12258,6 +12273,88 @@ async fn test_futures_post_submit_lookup_failure_is_resolved_by_later_stream_acc
             assert_eq!(event.venue_order_id, VenueOrderId::from("F-LATER-ACCEPT"));
         }
         other => panic!("Expected OrderAccepted event, was {other:?}"),
+    }
+}
+
+/// An update of a trailing stop placed outside the client, taken from Kraken's documented
+/// `open_orders_snapshot`, reaches the engine as an accepted stop-market order at its current
+/// trigger, and Kraken's documented cancel frame, which names only the order ID, closes it.
+#[rstest]
+#[tokio::test]
+async fn test_futures_external_trailing_stop_reports_as_a_stop_market_order_until_canceled() {
+    let (_client, mut rx, _cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let mut snapshot: Value = serde_json::from_str(&load_test_data(
+        "ws_futures_open_orders_snapshot_trailing_stop.json",
+    ))
+    .unwrap();
+    let mut order = snapshot["orders"][1].take();
+    assert_eq!(order["type"], "trailing_stop");
+    order["instrument"] = json!("PI_XBTUSD");
+    let update = json!({
+        "feed": "open_orders",
+        "order": order,
+        "is_cancel": false,
+        "reason": "new_placed_order_by_user",
+    });
+
+    state.ws_message_tx.send(update.to_string()).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await
+    {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            assert_eq!(
+                report.venue_order_id,
+                VenueOrderId::from("59302619-41d2-4f0b-941f-7e7914760ad3"),
+            );
+            assert_eq!(
+                (
+                    report.order_status,
+                    report.order_type,
+                    report.trigger_price,
+                    report.trigger_type,
+                    report.time_in_force,
+                    report.post_only,
+                ),
+                (
+                    OrderStatus::Accepted,
+                    OrderType::StopMarket,
+                    Some(Price::from("3200.1")),
+                    Some(TriggerType::MarkPrice),
+                    TimeInForce::Gtc,
+                    false,
+                ),
+            );
+        }
+        other => panic!("Expected an order status report, was {other:?}"),
+    }
+
+    let cancel = json!({
+        "feed": "open_orders",
+        "order_id": "59302619-41d2-4f0b-941f-7e7914760ad3",
+        "is_cancel": true,
+        "reason": "cancelled_by_user",
+    });
+    state.ws_message_tx.send(cancel.to_string()).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await
+    {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            assert_eq!(
+                (report.venue_order_id, report.order_status),
+                (
+                    VenueOrderId::from("59302619-41d2-4f0b-941f-7e7914760ad3"),
+                    OrderStatus::Canceled,
+                ),
+            );
+        }
+        other => panic!("Expected an order status report, was {other:?}"),
     }
 }
 

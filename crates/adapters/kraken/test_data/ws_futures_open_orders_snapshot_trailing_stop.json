@@ -1,0 +1,50 @@
+{
+  "feed": "open_orders_snapshot",
+  "account": "e258dba9-4dd4-4da5-bfef-75beb91c098e",
+  "orders": [
+    {
+      "instrument": "PF_XBTUSD",
+      "time": 1612275024153,
+      "last_update_time": 1612275024153,
+      "qty": 1000,
+      "filled": 0,
+      "limit_price": 34900,
+      "stop_price": 13789,
+      "type": "stop",
+      "order_id": "723ba95f-13b7-418b-8fcf-ab7ba6620555",
+      "direction": 1,
+      "reduce_only": false,
+      "triggerSignal": "last"
+    },
+    {
+      "instrument": "PF_XBTUSD",
+      "time": 1612275024153,
+      "last_update_time": 1612275178153,
+      "qty": 12,
+      "filled": 0,
+      "stop_price": 3200.1,
+      "type": "trailing_stop",
+      "order_id": "59302619-41d2-4f0b-941f-7e7914760ad3",
+      "direction": 1,
+      "reduce_only": false,
+      "triggerSignal": "mark",
+      "trailing_stop_options": {
+        "max_deviation": 20.0,
+        "unit": "percent"
+      }
+    },
+    {
+      "instrument": "PF_XBTUSD",
+      "time": 1612275209430,
+      "last_update_time": 1612275209430,
+      "qty": 1000,
+      "filled": 0,
+      "limit_price": 35058,
+      "stop_price": 0,
+      "type": "limit",
+      "order_id": "7a2f793e-26f3-4987-a938-56d296a11560",
+      "direction": 1,
+      "reduce_only": false
+    }
+  ]
+}
