@@ -206,6 +206,7 @@ Released on TBD (UTC).
 - Optimized order book snapshot export, market-by-order deletion, and price grouping
 - Optimized L1 order book updates for quotes and trades
 - Optimized order cleanup in backtests with resting limit orders
+- Optimized decimal parsing for `Price`, `Quantity`, and `Money`
 - Optimized Kalshi open-only order status reports by fetching only resting orders (#5958), thanks @wangschien
 - Optimized Kalshi targeted order status reports with direct venue order ID lookups (#5959), thanks @wangschien
 - Optimized Polymarket WebSocket market decoding and price grid checks (#5965), thanks @imbolc
