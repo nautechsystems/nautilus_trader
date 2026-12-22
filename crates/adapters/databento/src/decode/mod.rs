@@ -71,6 +71,7 @@ pub use primitives::{
     parse_option_kind, parse_optional_bool, parse_order_side, parse_status_reason,
     parse_status_trading_event, precision_from_raw,
 };
+pub(crate) use priority::{QueuePriorityTracker, split_update};
 
 #[cfg(test)]
 mod tests;

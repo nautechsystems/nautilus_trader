@@ -1346,6 +1346,35 @@ mod tests {
     }
 
     #[rstest]
+    fn test_load_order_book_deltas_splits_iceberg_refill(loader: DatabentoDataLoader) {
+        let instrument_id = InstrumentId::from("ESM4.GLBX");
+        let last = dbn::flags::LAST;
+        let records = vec![
+            mbo_record(b'A' as c_char, last, 1),
+            mbo_record(b'F' as c_char, 0, 2),
+            mbo_record(b'M' as c_char, 0, 3),
+            mbo_record(b'N' as c_char, last, 4),
+        ];
+        let path = write_mbo_records(&records);
+
+        let deltas = loader
+            .load_order_book_deltas(&path, Some(instrument_id), Some(2))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let summary: Vec<_> = deltas.iter().map(|d| (d.action, d.flags)).collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (BookAction::Add, last),
+                (BookAction::Delete, 0),
+                (BookAction::Add, last)
+            ]
+        );
+    }
+
+    #[rstest]
     fn test_read_order_book_deltas_drains_before_terminal_error(loader: DatabentoDataLoader) {
         let instrument_id = InstrumentId::from("ESM4.GLBX");
         let path = write_mbo_records(&[mbo_record(b'C' as c_char, 0, 1)]);

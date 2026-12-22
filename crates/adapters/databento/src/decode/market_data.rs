@@ -28,9 +28,12 @@ use nautilus_model::{
     identifiers::{InstrumentId, TradeId},
 };
 
-use super::primitives::{
-    decode_price_field, decode_quantity, parse_aggressor_side, parse_book_action,
-    parse_optional_bool, parse_order_side, parse_status_reason, parse_status_trading_event,
+use super::{
+    primitives::{
+        decode_price_field, decode_quantity, parse_aggressor_side, parse_book_action,
+        parse_optional_bool, parse_order_side, parse_status_reason, parse_status_trading_event,
+    },
+    priority::{QueuePriorityTracker, split_update},
 };
 
 const STEP_ONE: NonZeroUsize = NonZeroUsize::new(1).unwrap();
@@ -234,10 +237,29 @@ pub(crate) struct MboDeltaBuffer {
     tails: AHashMap<InstrumentId, u64>,
     head: u64,
     next: u64,
+    tracker: QueuePriorityTracker,
 }
 
 impl MboDeltaBuffer {
+    /// Queues a record's delta, splitting a CME modify that lost its place into a delete and an add.
     pub(crate) fn push(
+        &mut self,
+        msg: &dbn::MboMsg,
+        instrument_id: InstrumentId,
+        delta: Option<OrderBookDelta>,
+    ) {
+        let old_size = self.tracker.observe(msg);
+
+        if let (Some(update), Some(old_size)) = (delta, old_size) {
+            let (delete, add) = split_update(update, old_size);
+            self.push_delta(msg, instrument_id, Some(delete));
+            self.push_delta(msg, instrument_id, Some(add));
+        } else {
+            self.push_delta(msg, instrument_id, delta);
+        }
+    }
+
+    fn push_delta(
         &mut self,
         msg: &dbn::MboMsg,
         instrument_id: InstrumentId,

@@ -1256,6 +1256,50 @@ async fn test_mbo_buffering_waits_for_f_last() {
 
 #[rstest]
 #[tokio::test]
+async fn test_mbo_iceberg_refill_emits_delete_and_add_together() {
+    let server = MockLsgServer::new(TEST_DATASET).await;
+    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
+
+    server.authenticate();
+    server.expect_subscription();
+    server.start();
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
+
+    // Iceberg refill: the whole size is filled, then shown again in the same event
+    server.send_record(mbo_msg(INSTRUMENT_ID, b'A', b'B', 128, 100_000_000_000));
+    server.send_record(mbo_msg(INSTRUMENT_ID, b'F', b'B', 0, 100_000_000_000));
+    server.send_record(mbo_msg(INSTRUMENT_ID, b'M', b'B', 128, 100_000_000_000));
+    server.disconnect();
+
+    let handle = tokio::spawn(async move { handler.run().await });
+
+    cmd_tx
+        .send(HandlerCommand::Subscribe(subscription(dbn::Schema::Mbo)))
+        .unwrap();
+    cmd_tx.send(HandlerCommand::Start).unwrap();
+
+    let _add = recv_msg(&mut msg_rx).await;
+
+    let msg = recv_msg(&mut msg_rx).await;
+    match msg {
+        DatabentoMessage::Data(Data::BookDeltas(deltas)) => {
+            let summary: Vec<_> = deltas.deltas.iter().map(|d| (d.action, d.flags)).collect();
+
+            assert_eq!(
+                summary,
+                vec![(BookAction::Delete, 0), (BookAction::Add, 128)]
+            );
+        }
+        other => panic!("expected Data::BookDeltas, was {other:?}"),
+    }
+
+    cmd_tx.send(HandlerCommand::Close).unwrap();
+    let _ = handle.await;
+    server.stop().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_mbo_trade_emitted_once_book_initialized() {
     let server = MockLsgServer::new(TEST_DATASET).await;
     let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);

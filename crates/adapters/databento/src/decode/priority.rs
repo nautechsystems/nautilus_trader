@@ -13,8 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#![allow(dead_code)] // Temporary: remove once the tracker is connected
-
 use std::ffi::c_char;
 
 use ahash::AHashMap;
@@ -26,13 +24,14 @@ use nautilus_model::{
 
 use super::primitives::decode_quantity;
 
+#[derive(Debug)]
 struct TrackedOrder {
     side: c_char,
     price: i64,
     size: u32,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InstrumentOrders {
     orders: AHashMap<u64, TrackedOrder>,
     fills: AHashMap<u64, u32>,
@@ -96,7 +95,7 @@ impl InstrumentOrders {
 }
 
 /// Tracks CME orders to find modifies that lose their place in the queue.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct QueuePriorityTracker {
     instruments: AHashMap<u32, InstrumentOrders>,
 }
