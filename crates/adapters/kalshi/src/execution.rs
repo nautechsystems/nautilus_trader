@@ -531,6 +531,10 @@ impl KalshiExecutionClient {
             .transpose()?;
 
         let result = private.admit_reports(&self.core.cache(), orders, fills, omissions);
+        self.check_report_admission(result)
+    }
+
+    fn check_report_admission(&self, result: anyhow::Result<()>) -> anyhow::Result<()> {
         if result.is_err() {
             self.ready.store(false, Ordering::Release);
         }
@@ -1530,8 +1534,17 @@ impl ExecutionClient for KalshiExecutionClient {
                     .is_none_or(|id| id.as_str() == order.order_id)
         });
 
+        let mut private = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned");
+        let cache = self.core.cache();
+        // Coverage errors take precedence over notice and admission errors.
+        let observed = private.observe_fill_reports(&cache, &reports, None);
         validate_fill_coverage(selected_orders, &reports, cmd.start, cmd.end)?;
-        self.admit_reports(&[], &reports, None)?;
+        self.check_report_admission(
+            observed.and_then(|()| private.admit_checked_reports(&cache, &[], &reports, None)),
+        )?;
         Ok(reports)
     }
 
