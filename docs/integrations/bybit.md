@@ -114,9 +114,10 @@ Bybit uses the execution client's `load_ids` for this scope.
 
 - A closed order or fill with an uncached in-scope instrument fails direct report requests.
 - Bybit's ordinary history omits `Cancelled`, `Rejected`, and `Deactivated`. The adapter requests
-  those statuses separately and uses the ordinary pass to retrieve partially filled orders. Bybit's
-  default ordinary query covers seven days. The three requested statuses have 24-hour retention and
-  share a 10,000-order cap per query. See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
+  those statuses separately on Mainnet and Testnet. See the [Demo limitations](#demo-trading).
+  The ordinary pass retrieves filled and partially filled orders and covers seven days by default.
+  The three terminal statuses have 24-hour retention and share a 10,000-order cap per query.
+  See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
 - With `reconciliation_lookback_mins`, mass status records one cutoff at millisecond precision
   for order and fill history, marks missing historical fill instruments or unlinked fills incomplete,
   and keeps open orders of any age. With a lookback longer than seven days, the fill query returns only
@@ -194,6 +195,11 @@ Environment variables: `BYBIT_DEMO_API_KEY`, `BYBIT_DEMO_API_SECRET`
 - The custom TP/SL trigger prices `tp_trigger_price` and `sl_trigger_price` are not supported in demo (orders
   setting them are denied). The create-order endpoint cannot carry them.
 - Demo private streams use `wss://stream-demo.bybit.com`, but public market data uses Bybit's mainnet public stream `wss://stream.bybit.com`.
+- Terminal order history for `Cancelled`, `Rejected`, and `Deactivated` is unavailable in demo mode.
+  Mass status retains available open-order and ordinary-history reports and marks order history incomplete.
+  The [recent closed-order cache](https://bybit-exchange.github.io/docs/v5/order/open-order) has limited
+  coverage and clears when Bybit restarts. Targeted lookups return matching reports when available.
+  A miss returns an incomplete-history error and leaves the order unresolved.
 
 :::
 
@@ -443,9 +449,10 @@ For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
 reconciliation.
 
-- After a successful cancel request, the adapter reads the first pages of ordinary and filtered
-  order history and applies confirmations as each page arrives. It then checks unresolved orders
-  individually, including after a history read fails.
+- After a successful cancel request, the adapter reads the first page of filtered terminal history
+  on Mainnet and Testnet, then reads the first page of ordinary history in every environment.
+  It applies confirmations as each page arrives, then checks unresolved orders individually,
+  including after a history read fails.
 - The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
   The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
 - If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders

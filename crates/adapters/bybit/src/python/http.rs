@@ -1238,14 +1238,17 @@ impl BybitHttpClient {
     /// When `open_only` is true, the client queries the realtime endpoint for open orders
     /// and the most recent page of closed orders.
     ///
-    /// Full-history requests query ordinary history and separately request `Cancelled`, `Rejected`,
-    /// and `Deactivated`. Without explicit time bounds, ordinary history covers seven days and
-    /// those three statuses have 24-hour retention. Bybit returns up to 10,000 orders per query
-    /// across those three statuses.
+    /// On Mainnet and Testnet, full-history requests query ordinary history and separately
+    /// request `Cancelled`, `Rejected`, and `Deactivated`. Without explicit time bounds, ordinary
+    /// history covers seven days. The three terminal statuses have 24-hour retention and share
+    /// a limit of 10,000 orders per query.
+    ///
+    /// In Demo, a full-history request can return reports when open orders and ordinary history
+    /// satisfy the requested limit. Use `open_only` for a recent snapshot.
     ///
     /// Bybit applies `start` and `end` to creation time in full-history queries. The client filters
     /// closed reports by `updatedTime` and returns open reports regardless of age.
-    /// A limit of zero returns no reports.
+    /// A limit of zero returns no reports without checking the time window or querying Bybit.
     ///
     /// # Errors
     ///
@@ -1253,9 +1256,10 @@ impl BybitHttpClient {
     /// - Credentials are missing.
     /// - The request fails, the instrument ID is invalid, or pagination cannot advance.
     /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
-    /// - A full-history query reaches the 10,000-order cap for those three statuses.
+    /// - A full-history request reaches the terminal-history pass in Demo.
+    /// - A full-history query reaches the 10,000-order cap for the three terminal statuses.
     /// - A full-history request supplies `end` without `start`, or `start` is at least 24 hours
-    ///   old when collection completes. A limit of zero skips this check.
+    ///   old when collection completes.
     #[pyo3(name = "request_order_status_reports")]
     #[pyo3(signature = (account_id, product_type, instrument_id=None, open_only=false, start=None, end=None, limit=None))]
     #[expect(clippy::too_many_arguments)]

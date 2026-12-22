@@ -95,6 +95,10 @@ pub enum BybitHttpError {
     UnexpectedStatus { status: u16, body: String },
 }
 
+#[derive(Debug, Error)]
+#[error("Bybit Demo terminal order history is unavailable")]
+pub(crate) struct BybitDemoTerminalHistoryUnavailable;
+
 /// Error raised while submitting a Bybit order.
 #[derive(Debug, Error)]
 pub enum BybitSubmitOrderError {

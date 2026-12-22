@@ -105,8 +105,8 @@ use crate::{
     http::{
         client::BybitHttpClient,
         error::{
-            BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError,
-            is_bybit_ambiguous_order_error_code,
+            BybitCancelOrderError, BybitDemoTerminalHistoryUnavailable, BybitHttpError,
+            BybitModifyOrderError, BybitSubmitOrderError, is_bybit_ambiguous_order_error_code,
         },
         reconciliation::{
             ReconciliationOrderIdentity, ReportRead, TERMINAL_ORDER_HISTORY_RETENTION,
@@ -172,10 +172,12 @@ impl BybitExecutionClient {
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
 
-        let http_client = BybitHttpClient::with_credentials(
-            api_key.clone(),
-            api_secret.clone(),
+        let http_client = BybitHttpClient::new_with_env(
+            Some(api_key.clone()),
+            Some(api_secret.clone()),
             Some(config.http_base_url()),
+            config.environment == BybitEnvironment::Demo,
+            config.environment == BybitEnvironment::Testnet,
             config.http_timeout_secs,
             config.max_retries,
             config.retry_delay_initial_ms,
@@ -3088,7 +3090,7 @@ impl ExecutionClient for BybitExecutionClient {
                                 orders.swap_remove(index);
                                 emit_cancel_confirmation(&emitter, strategy_id, client_order_id, &report);
                             }
-                            Err(e) => {
+                            Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => {
                                 orders.swap_remove(index);
                                 log::warn!("Failed to confirm Bybit cancel-all for {client_order_id}: {e:#}");
                             }
@@ -4240,6 +4242,18 @@ mod tests {
     }
 
     fn test_execution_client() -> (BybitExecutionClient, Rc<RefCell<Cache>>) {
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            ..Default::default()
+        };
+
+        test_execution_client_with_config(config)
+    }
+
+    fn test_execution_client_with_config(
+        config: BybitExecutionClientConfig,
+    ) -> (BybitExecutionClient, Rc<RefCell<Cache>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
@@ -4251,11 +4265,6 @@ mod tests {
             None,
             cache.clone(),
         );
-        let config = BybitExecutionClientConfig {
-            api_key: Some("test_key".into()),
-            api_secret: Some("test_secret".into()),
-            ..Default::default()
-        };
 
         (BybitExecutionClient::new(core, config).unwrap(), cache)
     }
@@ -6756,8 +6765,13 @@ mod tests {
             std::future::ready(Json(response))
         });
 
-        let (mut client, cache, server) =
-            order_report_client_with_history(realtime, Router::new(), history).await;
+        let (mut client, cache, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Mainnet,
+        )
+        .await;
         let now = UnixNanos::from(1_801_234_560_000 * NANOSECONDS_IN_MILLISECOND);
         client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
         let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
@@ -6807,6 +6821,206 @@ mod tests {
             );
         }
 
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::missing(None, 4)]
+    #[case::realtime(Some(OrderStatus::Accepted), 2)]
+    #[case::ordinary_history(Some(OrderStatus::Filled), 3)]
+    #[tokio::test]
+    async fn test_demo_targeted_order_history(
+        #[case] expected_status: Option<OrderStatus>,
+        #[case] expected_history_queries: usize,
+    ) {
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let mut history: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+
+        if expected_status == Some(OrderStatus::Filled) {
+            let mut order = realtime["result"]["list"][0].clone();
+            order["orderStatus"] = serde_json::json!("Filled");
+            order["cumExecQty"] = order["qty"].clone();
+            order["avgPrice"] = order["price"].clone();
+            history["result"]["list"] = serde_json::json!([order]);
+        }
+
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(usize::from(expected_status == Some(OrderStatus::Accepted)));
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let history = history.clone();
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(params.remove("orderStatus"));
+                Json(history)
+            }
+        });
+
+        let (client, _, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Demo,
+        )
+        .await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let client_order_id = ClientOrderId::from("client-open-1");
+        let venue_order_id = VenueOrderId::from("open-order-1");
+
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(instrument_id),
+            Some(client_order_id),
+            Some(venue_order_id),
+            None,
+            None,
+        );
+
+        let result = client.generate_order_status_report(&command).await;
+        let query = client
+            .http_client
+            .query_order(
+                client.core.account_id,
+                BybitProductType::Linear,
+                instrument_id,
+                Some(client_order_id),
+                Some(venue_order_id),
+            )
+            .await;
+
+        for report in [result, query] {
+            if let Some(status) = expected_status {
+                let report = report.unwrap().unwrap();
+                assert_eq!(report.client_order_id, Some(client_order_id));
+                assert_eq!(report.venue_order_id, venue_order_id);
+                assert_eq!(report.instrument_id, instrument_id);
+                assert_eq!(report.order_status, status);
+            } else {
+                assert_eq!(
+                    report.unwrap_err().to_string(),
+                    "Bybit Demo terminal order history is unavailable",
+                );
+            }
+        }
+
+        assert_eq!(*queries.lock().await, vec![None; expected_history_queries]);
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::demo(BybitEnvironment::Demo, false)]
+    #[case::mainnet(BybitEnvironment::Mainnet, true)]
+    #[case::testnet(BybitEnvironment::Testnet, true)]
+    #[tokio::test]
+    async fn test_mass_status_order_history_by_environment(
+        #[case] environment: BybitEnvironment,
+        #[case] terminal_history: bool,
+    ) {
+        let now_ms = 1_801_234_560_000;
+        let now = UnixNanos::from(now_ms * NANOSECONDS_IN_MILLISECOND);
+        let lookback_mins = 5;
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let mut ordinary_order = realtime["result"]["list"][0].clone();
+        ordinary_order["orderId"] = serde_json::json!("ordinary");
+        ordinary_order["orderLinkId"] = serde_json::json!("client-ordinary");
+        ordinary_order["orderStatus"] = serde_json::json!("Filled");
+        ordinary_order["cumExecQty"] = ordinary_order["qty"].clone();
+        ordinary_order["avgPrice"] = ordinary_order["price"].clone();
+        ordinary_order["updatedTime"] = serde_json::json!(now_ms.to_string());
+        let mut terminal_order = ordinary_order.clone();
+        terminal_order["orderId"] = serde_json::json!("terminal");
+        terminal_order["orderLinkId"] = serde_json::json!("client-terminal");
+        terminal_order["orderStatus"] = serde_json::json!("Cancelled");
+        terminal_order["cumExecQty"] = serde_json::json!("0");
+        terminal_order["avgPrice"] = serde_json::json!("");
+
+        let empty: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+        let mut ordinary = empty.clone();
+        ordinary["result"]["list"] = serde_json::json!([ordinary_order]);
+        let mut terminal = empty.clone();
+        terminal["result"]["list"] = serde_json::json!([terminal_order]);
+        let order_statuses = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&order_statuses);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let status = params.remove("orderStatus");
+            let response = if status.is_some() {
+                terminal.clone()
+            } else {
+                ordinary.clone()
+            };
+
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(status);
+                Json(response)
+            }
+        });
+
+        let fills = empty.clone();
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                get(move || std::future::ready(Json(fills.clone()))),
+            )
+            .route(
+                "/v5/position/list",
+                get(move || std::future::ready(Json(empty.clone()))),
+            );
+        let (mut client, _, server) =
+            order_report_client_with_history(realtime, router, history, environment).await;
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
+
+        let mass = client
+            .generate_mass_status(Some(lookback_mins))
+            .await
+            .unwrap()
+            .unwrap();
+        let reports = mass.order_reports();
+        let statuses = order_statuses.lock().await;
+        let statuses: Vec<_> = statuses.iter().map(Option::as_deref).collect();
+
+        let expected_statuses = if terminal_history {
+            let terminal = Some("Cancelled,Rejected,Deactivated");
+            [None, None, terminal, terminal].repeat(2)
+        } else {
+            vec![None; 4]
+        };
+
+        assert_eq!(statuses, expected_statuses);
+        assert_eq!(
+            mass.lookback_start(),
+            Some(now - DurationNanos::from_mins(lookback_mins))
+        );
+        assert_eq!(mass.reports_complete(), terminal_history);
+        assert_eq!(reports.len(), 2 + usize::from(terminal_history));
+        assert_eq!(
+            reports[&VenueOrderId::from("open-order-1")].order_status,
+            OrderStatus::Accepted
+        );
+        assert_eq!(
+            reports[&VenueOrderId::from("ordinary")].order_status,
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            reports
+                .get(&VenueOrderId::from("terminal"))
+                .map(|report| report.order_status),
+            terminal_history.then_some(OrderStatus::Canceled),
+        );
         server.abort();
     }
 
@@ -8785,8 +8999,13 @@ mod tests {
             std::future::ready(Json(page))
         });
 
-        let (client, _, server) =
-            order_report_client_with_history(realtime, Router::new(), history).await;
+        let (client, _, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Mainnet,
+        )
+        .await;
         let command = GenerateOrderStatusReportsBuilder::default()
             .ts_init(UnixNanos::default())
             .open_only(false)
@@ -9049,6 +9268,7 @@ mod tests {
             response,
             router,
             get(move || std::future::ready(Json(history.clone()))),
+            BybitEnvironment::Mainnet,
         )
         .await
     }
@@ -9057,6 +9277,7 @@ mod tests {
         response: serde_json::Value,
         router: Router,
         history: MethodRouter,
+        environment: BybitEnvironment,
     ) -> (
         BybitExecutionClient,
         Rc<RefCell<Cache>>,
@@ -9068,11 +9289,12 @@ mod tests {
                 get(move || std::future::ready(Json(response.clone()))),
             )
             .route("/v5/order/history", history);
-        execution_client_with_order_routes(router).await
+        execution_client_with_order_routes(router, environment).await
     }
 
     async fn execution_client_with_order_routes(
         router: Router,
+        environment: BybitEnvironment,
     ) -> (
         BybitExecutionClient,
         Rc<RefCell<Cache>>,
@@ -9081,19 +9303,20 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (mut client, cache) = test_execution_client();
-        client.http_client = BybitHttpClient::with_credentials(
-            "test_key".to_string(),
-            "test_secret".to_string(),
-            Some(format!("http://{addr}")),
-            1,
-            0,
-            10,
-            10,
-            5_000,
-            None,
-        )
-        .unwrap();
+
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            environment,
+            base_url_http: Some(format!("http://{addr}")),
+            http_timeout_secs: 1,
+            max_retries: 0,
+            retry_delay_initial_ms: 10,
+            retry_delay_max_ms: 10,
+            ..Default::default()
+        };
+
+        let (client, cache) = test_execution_client_with_config(config);
         let mut instrument = crypto_perpetual_ethusdt();
         instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
         client.http_client.cache_instrument(instrument.into());
@@ -11258,6 +11481,83 @@ mod tests {
     }
 
     #[rstest]
+    #[case::reports(false)]
+    #[case::ordinary_history_error(true)]
+    #[tokio::test]
+    async fn test_demo_http_cancel_all_snapshot(#[case] history_fails: bool) {
+        let empty: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+        let realtime = empty.clone();
+        let mut history: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        history["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        history["result"]["list"][0]["orderStatus"] = serde_json::json!("PartiallyFilledCanceled");
+        history["result"]["list"][0]["cumExecQty"] = serde_json::json!("0.003");
+        history["result"]["list"][0]["avgPrice"] = serde_json::json!("3930.41");
+
+        let history = if history_fails {
+            serde_json::json!({"retCode": 10001, "retMsg": "ordinary history unavailable", "result": {}})
+        } else {
+            history
+        };
+
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let history = history.clone();
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(params.remove("orderStatus"));
+                Json(history)
+            }
+        });
+
+        let router = Router::new().route(
+            "/v5/order/cancel-all",
+            post(move || std::future::ready(Json(empty.clone()))),
+        );
+        let (client, _, server) =
+            order_report_client_with_history(realtime, router, history, BybitEnvironment::Demo)
+                .await;
+        let account_id = client.core.account_id;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let result = client
+            .http_client
+            .cancel_all_orders(account_id, BybitProductType::Linear, instrument_id)
+            .await;
+
+        assert_eq!(*queries.lock().await, vec![None]);
+
+        if history_fails {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Bybit error 10001: ordinary history unavailable",
+            );
+        } else {
+            let reports = result.unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].account_id, account_id);
+            assert_eq!(reports[0].instrument_id, instrument_id);
+            assert_eq!(
+                reports[0].client_order_id,
+                Some(ClientOrderId::from("client-open-1"))
+            );
+            assert_eq!(
+                reports[0].venue_order_id,
+                VenueOrderId::from("open-order-1")
+            );
+            assert_eq!(reports[0].order_status, OrderStatus::Canceled);
+            assert_eq!(reports[0].filled_qty, Quantity::from("0.003"));
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
     #[case::working("New", "0", false)]
     #[case::filled("Filled", "0.010", false)]
     #[case::terminal_history_unavailable("New", "0", true)]
@@ -11550,7 +11850,8 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (mut client, cache, server) = execution_client_with_order_routes(router).await;
+        let (mut client, cache, server) =
+            execution_client_with_order_routes(router, BybitEnvironment::Mainnet).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
         let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");

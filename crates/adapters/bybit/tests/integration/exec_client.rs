@@ -2833,7 +2833,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
     assert_eq!(state.cancel_order_requests.load(Ordering::Relaxed), count);
     assert_eq!(
         state.orders_history_requests.load(Ordering::Relaxed) - history_before,
-        count * 4
+        count * 2
     );
     assert!(rx.try_recv().is_err());
     assert!(
@@ -3089,17 +3089,20 @@ async fn test_exec_client_demo_sided_cancel_all_with_empty_cache_sends_nothing()
 }
 
 #[rstest]
-#[case::demo(BybitEnvironment::Demo, false, false)]
-#[case::mainnet(BybitEnvironment::Mainnet, false, false)]
-#[case::demo_partial_fill(BybitEnvironment::Demo, true, false)]
-#[case::mainnet_partial_fill(BybitEnvironment::Mainnet, true, false)]
-#[case::demo_history(BybitEnvironment::Demo, false, true)]
-#[case::mainnet_history(BybitEnvironment::Mainnet, false, true)]
+#[case::demo(BybitEnvironment::Demo, false, false, 0, 3)]
+#[case::mainnet(BybitEnvironment::Mainnet, false, false, 0, 3)]
+#[case::demo_partial_fill(BybitEnvironment::Demo, true, false, 0, 3)]
+#[case::mainnet_partial_fill(BybitEnvironment::Mainnet, true, false, 0, 3)]
+#[case::demo_history(BybitEnvironment::Demo, false, true, 0, 0)]
+#[case::mainnet_history(BybitEnvironment::Mainnet, false, true, 0, 0)]
+#[case::demo_history_miss(BybitEnvironment::Demo, false, false, 2, 6)]
 #[tokio::test]
 async fn test_exec_client_cancel_all_confirms_cancellations(
     #[case] environment: BybitEnvironment,
     #[case] partial_fill: bool,
     #[case] history: bool,
+    #[case] empty_realtime_responses: usize,
+    #[case] expected_realtime_queries: usize,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     let mut config = create_test_exec_config(addr);
@@ -3113,6 +3116,7 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
     drain_execution_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+    let empty = load_test_data("http_get_orders_history_empty.json");
 
     for (index, side) in [OrderSide::Buy, OrderSide::Sell].into_iter().enumerate() {
         let client_order_id = ClientOrderId::from(format!("client-open-{}", index + 1));
@@ -3132,6 +3136,13 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
             .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
             .unwrap();
         cache.borrow_mut().update_order(&accepted).unwrap();
+
+        let responses = std::iter::repeat_n(empty.clone(), empty_realtime_responses).collect();
+        state
+            .order_query_responses
+            .lock()
+            .await
+            .insert(venue_order_id.to_string(), responses);
     }
 
     state.orders_realtime_requests.store(0, Ordering::Relaxed);
@@ -3225,9 +3236,10 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
     }
 
     assert_eq!(state.cancel_all_requests.load(Ordering::Relaxed), 1);
+
     assert_eq!(
         state.orders_realtime_requests.load(Ordering::Relaxed),
-        if history { 0 } else { 3 }
+        expected_realtime_queries
     );
     assert!(rx.try_recv().is_err());
     client.disconnect().await.unwrap();

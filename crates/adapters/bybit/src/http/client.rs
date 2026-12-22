@@ -51,6 +51,7 @@ use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
+    url_origin,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -58,7 +59,10 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
-    error::{BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError},
+    error::{
+        BybitCancelOrderError, BybitDemoTerminalHistoryUnavailable, BybitHttpError,
+        BybitModifyOrderError, BybitSubmitOrderError,
+    },
     models::{
         BybitAccountDetailsResponse, BybitAccountInfoResponse, BybitBorrowResponse,
         BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate, BybitFeeRateResponse,
@@ -294,6 +298,7 @@ impl MakerRebates {
 #[derive(Clone)]
 pub struct BybitRawHttpClient {
     base_url: String,
+    demo: bool,
     redact_url: bool,
     client: Arc<ArcSwap<HttpClient>>,
     rate_limiter: BybitRateLimiter,
@@ -391,6 +396,7 @@ impl BybitRawHttpClient {
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
+        let demo = url_origin(&base_url) == bybit_http_base_url(BybitEnvironment::Demo);
         let redact_url = Self::redact_base_url(&base_url, None, None);
         let rate_limiter = BybitRateLimiter::for_http(&base_url, None, proxy_url.as_deref());
         let client = Self::build_http_client(timeout_secs, proxy_url.clone(), redact_url)?;
@@ -398,6 +404,7 @@ impl BybitRawHttpClient {
 
         Ok(Self {
             base_url,
+            demo,
             redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
@@ -442,6 +449,7 @@ impl BybitRawHttpClient {
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
+        let demo = url_origin(&base_url) == bybit_http_base_url(BybitEnvironment::Demo);
         let credential = Credential::new(api_key, api_secret);
         let redact_url = Self::redact_base_url(
             &base_url,
@@ -455,6 +463,7 @@ impl BybitRawHttpClient {
 
         Ok(Self {
             base_url,
+            demo,
             redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
@@ -506,8 +515,7 @@ impl BybitRawHttpClient {
         let (key_var, secret_var) = credential_env_vars(environment);
         let key = get_or_env_var_opt(api_key, key_var);
         let secret = get_or_env_var_opt(api_secret, secret_var);
-
-        if let (Some(k), Some(s)) = (key, secret) {
+        let mut client = if let (Some(k), Some(s)) = (key, secret) {
             Self::with_credentials(
                 k,
                 s,
@@ -529,7 +537,10 @@ impl BybitRawHttpClient {
                 recv_window_ms,
                 proxy_url,
             )
-        }
+        }?;
+
+        client.demo |= demo;
+        Ok(client)
     }
 
     fn default_headers() -> HashMap<String, String> {
@@ -1192,8 +1203,10 @@ impl BybitRawHttpClient {
         &self,
         params: &BybitOrderHistoryParams,
         terminal: bool,
-    ) -> Result<BybitOrderHistoryResponse, BybitHttpError> {
-        if terminal {
+    ) -> anyhow::Result<BybitOrderHistoryResponse> {
+        let response = if terminal {
+            anyhow::ensure!(!self.demo, BybitDemoTerminalHistoryUnavailable);
+
             let params = BybitTerminalOrderHistoryParams {
                 history: params,
                 order_status: BYBIT_ORDER_HISTORY_TERMINAL_STATUSES,
@@ -1204,7 +1217,9 @@ impl BybitRawHttpClient {
         } else {
             self.send_request(Method::GET, BYBIT_ORDER_HISTORY, Some(params), None, true)
                 .await
-        }
+        }?;
+
+        Ok(response)
     }
 
     /// Places a new order (requires authentication).
@@ -3419,7 +3434,7 @@ impl BybitHttpClient {
 
         let confirmation = async {
             loop {
-                if let Some(report) = self
+                match self
                     .query_order(
                         account_id,
                         product_type,
@@ -3427,10 +3442,11 @@ impl BybitHttpClient {
                         client_order_id,
                         Some(venue_order_id),
                     )
-                    .await?
-                    && report.order_status.is_closed()
+                    .await
                 {
-                    return Ok(report);
+                    Ok(Some(report)) if report.order_status.is_closed() => return Ok(report),
+                    Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => return Err(e),
+                    _ => {}
                 }
 
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3621,8 +3637,9 @@ impl BybitHttpClient {
         for terminal in [true, false] {
             let page = match self.inner.get_order_history(&params, terminal).await {
                 Ok(response) => response.result,
+                Err(e) if e.is::<BybitDemoTerminalHistoryUnavailable>() => continue,
                 Err(e) => {
-                    read.record_historical_error(e.into());
+                    read.record_historical_error(e);
                     continue;
                 }
             };
@@ -4902,14 +4919,17 @@ impl BybitHttpClient {
     /// When `open_only` is true, the client queries the realtime endpoint for open orders
     /// and the most recent page of closed orders.
     ///
-    /// Full-history requests query ordinary history and separately request `Cancelled`, `Rejected`,
-    /// and `Deactivated`. Without explicit time bounds, ordinary history covers seven days and
-    /// those three statuses have 24-hour retention. Bybit returns up to 10,000 orders per query
-    /// across those three statuses.
+    /// On Mainnet and Testnet, full-history requests query ordinary history and separately
+    /// request `Cancelled`, `Rejected`, and `Deactivated`. Without explicit time bounds, ordinary
+    /// history covers seven days. The three terminal statuses have 24-hour retention and share
+    /// a limit of 10,000 orders per query.
+    ///
+    /// In Demo, a full-history request can return reports when open orders and ordinary history
+    /// satisfy the requested limit. Use `open_only` for a recent snapshot.
     ///
     /// Bybit applies `start` and `end` to creation time in full-history queries. The client filters
     /// closed reports by `updatedTime` and returns open reports regardless of age.
-    /// A limit of zero returns no reports.
+    /// A limit of zero returns no reports without checking the time window or querying Bybit.
     ///
     /// # Errors
     ///
@@ -4917,9 +4937,10 @@ impl BybitHttpClient {
     /// - Credentials are missing.
     /// - The request fails, the instrument ID is invalid, or pagination cannot advance.
     /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
-    /// - A full-history query reaches the 10,000-order cap for those three statuses.
+    /// - A full-history request reaches the terminal-history pass in Demo.
+    /// - A full-history query reaches the 10,000-order cap for the three terminal statuses.
     /// - A full-history request supplies `end` without `start`, or `start` is at least 24 hours
-    ///   old when collection completes. A limit of zero skips this check.
+    ///   old when collection completes.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_order_status_reports(
         &self,
@@ -6327,11 +6348,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_client_with_credentials() {
+    #[case::testnet("https://api-testnet.bybit.com", false)]
+    #[case::demo("https://api-demo.bybit.com", true)]
+    fn test_client_with_credentials(#[case] url: &str, #[case] demo: bool) {
         let client = BybitHttpClient::with_credentials(
             "test_key".to_string(),
             "test_secret".to_string(),
-            Some("https://api-testnet.bybit.com".to_string()),
+            Some(url.to_string()),
             60,
             3,
             1000,
@@ -6343,6 +6366,8 @@ mod tests {
 
         let client = client.unwrap();
         assert!(client.credential().is_some());
+        assert_eq!(client.base_url(), url);
+        assert_eq!(client.inner.demo, demo);
     }
 
     #[rstest]
