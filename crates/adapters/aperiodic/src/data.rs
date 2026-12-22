@@ -54,7 +54,7 @@ use crate::{
     },
     config::{AperiodicDataClientConfig, resolve_api_key},
     http::{client::BinanceMetadataClient, parse::parse_definition},
-    loaders::{AperiodicDataLoader, HistoryRange},
+    loaders::{AperiodicDataLoader, HistoryRange, REQUEST_TIMEOUT},
     websocket::{StreamOptions, StreamSession},
 };
 
@@ -234,7 +234,7 @@ impl DataClient for AperiodicDataClient {
             request.request_id,
             async move {
                 loader
-                    .request_series_range(&series, range, request.limit)
+                    .request_series_range(&series, range, request.limit, REQUEST_TIMEOUT)
                     .await
             },
             move |rows, _, _| {

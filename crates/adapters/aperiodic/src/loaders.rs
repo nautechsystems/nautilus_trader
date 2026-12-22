@@ -44,7 +44,7 @@ const MAX_RANGE_DAYS: u64 = 31;
 const MAX_FILES: usize = 32;
 // Up to three monthly files per listing and one refresh
 const MAX_DECODE_SECONDS: usize = 2 * 3 * 31 * 24 * 60 * 60;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Discovers aggregate series and loads typed Aperiodic history.
 ///
@@ -175,7 +175,8 @@ impl AperiodicDataLoader {
         limit: Option<NonZeroUsize>,
     ) -> anyhow::Result<Vec<CustomData>> {
         let range = HistoryRange::new(start, end)?;
-        self.request_series_range(series, range, limit).await
+        self.request_series_range(series, range, limit, REQUEST_TIMEOUT)
+            .await
     }
 
     pub(crate) async fn request_series_range(
@@ -183,6 +184,7 @@ impl AperiodicDataLoader {
         series: &AperiodicSeries,
         range: HistoryRange,
         limit: Option<NonZeroUsize>,
+        timeout: Duration,
     ) -> anyhow::Result<Vec<CustomData>> {
         let format = match (series.legacy_instrument(), series.dataset) {
             (Some(instrument), AperiodicDataset::Ohlcv) => {
@@ -197,7 +199,7 @@ impl AperiodicDataLoader {
             },
         };
 
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let rows = self.retrieve(series, format, range, deadline).await?;
         let data_type = series.data_type();
         let data = rows

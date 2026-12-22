@@ -85,6 +85,6 @@ if __name__ == "__main__":
     parser.add_argument("end", metavar="END_RFC3339", type=parse_close)
     parser.add_argument("--exchange", default="binance-futures")
     parser.add_argument("--symbol", default="perpetual-BTC-USDT:USDT")
-    parser.add_argument("--interval", default="1m")
+    parser.add_argument("--interval", default="1h")
     parser.add_argument("--clock", choices=("true", "exchange"), default="true")
     asyncio.run(main(parser.parse_args()))

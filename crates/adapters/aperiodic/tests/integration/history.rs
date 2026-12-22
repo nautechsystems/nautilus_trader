@@ -470,6 +470,7 @@ async fn test_flow_history_wraps_nullable_flow() {
 #[case::success(Some(("200 OK", false)), None)]
 #[case::failure(Some(("403 Forbidden", false)), Some("HTTP 403"))]
 #[case::partial(Some(("206 Partial Content", false)), Some("HTTP 206"))]
+#[case::retry_after_deadline(Some(("429 Too Many Requests", false)), Some("HTTP 429"))]
 #[case::wrong_schema(
     Some(("200 OK", true)),
     Some("Invalid or missing Aperiodic Parquet field open")
@@ -516,7 +517,7 @@ async fn test_history_row_limit_requires_complete_retrieval(
                 candle_file(&[(AUG_OPEN, 102.1)])
             };
 
-            respond(request.0, status, "", &body).await;
+            respond(request.0, status, "retry-after: 36000\r\n", &body).await;
         }
     });
 
@@ -566,8 +567,12 @@ async fn test_history_row_limit_requires_complete_retrieval(
 
 #[rstest]
 #[case::redirect("302 Found", "HTTP request failed or redirect was rejected")]
-#[case::denied("403 Forbidden", "HTTP 403")]
+#[case::denied(
+    "403 Forbidden",
+    "HTTP 403, the API key's plan may not include this dataset, symbol, interval, or date range"
+)]
 #[case::partial("206 Partial Content", "HTTP 206")]
+#[case::retry_after_deadline("429 Too Many Requests", "HTTP 429")]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn test_authenticated_listing_stops_at_access_failure(
@@ -580,9 +585,11 @@ async fn test_authenticated_listing_stops_at_access_failure(
     let served = task::spawn(async move {
         let request = read(&listing).await;
         assert_listing(&request.1, "flow", "2026-07-31", "2026-07-31");
-        let redirect = format!("location: {untrusted_url}/{PATH_SECRET}?sig={SIGNATURE}\r\n");
+        let headers = format!(
+            "location: {untrusted_url}/{PATH_SECRET}?sig={SIGNATURE}\r\nretry-after: 36000\r\n"
+        );
         let body = json!({"files": [], "expires_at": EXPIRES, "secret": API_KEY}).to_string();
-        respond(request.0, status, &redirect, body.as_bytes()).await;
+        respond(request.0, status, &headers, body.as_bytes()).await;
         listing
     });
 
@@ -1034,9 +1041,42 @@ async fn test_refresh_shares_original_deadline(#[case] retry_after_secs: u64) {
         .await;
     assert_eq!(
         result.unwrap_err().to_string(),
-        "Aperiodic history deadline elapsed"
+        "Aperiodic history returned HTTP 429"
     );
     let listing = time::timeout(WAIT, served).await.unwrap().unwrap();
+    assert!(time::timeout(WAIT, listing.accept()).await.is_err());
+}
+
+#[cfg(all(feature = "simulation", madsim))]
+#[madsim::test]
+async fn test_stalled_retry_stops_at_original_deadline() {
+    let (listing, listing_url) = peer(18081).await;
+    let served = task::spawn(async move {
+        let request = read(&listing).await;
+        respond(
+            request.0,
+            "429 Too Many Requests",
+            "retry-after: 55\r\n",
+            b"",
+        )
+        .await;
+        let stalled = read(&listing).await;
+        (listing, stalled.0)
+    });
+
+    let loader = AperiodicDataLoader::new(&config(&listing_url)).unwrap();
+    let started = time::Instant::now();
+    let result = loader
+        .request_history(DATASET, INSTRUMENT, nanos(AUG_OPEN), nanos(AUG_OPEN), None)
+        .await;
+    let elapsed = started.elapsed();
+    let (listing, _stalled) = time::timeout(WAIT, served).await.unwrap().unwrap();
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Aperiodic history deadline elapsed"
+    );
+    assert_eq!(elapsed.as_secs(), 60);
     assert!(time::timeout(WAIT, listing.accept()).await.is_err());
 }
 

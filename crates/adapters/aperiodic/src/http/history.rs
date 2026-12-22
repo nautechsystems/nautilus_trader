@@ -136,10 +136,10 @@ impl HistoryHttp {
             .invocation(
                 "Aperiodic REST request",
                 || self.get_once(&url, query, deadline),
-                HistoryHttpError::is_retryable,
+                |e: &HistoryHttpError| e.is_retryable(deadline),
                 HistoryHttpError::Retry,
             )
-            .retry_delay(&|e| e.retry_delay(deadline))
+            .retry_delay(&HistoryHttpError::retry_delay)
             .execute()
             .await?;
 
@@ -159,10 +159,10 @@ impl HistoryHttp {
             .invocation(
                 "Aperiodic history download",
                 || self.download_once(&url, expires_at, deadline),
-                HistoryHttpError::is_retryable,
+                |e: &HistoryHttpError| e.is_retryable(deadline),
                 HistoryHttpError::Retry,
             )
-            .retry_delay(&|e| e.retry_delay(deadline))
+            .retry_delay(&HistoryHttpError::retry_delay)
             .execute()
             .await
     }
@@ -175,18 +175,19 @@ impl HistoryHttp {
     ) -> Result<Bytes, HistoryHttpError> {
         check_deadline(deadline)?;
         let mut failure = None;
-
         let response = self
             .listing
             .get_with_params_on_headers(url, query, None, |status, headers| {
-                if status.as_u16() != 200 {
-                    failure = Some(HistoryHttpError::Status {
-                        status: status.as_u16(),
+                failure = match status.as_u16() {
+                    200 => None,
+                    403 => Some(HistoryHttpError::PlanDenied),
+                    status => Some(HistoryHttpError::Status {
+                        status,
                         retry_after: headers
                             .get(RETRY_AFTER.as_str())
                             .and_then(|v| retry_after(v.to_str().ok()?)),
-                    });
-                }
+                    }),
+                };
             })
             .await;
 
@@ -361,6 +362,10 @@ pub(crate) enum HistoryHttpError {
         status: u16,
         retry_after: Option<Duration>,
     },
+    #[error(
+        "Aperiodic history returned HTTP 403, the API key's plan may not include this dataset, symbol, interval, or date range"
+    )]
+    PlanDenied,
     #[error("Aperiodic history transport failed")]
     Transport,
     #[error("Aperiodic history HTTP request failed or redirect was rejected")]
@@ -378,21 +383,21 @@ pub(crate) enum HistoryHttpError {
 }
 
 impl HistoryHttpError {
-    fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport
-                | Self::Status {
-                    status: 429 | 500 | 502 | 503 | 504,
-                    ..
-                }
-        )
+    fn is_retryable(&self, deadline: Instant) -> bool {
+        match self {
+            Self::Transport => true,
+            Self::Status {
+                status: 429 | 500 | 502 | 503 | 504,
+                retry_after,
+            } => retry_after
+                .is_none_or(|delay| delay < deadline.saturating_duration_since(Instant::now())),
+            _ => false,
+        }
     }
 
-    fn retry_delay(&self, deadline: Instant) -> Option<Duration> {
+    fn retry_delay(&self) -> Option<Duration> {
         match self {
-            Self::Status { retry_after, .. } => retry_after
-                .map(|delay| delay.min(deadline.saturating_duration_since(Instant::now()))),
+            Self::Status { retry_after, .. } => *retry_after,
             _ => None,
         }
     }

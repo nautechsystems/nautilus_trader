@@ -31,15 +31,15 @@ and WebSocket. Live channels use `dataset.exchange.interval`. Eligible plans can
 Atlas symbol filter.
 [REST OpenAPI] · [WebSocket AsyncAPI]
 
-| Dataset IDs                                             | Intervals                              | Minimum plan |
-| ------------------------------------------------------- | -------------------------------------- | ------------ |
-| `flow`, `trade_size`, `range`, `impact`                 | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro          |
-| `updownticks`, `run_structure`, `returns`, `slippage`   | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro          |
-| `ohlcv`, `vtwap`, `l1_price`                            | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro          |
-| `basis`, `funding`, `open_interest`, `derivative_price` | 1m, 5m, 15m, 30m, 1h, 4h, 1d           | Pro          |
-| `l1_imbalance`, `l1_liquidity`                          | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Prime        |
-| `l2_imbalance`, `l2_liquidity`                          | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Prime        |
-| `flow_indices`, `positioning`                           | 15m, 30m, 1h, 4h, 1d                   | Prime        |
+| Dataset IDs                                             | Intervals                              | Minimum paid plan |
+| ------------------------------------------------------- | -------------------------------------- | ----------------- |
+| `flow`, `trade_size`, `range`, `impact`                 | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro               |
+| `updownticks`, `run_structure`, `returns`, `slippage`   | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro               |
+| `ohlcv`, `vtwap`, `l1_price`                            | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Pro               |
+| `basis`, `funding`, `open_interest`, `derivative_price` | 1m, 5m, 15m, 30m, 1h, 4h, 1d           | Pro               |
+| `l1_imbalance`, `l1_liquidity`                          | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Prime             |
+| `l2_imbalance`, `l2_liquidity`                          | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Prime             |
+| `flow_indices`, `positioning`                           | 15m, 30m, 1h, 4h, 1d                   | Prime             |
 
 For eligible datasets, 15s history and live data require Institutional access. The 30s interval
 requires Desk or Institutional for history and Institutional for live data. A key without access
@@ -52,6 +52,26 @@ Use a native adapter for native bars, ticks, order books, or trading. Aperiodic 
 data through this client. Its WebSocket supports closed live rows, snapshots, and retained replay
 for exact and all-symbol subscriptions. Raw history, previews, and institutional delivery use
 other provider interfaces.
+
+### Free plan
+
+Aperiodic's Free plan covers REST history from 2026-07-01 through 2026-09-30 for every dataset in the
+table. It includes BTC, ETH, SOL, and ten real-world asset perpetuals, which Aperiodic lists under
+[free data](https://aperiodic.io/free-data?ref=nautilus). To load this history:
+
+- **Intervals**: Use `request_series` with `1h`, `4h`, or `1d`. `request_history` selects a shorter
+  interval, which the plan does not include.
+- **Bounds**: Start after `2026-07-01T00:00:00Z` and end by `2026-10-01T00:00:00Z`. Bounds select
+  interval closes, so a close at the start of July 1 belongs to June 30. Split the quarter into
+  requests of up to 31 days.
+- **Order book depth**: Use the `exchange` clock for `l2_imbalance` and `l2_liquidity`. Aperiodic
+  lists no arrival-clock files for these datasets in this period, so the `true` clock returns no rows.
+  On 2026-12-22, the July exchange-clock files for Hyperliquid BTC, ETH, and SOL failed validation, so
+  requests that need those files fail. See [historical requests](#historical-requests).
+- **Request limit**: Stay within 1,000 requests a day. Each `request_series`, `describe`, `catalog`,
+  or `symbols` call normally makes one API request. A failed request can retry twice, and a refresh of
+  an expired listing adds another request. One series for the full quarter takes three calls.
+- **Live data**: Use a paid plan. The Free plan does not include the real-time stream.
 
 ## Integrator attribution
 
@@ -70,18 +90,18 @@ use a [NautilusTrader build](../getting_started/installation.md) with Aperiodic 
 ### Request bounded history
 
 Pass the dataset and two inclusive interval-close timestamps with UTC offsets and whole-second
-precision. The example defaults to Binance BTCUSDT on the 1m arrival clock.
-These commands request ten minutes of BTCUSDT 1-minute OHLCV, starting with the candle whose close
-is 00:01 UTC. Choose a completed window covered by your plan. Each example prints at most ten rows.
+precision. The example defaults to Binance BTCUSDT on the 1h arrival clock.
+These commands request ten hours of BTCUSDT 1-hour OHLCV, starting with the candle whose close
+is 01:00 UTC. Choose a completed window covered by your plan. Each example prints at most ten rows.
 
 ```bash tab="Rust"
 CARGO_BUILD_JOBS=8 cargo run --locked -p nautilus-aperiodic --example historical_data -- \
-  ohlcv 2026-08-01T00:01:00Z 2026-08-01T00:10:00Z
+  ohlcv 2026-08-01T01:00:00Z 2026-08-01T10:00:00Z
 ```
 
 ```bash tab="Python"
 uv run --project python --no-sync python examples/live/aperiodic/historical_data.py \
-  ohlcv 2026-08-01T00:01:00Z 2026-08-01T00:10:00Z
+  ohlcv 2026-08-01T01:00:00Z 2026-08-01T10:00:00Z
 ```
 
 Use the provider exchange and Atlas symbol to select another market. These examples request the
@@ -89,13 +109,13 @@ exchange-clock VWAP and TWAP for the Hyperliquid XYZ dex Tesla perpetual.
 
 ```bash tab="Rust"
 CARGO_BUILD_JOBS=8 cargo run --locked -p nautilus-aperiodic --example historical_data -- \
-  vtwap hyperliquid-perps perpetual-XYZ:TSLA-USDC:USDC 1m exchange \
-  2026-11-26T00:01:00Z 2026-11-26T00:10:00Z
+  vtwap hyperliquid-perps perpetual-XYZ:TSLA-USDC:USDC 1h exchange \
+  2026-08-03T01:00:00Z 2026-08-03T10:00:00Z
 ```
 
 ```bash tab="Python"
 uv run --project python --no-sync python examples/live/aperiodic/historical_data.py \
-  vtwap 2026-11-26T00:01:00Z 2026-11-26T00:10:00Z \
+  vtwap 2026-08-03T01:00:00Z 2026-08-03T10:00:00Z \
   --exchange hyperliquid-perps --symbol perpetual-XYZ:TSLA-USDC:USDC --clock exchange
 ```
 
@@ -234,11 +254,14 @@ and both time bounds. The client correlates `CustomDataResponse` or
 - **Bounds.** Supply inclusive interval-close bounds at most 31 days apart. Both standalone loaders
   take Unix nanoseconds (`UnixNanos` in Rust).
 - **Partitions.** The adapter requests inclusive UTC dates that cover the corresponding interval opens.
-  A candle closing exactly at midnight belongs to the previous day's open partition. Aperiodic
-  lists monthly files before 2026-08-01 and daily files from that date. A single listing can contain both.
+  A candle closing exactly at midnight belongs to the previous day's open partition. On 2026-12-22,
+  Aperiodic listed monthly files before 2026-12-01 and daily files from that date. This cutoff can move,
+  and a single listing can contain both.
 - **Downloads.** The adapter downloads overlapping partitions through their signed URLs. If the
   listing expires, it can refresh once within the original deadline and requires the same partition
   coverage on refresh.
+- **Rate limits.** The adapter retries HTTP 429 and honors `Retry-After` if the delay ends before the
+  request deadline. Otherwise, the request fails immediately with the HTTP status.
 - **Results.** Rows arrive in ascending close order. Identical duplicates collapse and conflicting
   rows fail the request. An optional positive row limit keeps the earliest matching rows after
   downloading and decoding all selected partitions. Use a narrow time window to limit downloads.
@@ -246,6 +269,9 @@ and both time bounds. The client correlates `CustomDataResponse` or
   Download, decode, and conversion errors fail the whole request, including a non-finite metric in
   a matching row. For a non-finite metric, the error names the field and the partition's start date.
   Narrow the close bounds to locate the affected interval, then request ranges that exclude its close.
+  A row that opens outside its file's dates also fails the request, even when your bounds exclude the row.
+  Some monthly exchange-clock files start with the last bar of the previous month and fail this way.
+  Request the arrival clock where it is available, or a range that does not need the file.
   The result is empty when the bounds or available files contain no matching rows.
 
 In Python, `dataset.data_type` and `request_history` raise `ValueError` for an unsupported
