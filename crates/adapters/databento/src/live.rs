@@ -1606,6 +1606,7 @@ fn process_mbo_split(
     buffered_deltas: &mut AHashMap<InstrumentId, Vec<OrderBookDelta>>,
 ) -> Option<OrderBookDeltas> {
     let (delete, add) = split_update(update, old_size);
+    // The delete never carries `F_LAST`, so it waits in the buffer for the add
     process_mbo_delta(delete, delete.flags, buffering_start, buffered_deltas);
     process_mbo_delta(add, add.flags, buffering_start, buffered_deltas)
 }
