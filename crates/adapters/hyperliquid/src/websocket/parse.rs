@@ -315,6 +315,21 @@ pub fn parse_ws_order_status_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
+    parse_order_update(order, instrument, account_id, ts_init, false)
+}
+
+// A zero blocks inference during dispatch but is not a price for reconciliation.
+pub(crate) fn clear_invalid_trigger_price(report: &mut OrderStatusReport) {
+    report.trigger_price = report.trigger_price.filter(|price| price.is_positive());
+}
+
+pub(super) fn parse_order_update(
+    order: &WsOrderData,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    tracked: bool,
+) -> anyhow::Result<OrderStatusReport> {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(order.order.oid.to_string());
     let order_side = OrderSide::from(order.order.side);
@@ -394,7 +409,10 @@ pub fn parse_ws_order_status_report(
 
     report = report.with_price(price);
 
-    if is_conditional && let Some(trigger_px) = order.order.trigger_px {
+    // Dispatch knows the tracked order kind even when the update omits tpsl.
+    if (tracked || is_conditional)
+        && let Some(trigger_px) = order.order.trigger_px
+    {
         let trigger_price = parse_price(trigger_px, instrument, "order.triggerPx")?;
         report = report.with_trigger_price(trigger_price);
     }

@@ -58,8 +58,8 @@ use super::{
         WsCompactBookData, WsMessageHeader, WsUserEventData,
     },
     parse::{
-        parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report, parse_ws_open_interest,
-        parse_ws_order_book_deltas, parse_ws_order_book_depth, parse_ws_order_status_report,
+        parse_order_update, parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report,
+        parse_ws_open_interest, parse_ws_order_book_deltas, parse_ws_order_book_depth,
         parse_ws_public_trade, parse_ws_quote_tick, parse_ws_trade_tick, parse_ws_twap_history_row,
         parse_ws_twap_slice_fill,
     },
@@ -1370,9 +1370,13 @@ impl FeedHandler {
                     order_update.order.reduce_only.or(mapping.reduce_only);
             }
 
-            let Ok(mut report) =
-                parse_ws_order_status_report(&order_update, instrument, account_id, ts_init)
-            else {
+            let Ok(mut report) = parse_order_update(
+                &order_update,
+                instrument,
+                account_id,
+                ts_init,
+                mapping.is_some(),
+            ) else {
                 context.log_conversion_error("order_update", log::Level::Error);
                 continue;
             };

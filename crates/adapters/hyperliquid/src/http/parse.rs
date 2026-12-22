@@ -1096,7 +1096,7 @@ pub fn parse_order_status_report_from_basic(
         report = report.with_price(price);
     }
 
-    if is_conditional && let Some(trigger_px) = order.trigger_px {
+    if is_conditional && let Some(trigger_px) = order.trigger_px.filter(|px| *px > Decimal::ZERO) {
         let trigger_price = Price::from_decimal_dp(trigger_px, price_precision)
             .map_err(|e| anyhow::anyhow!("Failed to create trigger price: {e}"))?;
         report = report

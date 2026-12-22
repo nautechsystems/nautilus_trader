@@ -100,8 +100,10 @@ use crate::{
         error::HyperliquidWsError,
         handler::{FeedHandler, HandlerCommand},
         messages::{
-            NautilusWsMessage, PostRequest, PostResponse, PostResponsePayload, SubscriptionRequest,
+            ExecutionReport, NautilusWsMessage, PostRequest, PostResponse, PostResponsePayload,
+            SubscriptionRequest,
         },
+        parse::clear_invalid_trigger_price,
         post::{PostIds, PostRouter},
         rate_limits::{WebSocketRateLimits, shared_websocket_limits},
         trades::{TradeStreamRegistry, TradeStreamUse},
@@ -2745,9 +2747,16 @@ impl HyperliquidWebSocketClient {
     ///
     /// Returns `None` if the handler has disconnected or the receiver was already taken.
     pub async fn next_event(&mut self) -> Option<NautilusWsMessage> {
-        self.next_event_with_reconnect_epoch()
-            .await
-            .map(|(message, _)| message)
+        let (mut message, _) = self.next_event_with_reconnect_epoch().await?;
+        if let NautilusWsMessage::ExecutionReports(reports) = &mut message {
+            for report in reports {
+                if let ExecutionReport::Order(order) = report {
+                    clear_invalid_trigger_price(order);
+                }
+            }
+        }
+
+        Some(message)
     }
 
     pub(crate) async fn next_event_with_reconnect_epoch(
@@ -3082,8 +3091,11 @@ fn subscription_from_topic(topic: &str) -> anyhow::Result<SubscriptionRequest> {
 #[cfg(test)]
 pub(crate) mod tests {
     use futures_util::StreamExt;
+    use nautilus_core::nanos::UnixNanos;
     use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
-    use nautilus_model::{identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt};
+    use nautilus_model::{
+        enums::OrderStatus, identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt,
+    };
     use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
@@ -3097,6 +3109,56 @@ pub(crate) mod tests {
         },
         websocket::handler::subscription_to_key,
     };
+
+    #[rstest]
+    #[case::zero("0.0", None)]
+    #[case::positive("1557.6", Some(Price::from("1557.6")))]
+    #[tokio::test]
+    async fn test_next_event_trigger_price(#[case] trigger: &str, #[case] expected: Option<Price>) {
+        let mut client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.out_rx = Some(rx);
+        let report = OrderStatusReport::new(
+            AccountId::from("HYPERLIQUID-001"),
+            InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+            Some(ClientOrderId::from("O-STOP")),
+            VenueOrderId::from("12346"),
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("1.0"),
+            Quantity::from("0"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+        .with_trigger_price(Price::from(trigger));
+        tx.send((
+            NautilusWsMessage::ExecutionReports(vec![ExecutionReport::Order(report)]),
+            None,
+        ))
+        .unwrap();
+        drop(tx);
+
+        let Some(NautilusWsMessage::ExecutionReports(reports)) = client.next_event().await else {
+            panic!("expected execution reports");
+        };
+
+        let [ExecutionReport::Order(report)] = reports.as_slice() else {
+            panic!("expected a single order report");
+        };
+
+        assert_eq!(report.trigger_price, expected);
+    }
 
     #[tokio::test]
     async fn initialization_waits_for_acknowledgement() {

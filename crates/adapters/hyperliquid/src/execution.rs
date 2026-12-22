@@ -106,6 +106,7 @@ use crate::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
             dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
+        parse::clear_invalid_trigger_price,
     },
 };
 
@@ -3864,6 +3865,8 @@ async fn next_execution_event(
     if !can_release_overdue {
         fallback.queued_at_deadline = None;
     }
+
+    let mut from_stream = false;
     let mut event = tokio::select! {
         biased;
         released = dispatch_state.recv_released_cancels() => {
@@ -3925,10 +3928,14 @@ async fn next_execution_event(
                 }
                 Some((NautilusWsMessage::ExecutionReports(reports), None))
             } else {
+                from_stream = true;
                 ws_client.next_event_with_reconnect_epoch().await
             }
         }
-        event = ws_client.next_event_with_reconnect_epoch() => event,
+        event = ws_client.next_event_with_reconnect_epoch() => {
+            from_stream = true;
+            event
+        }
     };
 
     // A recovered fill can also arrive on the resumed stream, and bracket sibling handling
@@ -3936,7 +3943,16 @@ async fn next_execution_event(
     if let Some((NautilusWsMessage::ExecutionReports(reports), _)) = &mut event {
         reports.retain(|report| match report {
             ExecutionReport::Fill(fill) => !dispatch_state.trade_emitted(&fill.trade_id),
-            ExecutionReport::Order(_) => true,
+            ExecutionReport::Order(order) => {
+                if from_stream
+                    && order.order_status == OrderStatus::Accepted
+                    && order.trigger_price.is_none()
+                {
+                    dispatch_state.record_modify_acceptance(order);
+                }
+
+                true
+            }
         });
     }
 
@@ -5672,7 +5688,7 @@ fn handle_execution_report(
     ts_init: UnixNanos,
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
-        ExecutionReport::Order(order_report) => {
+        ExecutionReport::Order(mut order_report) => {
             let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
             let is_terminal = order_report.order_status.is_closed();
             let client_order_id = order_report.client_order_id;
@@ -5687,8 +5703,8 @@ fn handle_execution_report(
             };
 
             let outcome = dispatch_order_event(&order_report, dispatch_state, emitter, ts_init);
-
             if outcome == DispatchOutcome::External {
+                clear_invalid_trigger_price(&mut order_report);
                 emitter.send_order_status_report(order_report);
             }
 
