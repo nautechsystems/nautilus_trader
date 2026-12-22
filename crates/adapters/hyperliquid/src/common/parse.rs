@@ -1289,6 +1289,23 @@ pub fn parse_combined_account_balances_and_margins(
 ) -> anyhow::Result<(Vec<AccountBalance>, Vec<MarginBalance>)> {
     if abstraction.uses_spot_collateral() {
         let mut balances = parse_spot_account_balances(spot_state)?;
+
+        let unrealized_pnl: Decimal = perp_state
+            .asset_positions
+            .iter()
+            .map(|asset| asset.position.unrealized_pnl)
+            .sum();
+
+        if let Some(usdc) = balances
+            .iter_mut()
+            .find(|balance| balance.currency.code == "USDC")
+        {
+            *usdc = AccountBalance::from_total_and_locked(
+                usdc.total.as_decimal() - unrealized_pnl,
+                usdc.locked.as_decimal(),
+                usdc.currency,
+            )?;
+        }
         push_zeroed_balances(&mut balances, spot_state);
 
         let mut margins = Vec::new();
@@ -2847,7 +2864,8 @@ mod tests {
     // Unified account holding longs on the default dex and on a HIP-3 dex: the perp summary
     // carries a negative `totalRawUsd` (`accountValue - totalNtlPos`) and a per-dex
     // `withdrawable`, while spot USDC holds the collateral and `hold` is the margin used across
-    // every dex (180 default + 240 on a HIP-3 dex).
+    // every dex (180 default + 240 on a HIP-3 dex). Spot USDC carries the default dex long's
+    // 12.25 unrealized PnL, which is taken out of the balance.
     #[rstest]
     fn test_parse_combined_unified_account_with_open_positions_uses_spot_usdc() {
         let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
@@ -2869,8 +2887,8 @@ mod tests {
 
         assert_eq!(balances.len(), 2);
         assert_eq!(balances[0].currency.code, "USDC");
-        assert_eq!(balances[0].total.as_decimal(), dec!(512.25));
-        assert_eq!(balances[0].free.as_decimal(), dec!(92.25));
+        assert_eq!(balances[0].total.as_decimal(), dec!(500.0));
+        assert_eq!(balances[0].free.as_decimal(), dec!(80.0));
         assert_eq!(balances[0].locked.as_decimal(), dec!(420.0));
         assert_eq!(balances[1].currency.code, "PURR");
         assert_eq!(margins.len(), 1);
