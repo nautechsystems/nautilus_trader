@@ -343,7 +343,7 @@ pub struct WsDispatchState {
     triggered_orders: DedupCache<ClientOrderId>,
     filled_orders: DedupCache<ClientOrderId>,
     terminal_orders: DedupCache<ClientOrderId>,
-    emitted_trades: DedupCache<TradeId>,
+    emitted_trades: DedupCache<(InstrumentId, TradeId)>,
     post_only_rejections: DedupCache<Ustr>,
     lifecycle_bindings: Mutex<OrderLifecycleBindings>,
     pending_linked_children: Mutex<VecDeque<PendingLinkedChild>>,
@@ -1034,15 +1034,17 @@ impl WsDispatchState {
         let _ = self.terminal_orders.insert(cid);
     }
 
-    /// Returns `true` if this trade was already emitted (duplicate).
-    /// Uses atomic insert to avoid TOCTOU races between concurrent streams.
-    pub fn check_and_insert_trade(&self, trade_id: TradeId) -> bool {
-        !self.emitted_trades.insert(trade_id)
+    /// Atomically records a trade for the instrument, returning `true` if it was already recorded.
+    ///
+    /// OKX trade IDs are unique per instrument, not across instruments.
+    pub fn check_and_insert_trade(&self, instrument_id: InstrumentId, trade_id: TradeId) -> bool {
+        !self.emitted_trades.insert((instrument_id, trade_id))
     }
 
+    /// Returns whether the trade is recorded for the instrument.
     #[must_use]
-    pub fn contains_trade(&self, trade_id: &TradeId) -> bool {
-        self.emitted_trades.contains(trade_id)
+    pub fn contains_trade(&self, instrument_id: InstrumentId, trade_id: TradeId) -> bool {
+        self.emitted_trades.contains(&(instrument_id, trade_id))
     }
 
     fn remove_accepted(&self, cid: &ClientOrderId) {
@@ -3065,9 +3067,10 @@ fn dispatch_parsed_order_event(
         ParsedOrderEvent::Fill(fill_report) => {
             is_terminal = venue_status == OKXOrderStatus::Filled;
 
-            if state.check_and_insert_trade(fill_report.trade_id) {
+            if state.check_and_insert_trade(fill_report.instrument_id, fill_report.trade_id) {
                 log::debug!(
-                    "Skipping duplicate fill for {client_order_id}: trade_id={}",
+                    "Skipping duplicate fill for {client_order_id}: instrument_id={}, trade_id={}",
+                    fill_report.instrument_id,
                     fill_report.trade_id
                 );
             } else {
@@ -3609,9 +3612,10 @@ fn update_order_report_state(order_report: &OrderStatusReport, state: &WsDispatc
 }
 
 fn update_fill_report_state(fill_report: &FillReport, state: &WsDispatchState) -> bool {
-    if state.check_and_insert_trade(fill_report.trade_id) {
+    if state.check_and_insert_trade(fill_report.instrument_id, fill_report.trade_id) {
         log::debug!(
-            "Skipping duplicate fill report: trade_id={}",
+            "Skipping duplicate fill report: instrument_id={}, trade_id={}",
+            fill_report.instrument_id,
             fill_report.trade_id
         );
         return false;

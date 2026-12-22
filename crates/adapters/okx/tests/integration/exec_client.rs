@@ -1242,7 +1242,10 @@ fn test_dispatch_spread_order_fill_fails_closed_without_fee() {
     );
     assert!(state.order_identities.get(&cid).is_some());
     assert!(!state.contains_filled(&cid));
-    assert!(!state.check_and_insert_trade(TradeId::new("TSPRD001")));
+    assert!(!state.check_and_insert_trade(
+        InstrumentId::from("BCH-USDT_BCH-USDT-SWAP.OKX"),
+        TradeId::new("TSPRD001")
+    ));
 
     dispatch_spread_message(
         fill,
@@ -1631,6 +1634,114 @@ fn test_dispatch_venue_initiated_order_fill_as_report(#[case] case: VenueFillCas
         }
         other => panic!("Expected venue-initiated order with fills, was {other:?}"),
     }
+}
+
+#[rstest]
+#[case::tracked(true)]
+#[case::untracked(false)]
+fn test_dispatch_order_fills_with_shared_trade_id_across_instruments(#[case] tracked: bool) {
+    // OKX scopes trade IDs per instrument, see #6009
+    let trade_id = TradeId::new("100003");
+    let btc_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let eth_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
+    let client_order_id = ClientOrderId::new("OSHAREDTRADEID001");
+    let (_, mut btc_msgs) = load_order_messages("ws_orders_liquidation.json");
+    let (_, mut eth_msgs) = load_order_messages("ws_orders_adl.json");
+    btc_msgs[0].trade_id = trade_id.to_string();
+    eth_msgs[0].trade_id = trade_id.to_string();
+
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::default();
+
+    if tracked {
+        eth_msgs[0].cl_ord_id = client_order_id.to_string();
+        state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                client_order_id,
+                instrument_id: eth_id,
+                strategy_id: StrategyId::from("STRATEGY-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Market,
+            },
+        );
+
+        state.insert_accepted(client_order_id, VenueOrderId::new("2497956918703121000"));
+    }
+
+    let instruments = AtomicMap::new();
+    for (instrument_id, raw_symbol) in [(btc_id, "BTC-USDT-SWAP"), (eth_id, "ETH-USDT-SWAP")] {
+        instruments.insert(
+            Ustr::from(raw_symbol),
+            order_instrument(OKXInstrumentType::Swap, instrument_id, raw_symbol),
+        );
+    }
+
+    // Fresh parser caches per delivery leave the trade ID as the only replay guard
+    let dispatch = |msgs: &[OKXOrderMsg]| {
+        dispatch_ws_message(
+            OKXWsMessage::Orders(msgs.to_vec()),
+            &emitter,
+            &state,
+            AccountId::from("OKX-001"),
+            AccountType::Margin,
+            &instruments,
+            &mut FeeCache::new(),
+            &mut FilledQtyCache::new(),
+            &mut AHashMap::new(),
+            get_atomic_clock_realtime(),
+        );
+    };
+
+    dispatch(&btc_msgs);
+    dispatch(&eth_msgs);
+    let events = drain_events(&mut rx);
+
+    dispatch(&btc_msgs);
+    dispatch(&eth_msgs);
+    let replay_events = drain_events(&mut rx);
+
+    let fills: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => (
+                Some(fill.client_order_id),
+                fill.instrument_id,
+                fill.trade_id,
+                fill.last_qty,
+            ),
+            ExecutionEvent::Report(CommonExecutionReport::OrderWithFills(_, fills)) => {
+                assert_eq!(fills.len(), 1);
+                let fill = &fills[0];
+
+                (
+                    fill.client_order_id,
+                    fill.instrument_id,
+                    fill.trade_id,
+                    fill.last_qty,
+                )
+            }
+            other => panic!("Expected fill, was {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (None, btc_id, trade_id, Quantity::from("0.500")),
+            (
+                tracked.then_some(client_order_id),
+                eth_id,
+                trade_id,
+                Quantity::from("0.300")
+            ),
+        ]
+    );
+    assert_eq!(
+        matches!(events[1], ExecutionEvent::Order(OrderEventAny::Filled(_))),
+        tracked
+    );
+    assert!(replay_events.is_empty(), "was {replay_events:?}");
 }
 
 #[rstest]
@@ -2138,11 +2249,12 @@ fn make_fill_report_with_trade_id(cid: &str, trade_id: &str) -> FillReport {
 #[rstest]
 fn test_trade_dedup_state_sequence() {
     let state = WsDispatchState::default();
+    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
     let trade_id = TradeId::new("t-100");
 
-    assert!(!state.check_and_insert_trade(trade_id));
-    assert!(state.check_and_insert_trade(trade_id));
-    assert!(!state.check_and_insert_trade(TradeId::new("t-200")));
+    assert!(!state.check_and_insert_trade(instrument_id, trade_id));
+    assert!(state.check_and_insert_trade(instrument_id, trade_id));
+    assert!(!state.check_and_insert_trade(instrument_id, TradeId::new("t-200")));
 }
 
 #[rstest]
@@ -2588,6 +2700,7 @@ async fn test_trade_dedup_concurrent_inserts_only_one_wins() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let state = Arc::new(WsDispatchState::default());
+    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
     let trade_id = TradeId::new("t-race");
     let new_count = Arc::new(AtomicUsize::new(0));
 
@@ -2598,7 +2711,7 @@ async fn test_trade_dedup_concurrent_inserts_only_one_wins() {
         let counter = Arc::clone(&new_count);
 
         handles.push(tokio::spawn(async move {
-            if !state.check_and_insert_trade(trade_id) {
+            if !state.check_and_insert_trade(instrument_id, trade_id) {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
         }));
@@ -2621,6 +2734,7 @@ async fn test_dispatch_fill_reports_claim_trade_id_across_tasks() {
     let (emitter, mut rx) = test_emitter();
     let state = Arc::new(WsDispatchState::default());
     let fill = make_fill_report_with_trade_id("O-001", "t-race-dispatch");
+    let (instrument_id, trade_id) = (fill.instrument_id, fill.trade_id);
     let mut handles = Vec::new();
 
     for _ in 0..8 {
@@ -2638,7 +2752,7 @@ async fn test_dispatch_fill_reports_claim_trade_id_across_tasks() {
     let events = drain_events(&mut rx);
 
     assert_eq!(events.len(), 1, "exactly one fill should be emitted");
-    assert!(state.contains_trade(&TradeId::new("t-race-dispatch")));
+    assert!(state.contains_trade(instrument_id, trade_id));
 }
 
 fn load_test_data(filename: &str) -> serde_json::Value {
@@ -10645,14 +10759,14 @@ fn test_dispatch_fill_claims_trade_id() {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::default();
     let fill = make_fill_report("O-ROUTE-1");
-    let trade_id = fill.trade_id;
+    let (instrument_id, trade_id) = (fill.instrument_id, fill.trade_id);
 
-    assert!(!state.contains_trade(&trade_id));
+    assert!(!state.contains_trade(instrument_id, trade_id));
     dispatch_execution_reports(vec![ExecutionReport::Fill(fill)], &emitter, &state);
     let events = drain_events(&mut rx);
 
     assert_eq!(events.len(), 1);
-    assert!(state.contains_trade(&trade_id));
+    assert!(state.contains_trade(instrument_id, trade_id));
 }
 
 #[rstest]

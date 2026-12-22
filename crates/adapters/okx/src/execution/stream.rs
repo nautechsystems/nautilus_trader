@@ -889,7 +889,7 @@ mod tests {
                 || conflicting_owner
             {
                 assert!(events.try_recv().is_err());
-                assert!(!stream.dispatch.contains_trade(&trade_id));
+                assert!(!stream.dispatch.contains_trade(instrument.id(), trade_id));
                 stream.start_algo_parent_lookups();
                 assert!(stream.algo_parent_lookups.is_empty());
 
@@ -951,8 +951,12 @@ mod tests {
             }
         }
 
-        assert!(stream.dispatch.contains_trade(&trade_id));
-        assert!(!stream.dispatch.contains_trade(&uncorroborated));
+        assert!(stream.dispatch.contains_trade(instrument.id(), trade_id));
+        assert!(
+            !stream
+                .dispatch
+                .contains_trade(instrument.id(), uncorroborated)
+        );
         assert!(request_rx.try_recv().is_err());
         server.abort();
         let _ = server.await;

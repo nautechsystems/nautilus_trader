@@ -68,6 +68,7 @@ Released on TBD (UTC).
 - Changed Lighter `ExecutionReport`. Handle the `Settlement` variant in exhaustive matches
 - Changed Lighter `NautilusWsMessage`. Update `BinaryOptionPosition*` and `AccountOrdersSnapshot` matches
 - Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
+- Changed OKX `check_and_insert_trade` and `contains_trade` to take `instrument_id` first and `trade_id` by value
 - Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
 - Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
 - Changed Polymarket `PolymarketTradeReport` to add `match_time_micro`. Set it to `None` if unknown
@@ -169,6 +170,7 @@ Released on TBD (UTC).
 - Fixed OKX instrument requests never completing when client filters exclude the instrument
 - Fixed OKX instrument requests caching definitions for a different instrument
 - Fixed OKX reporting an unexpected execution stream closure during shutdown
+- Fixed OKX dropping fills that share a trade ID across instruments (#6009), thanks for reporting @AlphaTraderK
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 - Fixed Polymarket failed data requests remaining pending (#5883), thanks for reporting @SaneSanders
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith

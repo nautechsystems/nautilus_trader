@@ -5536,12 +5536,13 @@ mod tests {
         assert_eq!(first_id, second_id, "synthesized id must survive replay");
 
         let state = WsDispatchState::default();
+        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
         assert!(
-            !state.check_and_insert_trade(first_id),
+            !state.check_and_insert_trade(instrument_id, first_id),
             "first insert is not a duplicate"
         );
         assert!(
-            state.check_and_insert_trade(second_id),
+            state.check_and_insert_trade(instrument_id, second_id),
             "replayed fill with empty trade_id must dedup"
         );
     }
