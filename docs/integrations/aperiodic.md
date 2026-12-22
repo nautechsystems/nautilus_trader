@@ -87,6 +87,10 @@ Run these commands from the repository root with an entitled `APERIODIC_API_KEY`
 use a [NautilusTrader build](../getting_started/installation.md) with Aperiodic bindings in
 `python/.venv`.
 
+To use Aperiodic history in a backtest, follow
+[Model Market Impact with Measured Data (Aperiodic)](../tutorials/backtest_measured_impact_aperiodic.md).
+The tutorial runs on the [Free plan](#free-plan).
+
 ### Request bounded history
 
 Pass the dataset and two inclusive interval-close timestamps with UTC offsets and whole-second

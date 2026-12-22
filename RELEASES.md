@@ -247,6 +247,7 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
+- Added an Aperiodic tutorial for modeling market impact from measured data in a backtest fill model
 - Added Lighter Core binary options examples and guidance on market selection, pricing, and payouts
 - Documented when `Strategy::modify_order` rejects unchanged values (#5996), thanks @DavidGao520
 - Updated Polymarket rate-limit docs for Data API v2, WebSocket connections, and the tier multiplier
