@@ -464,6 +464,10 @@ when flat positions are omitted from the reports. See
 1. Without a venue order ID, query `orderStatus` by CLOID. This finds an order that closed before
    its acceptance arrived, such as a filled IOC order.
 
+- **Client order ID**: For a canceled, non-reduce-only order found by venue order ID, `QueryOrder`
+  uses the original client order ID if the instrument, sole cached venue order ID, and CLOID match
+  and the cached filled quantity covers the report. The report keeps a conflicting CLOID. If the
+  venue omits the CLOID, `QueryOrder` uses the queried client order ID.
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
   the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
   returns no report unless its CLOID search failed.
