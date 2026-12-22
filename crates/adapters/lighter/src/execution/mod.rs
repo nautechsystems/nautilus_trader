@@ -2835,6 +2835,8 @@ impl ExecutionClient for LighterExecutionClient {
         let (mut position_reports, positions_complete, mut position_coverage) = position_result;
         self.invalidate_settled_bo_positions(&mut position_reports, &mut position_coverage);
         reports_complete &= positions_complete && fills.withheld_instruments.is_empty();
+        let payout_check_ts = self.clock.get_time_ns();
+
         if self.binary_options_config().is_some() {
             reports_complete &= self.withhold_late_uncached_bo_reports(
                 &pre_existing_bo_ids,
@@ -2843,6 +2845,12 @@ impl ExecutionClient for LighterExecutionClient {
                 &mut position_reports,
                 &mut position_coverage,
             );
+            self.withhold_payout_bo_reports(
+                &mut order_reports,
+                &mut fill_reports,
+                &position_reports,
+                payout_check_ts,
+            );
         }
 
         Self::log_report_receipt(
@@ -2850,8 +2858,6 @@ impl ExecutionClient for LighterExecutionClient {
             "PositionStatusReport",
             position_cmd.log_receipt_level,
         );
-
-        let payout_check_ts = self.clock.get_time_ns();
 
         if lookback_start.is_some() {
             let touched = order_reports

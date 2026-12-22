@@ -110,7 +110,6 @@ struct BinaryOptionLifecycleEntry {
     price_decimals: u8,
     settlement_cap: i32,
     settlement_price_ticks: Option<i32>,
-    outcome: Option<i32>,
     last_emitted_status: Option<ResolvedBinaryOptionStatus>,
     last_evaluated_ms: i64,
     last_ws_status_epoch: u64,
@@ -133,7 +132,6 @@ impl BinaryOptionLifecycleEntry {
             price_decimals: lifecycle.price_decimals,
             settlement_cap: lifecycle.settlement_cap,
             settlement_price_ticks,
-            outcome: lifecycle.outcome,
             last_emitted_status: None,
             last_evaluated_ms: 0,
             last_ws_status_epoch: 0,
@@ -169,10 +167,6 @@ impl BinaryOptionLifecycleEntry {
             && lifecycle.settlement_price_ticks.is_some()
         {
             self.settlement_price_ticks = lifecycle.settlement_price_ticks;
-        }
-
-        if lifecycle.outcome.is_some() {
-            self.outcome = lifecycle.outcome;
         }
     }
 
@@ -947,7 +941,6 @@ impl BinaryOptionLifecycle {
             }
 
             notify_window = entry.status != prev_status;
-            entry.outcome = Some(stats.outcome);
 
             if self.is_status_subscribed(&instrument_id)
                 && let Some(resolved) = entry.next_status_if_changed(instrument_id, now_ms, true)
@@ -1149,7 +1142,6 @@ mod tests {
         status: LighterMarketStatus,
         is_frozen: bool,
         settlement_price_ticks: Option<i32>,
-        outcome: Option<i32>,
     ) -> BinaryOptionBookLifecycle {
         BinaryOptionBookLifecycle {
             market_id: 18_954,
@@ -1160,7 +1152,6 @@ mod tests {
             price_decimals: 3,
             settlement_cap: 1_000,
             settlement_price_ticks,
-            outcome,
             taker_delay_ms: None,
         }
     }
@@ -1204,7 +1195,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(500),
             true,
         );
@@ -1234,7 +1225,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, true, None, Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Active, true, None),
             ms(1_200),
             true,
         );
@@ -1251,7 +1242,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(1_400),
             true,
         );
@@ -1339,7 +1330,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(393), Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(393)),
             ms(2_400),
             true,
         );
@@ -1369,7 +1360,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000), Some(1)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000)),
             ms(2_500),
             true,
         );
@@ -1429,7 +1420,7 @@ mod tests {
             lifecycle.apply_book_lifecycle(
                 &sender,
                 id,
-                test_book_lifecycle(LighterMarketStatus::Settled, false, Some(393), Some(0)),
+                test_book_lifecycle(LighterMarketStatus::Settled, false, Some(393)),
                 ms(2_500),
                 true,
             );
@@ -1439,7 +1430,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(160), Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(160)),
             ms(2_600),
             true,
         );
@@ -1509,7 +1500,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(ticks), Some(0)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(ticks)),
             ms(3_000),
             true,
         );
@@ -1532,7 +1523,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(500),
             false,
         );
@@ -1562,7 +1553,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Inactive, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Inactive, false, None),
             ms(1_100),
             true,
         );
@@ -1611,7 +1602,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::InSettlement, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::InSettlement, false, None),
             ms(2_100),
             true,
         );
@@ -1641,14 +1632,14 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::InSettlement, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::InSettlement, false, None),
             ms(2_250),
             true,
         );
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(2_260),
             true,
         );
@@ -1697,7 +1688,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000), Some(1)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000)),
             ms(3_000),
             true,
         );
@@ -1711,7 +1702,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000), Some(1)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000)),
             ms(3_002),
             true,
         );
@@ -1737,7 +1728,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, Some(100), None),
+            test_book_lifecycle(LighterMarketStatus::Active, false, Some(100)),
             ms(1_500),
             true,
         );
@@ -1758,7 +1749,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::InSettlement, false, Some(100), None),
+            test_book_lifecycle(LighterMarketStatus::InSettlement, false, Some(100)),
             ms(2_150),
             true,
         );
@@ -1769,7 +1760,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000), Some(1)),
+            test_book_lifecycle(LighterMarketStatus::Settled, false, Some(1_000)),
             ms(2_200),
             true,
         );
@@ -1793,7 +1784,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Inactive, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Inactive, false, None),
             ms(1_100),
             true,
         );
@@ -1821,7 +1812,7 @@ mod tests {
         lifecycle.apply_book_lifecycle_at_epoch(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Inactive, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Inactive, false, None),
             ms(1_250),
             stale_epoch,
             true,
@@ -1865,7 +1856,7 @@ mod tests {
         lifecycle.apply_book_lifecycle_at_epoch(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Inactive, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Inactive, false, None),
             ms(1_400),
             fresh_epoch,
             true,
@@ -1911,7 +1902,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(1_500),
             true,
         );
@@ -1934,7 +1925,7 @@ mod tests {
         lifecycle.apply_book_lifecycle(
             &sender,
             id,
-            test_book_lifecycle(LighterMarketStatus::Active, false, None, None),
+            test_book_lifecycle(LighterMarketStatus::Active, false, None),
             ms(1_999),
             true,
         );

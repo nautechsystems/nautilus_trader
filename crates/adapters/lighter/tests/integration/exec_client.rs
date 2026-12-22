@@ -15628,33 +15628,18 @@ async fn test_exec_binary_option_startup_mass_status_position_rejection_and_reco
         .expect("authoritative empty bo_positions snapshot must satisfy task query");
     assert!(task_empty.is_empty());
 
-    // Bounded startup mass status includes recovered binary option fills and avoids premature flat
-    // reports for settled market 4332; unbounded startup withholds them so a fresh cache cannot
-    // reopen paid-out exposure.
-    let mass_bounded = client
-        .generate_mass_status(Some(60))
-        .await
-        .unwrap()
-        .expect("bounded mass status should succeed");
-    assert!(mass_bounded.order_reports().is_empty());
-    assert_eq!(mass_bounded.fill_reports().len(), 1);
-    assert!(
-        mass_bounded
-            .fill_reports()
-            .values()
-            .flatten()
-            .all(|report| report.instrument_id == recovered_id),
-    );
-    assert!(mass_bounded.position_reports().is_empty());
-
-    let mass_unbounded = client
-        .generate_mass_status(None)
-        .await
-        .unwrap()
-        .expect("unbounded mass status should succeed");
-    assert!(mass_unbounded.order_reports().is_empty());
-    assert!(mass_unbounded.fill_reports().is_empty());
-    assert!(mass_unbounded.position_reports().is_empty());
+    // Startup mass status withholds fills for settled market 4332, with or without a lookback, so
+    // settlement can replay them with the payout.
+    for lookback_mins in [Some(60), None] {
+        let mass_status = client
+            .generate_mass_status(lookback_mins)
+            .await
+            .unwrap()
+            .expect("mass status should succeed");
+        assert!(mass_status.order_reports().is_empty());
+        assert!(mass_status.fill_reports().is_empty());
+        assert!(mass_status.position_reports().is_empty());
+    }
 
     client.disconnect().await.unwrap();
 }
@@ -15762,9 +15747,9 @@ async fn test_exec_binary_option_multipage_connect_recovery_and_zero_startup_ord
     state.active_orders_calls.store(0, Ordering::SeqCst);
     state.inactive_orders_calls.store(0, Ordering::SeqCst);
 
-    // Bounded startup mass status retains both perpetual (0) and recovered settled BO (4332) fills
-    // (isolated from positions via ExecutionManager::order_only_ids) while unrecoverable BO 4399
-    // marks coverage incomplete without aborting the sweep.
+    // Bounded startup mass status retains perpetual (0) fills and withholds recovered settled BO
+    // (4332) fills for settlement, while unrecoverable BO 4399 marks coverage incomplete without
+    // aborting the sweep.
     let mass_bounded = client
         .generate_mass_status(Some(60))
         .await
@@ -15785,10 +15770,9 @@ async fn test_exec_binary_option_multipage_connect_recovery_and_zero_startup_ord
         .flatten()
         .map(|report| report.instrument_id)
         .collect();
-    assert_eq!(bounded_fill_instruments, AHashSet::from([perp_id, bo_id]));
+    assert_eq!(bounded_fill_instruments, AHashSet::from([perp_id]));
 
-    // Unbounded startup mass status withholds settled BO fills without an open position so a fresh
-    // cache cannot reopen paid-out exposure.
+    // Unbounded startup mass status withholds the same settled BO fills.
     state.events_responses.lock().await.push_back(json!({
         "code": 200,
         "next_cursor": 0,
@@ -18498,7 +18482,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         .flatten()
         .map(|f| f.trade_id)
         .collect();
-    assert!(bounded_fill_ids.contains(&TradeId::new("911003")));
+    assert!(!bounded_fill_ids.contains(&TradeId::new("911003")));
     assert!(!bounded_fill_ids.contains(&TradeId::new("911004")));
     assert!(
         mass_bounded.position_reports().get(&bo_b).is_none(),
@@ -18524,7 +18508,14 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
     bundle_order["timestamp"] = json!(recent_ms - 5_000);
     bundle_order["created_at"] = json!(recent_ms - 5_000);
     bundle_order["updated_at"] = json!(recent_ms - 5_000);
-    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[bundle_order], None));
+    let mut unfilled_order = bundle_order.clone();
+    unfilled_order["order_index"] = json!(91_006);
+    unfilled_order["order_id"] = json!("91006");
+    unfilled_order["client_order_index"] = json!(91_006);
+    unfilled_order["client_order_id"] = json!("91006");
+    unfilled_order["filled_base_amount"] = json!("0.0000");
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[bundle_order, unfilled_order], None));
 
     // Drain queued events, then verify bounded startup does NOT leak an OrderWithFills bundle.
     while rx.try_recv().is_ok() {}
@@ -18533,11 +18524,16 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         .await
         .unwrap()
         .expect("expected bounded mass status with expired tracked BO order");
-    let bounded_orders = mass_bounded_bundle.order_reports();
-    let bounded_order_report = bounded_orders
-        .get(&VenueOrderId::from("91003"))
-        .expect("bounded startup should keep payout order inside mass_status rather than emitting OrderWithFills");
-    assert_eq!(bounded_order_report.client_order_id, Some(expired_cloid));
+    let bounded_order_ids: Vec<_> = mass_bounded_bundle
+        .order_reports()
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(
+        bounded_order_ids,
+        [VenueOrderId::from("91006")],
+        "bounded startup must withhold only the payout order with fills",
+    );
     let mut bounded_leaked_bundles = Vec::new();
 
     while let Ok(ev) = rx.try_recv() {
@@ -18606,6 +18602,206 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             .to_string()
             .contains("position snapshot does not cover the requested instrument scope"),
     );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::venue_position_bounded(Some(60), true, OrderSide::Buy)]
+#[case::venue_position_unbounded(None, true, OrderSide::Buy)]
+#[case::reduced_bounded(Some(60), false, OrderSide::Sell)]
+#[case::reduced_unbounded(None, false, OrderSide::Sell)]
+#[case::increased_bounded(Some(60), false, OrderSide::Buy)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_startup_reports_position_history_during_payout(
+    #[case] lookback_mins: Option<u64>,
+    #[case] at_venue: bool,
+    #[case] fill_side: OrderSide,
+) {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let instrument = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+
+    let opening_fill = OrderFilled::new(
+        trader_id(),
+        strategy_id(),
+        bo_id,
+        ClientOrderId::from("BO-OPEN-17815"),
+        VenueOrderId::from("91000"),
+        account_id(),
+        TradeId::new("910000"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("10.0000"),
+        Price::from("0.65"),
+        Currency::USDC(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        false,
+        Some(PositionId::new("BO-17815-POS")),
+        None,
+        None,
+    );
+
+    let position = Position::new(&instrument, opening_fill);
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        cache
+            .register_external_order_claims(strategy_id(), &[bo_id])
+            .unwrap();
+    }
+
+    let bo_positions = if at_venue {
+        json!({
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "10.0000",
+                "entry_quote": "6.500000",
+                "avg_entry_price": "0.65"
+            }
+        })
+    } else {
+        json!({})
+    };
+
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": bo_positions,
+        "shares": [],
+    }));
+    wait_until_async(
+        || async { client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms as u64,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17_815,
+                "mid_price": "0.65",
+                "best_ask_price": "0.66",
+                "best_bid_price": "0.64",
+                "last_trade_price": "0.65",
+                "daily_base_token_volume": 10.0,
+                "daily_quote_token_volume": 6.5,
+                "daily_price_low": 0.5,
+                "daily_price_high": 0.7,
+                "daily_price_change": 0.05,
+                "lifetime_quote_token_volume": 6.5,
+                "lifetime_base_token_volume": 10.0,
+                "open_interest": "10.0000",
+                "status": "waiting-for-settlement",
+                "outcome": 0
+            }
+        }
+    }));
+    wait_until_async(
+        || async { !client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let recent_ms = now_ms - 60_000;
+    let mut trade = trades_fixture["trades"][0].clone();
+    trade["trade_id"] = json!(911_003);
+    trade["trade_id_str"] = json!("911003");
+    trade["market_id"] = json!(17_815);
+    trade["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+
+    let (own_side, other_side) = match fill_side {
+        OrderSide::Buy => ("bid", "ask"),
+        OrderSide::Sell => ("ask", "bid"),
+    };
+
+    trade[format!("{own_side}_account_id")] = json!(TEST_ACCOUNT_INDEX as i64);
+    trade[format!("{other_side}_account_id")] = json!(999_999);
+    trade[format!("{own_side}_id")] = json!(91_003);
+    trade[format!("{own_side}_id_str")] = json!("91003");
+    trade["size"] = json!("10.0000");
+    trade["price"] = json!("0.65");
+    trade["timestamp"] = json!(recent_ms);
+
+    let mut order = http_order_fixture("91003", "91003", "filled", "10.0000");
+    order["market_index"] = json!(17_815);
+    order["market_kind"] = json!("bo");
+    order["is_ask"] = json!(fill_side == OrderSide::Sell);
+    order["side"] = json!(if fill_side == OrderSide::Sell {
+        "sell"
+    } else {
+        "buy"
+    });
+    order["price"] = json!("0.65");
+    order["initial_base_amount"] = json!("10.0000");
+    order["remaining_base_amount"] = json!("0.0000");
+    order["timestamp"] = json!(recent_ms);
+    order["created_at"] = json!(recent_ms);
+    order["updated_at"] = json!(recent_ms);
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": null,
+        "trades": [trade],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[order], None));
+
+    let mass_status = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .expect("mass status should succeed");
+
+    let order_ids: Vec<_> = mass_status.order_reports().keys().copied().collect();
+    let trade_ids: Vec<_> = mass_status
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|fill| fill.trade_id)
+        .collect();
+    let positions: Vec<_> = mass_status
+        .position_reports()
+        .values()
+        .flatten()
+        .map(|report| (report.instrument_id, report.position_side, report.quantity))
+        .collect();
+    let expected_order_ids = at_venue.then(|| VenueOrderId::from("91003"));
+    let expected_trade_ids = at_venue.then(|| TradeId::new("911003"));
+    let expected_positions =
+        at_venue.then(|| (bo_id, PositionSide::Long, Quantity::from("10.0000")));
+    assert_eq!(order_ids, expected_order_ids.as_slice());
+    assert_eq!(trade_ids, expected_trade_ids.as_slice());
+    assert_eq!(positions, expected_positions.as_slice());
 
     client.disconnect().await.unwrap();
 }

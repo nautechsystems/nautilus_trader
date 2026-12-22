@@ -37,12 +37,12 @@ integrator revocation. Live nodes consume the data and execution clients through
 
 ## Examples
 
-Set each tester's module-level `LIGHTER_DEPLOYMENT`, `LIGHTER_ENVIRONMENT`, and other constants before
-running it. Rust and Python testers connect immediately; these selectors do not read environment variables.
+Review each tester's module-level constants, such as `LIGHTER_ENVIRONMENT`, before running it. Rust and
+Python testers connect immediately; these constants do not read environment variables.
 
 :::warning
-Both execution testers submit orders by default: Rust uses `DRY_RUN = false` on Lighter Mainnet;
-Python uses `DRY_RUN = False` on Lighter Testnet. Funded accounts can place real orders on either mainnet
+Every execution tester submits orders by default. The Rust `lighter-exec-tester` targets Lighter Mainnet;
+the other three target Lighter Testnet. Funded accounts can place real orders on either mainnet
 deployment. Review the instrument, quantity, deployment, and environment, or enable `DRY_RUN` to connect
 without submitting orders.
 :::
@@ -53,6 +53,8 @@ from the repository root:
 ```bash
 uv run --project python --no-sync python examples/live/lighter/data_tester.py
 uv run --project python --no-sync python examples/live/lighter/exec_tester.py
+uv run --project python --no-sync python examples/live/lighter/binary_options_data_tester.py
+uv run --project python --no-sync python examples/live/lighter/binary_options_exec_tester.py
 ```
 
 Rust examples are in `crates/adapters/lighter/examples/`:
@@ -60,7 +62,14 @@ Rust examples are in `crates/adapters/lighter/examples/`:
 ```bash
 cargo run --example lighter-data-tester --package nautilus-lighter --features examples
 cargo run --example lighter-exec-tester --package nautilus-lighter --features examples
+cargo run --example lighter-binary-options-data-tester --package nautilus-lighter --features examples
+cargo run --example lighter-binary-options-exec-tester --package nautilus-lighter --features examples
 ```
+
+The binary options testers request the open markets that match their constants at startup, so they need
+no market IDs. The defaults select [Verdict](https://docs.verdict.exchange/developers/) markets
+on Lighter Testnet. The data testers need no credentials. Each run follows the markets it selected at
+startup; restart it to select later windows.
 
 ### Emergency account cleanup
 
@@ -97,7 +106,70 @@ Capability matrices describe adapter support. *Not supported by Lighter* identif
 ### Binary options
 
 Lighter Core binary options support opt-in event discovery, `BinaryOption` instrument mapping,
-live market data, full market lifecycle tracking, and limit/market order execution:
+live market data, full market lifecycle tracking, and limit/market order execution.
+
+Validation coverage differs by market and payout:
+
+- **Mainnet, live**: Native Up/Down discovery, rollover, market data across reconnects, order execution,
+  YES and NO positions, payouts, and recovery after restarts.
+- **Testnet, live**: Verdict discovery and market data, but not order execution.
+- **Automated tests only**: Void and continuous payouts.
+
+#### Select markets
+
+An event holds one or more books, and each book is one `BinaryOption`. Events with several outcomes have
+one book per outcome; their prices need not sum to 1, and each book settles separately. Set
+[discovery options](#binary-options-discovery-options) to select the books you trade:
+
+| Markets                    | Environment | Filter                              |
+| -------------------------- | ----------- | ----------------------------------- |
+| Native Up/Down series      | Mainnet     | `tag`, for example `eth-updown-15m` |
+| Verdict prediction markets | Testnet     | `creator_account_index = 11`        |
+| Known events or books      | Either      | `event_ids` or `market_ids`         |
+
+- **Creator**: Discovery returns events from every creator unless you filter it. Verdict publishes its
+  [creator account](https://docs.verdict.exchange/developers/) per environment, so confirm the Mainnet
+  value there before trading. The operator, which can be a separate account, runs the event's books.
+- **Up/Down windows**: The symbol ends with the window's start time in Unix seconds, for example
+  `ETH-UPDOWN-15M-1797489900`. Trading opens earlier, at `activation_ns`, and books can be empty or one-sided
+  until the window starts. To find the current window, compare the time with `info["event_start_at"]` and
+  `info["event_end_at"]`, both in Unix milliseconds.
+
+#### YES prices and NO exposure
+
+Each book has one instrument, priced in YES terms between 0 and 1 USDC. Up is YES and Down is NO. To open
+quantity `Q` at YES price `P` with a 1 USDC full payout:
+
+| Position | Open with | Collateral    | Receives at final price `S` | Nautilus position |
+| -------- | --------- | ------------- | --------------------------- | ----------------- |
+| YES      | Buy       | `P * Q`       | `S * Q`                     | `Long` at `P`     |
+| NO       | Sell      | `(1 - P) * Q` | `(1 - S) * Q`               | `Short` at `P`    |
+
+To buy NO at 0.40, sell at 0.60. Selling more than a held YES position closes it and opens NO exposure with
+the remainder. The collateral is the most that a position can lose, excluding fees.
+
+#### Expiry and payout
+
+Expiry and payout are separate events, and the delay between them is not fixed:
+
+1. At `expiration_ns`, trading ends and `InstrumentStatus` reports `Close`. Positions stay open.
+1. The market waits for settlement. The outcome is not final, and collateral stays locked.
+1. After the venue settles the market, `InstrumentClose` carries the final YES price, and each position
+   closes at that price. The payout reaches the USDC balance in a separate update. Settlement has no fee.
+
+| Payout     | Final YES price                 | `info["outcome"]`       |
+| ---------- | ------------------------------- | ----------------------- |
+| Discrete   | `1` for YES/Up, `0` for NO/Down | `2` YES/Up, `1` NO/Down |
+| Void       | `info["default_price"]`         | `0`                     |
+| Continuous | Any price in `[0, 1]`           | `0`                     |
+
+The instrument's `info` includes `outcome` and `settlement_price` only after the market settles. Use
+`settlement_price` for payouts, because `outcome` is `0` for both void and continuous markets.
+
+The venue can settle a market before its expiration. Subscribe to `InstrumentClose` to act on the payout
+rather than on the expiration time.
+
+#### Capabilities and behavior
 
 - **Configuration**: Set `binary_options` with `LighterBinaryOptionsConfig` on `LighterDataClientConfig`
   or `LighterExecutionClientConfig` (disabled by default; rejected on Robinhood Chain). See
@@ -116,8 +188,12 @@ live market data, full market lifecycle tracking, and limit/market order executi
   `/api/v1/trades` history (so closed books remain queryable when `recentTrades` is empty). Live and
   historical trade ticks exclude `market-settlement` rows. Contract bar requests and candle streams
   reject binary options to keep underlying oracle candles separate from contract prices.
+- **Settlement refresh**: When a market with a status or close subscription reports `settled`, the data
+  client requests its final price over REST. Until REST confirms the price, it retries after waits of 0.25,
+  0.5, 1, 2, and 4 seconds. After that, a later update for the market can trigger one more request once 60
+  seconds have passed since the last attempt.
 - **Lifecycle and settlement**: `subscribe_instrument_status` and `subscribe_instrument_close` combine
-  `bo_market_stats` updates (`status` and `outcome`), refreshed `/api/v1/events` definitions (including
+  `bo_market_stats` status updates, refreshed `/api/v1/events` definitions (including
   `is_frozen` freeze and unfreeze transitions), and trading-window boundaries. See
   [Instrument status, close, and trades](#instrument-status-close-and-trades).
 - **Low-level APIs**: `LighterRawHttpClient::get_events` and `LighterHttpClient::request_events` expose
@@ -183,12 +259,34 @@ live market data, full market lifecycle tracking, and limit/market order executi
   binary option instruments, orders, and fills. Execution records owned binary option
   `market-settlement` rows as settlement receipts instead of regular fills and suppresses synthetic
   flat position reports while a market is waiting for settlement, in settlement, settled, expired,
-  or has a recorded settlement receipt. Unbounded startup mass status withholds fills for
-  payout-stage markets without an open position so a fresh cache does not reopen paid-out exposure.
+  or has a recorded settlement receipt.
+- **Startup during payout**: Startup mass status withholds fills, and orders with fills, for payout-stage
+  markets without an open position, with or without `reconciliation_lookback_mins`. Settlement then replays
+  them with the payout, so a fresh cache recovers the position, its close, and its realized PnL. A market
+  that was flat at expiry has no payout, so a fresh cache recovers its history only when an instrument close
+  subscription on the node starts its settlement.
 - **Settlement and recovery**: The execution client can publish the close for a pending settlement
   without a data subscription. Settlement waits when execution history is incomplete or recovered
-  fills would have to be inserted before fills already applied for the account and market. The first
+  fills would have to be inserted before fills already applied for the account and market, unless the
+  recovered fills only reduce open positions. The client retries every 30 seconds, and a reconnect
+  abandons the attempt in progress. The first
   cached close fixes the settlement price. Late fills can update orders while settled positions stay closed.
+- **Fills that settlement cannot recover**: Settlement recovers missing fills when every one reduces the
+  cached position that reconciliation assigns it to, is later than any reconciliation order for the market,
+  and does not close the position before a fill already applied to it. This does not apply when the payout
+  would be the same for a long and a short, as at a settlement price of 0.50. Otherwise, the venue must
+  serve an account trade from before the market opened for trading, and every missing fill must be later than
+  the applied ones. In both cases, the filled quantity of every order and the payout must match. A position
+  with fills still missing stays open after the payout. A position that a recovered fill would have closed
+  before it reopened stays a single position, with the same total realized PnL.
+- **Fills applied only to orders**: Settlement also leaves a market's positions open when reconciliation
+  applied fills to their orders but not to their positions, because closing them would omit those fills from
+  realized PnL. Setting `filter_position_reports` can cause this. A later reconciliation order that corrects
+  the position covers the earlier fills, unless they offset each other. Realized PnL then uses the price of
+  that order. Settlement cannot detect:
+  - Fills whose orders are purged from the cache.
+  - Fills from before the position last opened.
+  - One strategy's offsetting fills, when the order also covers another strategy's fills.
 - **Payout accounting**: The adapter checks each receipt's `usd_amount` against the reconciled
   exposure and final price. USDC balances come from `account_all_assets` and `user_stats`.
 - **Collateral reconciliation**: REST order queries (`query_order`, `generate_order_status_report`,
@@ -208,6 +306,11 @@ live market data, full market lifecycle tracking, and limit/market order executi
   batches of up to 15. The adapter's native cancel-all schema is account-wide. Lighter's
   [newer signer](https://docs.lighter.xyz/developers/reference/wasm-signer#signcancelallorders) adds a market filter but no
   side filter.
+- Binary options support only books with a full payout of 1 USDC. Discovery skips books with any other payout.
+- Binary options do not support bars, and one trade history request returns at most 50,000 trades. See
+  [Historical request limits](#historical-request-limits).
+- Binary option trade subscriptions can repeat recent trades after a reconnect. Use `trade_id` to discard
+  repeats.
 - `query_account` and position reports replay the latest cached private WebSocket state.
 - Unscoped order reconciliation covers only configured or observed active markets to avoid venue-wide
   fan-out under the Standard REST quota.
@@ -489,7 +592,7 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
 
 - **Instrument status**: For perpetual and spot instruments, `subscribe_instrument_status` replays cached
   `orderBookDetails` status or fetches a REST snapshot. For binary options, `subscribe_instrument_status`
-  and `subscribe_instrument_close` share `bo_market_stats/{market_id}` (`status` and `outcome`),
+  and `subscribe_instrument_close` share the `bo_market_stats/{market_id}` status stream,
   refreshed `/api/v1/events` definitions (including `is_frozen`), and trading-window boundaries to map
   pre-open (`PreOpen`), active trading (`Trading`), freeze/unfreeze (`Pause` / `Trading`), window expiry
   and `waiting-for-settlement` (`Close`), `in-settlement` (`PostClose`), and `settled`
@@ -1973,16 +2076,42 @@ let robinhood_exec_config = LighterExecutionClientConfig::builder()
     .build();
 ```
 
+Pass the same `binary_options` filter to the data and execution clients so that both discover the same markets:
+
+```rust
+use nautilus_lighter::{
+    common::enums::LighterEnvironment,
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
+};
+
+let binary_options = LighterBinaryOptionsConfig::builder()
+    .creator_account_index(11) // Verdict on Lighter Testnet
+    .build();
+
+let data_config = LighterDataClientConfig::builder()
+    .environment(LighterEnvironment::Testnet)
+    .binary_options(binary_options.clone())
+    .build();
+
+let exec_config = LighterExecutionClientConfig::builder()
+    .environment(LighterEnvironment::Testnet)
+    .binary_options(binary_options)
+    .build();
+```
+
 These execution configs use their deployment and environment's [credential variables](#api-credentials).
 Explicit credential fields override them.
 
 Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to
 [scope reconciliation](#startup-position-checks) and `reconciliation_lookback_mins` to bound
-inactive-order and fill replay.
+inactive-order and fill replay in startup mass status.
 
 ## Official documentation
 
 - [Get started](https://docs.lighter.xyz/developers/readme)
+- [Binary options overview](https://docs.lighter.xyz/developers/binary-options/overview)
+- [Verdict developers](https://docs.verdict.exchange/developers/)
+- [Verdict market resolution](https://docs.verdict.exchange/markets/how-markets-resolve/)
 - [Trading and signing](https://docs.lighter.xyz/developers/integration-guides/signing-transactions)
 - [Core concepts and nonces](https://docs.lighter.xyz/developers/getting-started/core-concepts)
 - [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)

@@ -204,7 +204,6 @@ pub(crate) struct BinaryOptionBookLifecycle {
     pub price_decimals: u8,
     pub settlement_cap: i32,
     pub settlement_price_ticks: Option<i32>,
-    pub outcome: Option<i32>,
     pub taker_delay_ms: Option<u64>,
 }
 
@@ -1150,7 +1149,6 @@ fn parse_binary_option_instrument(
         price_decimals,
         settlement_cap: validated.settlement_cap,
         settlement_price_ticks: order_book.settlement_price,
-        outcome: order_book.outcome.or(Some(book.stats.outcome)),
         taker_delay_ms,
     };
 
@@ -1290,22 +1288,24 @@ fn build_binary_option_info(
         "is_frozen",
         order_book.is_frozen.map(serde_json::Value::from),
     );
-    push_opt("outcome", order_book.outcome.map(serde_json::Value::from));
 
-    if order_book.status == LighterMarketStatus::Settled
-        && let Some(ticks) = order_book
+    if order_book.status == LighterMarketStatus::Settled {
+        push_opt("outcome", order_book.outcome.map(serde_json::Value::from));
+
+        if let Some(ticks) = order_book
             .settlement_price
             .filter(|ticks| (0..=validated.settlement_cap).contains(ticks))
-    {
-        let settlement_price = Decimal::new(i64::from(ticks), u32::from(price_decimals));
-        push_opt(
-            "settlement_price_ticks",
-            Some(serde_json::Value::from(ticks)),
-        );
-        push_opt(
-            "settlement_price",
-            Some(serde_json::Value::from(settlement_price.to_string())),
-        );
+        {
+            let settlement_price = Decimal::new(i64::from(ticks), u32::from(price_decimals));
+            push_opt(
+                "settlement_price_ticks",
+                Some(serde_json::Value::from(ticks)),
+            );
+            push_opt(
+                "settlement_price",
+                Some(serde_json::Value::from(settlement_price.to_string())),
+            );
+        }
     }
 
     push_opt(
@@ -2902,7 +2902,6 @@ mod tests {
         assert_eq!(lifecycle.settlement_cap, 1_000);
         assert_eq!(lifecycle.price_decimals, 3);
         assert_eq!(lifecycle.settlement_price_ticks, Some(393));
-        assert_eq!(lifecycle.outcome, Some(0));
 
         let info = instrument.info().expect("binary option info");
         assert_eq!(info.get_i64("outcome"), Some(0));
@@ -2914,7 +2913,7 @@ mod tests {
     #[case(LighterMarketStatus::Active)]
     #[case(LighterMarketStatus::WaitingForSettlement)]
     #[case(LighterMarketStatus::InSettlement)]
-    fn test_parse_binary_option_events_omits_provisional_settlement_price_from_info(
+    fn test_parse_binary_option_events_omits_provisional_settlement_terms_from_info(
         #[case] status: LighterMarketStatus,
     ) {
         let registry = MarketRegistry::new();
@@ -2922,6 +2921,7 @@ mod tests {
         let book = &mut events[0].order_books[0];
         book.order_book.status = status;
         book.order_book.settlement_price = Some(100);
+        book.order_book.outcome = Some(2);
 
         let parsed = parse_binary_option_events_with_lifecycle(
             &registry,
@@ -2932,6 +2932,7 @@ mod tests {
         .unwrap();
 
         let info = parsed[0].0.info().expect("binary option info");
+        assert_eq!(info.get_i64("outcome"), None);
         assert_eq!(info.get_i64("settlement_price_ticks"), None);
         assert_eq!(info.get_str("settlement_price"), None);
     }

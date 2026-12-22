@@ -27,7 +27,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{
-    cache::{Cache, OrderRef},
+    cache::{Cache, OrderRef, PositionRef},
     live::{runner::try_get_data_event_sender, sender::EventSender, timer::LiveTimer},
     messages::{
         DataEvent, ExecutionReport,
@@ -37,14 +37,16 @@ use nautilus_common::{
     timer::TimeEventCallback,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::AtomicTime};
+use nautilus_execution::reconciliation::is_synthetic_position_fill;
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::{
     data::{Data, InstrumentClose},
-    enums::{InstrumentCloseType, OrderSide, OrderStatus, PositionSide},
-    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    enums::{InstrumentCloseType, OmsType, OrderSide, OrderStatus, PositionSide},
+    events::{OrderEventAny, OrderFilled},
+    identifiers::{AccountId, InstrumentId, StrategyId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
-    position::PositionReplayEvent,
+    position::{Position, PositionReplayEvent},
     reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
 };
@@ -652,6 +654,14 @@ fn settlement_totals(
     Ok((quantity, payout))
 }
 
+// A price near half the cap pays a long and a short amounts that can round to the same cash
+fn payout_fits_both_sides(receipts: &[LighterTrade], yes_price: Decimal, cap: Decimal) -> bool {
+    !receipts.is_empty()
+        && [Decimal::ONE, Decimal::NEGATIVE_ONE]
+            .into_iter()
+            .all(|exposure| settlement_totals(receipts, exposure, yes_price, cap).is_ok())
+}
+
 struct PendingSettlement {
     close: InstrumentClose,
     orders: Vec<OrderStatusReport>,
@@ -685,21 +695,37 @@ impl SettlementEvidence {
             return Ok(None);
         }
 
+        anyhow::ensure!(
+            positions_hold_order_fills(&cache, id, core.account_id),
+            "Lighter settlement for {id} found order fills missing from their positions",
+        );
+
         let applied = AppliedFills::collect(&cache, id, core.account_id, &self.fills);
-        let mut missing_fills = self
+        let missing_fills: Vec<_> = self
             .fills
             .iter()
             .filter(|fill| !applied.contains(fill))
-            .peekable();
+            .collect();
 
-        if !self.history_complete && missing_fills.peek().is_some() {
-            return Ok(None);
-        }
+        // Such a payout cannot show that a fill applied twice and reversed the exposure
+        let fits_both_sides = payout_fits_both_sides(
+            &self.receipts,
+            self.close.close_price.as_decimal(),
+            self.cap,
+        );
 
-        if let Some(first) = missing_fills.peek()
-            && !can_append_fills(&cache, id, core.account_id, first, &self.fills, &applied)
+        if let Some(first) = missing_fills.first()
+            && (fits_both_sides
+                || !fills_reduce_positions(&cache, id, core.account_id, &missing_fills))
         {
-            anyhow::bail!("Lighter settlement for {id} requires replay before retained executions");
+            if !self.history_complete {
+                return Ok(None);
+            }
+
+            anyhow::ensure!(
+                can_append_fills(&cache, id, core.account_id, first, &self.fills, &applied),
+                "Lighter settlement for {id} requires replay before retained executions",
+            );
         }
 
         let Some(projected) = self.project_exposure(&cache, core.account_id, &applied) else {
@@ -731,7 +757,6 @@ impl SettlementEvidence {
             .map(|order| (order.venue_order_id, order))
             .collect();
         let cache = core.cache();
-        let missing_fills: Vec<_> = missing_fills.collect();
         anyhow::ensure!(
             missing_fills
                 .iter()
@@ -919,6 +944,48 @@ fn can_append_fills(
             })
 }
 
+// The payout closes what these fills leave open, so applying one late cannot change the realized PnL.
+// A fill that reconciliation generated has no venue trade ID, and may include any earlier fill.
+fn fills_reduce_positions(
+    cache: &Cache,
+    id: InstrumentId,
+    account_id: AccountId,
+    fills: &[&FillReport],
+) -> bool {
+    let ts_generated = cache
+        .positions_refs(None, Some(&id), None, Some(&account_id), None)
+        .iter()
+        .flat_map(|position| position_fills(position))
+        .filter(|fill| fill_order(fill.ts_event, fill.trade_id).1.is_none())
+        .map(|fill| fill.ts_event.max(fill.ts_init))
+        .max();
+    let mut closable = AHashMap::new();
+
+    fills.iter().all(|fill| {
+        let Some(position) = fill_position(cache, id, account_id, fill) else {
+            return false;
+        };
+
+        let qty = closable
+            .entry(position.id)
+            .or_insert_with(|| position.quantity.as_decimal());
+        *qty -= fill.last_qty.as_decimal();
+
+        let sequence = fill_order(fill.ts_event, fill.trade_id);
+        let mut applied = position
+            .events
+            .iter()
+            .map(|fill| fill_order(fill.ts_event, fill.trade_id));
+
+        // The fill that closes a position sets its closing order and time, so it must be the last
+        position.closing_order_side() == Some(fill.order_side)
+            && ts_generated.is_none_or(|ts| fill.ts_event > ts)
+            && applied.next().is_some_and(|opening| opening < sequence)
+            && (*qty > Decimal::ZERO
+                || (qty.is_zero() && applied.all(|applied| applied < sequence)))
+    })
+}
+
 fn order_applied(cache: &Cache, report: &OrderStatusReport, applied: &AppliedFills) -> bool {
     let order = cached_order(cache, report.venue_order_id).or_else(|| {
         report
@@ -928,7 +995,13 @@ fn order_applied(cache: &Cache, report: &OrderStatusReport, applied: &AppliedFil
     });
 
     if let Some(order) = order {
-        order.account_id() == Some(report.account_id)
+        // Reconciliation rejects an external order without submitting it, so only the event has
+        // the account ID.
+        let account_id = order
+            .account_id()
+            .or_else(|| order.last_event().account_id());
+
+        account_id == Some(report.account_id)
             && order.instrument_id() == report.instrument_id
             && order.is_closed()
             && order.filled_qty() == report.filled_qty
@@ -990,15 +1063,7 @@ impl AppliedFills {
         for position in
             cache.positions_refs(None, Some(&instrument_id), None, Some(&account_id), None)
         {
-            let replay = position
-                .replay_events
-                .iter()
-                .filter_map(|event| match event {
-                    PositionReplayEvent::Filled(fill) => Some(fill),
-                    _ => None,
-                });
-
-            for event in replay.chain(&position.events) {
+            for event in position_fills(&position) {
                 if let Some((_, quantity)) =
                     missing.get_mut(&(event.venue_order_id, event.trade_id))
                     && seen.insert(event.event_id)
@@ -1026,6 +1091,121 @@ impl AppliedFills {
     }
 }
 
+// Reconciliation can apply a fill to its order only. A later correction sets the net position to the
+// venue's, so it covers the fills missing before it unless they offset each other.
+fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: AccountId) -> bool {
+    let positions = cache.positions_refs(None, Some(&id), None, Some(&account_id), None);
+    let positioned: AHashSet<_> = positions
+        .iter()
+        .flat_map(|position| position_fills(position))
+        .map(|fill| (fill.venue_order_id, fill.trade_id))
+        .collect();
+    let mut fills = Vec::new();
+
+    for order in cache.orders_refs(None, Some(&id), None, Some(&account_id), None) {
+        let linked_id = cache.position_id(&order.client_order_id());
+
+        for event in order.events() {
+            let OrderEventAny::Filled(fill) = event else {
+                continue;
+            };
+
+            let sequence = fill_order(fill.ts_event, fill.trade_id);
+            if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
+                if is_synthetic_position_fill(cache, fill) {
+                    fills.push((sequence, None));
+                }
+            } else if positions.iter().any(|position| {
+                position.is_open()
+                    && position.strategy_id == fill.strategy_id
+                    && linked_id.is_none_or(|id| position.id == *id)
+                    && follows_opening(cache, position, fill.ts_event, fill.trade_id)
+            }) {
+                let qty = match fill.order_side {
+                    OrderSide::Buy => fill.last_qty.as_decimal(),
+                    OrderSide::Sell => -fill.last_qty.as_decimal(),
+                };
+
+                fills.push((sequence, Some(qty)));
+            }
+        }
+    }
+
+    fills.sort_unstable();
+    let mut missing: Option<Decimal> = None;
+
+    for (_, qty) in fills {
+        match qty {
+            Some(qty) => *missing.get_or_insert_default() += qty,
+            None if missing.is_some_and(|qty| qty.is_zero()) => return false,
+            None => missing = None,
+        }
+    }
+
+    missing.is_none()
+}
+
+// A position that reconciliation opened already includes every fill the venue had by then
+fn follows_opening(
+    cache: &Cache,
+    position: &Position,
+    ts_event: UnixNanos,
+    trade_id: TradeId,
+) -> bool {
+    position.events.first().is_some_and(|opening| {
+        let ts_opened = if is_synthetic_position_fill(cache, opening) {
+            opening.ts_init
+        } else {
+            opening.ts_event
+        };
+
+        fill_order(ts_event, trade_id) > fill_order(ts_opened, opening.trade_id)
+    })
+}
+
+// Reconciliation uses the position linked to the order, then the netting position of its strategy,
+// and assigns an order missing from the cache to the strategy that claims the instrument.
+fn fill_position<'a>(
+    cache: &'a Cache,
+    id: InstrumentId,
+    account_id: AccountId,
+    fill: &FillReport,
+) -> Option<PositionRef<'a>> {
+    let order = cached_order(cache, fill.venue_order_id)
+        .or_else(|| fill.client_order_id.and_then(|id| cache.order_ref(&id)));
+    let linked_id = order
+        .as_ref()
+        .and_then(|order| cache.position_id(&order.client_order_id()));
+    let strategy_id = order
+        .as_ref()
+        .map(|order| order.strategy_id())
+        .or_else(|| cache.external_order_claim(&id))
+        .unwrap_or_else(StrategyId::external);
+
+    cache
+        .positions_open_refs(None, Some(&id), Some(&strategy_id), Some(&account_id), None)
+        .into_iter()
+        .find(|position| match linked_id {
+            Some(linked_id) => position.id == *linked_id,
+            None => {
+                cache.oms_type(&position.id) == Some(OmsType::Netting)
+                    && cache.resolve_oms_type(strategy_id, None) == OmsType::Netting
+            }
+        })
+}
+
+fn position_fills(position: &Position) -> impl Iterator<Item = &OrderFilled> {
+    let replay = position
+        .replay_events
+        .iter()
+        .filter_map(|event| match event {
+            PositionReplayEvent::Filled(fill) => Some(fill),
+            _ => None,
+        });
+
+    replay.chain(&position.events)
+}
+
 fn current_exposure(cache: &Cache, id: InstrumentId, account_id: AccountId) -> Decimal {
     cache
         .positions_open_refs(None, Some(&id), None, Some(&account_id), None)
@@ -1040,26 +1220,32 @@ fn current_exposure(cache: &Cache, id: InstrumentId, account_id: AccountId) -> D
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, sync::atomic::AtomicUsize};
 
     use axum::{Json, Router, extract::Query, routing::get};
-    use nautilus_common::{clock::VirtualClock, messages::ExecutionEvent};
-    use nautilus_execution::engine::{ExecutionEngine, settlement::settle_instrument_close};
+    use nautilus_common::{
+        clients::ExecutionClient, clock::VirtualClock, messages::ExecutionEvent,
+    };
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_execution::{
+        engine::{ExecutionEngine, settlement::settle_instrument_close},
+        reconciliation::RECONCILIATION_ORDER_TAG,
+    };
+    use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
     use nautilus_model::{
         accounts::{Account, AccountAny, MarginAccount},
-        enums::{AccountType, LiquiditySide, OmsType, OrderType, TimeInForce},
-        events::{
-            AccountState, OrderEventAny, OrderFilled, OrderRejected, order::spec::OrderFilledSpec,
-        },
-        identifiers::PositionId,
+        enums::{AccountType, LiquiditySide, OrderType, TimeInForce},
+        events::{AccountState, OrderRejected, order::spec::OrderFilledSpec},
+        identifiers::{ClientOrderId, PositionId},
         instruments::stubs::binary_option,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-        position::Position,
+        reports::{ExecutionMassStatus, PositionStatusReport},
         types::{AccountBalance, Currency, Money},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
     use serde_json::{Value, json};
+    use ustr::Ustr;
 
     use super::*;
     use crate::execution::fixtures::{
@@ -1145,6 +1331,38 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("differs from expected"),
+        );
+    }
+
+    #[rstest]
+    #[case::flat(dec!(0.500), &[], false)]
+    #[case::half(dec!(0.500), &[(dec!(1.0000), dec!(0.500000))], true)]
+    #[case::rounded(dec!(0.501), &[(dec!(0.0001), dec!(0.000050))], true)]
+    #[case::rounded_twice(
+        dec!(0.501),
+        &[(dec!(0.0001), dec!(0.000050)), (dec!(0.0002), dec!(0.000100))],
+        true
+    )]
+    #[case::one_shows_long(
+        dec!(0.501),
+        &[(dec!(0.0001), dec!(0.000050)), (dec!(1.0000), dec!(0.501000))],
+        false
+    )]
+    #[case::shows_short(dec!(0.501), &[(dec!(1.0000), dec!(0.499000))], false)]
+    #[case::smallest_win(dec!(1.000), &[(dec!(0.0001), dec!(0.000100))], false)]
+    fn test_payout_fits_both_sides(
+        #[case] price: Decimal,
+        #[case] payouts: &[(Decimal, Decimal)],
+        #[case] expected: bool,
+    ) {
+        let receipts: Vec<_> = payouts
+            .iter()
+            .map(|(size, payout)| receipt(price, *size, *payout))
+            .collect();
+
+        assert_eq!(
+            payout_fits_both_sides(&receipts, price, Decimal::ONE),
+            expected
         );
     }
 
@@ -1334,7 +1552,1277 @@ mod tests {
     }
 
     #[rstest]
-    fn test_lighter_rejected_order_without_a_venue_binding_is_applied() {
+    #[case::closes_short(&[("S-SHORT", OrderSide::Buy, "10")], None, 500, true)]
+    #[case::closes_both(
+        &[("S-SHORT", OrderSide::Buy, "10"), ("S-LONG", OrderSide::Sell, "20")],
+        None,
+        500,
+        true
+    )]
+    #[case::exceeds_short(
+        &[("S-SHORT", OrderSide::Buy, "10"), ("S-SHORT", OrderSide::Buy, "1")],
+        None,
+        500,
+        false
+    )]
+    #[case::exceeds_long(&[("S-LONG", OrderSide::Sell, "21")], None, 500, false)]
+    #[case::increases_both(
+        &[("S-LONG", OrderSide::Buy, "5"), ("S-SHORT", OrderSide::Sell, "5")],
+        None,
+        500,
+        false
+    )]
+    #[case::claimed(&[("", OrderSide::Sell, "5")], Some("S-LONG"), 500, true)]
+    #[case::unclaimed(&[("", OrderSide::Sell, "5")], None, 500, false)]
+    #[case::precedes_applied_fill(&[("S-SHORT", OrderSide::Buy, "5")], None, 399, true)]
+    #[case::closes_before_applied_fill(&[("S-SHORT", OrderSide::Buy, "10")], None, 399, false)]
+    #[case::precedes_position(&[("S-SHORT", OrderSide::Buy, "5")], None, 199, false)]
+    #[case::same_time_before_open(&[("S-SHORT", OrderSide::Buy, "5")], None, 200, false)]
+    #[case::hedging_linked(
+        &[("S-LINKED", OrderSide::Sell, "20"), ("S-LINKED/2", OrderSide::Buy, "10")],
+        None,
+        500,
+        true
+    )]
+    #[case::hedging_unlinked(&[("S-HEDGING", OrderSide::Sell, "20")], None, 500, false)]
+    #[case::hedging_override(&[("S-OVERRIDE", OrderSide::Sell, "20")], None, 500, false)]
+    fn test_fills_reduce_positions(
+        #[case] fills: &[(&str, OrderSide, &str)],
+        #[case] claim: Option<&str>,
+        #[case] ts_event: u64,
+        #[case] expected: bool,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let account_id = client.core.account_id;
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+        let id = instrument.id();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        if let Some(strategy) = claim {
+            cache
+                .borrow_mut()
+                .register_external_order_claims(StrategyId::from(strategy), &[id])
+                .unwrap();
+        }
+
+        for (strategy, side, qty, oms_type) in [
+            ("S-LONG", OrderSide::Buy, "10", OmsType::Netting),
+            ("S-SHORT", OrderSide::Sell, "5", OmsType::Netting),
+            ("S-LINKED", OrderSide::Buy, "10", OmsType::Hedging),
+            ("S-LINKED/2", OrderSide::Sell, "5", OmsType::Hedging),
+            ("S-HEDGING", OrderSide::Buy, "10", OmsType::Hedging),
+            ("S-OVERRIDE", OrderSide::Buy, "10", OmsType::Netting),
+        ] {
+            let opening = OrderFilledSpec::builder()
+                .strategy_id(StrategyId::from(strategy.trim_end_matches("/2")))
+                .instrument_id(id)
+                .account_id(account_id)
+                .position_id(PositionId::from(strategy))
+                .venue_order_id(VenueOrderId::new(strategy))
+                .trade_id(TradeId::new("5"))
+                .order_side(side)
+                .last_qty(Quantity::from(qty))
+                .last_px(Price::from("0.520"))
+                .ts_event(UnixNanos::from(200))
+                .build();
+            let mut increase = opening.clone();
+            increase.trade_id = TradeId::new("6");
+            increase.ts_event = UnixNanos::from(400);
+            let mut position = Position::new(&instrument, opening);
+            position.apply(&increase);
+            cache
+                .borrow_mut()
+                .add_position(&position, oms_type)
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .set_strategy_oms_type(StrategyId::from("S-OVERRIDE"), OmsType::Hedging);
+
+        let mut reports = Vec::new();
+
+        for (i, (strategy, side, qty)) in fills.iter().enumerate() {
+            let venue_order_id = VenueOrderId::new(format!("{i}"));
+
+            if !strategy.is_empty() {
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .strategy_id(StrategyId::from(strategy.trim_end_matches("/2")))
+                    .instrument_id(id)
+                    .client_order_id(ClientOrderId::from(format!("O-{i}")))
+                    .side(*side)
+                    .quantity(Quantity::from(*qty))
+                    .price(Price::from("0.520"))
+                    .submit(true)
+                    .build();
+                let (_, client_order_id) =
+                    cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+                if strategy.starts_with("S-LINKED") {
+                    cache
+                        .borrow_mut()
+                        .add_position_id(
+                            &PositionId::from(*strategy),
+                            &client.core.venue,
+                            &client_order_id,
+                            &StrategyId::from("S-LINKED"),
+                        )
+                        .unwrap();
+                }
+            }
+
+            reports.push(FillReport::new(
+                account_id,
+                id,
+                venue_order_id,
+                TradeId::new(format!("{i}")),
+                *side,
+                Quantity::from(*qty),
+                Price::from("0.520"),
+                Money::zero(Currency::USDC()),
+                LiquiditySide::Maker,
+                None,
+                None,
+                UnixNanos::from(ts_event + i as u64),
+                UnixNanos::default(),
+                None,
+            ));
+        }
+
+        let reports: Vec<_> = reports.iter().collect();
+        let reduces = fills_reduce_positions(&cache.borrow(), id, account_id, &reports);
+        assert_eq!(reduces, expected);
+    }
+
+    // Trade 10 opens the position at 200, which holds that fill and any later one at 400
+    #[rstest]
+    #[case::none(&[], None, true)]
+    #[case::reduction(&[(OrderSide::Sell, 300, 11)], None, false)]
+    #[case::offsetting(&[(OrderSide::Sell, 300, 11), (OrderSide::Buy, 301, 12)], None, false)]
+    #[case::corrected(&[(OrderSide::Sell, 300, 11)], Some((RECONCILIATION_ORDER_TAG, true)), true)]
+    #[case::correction_differs(
+        &[(OrderSide::Sell, 300, 11), (OrderSide::Sell, 301, 12)],
+        Some((RECONCILIATION_ORDER_TAG, true)),
+        true
+    )]
+    #[case::correction_not_applied(
+        &[(OrderSide::Sell, 300, 11)],
+        Some((RECONCILIATION_ORDER_TAG, false)),
+        false
+    )]
+    #[case::offsetting_before_correction(
+        &[(OrderSide::Sell, 300, 11), (OrderSide::Buy, 301, 12)],
+        Some((RECONCILIATION_ORDER_TAG, true)),
+        false
+    )]
+    #[case::offsetting_after_correction(
+        &[(OrderSide::Sell, 300, 11), (OrderSide::Sell, 500, 21), (OrderSide::Buy, 501, 22)],
+        Some((RECONCILIATION_ORDER_TAG, true)),
+        false
+    )]
+    #[case::later_fill(&[(OrderSide::Sell, 300, 11)], Some(("", true)), false)]
+    #[case::prior_position(&[(OrderSide::Buy, 100, 8), (OrderSide::Sell, 101, 9)], None, true)]
+    #[case::same_time_before_open(&[(OrderSide::Buy, 200, 9)], None, true)]
+    #[case::same_time_after_open(&[(OrderSide::Sell, 200, 11)], None, false)]
+    fn test_positions_hold_order_fills(
+        #[case] order_only: &[(OrderSide, u64, u64)],
+        #[case] later: Option<(&str, bool)>,
+        #[case] expected: bool,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let account_id = client.core.account_id;
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+
+        let fill = |side, ts_event, trade_id, qty, tag| {
+            cache_order_fill(
+                &cache, account_id, "S-001", side, ts_event, trade_id, qty, tag,
+            )
+        };
+
+        let mut position = Position::new(&instrument, fill(OrderSide::Buy, 200, 10, "3", ""));
+
+        for (side, ts_event, trade_id) in order_only {
+            fill(*side, *ts_event, *trade_id, "1", "");
+        }
+
+        if let Some((tag, applied)) = later {
+            let later_fill = fill(OrderSide::Sell, 400, 20, "1", tag);
+            if applied {
+                position.apply(&later_fill);
+            }
+        }
+
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let holds = positions_hold_order_fills(&cache.borrow(), instrument.id(), account_id);
+        assert_eq!(holds, expected);
+    }
+
+    // Corrections follow at 400 and 600
+    #[rstest]
+    #[case::both_covered(&[(OrderSide::Sell, 300, 11), (OrderSide::Sell, 500, 21)], true)]
+    #[case::offsetting_before_first(
+        &[(OrderSide::Sell, 300, 11), (OrderSide::Buy, 301, 12), (OrderSide::Sell, 500, 21)],
+        false
+    )]
+    #[case::offsetting_before_second(
+        &[(OrderSide::Sell, 300, 11), (OrderSide::Sell, 500, 21), (OrderSide::Buy, 501, 22)],
+        false
+    )]
+    fn test_positions_hold_order_fills_with_two_corrections(
+        #[case] order_only: &[(OrderSide, u64, u64)],
+        #[case] expected: bool,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let account_id = client.core.account_id;
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+
+        let fill = |side, ts_event, trade_id, qty, tag| {
+            cache_order_fill(
+                &cache, account_id, "S-001", side, ts_event, trade_id, qty, tag,
+            )
+        };
+
+        let mut position = Position::new(&instrument, fill(OrderSide::Buy, 200, 10, "3", ""));
+
+        for (side, ts_event, trade_id) in order_only {
+            fill(*side, *ts_event, *trade_id, "1", "");
+        }
+
+        for (ts_event, trade_id) in [(400, 20), (600, 30)] {
+            let correction = fill(
+                OrderSide::Sell,
+                ts_event,
+                trade_id,
+                "1",
+                RECONCILIATION_ORDER_TAG,
+            );
+            position.apply(&correction);
+        }
+
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let holds = positions_hold_order_fills(&cache.borrow(), instrument.id(), account_id);
+        assert_eq!(holds, expected);
+    }
+
+    #[rstest]
+    #[case::other_strategy("S-OTHER", None, false)]
+    #[case::linked_to_other_position("S-001", Some("P-2"), false)]
+    #[case::closed_position("S-001", None, true)]
+    fn test_positions_hold_order_fills_ignores_unrelated_fill(
+        #[case] strategy: &str,
+        #[case] linked_id: Option<&str>,
+        #[case] closed: bool,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let account_id = client.core.account_id;
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+
+        let fill = |strategy, side, ts_event, trade_id, qty| {
+            cache_order_fill(
+                &cache, account_id, strategy, side, ts_event, trade_id, qty, "",
+            )
+        };
+
+        let mut position = Position::new(&instrument, fill("S-001", OrderSide::Buy, 200, 10, "3"));
+        let order_only = fill(strategy, OrderSide::Sell, 300, 11, "1");
+
+        if closed {
+            position.apply(&fill("S-001", OrderSide::Sell, 400, 12, "3"));
+        }
+
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        if let Some(linked_id) = linked_id {
+            cache
+                .borrow_mut()
+                .add_position_id(
+                    &PositionId::from(linked_id),
+                    &instrument.venue(),
+                    &order_only.client_order_id,
+                    &order_only.strategy_id,
+                )
+                .unwrap();
+        }
+
+        assert!(positions_hold_order_fills(
+            &cache.borrow(),
+            instrument.id(),
+            account_id
+        ));
+    }
+
+    // The reported fills cannot explain the venue position, so reconciliation replaces them with one
+    // opening just before the last fill
+    #[rstest]
+    fn test_replaced_position_includes_reported_fills() {
+        let (client, cache, _) = create_execution_client();
+        let (account_id, venue) = (client.core.account_id, client.core.venue);
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+        let id = instrument.id();
+        let now = UnixNanos::from(1_000);
+        cache_reported_cash(&mut cache.borrow_mut(), account_id, now);
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+
+        let fill = |side, ts_event: u64| {
+            FillReport::new(
+                account_id,
+                id,
+                VenueOrderId::new(ts_event.to_string()),
+                TradeId::new(ts_event.to_string()),
+                side,
+                Quantity::from("1"),
+                Price::from("0.520"),
+                Money::zero(Currency::USDC()),
+                LiquiditySide::Maker,
+                None,
+                None,
+                UnixNanos::from(ts_event),
+                now,
+                None,
+            )
+        };
+
+        let fills = vec![
+            fill(OrderSide::Sell, 100),
+            fill(OrderSide::Buy, 200),
+            fill(OrderSide::Buy, 300),
+        ];
+
+        let orders = fills
+            .iter()
+            .map(|fill| {
+                OrderStatusReport::new(
+                    account_id,
+                    id,
+                    None,
+                    fill.venue_order_id,
+                    Some(fill.order_side),
+                    OrderType::Limit,
+                    TimeInForce::Gtc,
+                    OrderStatus::Filled,
+                    fill.last_qty,
+                    fill.last_qty,
+                    fill.ts_event,
+                    fill.ts_event,
+                    now,
+                    None,
+                )
+                .with_price(fill.last_px)
+            })
+            .collect();
+
+        let position_report = PositionStatusReport::new(
+            account_id,
+            id,
+            PositionSide::Long,
+            Quantity::from("3"),
+            now,
+            now,
+            None,
+            None,
+            Some(dec!(0.520)),
+        );
+
+        let mut mass_status = ExecutionMassStatus::new(client_id(), account_id, venue, now, None);
+        mass_status.set_report_window(Some(UnixNanos::from(50)), true);
+        mass_status.add_order_reports(orders);
+        mass_status.add_fill_reports(fills);
+        mass_status.add_position_reports(vec![position_report]);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(now, true);
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        manager
+            .try_reconcile_execution_mass_status(&mass_status, &engine)
+            .unwrap();
+
+        let reduces = |cache: &Cache| {
+            [999, 1_001].map(|ts_event| {
+                let missing = fill(OrderSide::Sell, ts_event);
+                fills_reduce_positions(cache, id, account_id, &[&missing])
+            })
+        };
+
+        let retained = reduces(&cache.borrow());
+        let holds_fills = positions_hold_order_fills(&cache.borrow(), id, account_id);
+        cache
+            .borrow_mut()
+            .purge_closed_orders(UnixNanos::from(2_000), 0, false)
+            .unwrap();
+
+        let cache = cache.borrow();
+        assert_eq!(current_exposure(&cache, id, account_id), dec!(3));
+        assert!(holds_fills);
+        assert_eq!(
+            cache.orders_total_count(None, Some(&id), None, None, None),
+            0
+        );
+        assert_eq!((retained, reduces(&cache)), ([false, true], [false, true]));
+    }
+
+    // Trade 10 opens the `S-001` position at 200, and the correction opens the other one at 400
+    #[rstest]
+    #[case::before_correction(300, false)]
+    #[case::after_correction(500, true)]
+    fn test_fills_reduce_positions_after_correction(#[case] ts_event: u64, #[case] expected: bool) {
+        let (client, cache, _) = create_execution_client();
+        let account_id = client.core.account_id;
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+        let id = instrument.id();
+        let opening = cache_order_fill(
+            &cache,
+            account_id,
+            "S-001",
+            OrderSide::Buy,
+            200,
+            10,
+            "3",
+            "",
+        );
+        let mut correction = cache_order_fill(
+            &cache,
+            account_id,
+            "EXTERNAL",
+            OrderSide::Sell,
+            400,
+            20,
+            "1",
+            RECONCILIATION_ORDER_TAG,
+        );
+        correction.trade_id = TradeId::new("S-190-00000001");
+        correction.position_id = Some(PositionId::from("P-2"));
+
+        for fill in [opening, correction] {
+            let position = Position::new(&instrument, fill);
+            cache
+                .borrow_mut()
+                .add_position(&position, OmsType::Netting)
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .register_external_order_claims(StrategyId::from("S-001"), &[id])
+            .unwrap();
+
+        let missing = FillReport::new(
+            account_id,
+            id,
+            VenueOrderId::new("30"),
+            TradeId::new("30"),
+            OrderSide::Sell,
+            Quantity::from("1"),
+            Price::from("0.520"),
+            Money::zero(Currency::USDC()),
+            LiquiditySide::Maker,
+            None,
+            None,
+            UnixNanos::from(ts_event),
+            UnixNanos::default(),
+            None,
+        );
+
+        let reduces = fills_reduce_positions(&cache.borrow(), id, account_id, &[&missing]);
+        assert_eq!(reduces, expected);
+    }
+
+    // The first restart ignores position reports, so the missed sell reaches its order only
+    #[rstest]
+    #[case::reduced("1", PositionSide::Long, "2")]
+    #[case::crossed_zero("4", PositionSide::Short, "1")]
+    fn test_generated_correction_covers_missing_fill(
+        #[case] missed_qty: &str,
+        #[case] venue_side: PositionSide,
+        #[case] venue_qty: &str,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let (account_id, venue) = (client.core.account_id, client.core.venue);
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+        let id = instrument.id();
+        let now = UnixNanos::from(1_000);
+        cache_reported_cash(&mut cache.borrow_mut(), account_id, now);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        let opening = cache_order_fill(
+            &cache,
+            account_id,
+            "S-001",
+            OrderSide::Buy,
+            200,
+            10,
+            "3",
+            "",
+        );
+        let position = Position::new(&instrument, opening);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("O-11"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(missed_qty))
+            .price(Price::from("0.520"))
+            .submit(true)
+            .build();
+        let venue_order_id = VenueOrderId::new("11");
+        let (_, client_order_id) =
+            cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+
+        let order_report = OrderStatusReport::new(
+            account_id,
+            id,
+            Some(client_order_id),
+            venue_order_id,
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from(missed_qty),
+            Quantity::from(missed_qty),
+            UnixNanos::from(300),
+            UnixNanos::from(300),
+            now,
+            None,
+        )
+        .with_price(Price::from("0.520"));
+
+        let fill_report = FillReport::new(
+            account_id,
+            id,
+            venue_order_id,
+            TradeId::new("11"),
+            OrderSide::Sell,
+            Quantity::from(missed_qty),
+            Price::from("0.520"),
+            Money::zero(Currency::USDC()),
+            LiquiditySide::Maker,
+            Some(client_order_id),
+            None,
+            UnixNanos::from(300),
+            now,
+            None,
+        );
+
+        let mut missed = ExecutionMassStatus::new(client_id(), account_id, venue, now, None);
+        missed.set_report_window(Some(UnixNanos::from(250)), true);
+        missed.add_order_reports(vec![order_report]);
+        missed.add_fill_reports(vec![fill_report]);
+
+        let position_report = PositionStatusReport::new(
+            account_id,
+            id,
+            venue_side,
+            Quantity::from(venue_qty),
+            now,
+            now,
+            None,
+            None,
+            Some(dec!(0.520)),
+        );
+
+        let venue_exposure = position_report.signed_decimal_qty;
+        let mut corrected = ExecutionMassStatus::new(client_id(), account_id, venue, now, None);
+        corrected.add_position_reports(vec![position_report]);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(now, true);
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut holds = Vec::new();
+
+        for (mass_status, filter_position_reports) in [(missed, true), (corrected, false)] {
+            let config = ExecutionManagerConfig {
+                filter_position_reports,
+                ..ExecutionManagerConfig::default()
+            };
+
+            let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config).unwrap();
+            manager
+                .try_reconcile_execution_mass_status(&mass_status, &engine)
+                .unwrap();
+            holds.push(positions_hold_order_fills(&cache.borrow(), id, account_id));
+        }
+
+        let cache = cache.borrow();
+        let positions = cache.positions_refs(None, Some(&id), None, Some(&account_id), None);
+
+        let generated_ids_match = positions
+            .iter()
+            .flat_map(|position| position_fills(position))
+            .all(|fill| {
+                let has_venue_id = fill_order(fill.ts_event, fill.trade_id).1.is_some();
+                has_venue_id != is_synthetic_position_fill(&cache, fill)
+            });
+
+        assert_eq!(holds, [false, true]);
+        assert!(generated_ids_match);
+        assert_eq!(current_exposure(&cache, id, account_id), venue_exposure);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one fill field"
+    )]
+    fn cache_order_fill(
+        cache: &Rc<RefCell<Cache>>,
+        account_id: AccountId,
+        strategy: &str,
+        side: OrderSide,
+        ts_event: u64,
+        trade_id: u64,
+        qty: &str,
+        tag: &str,
+    ) -> OrderFilled {
+        let instrument = InstrumentAny::BinaryOption(binary_option());
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .strategy_id(StrategyId::from(strategy))
+            .client_order_id(ClientOrderId::from(format!("O-{trade_id}")))
+            .side(side)
+            .quantity(Quantity::from(qty))
+            .tags(vec![Ustr::from(tag)])
+            .price(Price::from("0.520"))
+            .submit(true)
+            .build();
+        let (_, client_order_id) = cache_accepted_order(
+            cache,
+            order,
+            VenueOrderId::new(trade_id.to_string()),
+            Some(client_id()),
+        );
+        let order = cache.borrow().order(&client_order_id).unwrap().cloned();
+        let event = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::new(trade_id.to_string())),
+            Some(PositionId::from("P-1")),
+            None,
+            None,
+            None,
+            Some(Money::zero(Currency::USDC())),
+            Some(UnixNanos::from(ts_event)),
+            Some(account_id),
+        );
+        cache.borrow_mut().update_order(&event).unwrap();
+
+        let OrderEventAny::Filled(fill) = event else {
+            unreachable!("stub returns a fill");
+        };
+
+        fill
+    }
+
+    fn binary_option_trade(
+        market_id: i64,
+        id: i64,
+        side: OrderSide,
+        price: &str,
+        time_ms: i64,
+    ) -> Value {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_trades.json"
+        ))
+        .unwrap();
+        let sell = side == OrderSide::Sell;
+        let mut trade = fixture["trades"][0].clone();
+        trade["trade_id"] = json!(id);
+        trade["trade_id_str"] = json!(id.to_string());
+        trade["market_id"] = json!(market_id);
+        trade["market_symbol"] = json!("EXAMPLE-A");
+        trade["timestamp"] = json!(time_ms);
+        trade["size"] = json!("1.000");
+        trade["price"] = json!(price);
+        trade["usd_amount"] = json!(price);
+        trade["is_maker_ask"] = json!(sell);
+        trade["taker_fee"] = json!(0);
+        trade["ask_account_id"] = json!(if sell { TEST_ACCOUNT_INDEX_I64 } else { 20 });
+        trade["bid_account_id"] = json!(if sell { 20 } else { TEST_ACCOUNT_INDEX_I64 });
+        trade["ask_client_id_str"] = json!("0");
+        trade["bid_client_id_str"] = json!("0");
+        trade[if sell { "ask_id" } else { "bid_id" }] = json!(id);
+        trade[if sell { "ask_id_str" } else { "bid_id_str" }] = json!(id.to_string());
+        trade
+    }
+
+    fn binary_option_filled_order(market_id: i64, trade: &Value, side: OrderSide) -> Value {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../test_data/http_orders.json")).unwrap();
+        let sell = side == OrderSide::Sell;
+        let mut order = fixture["orders"][0].clone();
+        order["order_index"] = trade["trade_id"].clone();
+        order["order_id"] = trade["trade_id_str"].clone();
+        order["client_order_index"] = json!(0);
+        order["client_order_id"] = json!("0");
+        order["market_index"] = json!(market_id);
+        order["market_kind"] = json!("bo");
+        order["owner_account_index"] = json!(TEST_ACCOUNT_INDEX_I64);
+        order["initial_base_amount"] = json!("1.000");
+        order["remaining_base_amount"] = json!("0.000");
+        order["filled_base_amount"] = json!("1.000");
+        order["filled_quote_amount"] = trade["price"].clone();
+        order["price"] = trade["price"].clone();
+        order["is_ask"] = json!(sell);
+        order["side"] = json!(if sell { "sell" } else { "buy" });
+        order["status"] = json!("filled");
+        order["timestamp"] = trade["timestamp"].clone();
+        order["created_at"] = trade["timestamp"].clone();
+        order["updated_at"] = trade["timestamp"].clone();
+        order
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Cached {
+        Position,
+        Order,
+        Missing,
+    }
+
+    // Trades up to the last cached one predate the lookback. Later restarts serve only the last
+    // trade, then none.
+    #[rstest]
+    #[case::reduction(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 103, OrderSide::Sell, "0.400", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "1.000000 USDC")]
+    )]
+    #[case::reduction_before_applied_fill(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Sell, "0.400", Cached::Missing),
+            ("S-LONG", 103, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 104, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 105, OrderSide::Sell, "0.400", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "1.200000 USDC")]
+    )]
+    #[case::partial_exit_before_applied_fill(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 103, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.400", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Position),
+        ],
+        true,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "1.400000 USDC")]
+    )]
+    #[case::reduction_differs_from_payout(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 103, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(false),
+        &[("S-LONG", "3.000", "0.000000 USDC")]
+    )]
+    #[case::closing_before_applied_fill(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Position),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(false),
+        &[("S-LONG", "1.000", "0.400000 USDC"), ("S-SHORT", "1.000", "0.000000 USDC")]
+    )]
+    #[case::increase(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 103, OrderSide::Buy, "0.400", Cached::Missing),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(false),
+        &[("S-LONG", "2.000", "0.000000 USDC")]
+    )]
+    #[case::increase_with_complete_history(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 103, OrderSide::Buy, "0.400", Cached::Missing),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        true,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "1.400000 USDC")]
+    )]
+    #[case::increase_before_applied_fill(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.800", Cached::Missing),
+            ("S-LONG", 103, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.500", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.500", Cached::Missing),
+        ],
+        true,
+        false,
+        "0.000",
+        Err("requires replay before retained executions"),
+        &[("S-LONG", "2.000", "0.000000 USDC")]
+    )]
+    #[case::offsetting_reductions(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-SHORT", 105, OrderSide::Buy, "0.400", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "1.200000 USDC"), ("S-SHORT", "0.000", "0.100000 USDC")]
+    )]
+    #[case::offsetting_reductions_hedging(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-SHORT", 105, OrderSide::Buy, "0.400", Cached::Missing),
+        ],
+        false,
+        true,
+        "1.000",
+        Ok(false),
+        &[("S-LONG", "2.000", "0.000000 USDC"), ("S-SHORT", "1.000", "0.000000 USDC")]
+    )]
+    #[case::offsetting_reductions_in_orders_only(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Order),
+            ("S-SHORT", 105, OrderSide::Buy, "0.400", Cached::Order),
+        ],
+        true,
+        false,
+        "1.000",
+        Err("found order fills missing from their positions"),
+        &[("S-LONG", "2.000", "0.000000 USDC"), ("S-SHORT", "1.000", "0.000000 USDC")]
+    )]
+    #[case::offsetting_increases(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Buy, "0.400", Cached::Missing),
+            ("S-SHORT", 105, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(false),
+        &[("S-LONG", "2.000", "0.000000 USDC"), ("S-SHORT", "1.000", "0.000000 USDC")]
+    )]
+    #[case::reversal(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        false,
+        false,
+        "1.000",
+        Ok(true),
+        &[("S-LONG", "0.000", "0.800000 USDC"), ("S-SHORT", "0.000", "-0.500000 USDC")]
+    )]
+    #[case::reversal_with_equal_payouts(
+        &[
+            ("S-LONG", 101, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-LONG", 102, OrderSide::Buy, "0.200", Cached::Position),
+            ("S-SHORT", 103, OrderSide::Sell, "0.500", Cached::Position),
+            ("S-LONG", 104, OrderSide::Sell, "0.600", Cached::Missing),
+            ("S-LONG", 105, OrderSide::Sell, "0.600", Cached::Missing),
+        ],
+        false,
+        false,
+        "0.500",
+        Ok(false),
+        &[("S-LONG", "2.000", "0.000000 USDC"), ("S-SHORT", "1.000", "0.000000 USDC")]
+    )]
+    #[tokio::test]
+    async fn test_lighter_settlement_recovers_offline_fills(
+        #[case] trades: &[(&str, i64, OrderSide, &str, Cached)],
+        #[case] history_complete: bool,
+        #[case] hedging: bool,
+        #[case] yes_price: &str,
+        #[case] settlement: Result<bool, &str>,
+        #[case] expected: &[(&str, &str, &str)],
+    ) {
+        const MARKET_ID: i64 = 4390;
+        const MINUTE_MS: i64 = 60_000;
+
+        let now_ms = i64::try_from(get_atomic_clock_realtime().get_time_ms()).unwrap();
+        let now = UnixNanos::from_millis(u64::try_from(now_ms).unwrap());
+        let start_ms = now_ms - 180 * MINUTE_MS;
+
+        let mut events: Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_events.json"
+        ))
+        .unwrap();
+        let mut event = events["events"][0].clone();
+        let mut book = event["order_books"][0].clone();
+        book["market_id"] = json!(MARKET_ID);
+        book["start_timestamp"] = json!(start_ms);
+        book["end_timestamp"] = json!(now_ms - MINUTE_MS);
+        book["settlement_price"] = json!(yes_price.replace('.', "").parse::<i32>().unwrap());
+        event["order_books"] = json!([book]);
+        events["events"] = json!([event]);
+        events["next_cursor"] = json!(0);
+
+        let last_cached_id = trades
+            .iter()
+            .filter_map(|(_, id, _, _, cached)| (*cached != Cached::Missing).then_some(*id))
+            .max()
+            .unwrap();
+
+        let (venue_trades, venue_orders): (Vec<_>, Vec<_>) = trades
+            .iter()
+            .map(|(_, id, side, price, _)| {
+                let mins_ago = if *id <= last_cached_id { 120 } else { 30 };
+                let time_ms = now_ms - mins_ago * MINUTE_MS + id;
+                let trade = binary_option_trade(MARKET_ID, *id, *side, price, time_ms);
+                let order = binary_option_filled_order(MARKET_ID, &trade, *side);
+                (trade, order)
+            })
+            .unzip();
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_trades.json"
+        ))
+        .unwrap();
+        let is_short = trades
+            .iter()
+            .filter(|(_, _, side, _, _)| *side == OrderSide::Sell)
+            .count()
+            * 2
+            > trades.len();
+        let yes_value: Decimal = yes_price.parse().unwrap();
+        let side_price = if is_short {
+            Decimal::ONE - yes_value
+        } else {
+            yes_value
+        };
+
+        let mut payout = fixture["trades"][1].clone();
+        payout["market_id"] = json!(MARKET_ID);
+        payout["market_symbol"] = json!("EXAMPLE-A");
+        payout["timestamp"] = json!(now_ms - MINUTE_MS / 2);
+        payout["size"] = json!("1.000");
+        payout["price"] = json!(yes_price);
+        payout["usd_amount"] = json!(side_price);
+        payout["ask_account_id"] = json!(SETTLEMENT_ACCOUNT);
+        payout["bid_account_id"] = json!(TEST_ACCOUNT_INDEX_I64);
+        let expired = Arc::new(AtomicUsize::new(0));
+        let expired_trades = expired.clone();
+
+        let mut older_trade =
+            binary_option_trade(0, 1, OrderSide::Buy, "0.200", start_ms - MINUTE_MS);
+        older_trade["market_kind"] = Value::Null;
+
+        let older_trades = Vec::from_iter(history_complete.then_some(older_trade));
+
+        let app = Router::new()
+            .route(
+                "/api/v1/events",
+                get(move || {
+                    let events = events.clone();
+                    async move { Json(events) }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { Json(json!({"code": 200, "orders": []})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(move || {
+                    let orders = venue_orders.clone();
+                    async move { Json(json!({"code": 200, "orders": orders})) }
+                }),
+            )
+            .route(
+                "/api/v1/trades",
+                get(move |Query(query): Query<AHashMap<String, String>>| {
+                    let response = if query.contains_key("cursor") {
+                        json!({"code": 200, "trades": older_trades})
+                    } else {
+                        let served = venue_trades
+                            .iter()
+                            .skip(expired_trades.load(Ordering::Acquire));
+                        let trades: Vec<_> = served.chain([&payout]).rev().collect();
+                        json!({"code": 200, "trades": trades, "next_cursor": "2"})
+                    };
+
+                    async move { Json(response) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = crate::config::LighterExecutionClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            binary_options: Some(LighterBinaryOptionsConfig::default()),
+            ..test_config()
+        };
+
+        let (client, cache, _) = create_execution_client_with_config(config.clone());
+        let account_id = client.core.account_id;
+        let (instrument, _) = client
+            .http_client
+            .request_binary_option_instruments_by_market_ids(&[MARKET_ID])
+            .await
+            .unwrap()
+            .remove(0);
+        let id = instrument.id();
+        client
+            .order_report_client()
+            .publish_recovered_instrument(&instrument);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        cache_reported_cash(&mut cache.borrow_mut(), account_id, now);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+
+        for (strategy, trade_id, side, price, cached) in trades {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .strategy_id(StrategyId::from(*strategy))
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from(format!("O-{trade_id}")))
+                .side(*side)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from(*price))
+                .submit(true)
+                .build();
+            let venue_order_id = VenueOrderId::new(trade_id.to_string());
+            let (_, client_order_id) =
+                cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+            if *cached != Cached::Missing {
+                let order = cache.borrow().order(&client_order_id).unwrap().cloned();
+                let ts_fill = now_ms - 120 * MINUTE_MS + trade_id;
+                let fill = TestOrderEventStubs::filled(
+                    &order,
+                    &instrument,
+                    Some(TradeId::new(trade_id.to_string())),
+                    None,
+                    Some(Price::from(*price)),
+                    None,
+                    None,
+                    Some(Money::zero(Currency::USDC())),
+                    Some(UnixNanos::from_millis(u64::try_from(ts_fill).unwrap())),
+                    Some(account_id),
+                );
+
+                if *cached == Cached::Position {
+                    engine.borrow_mut().process(&fill);
+                } else {
+                    cache.borrow_mut().update_order(&fill).unwrap();
+                }
+            }
+        }
+
+        if hedging {
+            for (strategy, ..) in trades {
+                engine
+                    .borrow_mut()
+                    .register_oms_type(StrategyId::from(*strategy), OmsType::Hedging);
+            }
+        }
+
+        for (restart, expired_count) in [0, trades.len() - 1, trades.len()].into_iter().enumerate()
+        {
+            expired.store(expired_count, Ordering::Release);
+
+            let core = ExecutionClientCore::new(
+                client.core.trader_id,
+                client.core.client_id,
+                client.core.venue,
+                OmsType::Netting,
+                account_id,
+                AccountType::Margin,
+                None,
+                cache.clone(),
+            );
+
+            let mut restarted = LighterExecutionClient::new(core, config.clone()).unwrap();
+            let (sender, mut execution_rx) = tokio::sync::mpsc::unbounded_channel();
+            restarted.emitter.set_sender(sender);
+            restarted.dispatch.replace_position_snapshot(&[], &[], &[]);
+            restarted
+                .dispatch
+                .replace_bo_position_snapshot(&[], &[], &[]);
+            restarted.dispatch.note_active_market(MARKET_ID);
+
+            let mass_status = restarted
+                .generate_mass_status(Some(60))
+                .await
+                .unwrap()
+                .unwrap();
+            let reported = mass_status.fill_reports().values().flatten().count();
+
+            assert_eq!(reported, 0, "restart {restart}");
+
+            let evidence = collect_settlement(
+                &restarted.order_report_client(),
+                MARKET_ID,
+                TEST_ACCOUNT_INDEX_I64,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("settled market yields evidence");
+
+            let (core, dispatch, emitter) = (
+                restarted.core.clone(),
+                restarted.dispatch.clone(),
+                restarted.emitter.clone(),
+            );
+
+            let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+            engine
+                .borrow_mut()
+                .register_client(Box::new(restarted))
+                .unwrap();
+
+            let mut manager = ExecutionManager::new(
+                clock.clone(),
+                cache.clone(),
+                ExecutionManagerConfig::default(),
+            )
+            .unwrap();
+            manager
+                .try_reconcile_execution_mass_status(&mass_status, &engine)
+                .unwrap();
+
+            let replayed = evidence.replay(&core, &dispatch, &emitter);
+            let outcome = match &replayed {
+                Ok(pending) => Ok(pending.is_some()),
+                Err(e) => Err(e.to_string()),
+            };
+
+            if restart == 0 {
+                let expected = settlement.map_err(|e| format!("Lighter settlement for {id} {e}"));
+                assert_eq!(outcome, expected);
+            } else {
+                assert_ne!(outcome, Ok(true), "restart {restart}");
+            }
+
+            let pending = replayed.ok().flatten();
+
+            while let Ok(event) = execution_rx.try_recv() {
+                if let ExecutionEvent::Report(report) = event {
+                    engine.borrow_mut().reconcile_execution_report(&report);
+                }
+            }
+
+            if let Some(pending) = pending {
+                assert!(pending.is_applied(&cache.borrow(), account_id));
+                settle_instrument_close(&mut cache.borrow_mut(), pending.close).unwrap();
+            }
+
+            let cache = cache.borrow();
+
+            let mut positions: Vec<_> = cache
+                .positions_refs(None, Some(&id), None, Some(&account_id), None)
+                .iter()
+                .map(|position| {
+                    (
+                        position.strategy_id,
+                        position.quantity,
+                        position.realized_pnl,
+                    )
+                })
+                .collect();
+
+            positions.sort_unstable_by_key(|(strategy_id, _, _)| *strategy_id);
+
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(strategy, qty, pnl)| {
+                    (
+                        StrategyId::from(*strategy),
+                        Quantity::from(*qty),
+                        Some(Money::from(*pnl)),
+                    )
+                })
+                .collect();
+
+            assert_eq!(positions, expected, "restart {restart}");
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::submitted(true)]
+    #[case::external(false)]
+    fn test_lighter_rejected_order_is_applied(#[case] submitted: bool) {
         let (client, cache, _) = create_execution_client();
         let account_id = client.core.account_id;
         let id = InstrumentId::from("ETH-4280-BO.LIGHTER");
@@ -1345,7 +2833,8 @@ mod tests {
             .price(Price::from("0.520"))
             .build();
         let cloid = order.client_order_id();
-        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        let venue_id = VenueOrderId::new("353814045725294654");
+        let submitted_event = TestOrderEventStubs::submitted(&order, account_id);
 
         let rejected = OrderRejected::new(
             order.trader_id(),
@@ -1365,13 +2854,20 @@ mod tests {
             .borrow_mut()
             .add_order(order, None, Some(client_id()), false)
             .unwrap();
-        cache.borrow_mut().update_order(&submitted).unwrap();
+
+        if submitted {
+            cache.borrow_mut().update_order(&submitted_event).unwrap();
+        } else {
+            cache
+                .borrow_mut()
+                .index_venue_order_id(&cloid, &venue_id)
+                .unwrap();
+        }
+
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::Rejected(rejected))
             .unwrap();
-
-        let venue_id = VenueOrderId::new("353814045725294654");
 
         let mut report = OrderStatusReport::new(
             account_id,
@@ -1391,10 +2887,17 @@ mod tests {
         );
 
         let cache = cache.borrow();
-        assert_eq!(cache.client_order_id(&venue_id), None);
+        assert_eq!(
+            cache.client_order_id(&venue_id),
+            (!submitted).then_some(&cloid)
+        );
         assert!(order_applied(&cache, &report, &AppliedFills::default()));
 
         report.filled_qty = Quantity::from("0.001");
+        assert!(!order_applied(&cache, &report, &AppliedFills::default()));
+
+        report.filled_qty = Quantity::from("0.000");
+        report.account_id = AccountId::from("LIGHTER-999");
         assert!(!order_applied(&cache, &report, &AppliedFills::default()));
     }
 
