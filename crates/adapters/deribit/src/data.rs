@@ -35,7 +35,7 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BarsResponse, BookResponse, CustomDataResponse, InstrumentResponse,
+            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed, InstrumentResponse,
             InstrumentsResponse, OptionChainReferencePriceResponse, RequestBars,
             RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
@@ -50,7 +50,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    AtomicMap, AtomicSet, Params,
+    AtomicMap, AtomicSet, Params, UUID4,
     datetime::datetime_to_unix_nanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -222,6 +222,69 @@ impl DeribitDataClient {
         if let Err(e) = self.command_tasks.spawn(future) {
             log::warn!("Skipping Deribit data command after shutdown began: {e}");
         }
+    }
+
+    fn spawn_request<F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    {
+        self.spawn_request_with_response(description, request_id, request, None, Ok)
+    }
+
+    fn spawn_request_with_response<T, F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: F,
+        publication_lock: Option<Arc<Mutex<()>>>,
+        respond: impl FnOnce(T) -> anyhow::Result<DataResponse> + Send + 'static,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let tasks = self.command_tasks.spawner()?;
+        let cancelled = tasks.cancellation_token();
+
+        // Retain ownership until submission decides whether a dropped task owes a completion
+        let completion = Arc::new(RequestCompletion {
+            request_id,
+            description,
+            sender: self.data_sender.clone(),
+            admitted: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+        });
+
+        let task_completion = Arc::clone(&completion);
+
+        tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit {description} cancelled")),
+                result = request => result,
+            };
+
+            // Serialize instrument responses with refresh updates on the same event channel
+            let publication = publication_lock.as_ref().filter(|_| result.is_ok());
+            let _guard = publication.map(|lock| lock.lock());
+
+            let result = result.and_then(|value| {
+                anyhow::ensure!(
+                    publication.is_none() || !cancelled.is_cancelled(),
+                    "Deribit {description} cancelled"
+                );
+                respond(value)
+            });
+
+            task_completion.complete(result);
+        })?;
+
+        completion.admitted.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn finish_tasks(&self) -> anyhow::Result<()> {
@@ -2003,16 +2066,10 @@ impl DataClient for DeribitDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        if request.start.is_some() {
+        let publish = request.start.is_none() && request.end.is_none();
+        if !publish {
             log::warn!(
-                "Requesting instruments for {:?} with specified `start` which has no effect",
-                request.venue
-            );
-        }
-
-        if request.end.is_some() {
-            log::warn!(
-                "Requesting instruments for {:?} with specified `end` which has no effect",
+                "Requesting instruments for {:?} with time bounds, which have no effect",
                 request.venue
             );
         }
@@ -2021,13 +2078,11 @@ impl DataClient for DeribitDataClient {
         let ws_client = self.ws_client.clone();
         let instruments_cache = Arc::clone(&self.instruments);
         let instruments_lock = Arc::clone(&self.instruments_lock);
-        let cancellation = self.command_tasks.cancellation_token();
         let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
-        let publish = request.start.is_none() && request.end.is_none();
         let params = request.params;
         let clock = self.clock;
         let venue = *DERIBIT_VENUE;
@@ -2039,8 +2094,9 @@ impl DataClient for DeribitDataClient {
             self.config.product_types.clone()
         };
 
-        self.spawn_command(async move {
+        let fetch = async move {
             let mut all_instruments = Vec::new();
+            let mut failures = Vec::new();
 
             for product_type in &product_types {
                 log::debug!(
@@ -2061,47 +2117,64 @@ impl DataClient for DeribitDataClient {
                         all_instruments.extend(instruments);
                     }
                     Err(e) => {
-                        log::error!("Failed to fetch instruments for ANY/{product_type:?}: {e:?}");
+                        let failure = format!("ANY/{product_type:?}: {e:#}");
+                        failures.push(failure);
                     }
                 }
             }
 
-            let _guard = instruments_lock.lock();
+            let failure = (!failures.is_empty()).then(|| {
+                let failures = failures.join("; ");
+                format!("failed to request Deribit instruments: {failures}")
+            });
 
-            if cancellation.is_cancelled() {
-                return;
+            if let Some(reason) = &failure
+                && all_instruments.is_empty()
+            {
+                anyhow::bail!("{reason}");
             }
 
-            let current = cache_fetched_instruments(
-                &mut all_instruments,
-                &instruments_cache,
-                &http_client,
-                ws_client.as_ref(),
-                publish,
-            );
+            Ok((http_client, all_instruments, failure))
+        };
 
-            if publish {
-                publish_instruments(current, &sender);
-            }
+        let respond =
+            move |(http_client, mut all_instruments, failure): (_, Vec<InstrumentAny>, _)| {
+                let current = cache_fetched_instruments(
+                    &mut all_instruments,
+                    &instruments_cache,
+                    &http_client,
+                    ws_client.as_ref(),
+                    publish,
+                );
 
-            // Send response with all collected instruments
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
-                request_id,
-                client_id,
-                venue,
-                all_instruments,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
+                if publish {
+                    publish_instruments(current, &sender);
+                }
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-        });
+                let response = InstrumentsResponse::new(
+                    request_id,
+                    client_id,
+                    venue,
+                    all_instruments,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                );
 
-        Ok(())
+                match failure {
+                    Some(reason) => Err(PartialInstruments { reason, response }.into()),
+                    None => Ok(DataResponse::Instruments(response)),
+                }
+            };
+
+        self.spawn_request_with_response(
+            "instruments request",
+            request_id,
+            fetch,
+            Some(instruments_lock),
+            respond,
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -2125,7 +2198,6 @@ impl DataClient for DeribitDataClient {
         let ws_client = self.ws_client.clone();
         let instruments_cache = Arc::clone(&self.instruments);
         let instruments_lock = Arc::clone(&self.instruments_lock);
-        let cancellation = self.command_tasks.cancellation_token();
         let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
@@ -2135,56 +2207,50 @@ impl DataClient for DeribitDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            match http_client
+        let fetch = async move {
+            let instrument = http_client
                 .request_instrument(instrument_id)
                 .await
-                .context("failed to request instrument from Deribit")
-            {
-                Ok(mut instrument) => {
-                    log::debug!("Successfully fetched instrument: {instrument_id}");
+                .with_context(|| format!("failed to request Deribit instrument {instrument_id}"))?;
+            log::debug!("Successfully fetched instrument: {instrument_id}");
 
-                    let _guard = instruments_lock.lock();
+            Ok((http_client, instrument))
+        };
 
-                    if cancellation.is_cancelled() {
-                        return;
-                    }
+        let respond = move |(http_client, mut instrument)| {
+            let current = cache_fetched_instruments(
+                std::slice::from_mut(&mut instrument),
+                &instruments_cache,
+                &http_client,
+                ws_client.as_ref(),
+                publish,
+            );
 
-                    let current = cache_fetched_instruments(
-                        std::slice::from_mut(&mut instrument),
-                        &instruments_cache,
-                        &http_client,
-                        ws_client.as_ref(),
-                        publish,
-                    );
-
-                    if publish {
-                        publish_instruments(current, &sender);
-                    }
-
-                    // Send response
-                    let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                        request_id,
-                        client_id,
-                        instrument.id(),
-                        instrument,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    )));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instrument response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Instrument request failed for {instrument_id}: {e:?}");
-                }
+            if publish {
+                publish_instruments(current, &sender);
             }
-        });
 
-        Ok(())
+            let response = InstrumentResponse::new(
+                request_id,
+                client_id,
+                instrument.id(),
+                instrument,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            );
+
+            Ok(DataResponse::Instrument(Box::new(response)))
+        };
+
+        self.spawn_request_with_response(
+            "instrument request",
+            request_id,
+            fetch,
+            Some(instruments_lock),
+            respond,
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -2192,7 +2258,6 @@ impl DataClient for DeribitDataClient {
         self.validate_public_trades(instrument_id)?;
 
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2203,33 +2268,25 @@ impl DataClient for DeribitDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            match http_client
+        self.spawn_request("trade request", request_id, async move {
+            let trades = http_client
                 .request_trades(instrument_id, start, end, limit)
                 .await
-                .context("failed to request trades from Deribit")
-            {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .with_context(|| format!("failed to request Deribit trades for {instrument_id}"))?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Trades request failed for {instrument_id}: {e:?}"),
-            }
-        });
+            let response = TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                trades,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            );
 
-        Ok(())
+            Ok(DataResponse::Trades(response))
+        })
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -2238,7 +2295,6 @@ impl DataClient for DeribitDataClient {
         self.validate_public_trades(bar_type.instrument_id())?;
 
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2249,84 +2305,66 @@ impl DataClient for DeribitDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            match http_client
+        self.spawn_request("bar request", request_id, async move {
+            let bars = http_client
                 .request_bars(bar_type, start, end, limit)
                 .await
-                .context("failed to request bars from Deribit")
-            {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .with_context(|| format!("failed to request Deribit bars for {bar_type}"))?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bars request failed for {bar_type}: {e:?}"),
-            }
-        });
+            let response = BarsResponse::new(
+                request_id,
+                client_id,
+                bar_type,
+                bars,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            );
 
-        Ok(())
+            Ok(DataResponse::Bars(response))
+        })
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let depth = request.depth.map(|n| n.get() as u32);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            match http_client
+        self.spawn_request("book snapshot request", request_id, async move {
+            let book = http_client
                 .request_book_snapshot(instrument_id, depth)
                 .await
-                .context("failed to request book snapshot from Deribit")
-            {
-                Ok(book) => {
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .with_context(|| {
+                    format!("failed to request Deribit book snapshot for {instrument_id}")
+                })?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Book snapshot request failed for {instrument_id}: {e:?}");
-                }
-            }
-        });
+            let response = BookResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                book,
+                None,
+                None,
+                clock.get_time_ns(),
+                params,
+            );
 
-        Ok(())
+            Ok(DataResponse::Book(response))
+        })
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != Self::BOOK_SUMMARY_TYPE_NAME {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Deribit custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
 
         let currency = Self::book_summary_metadata_currency(&request.data_type)?;
@@ -2334,7 +2372,6 @@ impl DataClient for DeribitDataClient {
         let kind_str = kind.as_deref().unwrap_or("option").to_string();
         let data_type = Self::book_summary_data_type(&currency, &kind_str);
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id;
         let params = request.params;
@@ -2345,69 +2382,44 @@ impl DataClient for DeribitDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
+        self.spawn_request("book summary request", request_id, async move {
             log::debug!(
                 "Requesting Deribit book summaries for currency={currency} kind={kind_str}"
             );
 
-            match http_client
+            let summaries = http_client
                 .request_book_summaries_kind(&currency, Some(&kind_str))
                 .await
-            {
-                Ok(summaries) => {
-                    let ts = clock.get_time_ns();
-                    let data: Vec<CustomData> = summaries
-                        .into_iter()
-                        .map(|raw| {
-                            CustomData::new(
-                                Arc::new(DeribitBookSummary::from_raw(raw, ts)),
-                                data_type.clone(),
-                            )
-                        })
-                        .collect();
+                .with_context(|| {
+                    format!("failed to request Deribit book summaries for {currency}/{kind_str}")
+                })?;
 
-                    let response = DataResponse::Data(CustomDataResponse::new(
-                        request_id,
-                        client_id,
-                        Some(venue),
-                        data_type,
-                        data,
-                        start_nanos,
-                        end_nanos,
-                        ts,
-                        params,
-                    ));
+            let ts = clock.get_time_ns();
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book summary response: {e}");
-                    }
-                }
-                Err(e) => {
-                    // Empty response keeps request correlation closed for strategy waiters.
-                    log::error!(
-                        "Book summary request failed for currency={currency} kind={kind_str}: {e:?}"
-                    );
-                    let ts = clock.get_time_ns();
-                    let response = DataResponse::Data(CustomDataResponse::new(
-                        request_id,
-                        client_id,
-                        Some(venue),
-                        data_type,
-                        Vec::<CustomData>::new(),
-                        start_nanos,
-                        end_nanos,
-                        ts,
-                        params,
-                    ));
+            let data: Vec<CustomData> = summaries
+                .into_iter()
+                .map(|raw| {
+                    CustomData::new(
+                        Arc::new(DeribitBookSummary::from_raw(raw, ts)),
+                        data_type.clone(),
+                    )
+                })
+                .collect();
 
-                    if let Err(send_err) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send empty book summary response: {send_err}");
-                    }
-                }
-            }
-        });
+            let response = CustomDataResponse::new(
+                request_id,
+                client_id,
+                Some(venue),
+                data_type,
+                data,
+                start_nanos,
+                end_nanos,
+                ts,
+                params,
+            );
 
-        Ok(())
+            Ok(DataResponse::Data(response))
+        })
     }
 
     fn request_option_chain_reference_price(
@@ -2465,6 +2477,62 @@ impl DataClient for DeribitDataClient {
         });
 
         Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct PartialInstruments {
+    reason: String,
+    response: InstrumentsResponse,
+}
+
+struct RequestCompletion {
+    request_id: UUID4,
+    description: &'static str,
+    sender: EventSender<DataEvent>,
+    admitted: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl RequestCompletion {
+    fn complete(&self, result: anyhow::Result<DataResponse>) {
+        self.completed.store(true, Ordering::Relaxed);
+
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(e) => {
+                let reason = format!("{e:#}");
+                let response = e
+                    .downcast::<PartialInstruments>()
+                    .ok()
+                    .map(|partial| DataResponse::Instruments(partial.response));
+                DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: self.request_id,
+                    reason,
+                    response,
+                })
+            }
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete Deribit {} {}: {e}",
+                self.description,
+                self.request_id
+            );
+        }
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if *self.admitted.get_mut() && !*self.completed.get_mut() {
+            self.complete(Err(anyhow::anyhow!(
+                "Deribit {} dropped before completion",
+                self.description
+            )));
+        }
     }
 }
 

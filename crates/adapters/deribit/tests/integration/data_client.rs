@@ -19,14 +19,17 @@
 //! parsing to event emission via the data event channel.
 
 use std::{
+    future::Future,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
+    pin::pin,
+    process::Command,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Wake, Waker},
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -46,15 +49,18 @@ use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
     enums::Environment,
-    live::runner::{replace_data_event_sender, replace_system_event_sender, set_data_event_sender},
+    live::{
+        runner::{replace_data_event_sender, replace_system_event_sender, set_data_event_sender},
+        set_runtime,
+    },
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
             InstrumentResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
-            RequestInstrument, RequestOptionChainReferencePrice, RequestTrades, SubscribeBars,
-            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-            SubscriptionError, UnsubscribeTrades,
+            RequestInstrument, RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
+            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates,
+            SubscribeIndexPrices, SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes,
+            SubscribeTrades, SubscriptionError, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -225,10 +231,12 @@ struct TestServerState {
     get_instrument_request_count: Arc<AtomicUsize>,
     chart_request: Arc<Mutex<Option<GetTradingViewChartDataParams>>>,
     chart_ticks: Arc<Mutex<Option<Vec<u64>>>>,
+    response_overrides: Arc<Mutex<AHashMap<&'static str, Value>>>,
     ticker_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     // When set, public/get_instruments responds with this body instead of the fixture.
     instruments_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    fail_get_instruments_kind: Arc<Mutex<Option<&'static str>>>,
     // When set, public/get_instruments waits for a permit after counting the request.
     instruments_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     get_instruments_request_count: Arc<AtomicUsize>,
@@ -301,6 +309,11 @@ async fn handle_jsonrpc_request(
     let id = request.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
     let params = request.get("params").cloned();
 
+    if let Some(mut response) = state.response_overrides.lock().get(method).cloned() {
+        response["id"] = json!(id);
+        return Json(response).into_response();
+    }
+
     match method {
         "public/get_instruments" => handle_get_instruments(&state, id, params).await,
         "public/get_combos" => handle_get_combos(&state, id).await,
@@ -309,27 +322,7 @@ async fn handle_jsonrpc_request(
             data["id"] = json!(id);
             Json(data).into_response()
         }
-        "public/get_tradingview_chart_data" => {
-            *state.chart_request.lock() = Some(serde_json::from_value(params.unwrap()).unwrap());
-            let mut data = load_json("http_get_tradingview_chart_data.json");
-            data["id"] = json!(id);
-
-            let minute_ms = 60_000;
-            let now = jiff::Timestamp::now().as_millisecond();
-            let open = now - now.rem_euclid(minute_ms);
-            let result = &mut data["result"];
-            if let Some(ticks) = state.chart_ticks.lock().as_ref() {
-                result["ticks"] = json!(ticks);
-            }
-
-            result["ticks"].as_array_mut().unwrap().push(json!(open));
-            for field in ["open", "high", "low", "close", "volume", "cost"] {
-                let values = result[field].as_array_mut().unwrap();
-                values.push(values.last().unwrap().clone());
-            }
-
-            Json(data).into_response()
-        }
+        "public/get_tradingview_chart_data" => handle_chart_data(&state, id, params),
         "public/get_order_book" => {
             let mut data = load_json("http_get_order_book.json");
             data["id"] = json!(id);
@@ -418,6 +411,28 @@ async fn handle_jsonrpc_request(
         }))
         .into_response(),
     }
+}
+
+fn handle_chart_data(state: &TestServerState, id: u64, params: Option<Value>) -> Response {
+    *state.chart_request.lock() = Some(serde_json::from_value(params.unwrap()).unwrap());
+    let mut data = load_json("http_get_tradingview_chart_data.json");
+    data["id"] = json!(id);
+
+    let minute_ms = 60_000;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let open = now - now.rem_euclid(minute_ms);
+    let result = &mut data["result"];
+    if let Some(ticks) = state.chart_ticks.lock().as_ref() {
+        result["ticks"] = json!(ticks);
+    }
+
+    result["ticks"].as_array_mut().unwrap().push(json!(open));
+    for field in ["open", "high", "low", "close", "volume", "cost"] {
+        let values = result[field].as_array_mut().unwrap();
+        values.push(values.last().unwrap().clone());
+    }
+
+    Json(data).into_response()
 }
 
 async fn handle_get_combo_instrument(id: u64) -> Response {
@@ -513,6 +528,15 @@ async fn handle_get_instruments(
         .and_then(|p| p.get("kind"))
         .and_then(Value::as_str);
 
+    if kind.is_some() && kind == *state.fail_get_instruments_kind.lock() {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": 13020, "message": "Instrument is not available"}
+        }))
+        .into_response();
+    }
+
     let response = match (response, kind) {
         (None, Some("spot")) => {
             let routed = load_json("http_get_instrument_routed_spot.json");
@@ -540,27 +564,8 @@ async fn handle_get_instruments(
             let mut data = response.unwrap_or_else(|| load_json("http_get_instruments.json"));
             data["id"] = json!(id);
 
-            if let Some(result) = data.get_mut("result")
-                && let Some(instruments) = result.as_array_mut()
-            {
-                for inst in instruments {
-                    if inst.get("kind").and_then(|k| k.as_str()) == Some("future_combo")
-                        && inst.get("expiration_timestamp").is_none()
-                    {
-                        inst["expiration_timestamp"] = json!(1_767_225_600_000_i64);
-                    }
-                }
-            }
-
-            if let Some(kind) = kind
-                && let Some(result) = data.get_mut("result")
-                && let Some(instruments) = result.as_array_mut()
-            {
-                instruments.retain(|inst| {
-                    inst.get("kind")
-                        .and_then(|k| k.as_str())
-                        .is_some_and(|k| k == kind)
-                });
+            if let Some(instruments) = data.get_mut("result").and_then(Value::as_array_mut) {
+                prepare_instrument_rows(instruments, kind);
             }
 
             Json(data).into_response()
@@ -572,6 +577,21 @@ async fn handle_get_instruments(
             "testnet": true
         }))
         .into_response(),
+    }
+}
+
+fn prepare_instrument_rows(instruments: &mut Vec<Value>, kind: Option<&str>) {
+    if let Some(kind) = kind {
+        instruments
+            .retain(|instrument| instrument.get("kind").and_then(Value::as_str) == Some(kind));
+    }
+
+    for instrument in instruments {
+        if instrument.get("kind").and_then(Value::as_str) == Some("future_combo")
+            && instrument.get("expiration_timestamp").is_none()
+        {
+            instrument["expiration_timestamp"] = json!(1_767_225_600_000_i64);
+        }
     }
 }
 
@@ -990,6 +1010,186 @@ async fn test_option_chain_reference_price_response(
 }
 
 #[rstest]
+#[case::success(None, false, None, None, 1)]
+#[case::empty(None, true, None, None, 0)]
+#[case::failure(Some("future"), false, None, None, 0)]
+#[case::partial(Some("option"), false, None, None, 1)]
+#[case::start_bound(None, false, Some(1_766_483_460_000), None, 1)]
+#[case::end_bound(None, false, None, Some(1_766_483_700_000), 1)]
+#[tokio::test]
+async fn test_data_client_request_instruments_completion(
+    #[case] failing_kind: Option<&'static str>,
+    #[case] empty: bool,
+    #[case] start: Option<i64>,
+    #[case] end: Option<i64>,
+    #[case] expected_rows: usize,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let mut config = create_test_config(addr);
+    if failing_kind == Some("option") {
+        config.product_types = vec![DeribitProductType::Option, DeribitProductType::Future];
+    }
+
+    *state.fail_get_instruments_kind.lock() = failing_kind;
+
+    let mut rows = instrument_rows();
+    rows.retain(|row| !empty && row["instrument_name"] == "BTC-PERPETUAL");
+    *state.instruments_response.lock().await = Some(instruments_body(&rows));
+    let client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    let request_id = UUID4::new();
+    let start = start.map(|ms| jiff::Timestamp::from_millisecond(ms).unwrap());
+    let end = end.map(|ms| jiff::Timestamp::from_millisecond(ms).unwrap());
+
+    let request = RequestInstruments::new(
+        start,
+        end,
+        None,
+        Some(*DERIBIT_VENUE),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instruments(request).unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let expected_publications = if start.is_some() || end.is_some() {
+        0
+    } else {
+        expected_rows
+    };
+
+    let mut events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert_eq!(events.len(), expected_publications + 1);
+    let event = events.pop().unwrap();
+    let response = match (event, failing_kind) {
+        (DataEvent::Response(response), None) => Some(response),
+        (DataEvent::RequestFailed(failure), Some(kind)) => {
+            let kind = if kind == "option" { "Option" } else { "Future" };
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(
+                failure.reason,
+                format!(
+                    "failed to request Deribit instruments: ANY/{kind}: Deribit error 13020: Instrument is not available"
+                ),
+            );
+            failure.response
+        }
+        (event, _) => panic!("unexpected instrument completion: {event:?}"),
+    };
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    assert_eq!(
+        state.get_instruments_request_count.load(Ordering::SeqCst),
+        if failing_kind == Some("option") { 2 } else { 1 },
+    );
+    assert_eq!(
+        client.instruments.contains_key(&instrument_id),
+        expected_publications == 1
+    );
+
+    if failing_kind == Some("future") {
+        assert!(response.is_none());
+        return;
+    }
+
+    let Some(DataResponse::Instruments(response)) = response else {
+        panic!("expected instruments payload, was {response:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *DERIBIT_CLIENT_ID);
+    assert_eq!(response.venue, *DERIBIT_VENUE);
+    assert_eq!(response.start, start.map(UnixNanos::from));
+    assert_eq!(response.end, end.map(UnixNanos::from));
+    assert_eq!(response.params, None);
+    assert_eq!(
+        response.data.iter().map(Instrument::id).collect::<Vec<_>>(),
+        vec![instrument_id; expected_rows],
+    );
+
+    if expected_publications == 1 {
+        let [DataEvent::Data(Data::Instrument(published))] = events.as_slice() else {
+            panic!("expected one instrument publication, was {events:?}");
+        };
+
+        assert_eq!(published.id(), instrument_id);
+        assert_eq!(published.ts_init(), response.data[0].ts_init());
+        assert_eq!(
+            published.price_increment(),
+            response.data[0].price_increment()
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_instruments_shutdown_and_refusal() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *state.instruments_gate.lock().await = Some(Arc::clone(&gate));
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let request_id = UUID4::new();
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        None,
+        Some(*DERIBIT_VENUE),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instruments(request.clone()).unwrap();
+    wait_until_async(
+        || async { state.get_instruments_request_count.load(Ordering::SeqCst) == 1 },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    client.stop().unwrap();
+    let refused_id = UUID4::new();
+
+    let refused = RequestInstruments {
+        request_id: refused_id,
+        ..request
+    };
+
+    let refusal = client.request_instruments(refused);
+    client.disconnect().await.unwrap();
+    gate.add_permits(1);
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected only the accepted request failure, was {events:?}");
+    };
+
+    assert_eq!(
+        refusal.unwrap_err().to_string(),
+        "task group admission is closed"
+    );
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, "Deribit instruments request cancelled");
+    assert!(failure.response.is_none());
+    assert!(client.instruments.load().is_empty());
+    assert_eq!(
+        state.get_instruments_request_count.load(Ordering::SeqCst),
+        1
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_data_client_request_instrument_refetches_when_cached() {
     let (addr, state) = start_test_server().await.unwrap();
@@ -1043,13 +1243,14 @@ async fn test_data_client_request_instrument_refetches_when_cached() {
 
     state.fail_get_instrument.store(true, Ordering::Relaxed);
 
+    let second_request_id = UUID4::new();
     client
         .request_instrument(RequestInstrument::new(
             instrument_id,
             None,
             None,
             Some(*DERIBIT_CLIENT_ID),
-            UUID4::new(),
+            second_request_id,
             UnixNanos::default(),
             None,
         ))
@@ -1065,9 +1266,231 @@ async fn test_data_client_request_instrument_refetches_when_cached() {
     .await;
 
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one failed refetch, was {events:?}");
+    };
+
+    assert_eq!(failure.request_id, second_request_id);
+    assert_eq!(
+        failure.reason,
+        "failed to request Deribit instrument BTC-PERPETUAL.DERIBIT: Deribit error 13020: Instrument is not available",
+    );
+    assert!(failure.response.is_none());
+}
+
+struct InstrumentEventWake {
+    receiver: Weak<Mutex<tokio::sync::mpsc::UnboundedReceiver<DataEvent>>>,
+    instruments_lock: Arc<Mutex<()>>,
+    observations: tokio::sync::mpsc::UnboundedSender<(DataEvent, bool)>,
+}
+
+impl Wake for InstrumentEventWake {
+    fn wake(self: Arc<Self>) {
+        let Some(receiver) = self.receiver.upgrade() else {
+            return;
+        };
+
+        // The channel wakes inline during enqueue, before the publishing task can release its lock
+        let waker = Waker::from(Arc::clone(&self));
+        let mut receiver = receiver.lock();
+        let mut cx = Context::from_waker(&waker);
+
+        // Drain inline so a cooperative yield cannot wake this observer while it holds its lock
+        let drain = std::future::poll_fn(|cx| {
+            while let Poll::Ready(Some(event)) = receiver.poll_recv(cx) {
+                let publication_locked = self.instruments_lock.try_lock().is_none();
+                let _ = self.observations.send((event, publication_locked));
+            }
+
+            Poll::Ready(())
+        });
+
+        let _ = pin!(tokio::task::unconstrained(drain)).poll(&mut cx);
+    }
+}
+
+#[rstest]
+#[case::single(false)]
+#[case::bulk(true)]
+#[tokio::test]
+async fn test_data_client_request_instrument_completion_preserves_publication_order(
+    #[case] bulk: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let mut rows = instrument_rows();
+    rows.retain(|row| row["instrument_name"] == "BTC-PERPETUAL");
+    *state.instruments_response.lock().await = Some(instruments_body(&rows));
+
+    let receiver = Arc::new(Mutex::new(rx));
+    let (observation_tx, mut observation_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let wake = Arc::new(InstrumentEventWake {
+        receiver: Arc::downgrade(&receiver),
+        instruments_lock: Arc::clone(&client.instruments_lock),
+        observations: observation_tx,
+    });
+
+    let waker = Waker::from(wake);
     assert!(
-        instrument_response(&events).is_none(),
-        "request_instrument must not emit a stale cached response when Deribit returns an error; events were: {events:?}",
+        receiver
+            .lock()
+            .poll_recv(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let request_id = UUID4::new();
+
+    if bulk {
+        let request = RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*DERIBIT_VENUE),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.request_instruments(request).unwrap();
+    } else {
+        let request = RequestInstrument::new(
+            instrument_id,
+            None,
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.request_instrument(request).unwrap();
+    }
+
+    let observations = tokio::time::timeout(TEST_TIMEOUT, async {
+        [
+            observation_rx.recv().await.unwrap(),
+            observation_rx.recv().await.unwrap(),
+        ]
+    })
+    .await
+    .unwrap();
+
+    let [
+        (DataEvent::Data(Data::Instrument(instrument)), published_locked),
+        (DataEvent::Response(response), completed_locked),
+    ] = &observations
+    else {
+        panic!("expected instrument publication and terminal response, was {observations:?}");
+    };
+
+    assert_eq!(instrument.id(), instrument_id);
+    assert_eq!(*response.correlation_id(), request_id);
+    assert!(
+        *published_locked,
+        "instrument publication must hold the refresh lock"
+    );
+    assert!(
+        *completed_locked,
+        "terminal response must hold the refresh lock"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_forced_shutdown_before_poll() {
+    const CHILD: &str = "DERIBIT_REQUEST_SHUTDOWN_TEST_CHILD";
+
+    // Isolate the global runtime so the test can hold its only worker before admission
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                concat!(
+                    module_path!(),
+                    "::test_data_client_request_forced_shutdown_before_poll"
+                )
+                .trim_start_matches("nautilus_deribit::"),
+            )
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "request shutdown child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    set_runtime(runtime).unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let blocker = handle.spawn(async move {
+        started_tx.send(()).unwrap();
+        release_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+    });
+
+    tokio::time::timeout(TEST_TIMEOUT, started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let request_id = UUID4::new();
+
+    let request = RequestInstrument::new(
+        InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+        None,
+        None,
+        Some(*DERIBIT_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instrument(request).unwrap();
+    assert_eq!(client.command_tasks.len(), 1);
+
+    client.command_tasks.abort();
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    client
+        .command_tasks
+        .finish_shutdown(TEST_TIMEOUT, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one failed request, was {events:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        "Deribit instrument request dropped before completion"
+    );
+    assert!(failure.response.is_none());
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        0
     );
 }
 
@@ -3030,7 +3453,7 @@ async fn test_data_client_request_book_summaries_defaults_kind_and_uppercases_cu
 
 #[rstest]
 #[tokio::test]
-async fn test_data_client_request_data_ignores_unsupported_custom_type() {
+async fn test_data_client_request_data_rejects_unsupported_custom_type() {
     let (addr, _state) = start_test_server().await.unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
@@ -3052,7 +3475,10 @@ async fn test_data_client_request_data_ignores_unsupported_custom_type() {
         UnixNanos::default(),
         None,
     ));
-    assert!(result.is_ok(), "unsupported type is soft-ignored");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Unsupported Deribit custom data request: NotADeribitType",
+    );
     assert!(client.command_tasks.all_finished());
     assert_eq!(
         rx.try_recv().unwrap_err(),
@@ -3060,6 +3486,200 @@ async fn test_data_client_request_data_ignores_unsupported_custom_type() {
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::book(
+    "public/get_order_book",
+    "failed to request Deribit book snapshot for BTC-PERPETUAL.DERIBIT"
+)]
+#[case::trades(
+    "public/get_last_trades_by_instrument_and_time",
+    "failed to request Deribit trades for BTC-PERPETUAL.DERIBIT"
+)]
+#[case::bars(
+    "public/get_tradingview_chart_data",
+    "failed to request Deribit bars for BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL"
+)]
+#[case::summaries(
+    "public/get_book_summary_by_currency",
+    "failed to request Deribit book summaries for BTC/option"
+)]
+#[tokio::test]
+async fn test_data_client_request_market_data_completion(
+    #[case] method: &'static str,
+    #[case] failure_context: &str,
+    #[values(false, true)] venue_error: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let client_id = *DERIBIT_CLIENT_ID;
+    let client = DeribitDataClient::new(client_id, create_test_config(addr)).unwrap();
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let bar_type = BarType::from("BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL");
+
+    let instrument = client
+        .http_client
+        .request_instrument(instrument_id)
+        .await
+        .unwrap();
+    client.http_client.cache_instruments(&[instrument]);
+
+    let response = if venue_error {
+        json!({
+            "jsonrpc": "2.0",
+            "error": {"code": 13020, "message": "Instrument is not available"}
+        })
+    } else {
+        let result = match method {
+            "public/get_order_book" => load_json("http_get_order_book.json")["result"].clone(),
+            "public/get_last_trades_by_instrument_and_time" => {
+                json!({"has_more": false, "trades": []})
+            }
+            "public/get_tradingview_chart_data" => json!({
+                "status": "no_data",
+                "ticks": [],
+                "open": [],
+                "high": [],
+                "low": [],
+                "close": [],
+                "volume": [],
+                "cost": [],
+            }),
+            "public/get_book_summary_by_currency" => json!([]),
+            _ => unreachable!("unexpected market data method {method}"),
+        };
+
+        json!({"jsonrpc": "2.0", "result": result})
+    };
+
+    state.response_overrides.lock().insert(method, response);
+
+    let start = jiff::Timestamp::from_millisecond(1_766_483_460_000).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_766_483_700_000).unwrap();
+    let request_id = UUID4::new();
+    let params = Params::new([("request_tag".to_string(), json!("market-data"))].into());
+    let ts = UnixNanos::from(42);
+
+    match method {
+        "public/get_order_book" => client.request_book_snapshot(RequestBookSnapshot::new(
+            instrument_id,
+            NonZeroUsize::new(20),
+            Some(client_id),
+            request_id,
+            ts,
+            Some(params.clone()),
+        )),
+        "public/get_last_trades_by_instrument_and_time" => {
+            client.request_trades(RequestTrades::new(
+                instrument_id,
+                Some(start),
+                Some(end),
+                NonZeroUsize::new(9),
+                Some(client_id),
+                request_id,
+                ts,
+                Some(params.clone()),
+            ))
+        }
+        "public/get_tradingview_chart_data" => client.request_bars(RequestBars::new(
+            bar_type,
+            Some(start),
+            Some(end),
+            NonZeroUsize::new(9),
+            Some(client_id),
+            request_id,
+            ts,
+            Some(params.clone()),
+        )),
+        "public/get_book_summary_by_currency" => client.request_data(RequestCustomData::new(
+            client_id,
+            book_summary_data_type("btc", "option"),
+            Some(start),
+            Some(end),
+            None,
+            request_id,
+            ts,
+            Some(params.clone()),
+        )),
+        _ => unreachable!("unexpected market data method {method}"),
+    }
+    .unwrap();
+
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    if venue_error {
+        let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+            panic!("expected one failed {method} request, was {events:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            format!("{failure_context}: Deribit error 13020: Instrument is not available"),
+        );
+        assert!(failure.response.is_none());
+        return;
+    }
+
+    let [DataEvent::Response(response)] = events.as_slice() else {
+        panic!("expected one {method} response, was {events:?}");
+    };
+
+    assert_eq!(*response.correlation_id(), request_id);
+    assert_eq!(*response.client_id(), client_id);
+    assert_eq!(response.params(), Some(&params));
+
+    let expected_bounds = if method == "public/get_order_book" {
+        (None, None)
+    } else {
+        (Some(UnixNanos::from(start)), Some(UnixNanos::from(end)))
+    };
+
+    assert_eq!((response.start(), response.end()), expected_bounds);
+
+    match (method, response) {
+        ("public/get_order_book", DataResponse::Book(response)) => {
+            assert_eq!(response.instrument_id, instrument_id);
+            assert_eq!(
+                response.data.best_bid_price().unwrap().as_decimal(),
+                dec!(87002.5)
+            );
+            assert_eq!(
+                response.data.best_bid_size().unwrap().as_decimal(),
+                dec!(199190)
+            );
+            assert_eq!(
+                response.data.best_ask_price().unwrap().as_decimal(),
+                dec!(87003)
+            );
+            assert_eq!(
+                response.data.best_ask_size().unwrap().as_decimal(),
+                dec!(125090)
+            );
+        }
+        ("public/get_last_trades_by_instrument_and_time", DataResponse::Trades(response)) => {
+            assert_eq!(response.instrument_ids.as_slice(), [instrument_id]);
+            assert_eq!(response.data.len(), 0);
+        }
+        ("public/get_tradingview_chart_data", DataResponse::Bars(response)) => {
+            assert_eq!(response.bar_type, bar_type);
+            assert_eq!(response.data.len(), 0);
+        }
+        ("public/get_book_summary_by_currency", DataResponse::Data(response)) => {
+            assert_eq!(response.venue, Some(*DERIBIT_VENUE));
+            assert_eq!(response.data_type.identifier(), Some("BTC:option"));
+            let items = response.data.downcast_ref::<Vec<CustomData>>().unwrap();
+            assert_eq!(items.len(), 0);
+        }
+        _ => panic!("unexpected {method} payload: {response:?}"),
+    }
 }
 
 #[rstest]
@@ -3188,14 +3808,28 @@ async fn test_scheduled_instrument_refresh_publishes_and_caches_definitions(
             .subscribe_quotes(subscribe_quotes(listing_id))
             .is_err()
     );
-    client
-        .request_book_snapshot(book_snapshot(listing_id))
-        .unwrap();
+    let snapshot = book_snapshot(listing_id);
+    let request_id = snapshot.request_id;
+    client.request_book_snapshot(snapshot).unwrap();
     wait_until_async(
         || async { client.command_tasks.all_finished() },
         TEST_TIMEOUT,
     )
     .await;
+
+    let event = rx.try_recv().unwrap();
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected snapshot failure before instrument refresh, was {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        "failed to request Deribit book snapshot for BTC-27JUN25.DERIBIT: instrument not found in cache: BTC-27JUN25.DERIBIT",
+    );
+    assert!(failure.response.is_none());
+
     let mut rows = instrument_rows();
     instrument_row_mut(&mut rows, "BTC-PERPETUAL")["tick_size"] = json!(1.0);
     let mut listing = instrument_row_mut(&mut rows, "BTC-27DEC24").clone();

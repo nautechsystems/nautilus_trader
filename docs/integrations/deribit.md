@@ -350,12 +350,18 @@ Order book data remains available.
 
 | Nautilus request             | Deribit endpoint                                | Notes                                               |
 | ---------------------------- | ----------------------------------------------- | --------------------------------------------------- |
+| Instrument                   | `public/get_instrument`                         | Uses the symbol from a single `InstrumentId`.       |
 | Instruments                  | `public/get_instruments`                        | Scoped to the configured `product_types`.           |
 | Trades                       | `public/get_last_trades_by_instrument_and_time` | Accepts combo instrument names.                     |
 | Bars                         | `public/get_tradingview_chart_data`             | See [Bars](#bars).                                  |
 | Book snapshot                | `public/get_order_book`                         | Requires the instrument in the client cache.        |
 | Option-chain reference price | `public/ticker`                                 | Used internally to bootstrap dynamic strike ranges. |
 | `DeribitBookSummary`         | `public/get_book_summary_by_currency`           | Custom data; see [Book summaries](#book-summaries). |
+
+The adapter completes each accepted instrument lookup, bulk instrument request, trade request, bar
+request, book snapshot, and book summary request once with its original request ID. If a lookup for a
+configured product type fails, the bulk instrument response carries any usable instruments in `data`
+along with `failure_reason`. See [Historical completion](../concepts/actors.md#historical-completion).
 
 ### Notification coalescing
 
@@ -565,7 +571,7 @@ Request `DeribitBookSummary` custom data to fetch one bulk snapshot filtered by 
 kind. Each response item includes the Nautilus instrument ID, implied volatility, open interest,
 prices, volume, and other fields returned by `public/get_book_summary_by_currency`.
 
-The actor or strategy receives the complete response through one `on_historical_data` callback.
+On success, the actor or strategy receives one `on_historical_data` callback.
 Each item is a `CustomData` wrapper containing a `DeribitBookSummary` in its `data` field:
 
 ```python
@@ -597,9 +603,12 @@ def on_historical_data(self, data: list[CustomData]) -> None:
 
 The `currency` metadata field is required. The optional `kind` field defaults to `option`.
 Decimal-backed venue fields, such as `mark_iv` and `open_interest`, are exposed to Python as strings
-or `None`. An empty response invokes `on_historical_data` once with an empty list. A failed venue
-request also invokes the callback with an empty list after logging an error. A request rejected
-before it reaches the venue, such as one missing `currency`, produces no callback.
+or `None`.
+
+- When Deribit returns an empty result, `on_historical_data` receives an empty list, followed by
+  `on_data_response`.
+- Venue errors, adapter shutdown cancellations, and adapter rejections such as missing `currency`
+  skip `on_historical_data`. The `on_data_response` hook receives `data=None` with `failure_reason` set.
 
 ### Volatility index
 
