@@ -83,8 +83,9 @@ use crate::{
         bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
         consts::{
             BINANCE_PARTIAL_BOOK_DEPTH,
-            BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE, BINANCE_VENUE,
-            BINANCE_WS_HEARTBEAT_SECS,
+            BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
+            BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
+            BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
         credential::resolve_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
@@ -219,7 +220,10 @@ impl BinanceSpotDataClient {
             // SBE streams require Ed25519 authentication
             BinanceSpotMarketDataMode::Sbe => SpotWsClient::Sbe(
                 BinanceSpotWebSocketClient::new(
-                    config.base_url_ws.clone(),
+                    Some(resolve_spot_sbe_ws_url(
+                        config.base_url_ws.clone(),
+                        config.environment,
+                    )),
                     creds.as_ref().map(|(k, _)| k.clone()),
                     creds.as_ref().map(|(_, s)| s.clone()),
                     Some(BINANCE_WS_HEARTBEAT_SECS),
@@ -2340,6 +2344,17 @@ impl SpotWsClient {
     }
 }
 
+fn resolve_spot_sbe_ws_url(base_url_ws: Option<String>, environment: BinanceEnvironment) -> String {
+    base_url_ws.unwrap_or_else(|| {
+        match environment {
+            BinanceEnvironment::Live => BINANCE_SPOT_SBE_WS_URL,
+            BinanceEnvironment::Testnet => BINANCE_SPOT_SBE_WS_TESTNET_URL,
+            BinanceEnvironment::Demo => BINANCE_SPOT_SBE_WS_DEMO_URL,
+        }
+        .to_string()
+    })
+}
+
 fn resolve_spot_json_ws_url(
     base_url_ws: Option<String>,
     environment: BinanceEnvironment,
@@ -2402,7 +2417,7 @@ mod tests {
         BinanceBookError, BinanceDepth, BinanceEnvironment, BinanceSpotDataClient,
         BinanceSpotHttpError, BinanceSpotMarketDataMode, SNAPSHOT_DEPTH,
         SNAPSHOT_WEIGHT_PER_MINUTE, depth_request_weight, depth_snapshot_error,
-        parse_spot_depth_snapshot, resolve_spot_json_ws_url,
+        parse_spot_depth_snapshot, resolve_spot_json_ws_url, resolve_spot_sbe_ws_url,
     };
     use crate::{
         book::{
@@ -2411,7 +2426,9 @@ mod tests {
         },
         common::{
             consts::{
-                BINANCE_CLIENT_ID, BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE, BINANCE_SPOT_WS_URL,
+                BINANCE_CLIENT_ID, BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE,
+                BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL,
+                BINANCE_SPOT_SBE_WS_URL, BINANCE_SPOT_WS_URL,
             },
             websocket::chain_command,
         },
@@ -2777,6 +2794,56 @@ mod tests {
         assert_eq!(
             BinanceSpotMarketDataMode::default(),
             BinanceSpotMarketDataMode::Sbe
+        );
+    }
+
+    #[rstest]
+    #[case::live(BinanceEnvironment::Live, "wss://stream-sbe.binance.com")]
+    #[case::testnet(BinanceEnvironment::Testnet, "wss://stream-sbe.testnet.binance.vision")]
+    #[case::demo(BinanceEnvironment::Demo, "wss://demo-stream-sbe.binance.com")]
+    fn test_new_sbe_client_uses_environment_url(
+        #[case] environment: BinanceEnvironment,
+        #[case] expected_origin: &str,
+    ) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let config = BinanceDataClientConfig {
+            environment,
+            api_key: Some("test-api-key".into()),
+            api_secret: Some(
+                "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g".into(),
+            ),
+            ..Default::default()
+        };
+
+        let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
+        let debug = format!("{:?}", client.ws_client);
+
+        assert!(
+            debug.contains(&format!("url: {expected_origin:?}")),
+            "unexpected client: {debug}"
+        );
+    }
+
+    #[rstest]
+    #[case::live(BinanceEnvironment::Live, BINANCE_SPOT_SBE_WS_URL)]
+    #[case::testnet(BinanceEnvironment::Testnet, BINANCE_SPOT_SBE_WS_TESTNET_URL)]
+    #[case::demo(BinanceEnvironment::Demo, BINANCE_SPOT_SBE_WS_DEMO_URL)]
+    fn test_resolve_spot_sbe_ws_url_uses_environment_default(
+        #[case] environment: BinanceEnvironment,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(resolve_spot_sbe_ws_url(None, environment), expected);
+    }
+
+    #[rstest]
+    fn test_resolve_spot_sbe_ws_url_preserves_override() {
+        let expected = "wss://example.com/ws";
+
+        assert_eq!(
+            resolve_spot_sbe_ws_url(Some(expected.to_string()), BinanceEnvironment::Testnet),
+            expected
         );
     }
 

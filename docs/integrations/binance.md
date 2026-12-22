@@ -1754,14 +1754,15 @@ virtual balances.
 2. Go to **API Management** and create a demo API key.
 3. Demo keys work for Spot and Futures demo endpoints.
 
-| Endpoint    | URL                        |
-| ----------- | -------------------------- |
-| Spot HTTP   | `demo-api.binance.com`     |
-| Spot WS     | `demo-stream.binance.com`  |
-| USD-M HTTP  | `demo-fapi.binance.com`    |
-| USD-M WS    | `demo-fstream.binance.com` |
-| COIN-M HTTP | `demo-dapi.binance.com`    |
-| COIN-M WS   | `demo-dstream.binance.com` |
+| Endpoint    | URL                           |
+| ----------- | ----------------------------- |
+| Spot HTTP   | `demo-api.binance.com`        |
+| Spot SBE WS | `demo-stream-sbe.binance.com` |
+| Spot WS     | `demo-stream.binance.com`     |
+| USD-M HTTP  | `demo-fapi.binance.com`       |
+| USD-M WS    | `demo-fstream.binance.com`    |
+| COIN-M HTTP | `demo-dapi.binance.com`       |
+| COIN-M WS   | `demo-dstream.binance.com`    |
 
 ```python
 config = BinanceExecutionClientConfig(
@@ -1782,7 +1783,8 @@ config = BinanceExecutionClientConfig(
 
 A legacy test network with its own user accounts, balances, and order books. Prefer
 `environment=BinanceEnvironment.DEMO` for new simulated trading setups. Spot testnet remains at
-`testnet.binance.vision`. Futures testnet endpoints may route through the Demo Trading infrastructure.
+`testnet.binance.vision`, with SBE streams at `stream-sbe.testnet.binance.vision`. Futures testnet
+endpoints may route through the Demo Trading infrastructure.
 
 **How to get Spot testnet credentials**:
 
