@@ -26,8 +26,8 @@ use nautilus_model::{
         order::{BookOrder, OrderId},
     },
     enums::{
-        AggressorSide, BookAction, BookType, OrderSide, OrderType, RecordFlag, TimeInForce,
-        TriggerType,
+        AggressorSide, BookAction, BookType, ContingencyType, OrderSide, OrderType, RecordFlag,
+        TimeInForce, TriggerType,
     },
     identifiers::InstrumentId,
     instruments::Instrument,
@@ -724,6 +724,9 @@ impl OrderMatchingEngine {
                 .and_then(|bp| bp.get(fill_idx).copied())
                 .unwrap_or(price);
 
+            let mark = journal
+                .as_deref()
+                .map(|journal| (journal.level_debits.len(), journal.order_debits.len()));
             let adjusted_qty_raw = self.consume_book_level(
                 order.order_side(),
                 book_price,
@@ -734,6 +737,10 @@ impl OrderMatchingEngine {
 
             if adjusted_qty_raw == 0 {
                 continue;
+            }
+
+            if let (Some(journal), Some(mark)) = (journal.as_deref_mut(), mark) {
+                journal.fill_marks.push(mark);
             }
 
             remaining_qty -= adjusted_qty_raw;
@@ -803,7 +810,7 @@ impl OrderMatchingEngine {
             );
         }
 
-        if let Some(journal) = journal {
+        if let Some(journal) = journal.as_deref_mut() {
             journal
                 .levels
                 .push((book_price_raw, consumption.get(&book_price_raw).copied()));
@@ -821,6 +828,13 @@ impl OrderMatchingEngine {
         let available = original_size.saturating_sub(*consumed);
         let adjusted_qty_raw = min(min(qty.raw(), available), remaining_qty);
         *consumed += adjusted_qty_raw;
+
+        if let Some(journal) = journal {
+            journal
+                .level_debits
+                .push((book_price_raw, level_size, adjusted_qty_raw));
+        }
+
         adjusted_qty_raw
     }
 
@@ -830,7 +844,7 @@ impl OrderMatchingEngine {
         order: &OrderAny,
         leaves_qty: Quantity,
         from_synthetic: bool,
-    ) -> Vec<(Price, Quantity)> {
+    ) -> (Vec<(Price, Quantity)>, Option<ConsumptionJournal>) {
         // Skip consumption for synthetic fill-model books (prices may not exist
         // in the real book) and trigger price fills (gap price may not exist)
         let is_trigger_price_fill = !self.fill_at_market
@@ -843,10 +857,10 @@ impl OrderMatchingEngine {
             && order.trigger_price().is_some();
 
         if from_synthetic || is_trigger_price_fill {
-            return fills;
+            return (fills, None);
         }
 
-        let mut journal = self.fok_consumption_journal(order);
+        let mut journal = self.consumption_journal(order);
         let fills = self.apply_liquidity_consumption(
             fills,
             order,
@@ -856,23 +870,27 @@ impl OrderMatchingEngine {
             journal.as_mut(),
         );
 
-        if let Some(journal) = journal
-            && self.is_fok_unfillable(order, &fills, leaves_qty)
+        if let Some(journal) =
+            journal.take_if(|_| self.is_fok_unfillable(order, &fills, leaves_qty))
         {
             self.revert_consumption_journal(journal);
         }
 
-        fills
+        (fills, journal)
     }
 
-    /// Starts a journal of the liquidity consumption a FOK fill attempt changes.
+    /// Starts a journal of the liquidity consumption a fill attempt changes.
     ///
-    /// Consumption is applied while fills are determined, before FOK completeness
-    /// is known, so a canceled FOK must revert the journal to leave the liquidity
-    /// available for subsequent orders. The journal records only the price levels
-    /// and displayed orders the attempt touches.
-    pub(super) fn fok_consumption_journal(&self, order: &OrderAny) -> Option<ConsumptionJournal> {
-        if !self.config.liquidity_consumption || order.time_in_force() != TimeInForce::Fok {
+    /// Consumption is applied while fills are determined, before the fills are
+    /// applied. A canceled FOK must revert the journal, and an OTO parent canceled
+    /// by its own fill's contingencies must release its unapplied fills, to leave
+    /// the liquidity available for subsequent orders. The journal records only the
+    /// price levels and displayed orders the attempt touches.
+    pub(super) fn consumption_journal(&self, order: &OrderAny) -> Option<ConsumptionJournal> {
+        if !self.config.liquidity_consumption
+            || (order.time_in_force() != TimeInForce::Fok
+                && order.contingency_type() != Some(ContingencyType::Oto))
+        {
             return None;
         }
 
@@ -881,6 +899,9 @@ impl OrderMatchingEngine {
             trade_consumption: self.trade_consumption,
             levels: Vec::new(),
             orders: Vec::new(),
+            level_debits: Vec::new(),
+            order_debits: Vec::new(),
+            fill_marks: Vec::new(),
         })
     }
 
@@ -909,6 +930,42 @@ impl OrderMatchingEngine {
                 Some(prior) => self.l3_consumption.orders.insert(key, prior),
                 None => self.l3_consumption.orders.swap_remove(&key),
             };
+        }
+    }
+
+    /// Releases the consumption of the fills from `applied` on, which were never applied.
+    ///
+    /// Subtracts only the journaled debits, since other orders may have consumed
+    /// the same liquidity after this attempt.
+    pub(super) fn release_unapplied_fills(&mut self, journal: &ConsumptionJournal, applied: usize) {
+        let Some(&(levels, orders)) = journal.fill_marks.get(applied) else {
+            return;
+        };
+
+        let consumption = match journal.order_side {
+            OrderSide::Buy => &mut self.ask_consumption,
+            OrderSide::Sell => &mut self.bid_consumption,
+        };
+
+        for &(price_raw, level_size, debit) in &journal.level_debits[levels..] {
+            if let Some(entry) = consumption.get_mut(&price_raw)
+                && entry.0 == level_size
+            {
+                entry.1 = entry.1.saturating_sub(debit);
+            }
+        }
+
+        for &(key, displayed, debit) in &journal.order_debits[orders..] {
+            if let Some(entry) = self.l3_consumption.orders.get_mut(&key)
+                && entry.displayed == displayed
+            {
+                entry.consumed = entry.consumed.saturating_sub(debit);
+
+                // An entry left with nothing consumed would still mark its level during a snapshot
+                if entry.consumed == 0 {
+                    self.l3_consumption.orders.shift_remove(&key);
+                }
+            }
         }
     }
 
@@ -1044,6 +1101,11 @@ pub(super) struct ConsumptionJournal {
     trade_consumption: QuantityRaw,
     levels: Vec<(PriceRaw, Option<(QuantityRaw, QuantityRaw)>)>,
     orders: Vec<((OrderSide, OrderId), Option<BookOrderConsumption>)>,
+    // Debits by level (price, level size, quantity) and by L3 order (key, displayed, quantity)
+    level_debits: Vec<(PriceRaw, QuantityRaw, QuantityRaw)>,
+    order_debits: Vec<((OrderSide, OrderId), QuantityRaw, QuantityRaw)>,
+    // Debit lengths where each output fill's consumption starts
+    fill_marks: Vec<(usize, usize)>,
 }
 
 type OrderConsumptionMap = IndexMap<(OrderSide, OrderId), BookOrderConsumption, RandomState>;
@@ -1145,6 +1207,7 @@ impl L3Consumption {
 
             if let Some(journal) = journal.as_deref_mut() {
                 journal.orders.push((key, prior));
+                journal.order_debits.push((key, order.size.raw(), fill));
             }
 
             self.orders.insert(
