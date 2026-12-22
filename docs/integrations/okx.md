@@ -62,6 +62,13 @@ keeps position sizing aligned with OKX contract size and value.
 :::
 
 :::info
+For **spot and margin**, `max_quantity` uses OKX's base-currency limit for limit orders (`maxLmtSz`).
+OKX reports the market-order size limit (`maxMktSz`) in USDT. If `maxLmtSz` is missing or contains a
+valid size beyond NautilusTrader's quantity range or precision, the instrument loads with
+`max_quantity` unset. Malformed values fail instrument parsing.
+:::
+
+:::info
 **Price limits**: OKX exposes `initPxLmtPct`, `floatPxLmtPct`, and `maxPxLmtPct`
 on `public/instruments` for spot, margin, swap, and futures instruments. The adapter
 preserves non-empty values in the instrument `info` field as `okx_init_px_lmt_pct`,

@@ -1953,7 +1953,13 @@ fn parse_common_instrument_data(
         )
     })?;
     let lot_size = Some(size_increment);
-    let max_quantity = if definition.max_mkt_sz.is_empty() {
+
+    let max_quantity = if matches!(
+        definition.inst_type,
+        OKXInstrumentType::Spot | OKXInstrumentType::Margin
+    ) {
+        parse_spot_max_quantity(definition)?
+    } else if definition.max_mkt_sz.is_empty() {
         None
     } else {
         Some(Quantity::from_str(&definition.max_mkt_sz).map_err(|e| {
@@ -2083,6 +2089,33 @@ pub fn parse_spot_instrument(
         margin_maint,
         ts_init,
     )
+}
+
+fn parse_spot_max_quantity(definition: &OKXInstrument) -> anyhow::Result<Option<Quantity>> {
+    // OKX reports spot and margin maxMktSz in USDT and maxLmtSz in base units
+    let value = definition.max_lmt_sz.as_str();
+    if value.is_empty() {
+        return Ok(None);
+    }
+
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        anyhow::bail!("Invalid `max_lmt_sz` '{value}' for {}", definition.inst_id);
+    }
+
+    let value = if fraction.is_empty() {
+        whole
+    } else {
+        value.trim_end_matches('0').trim_end_matches('.')
+    };
+
+    // Keep the instrument discoverable if the model cannot represent a valid venue limit
+    Ok(Quantity::from_str(value).ok())
 }
 
 /// Validates that the underlying field is not empty for derivative instruments.
@@ -2879,7 +2912,12 @@ pub fn nanos_to_datetime(value: Option<UnixNanos>) -> Option<jiff::Timestamp> {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::OrderSide, identifiers::PositionId, instruments::Instrument};
+    use nautilus_model::{
+        enums::OrderSide,
+        identifiers::PositionId,
+        instruments::Instrument,
+        types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD},
+    };
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
@@ -2896,6 +2934,8 @@ mod tests {
             },
         },
     };
+
+    const MODEL_HIGH_PRECISION: bool = FIXED_PRECISION > FIXED_PRECISION_STANDARD;
 
     #[rstest]
     #[case::zero_fee_empty("", Decimal::ZERO, Currency::USDT())]
@@ -3287,7 +3327,10 @@ mod tests {
         assert_eq!(instrument.size_increment(), Quantity::from("0.00000001"));
         assert_eq!(instrument.multiplier(), Quantity::from(1));
         assert_eq!(instrument.lot_size(), Some(Quantity::from("0.00000001")));
-        assert_eq!(instrument.max_quantity(), Some(Quantity::from(1_000_000)));
+        assert_eq!(
+            instrument.max_quantity(),
+            Some(Quantity::from(9_999_999_999_u64))
+        );
         assert_eq!(instrument.min_quantity(), Some(Quantity::from("0.00001")));
         assert_eq!(instrument.max_notional(), None);
         assert_eq!(instrument.min_notional(), None);
@@ -3379,12 +3422,68 @@ mod tests {
         assert_eq!(instrument.size_increment(), Quantity::from("0.00000001"));
         assert_eq!(instrument.multiplier(), Quantity::from(1));
         assert_eq!(instrument.lot_size(), Some(Quantity::from("0.00000001")));
-        assert_eq!(instrument.max_quantity(), Some(Quantity::from(1_000_000)));
+        assert_eq!(
+            instrument.max_quantity(),
+            Some(Quantity::from(9_999_999_999_u64))
+        );
         assert_eq!(instrument.min_quantity(), Some(Quantity::from("0.00001")));
         assert_eq!(instrument.max_notional(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_price(), None);
         assert_eq!(instrument.min_price(), None);
+    }
+
+    #[rstest]
+    #[case::missing("", "1000000", None)]
+    #[case::oversized("999999999999999", "1000000", None)]
+    #[case::above_decimal_capacity("100000000000000000000000000000", "1000000", None)]
+    #[case::fractional("24.0123456700000000", "invalid", Some("24.01234567"))]
+    #[case::trailing_zeros("9999999999.0000000000000000", "1000000", Some("9999999999"))]
+    #[case::above_standard_capacity(
+        "18446744073.000000001",
+        "1000000",
+        MODEL_HIGH_PRECISION.then_some("18446744073.000000001")
+    )]
+    #[case::above_standard_precision(
+        "1.0000000000000001",
+        "1000000",
+        MODEL_HIGH_PRECISION.then_some("1.0000000000000001")
+    )]
+    fn test_parse_spot_instrument_max_quantity(
+        #[case] limit: &str,
+        #[case] market: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let json_data = load_test_json("http_get_instruments_spot.json");
+        let response: OKXResponse<OKXInstrument> = serde_json::from_str(&json_data).unwrap();
+        let mut definition = response.data.into_iter().next().unwrap();
+        definition.max_lmt_sz = limit.to_string();
+        definition.max_mkt_sz = market.to_string();
+
+        let instrument = parse_instrument_any(&definition, None, None, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(instrument.max_quantity(), expected.map(Quantity::from));
+    }
+
+    #[rstest]
+    #[case::text("invalid")]
+    #[case::negative("-20")]
+    #[case::oversized_prefix("100000000000000000000000000000x")]
+    fn test_parse_spot_instrument_rejects_invalid_max_quantity(#[case] limit: &str) {
+        let json_data = load_test_json("http_get_instruments_spot.json");
+        let response: OKXResponse<OKXInstrument> = serde_json::from_str(&json_data).unwrap();
+        let mut definition = response.data.into_iter().next().unwrap();
+        definition.max_lmt_sz = limit.to_string();
+
+        let error =
+            parse_instrument_any(&definition, None, None, UnixNanos::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid `max_lmt_sz` '{limit}' for BTC-USD")
+        );
     }
 
     #[rstest]
@@ -3701,7 +3800,7 @@ mod tests {
             ct_type: OKXContractType::None,
             state: OKXInstrumentStatus::Settling,
             rule_type: "normal".to_string(),
-            max_lmt_sz: "1000000".to_string(),
+            max_lmt_sz: "500".to_string(),
             max_mkt_sz: "1000000".to_string(),
             max_lmt_amt: String::new(),
             max_mkt_amt: String::new(),
@@ -3730,6 +3829,7 @@ mod tests {
         assert_eq!(binary.currency, Currency::USDT());
         assert_eq!(binary.price_increment, Price::from("0.001"));
         assert_eq!(binary.size_increment, Quantity::from(1));
+        assert_eq!(binary.max_quantity, Some(Quantity::from(1_000_000)));
         assert_eq!(binary.description, Some(Ustr::from("BTC-ABOVE-DAILY")));
     }
 
