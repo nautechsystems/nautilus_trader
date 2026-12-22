@@ -49,6 +49,7 @@ mod expiration;
 mod instruments;
 mod market_data;
 mod primitives;
+mod priority;
 
 pub use custom::{decode_imbalance_msg, decode_statistics_msg, is_supported_stat_type};
 pub use expiration::{DatabentoDecodeConfig, OptionExpirationRule, corrected_option_expiration};
