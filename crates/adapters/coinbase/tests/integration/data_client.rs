@@ -63,6 +63,7 @@ use nautilus_model::{
     data::{BarType, Data},
     enums::BookType,
     identifiers::{ClientId, InstrumentId},
+    instruments::Instrument,
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -86,6 +87,10 @@ fn load_json_str(filename: &str) -> String {
 
 #[derive(Clone)]
 struct TestServerState {
+    products_response: Option<Value>,
+    book_response: Option<Value>,
+    ticker_response: Option<Value>,
+    candles_response: Option<Value>,
     book_failures: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     // Counts single-product GETs so derivatives-poll tests can assert that
     // the REST path is reached at least once per poll tick.
@@ -105,6 +110,10 @@ struct TestServerState {
 impl Default for TestServerState {
     fn default() -> Self {
         Self {
+            products_response: None,
+            book_response: None,
+            ticker_response: None,
+            candles_response: None,
             book_failures: None,
             product_hits: Arc::default(),
             product_requests: None,
@@ -129,8 +138,10 @@ struct CandlesQuery {
     granularity: String,
 }
 
-async fn handle_products(State(_state): State<TestServerState>) -> impl IntoResponse {
-    let products = load_json("http_products.json");
+async fn handle_products(State(state): State<TestServerState>) -> impl IntoResponse {
+    let products = state
+        .products_response
+        .unwrap_or_else(|| load_json("http_products.json"));
     Json(products)
 }
 
@@ -155,7 +166,12 @@ async fn handle_product(
 
     if product_id == "BTC-USD" {
         let product = load_json("http_product.json");
-        Json(product)
+        Json(product).into_response()
+    } else if product_id == "UNSUPPORTED" {
+        let mut product = load_json("http_product.json");
+        product["product_id"] = json!("UNSUPPORTED");
+        product["product_type"] = json!("UNKNOWN_PRODUCT_TYPE");
+        Json(product).into_response()
     } else if product_id == "BIP-20DEC30-CDE" {
         // Return a perpetual payload with the derivatives fields the poll
         // manager reads. The shared future fixture has two products and
@@ -169,9 +185,14 @@ async fn handle_product(
             details["funding_time"] = json!("2026-04-22T15:00:00Z");
             details["funding_interval"] = json!("3600s");
         }
-        Json(product)
+
+        Json(product).into_response()
     } else {
-        Json(json!({"error": "not found"}))
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({"error": "not found"})),
+        )
+            .into_response()
     }
 }
 
@@ -184,7 +205,9 @@ async fn handle_candles(
         tx.send((product_id, query.granularity)).unwrap();
     }
 
-    let candles = load_json("http_candles.json");
+    let candles = state
+        .candles_response
+        .unwrap_or_else(|| load_json("http_candles.json"));
     Json(candles)
 }
 
@@ -197,11 +220,9 @@ async fn handle_ticker(
         tx.send((product_id, query.unwrap())).unwrap();
     }
 
-    let mut ticker = load_json("http_ticker.json");
-    let trades = ticker["trades"].as_array_mut().unwrap();
-    let mut invalid_trade = trades[1].clone();
-    invalid_trade["time"] = json!("invalid timestamp");
-    trades.push(invalid_trade);
+    let ticker = state
+        .ticker_response
+        .unwrap_or_else(|| load_json("http_ticker.json"));
     Json(ticker)
 }
 
@@ -218,7 +239,9 @@ async fn handle_product_book(
             .into_response();
     }
 
-    let mut book = load_json("http_product_book.json");
+    let mut book = state
+        .book_response
+        .unwrap_or_else(|| load_json("http_product_book.json"));
 
     if let Some(limit) = query.limit {
         let limit = limit as usize;
@@ -384,6 +407,60 @@ fn create_data_client_config(addr: SocketAddr) -> CoinbaseDataClientConfig {
         base_url_ws: Some(format!("ws://{addr}/ws")),
         ..CoinbaseDataClientConfig::default()
     }
+}
+
+async fn start_request_client(
+    state: TestServerState,
+) -> (
+    CoinbaseDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let addr = start_mock_server(state).await;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let config = create_data_client_config(addr);
+    let client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    (client, rx)
+}
+
+async fn receive_completion(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> DataEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("data channel closed");
+            if !matches!(event, DataEvent::Data(_)) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for request completion")
+}
+
+async fn finish_request(
+    client: &mut CoinbaseDataClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    request_id: UUID4,
+    expected_error: Option<&str>,
+) -> Option<DataResponse> {
+    let event = receive_completion(rx).await;
+    client.disconnect().await.unwrap();
+
+    let response = match (event, expected_error) {
+        (DataEvent::Response(response), None) => Some(response),
+        (DataEvent::RequestFailed(failure), Some(reason)) => {
+            assert_eq!(failure.request_id, request_id);
+            assert!(failure.reason.contains(reason), "{}", failure.reason);
+            failure.response
+        }
+        (event, reason) => panic!("Unexpected request completion {event:?} for {reason:?}"),
+    };
+
+    if let Some(response) = &response {
+        assert_eq!(*response.correlation_id(), request_id);
+    }
+
+    assert!(rx.try_recv().is_err(), "unexpected second completion");
+    response
 }
 
 #[rstest]
@@ -667,6 +744,79 @@ async fn test_data_client_request_instruments() {
 }
 
 #[rstest]
+#[case::partial_conversion(Some(json!("0")), true, Some("INVALID-USD"))]
+#[case::partial_decode(Some(Value::Null), true, Some("decode products[1]"))]
+#[case::all_failed(Some(Value::Null), false, Some("decode products[0]"))]
+#[case::empty(None, false, None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_instruments_completion(
+    #[case] invalid_increment: Option<Value>,
+    #[case] keep_valid: bool,
+    #[case] expected_error: Option<&str>,
+) {
+    let mut products = Vec::new();
+
+    if let Some(increment) = invalid_increment {
+        let mut invalid_product = load_json("http_product.json");
+        invalid_product["product_id"] = json!("INVALID-USD");
+        invalid_product["price_increment"] = increment;
+
+        if keep_valid {
+            let response = load_json("http_products.json");
+            products = response["products"].as_array().unwrap().clone();
+            products.insert(1, invalid_product);
+        } else {
+            products.push(invalid_product);
+        }
+    }
+
+    let state = TestServerState {
+        products_response: Some(json!({"products": products})),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    let request_id = UUID4::new();
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        Some(*COINBASE_VENUE),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instruments(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, expected_error).await;
+    if keep_valid || expected_error.is_none() {
+        let Some(DataResponse::Instruments(response)) = response else {
+            panic!("Expected instruments payload, was: {response:?}");
+        };
+
+        let instruments = response
+            .data
+            .iter()
+            .map(|instrument| instrument.id())
+            .collect::<Vec<_>>();
+
+        let expected = if keep_valid {
+            vec![
+                InstrumentId::from("BTC-USD.COINBASE"),
+                InstrumentId::from("BTC-USDC.COINBASE"),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(instruments, expected);
+    } else {
+        assert!(response.is_none());
+    }
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_instrument() {
     let state = TestServerState::default();
@@ -703,6 +853,110 @@ async fn test_data_client_request_instrument() {
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::missing("MISSING.COINBASE", "404")]
+#[case::filtered("UNSUPPORTED.COINBASE", "Unsupported product 'UNSUPPORTED'")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_instrument_failure(
+    #[case] instrument: &str,
+    #[case] reason: &str,
+) {
+    let (mut client, mut rx) = start_request_client(TestServerState::default()).await;
+    let request_id = UUID4::new();
+
+    let request = RequestInstrument::new(
+        InstrumentId::from(instrument),
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instrument(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, Some(reason)).await;
+    assert!(response.is_none());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_instrument_uses_newer_cached_definition() {
+    let mut products = load_json("http_products.json");
+    products["products"][0]["price_increment"] = json!("0.1");
+    let (product_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        products_response: Some(products),
+        product_requests: Some(product_requests),
+        ..TestServerState::default()
+    };
+
+    state.product_stall_enabled.store(true, Ordering::SeqCst);
+    let release = state.product_release.clone();
+    let (mut client, mut rx) = start_request_client(state).await;
+
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let client_id = Some(*COINBASE_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+    let single_id = UUID4::new();
+
+    let single = RequestInstrument::new(
+        instrument_id,
+        None,
+        None,
+        client_id,
+        single_id,
+        ts_init,
+        None,
+    );
+
+    client.request_instrument(single).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let list_id = UUID4::new();
+
+    let list = RequestInstruments::new(
+        None,
+        None,
+        client_id,
+        Some(*COINBASE_VENUE),
+        list_id,
+        ts_init,
+        None,
+    );
+
+    client.request_instruments(list).unwrap();
+    let list_event = receive_completion(&mut rx).await;
+    release.add_permits(1);
+    let single_event = receive_completion(&mut rx).await;
+    client.disconnect().await.unwrap();
+
+    let DataEvent::Response(DataResponse::Instruments(list)) = list_event else {
+        panic!("Expected instruments payload, was: {list_event:?}");
+    };
+
+    let DataEvent::Response(DataResponse::Instrument(single)) = single_event else {
+        panic!("Expected instrument payload, was: {single_event:?}");
+    };
+
+    let newer = list
+        .data
+        .iter()
+        .find(|instrument| instrument.id() == instrument_id)
+        .unwrap();
+    assert_eq!(list.correlation_id, list_id);
+    assert_eq!(single.correlation_id, single_id);
+    assert_eq!(single.instrument_id, instrument_id);
+    assert_eq!(newer.price_precision(), 1);
+    assert_eq!(single.data.price_precision(), newer.price_precision());
+    assert_eq!(single.data.ts_init(), newer.ts_init());
+    assert!(rx.try_recv().is_err(), "unexpected third completion");
 }
 
 #[rstest]
@@ -795,6 +1049,38 @@ async fn test_data_client_request_book_snapshot_with_depth() {
 }
 
 #[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_book_snapshot_decode_failure() {
+    let state = TestServerState {
+        book_response: Some(json!({"pricebook": []})),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let request_id = UUID4::new();
+
+    let request = RequestBookSnapshot::new(
+        InstrumentId::from("BTC-USD.COINBASE"),
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_book_snapshot(request).unwrap();
+    let response = finish_request(
+        &mut client,
+        &mut rx,
+        request_id,
+        Some("failed to decode price book"),
+    )
+    .await;
+    assert!(response.is_none());
+}
+
+#[rstest]
 #[case("1-HOUR", "ONE_HOUR")]
 #[case("4-HOUR", "FOUR_HOUR")]
 #[tokio::test(flavor = "multi_thread")]
@@ -859,6 +1145,131 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
         ("BTC-USD".to_owned(), granularity.to_owned()),
     );
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::partial(Some("18446744074"))]
+#[case::empty(None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_bars_completion(#[case] invalid_start: Option<&str>) {
+    let mut candles = load_json("http_candles.json");
+    let rows = candles["candles"].as_array_mut().unwrap();
+    if let Some(start) = invalid_start {
+        let mut invalid = rows[0].clone();
+        invalid["start"] = json!(start);
+        rows.insert(1, invalid);
+    } else {
+        rows.clear();
+    }
+
+    let state = TestServerState {
+        candles_response: Some(candles),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let bar_type = BarType::from("BTC-USD.COINBASE-1-HOUR-LAST-EXTERNAL");
+    let request_id = UUID4::new();
+
+    let request = RequestBars::new(
+        bar_type,
+        None,
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_bars(request).unwrap();
+    let expected_error = invalid_start.map(|_| "epoch seconds out of range");
+    let response = finish_request(&mut client, &mut rx, request_id, expected_error)
+        .await
+        .expect("missing bars payload");
+
+    let expected = if invalid_start.is_some() {
+        vec![1_712_188_800_000_000_000, 1_712_192_400_000_000_000]
+    } else {
+        Vec::new()
+    };
+
+    let DataResponse::Bars(response) = response else {
+        panic!("Expected bars payload, was: {response:?}");
+    };
+
+    let timestamps = response
+        .data
+        .iter()
+        .map(|bar| bar.ts_event.as_u64())
+        .collect::<Vec<_>>();
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(timestamps, expected);
+}
+
+#[rstest]
+#[case::older("1712185200", Some(Value::Null), 1, None)]
+#[case::between_retained("1712190600", Some(json!("invalid")), 2, Some("failed to convert candle"))]
+#[case::newer("1712196000", Some(json!("invalid")), 1, Some("failed to convert candle"))]
+#[case::unknown("invalid", None, 1, Some("Failed to parse epoch seconds"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_bars_limits_failure_to_selected_rows(
+    #[case] invalid_start: &str,
+    #[case] invalid_open: Option<Value>,
+    #[case] limit: usize,
+    #[case] expected_error: Option<&str>,
+) {
+    let mut candles = load_json("http_candles.json");
+    let rows = candles["candles"].as_array_mut().unwrap();
+    let mut invalid = rows[0].clone();
+    invalid["start"] = json!(invalid_start);
+    if let Some(open) = invalid_open {
+        invalid["open"] = open;
+    }
+
+    rows.insert(0, invalid);
+
+    let state = TestServerState {
+        candles_response: Some(candles),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let bar_type = BarType::from("BTC-USD.COINBASE-30-MINUTE-LAST-EXTERNAL");
+    let start = Timestamp::from_second(1_712_181_600).unwrap();
+    let end = Timestamp::from_second(1_712_199_600).unwrap();
+    let request_id = UUID4::new();
+
+    let request = RequestBars::new(
+        bar_type,
+        Some(start),
+        Some(end),
+        NonZeroUsize::new(limit),
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_bars(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, expected_error).await;
+
+    let Some(DataResponse::Bars(response)) = response else {
+        panic!("Expected bars payload, was: {response:?}");
+    };
+
+    let timestamps = response
+        .data
+        .iter()
+        .map(|bar| bar.ts_event.as_u64())
+        .collect::<Vec<_>>();
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    let expected = [1_712_188_800_000_000_000, 1_712_192_400_000_000_000];
+    assert_eq!(timestamps, expected[expected.len() - limit..]);
 }
 
 #[rstest]
@@ -984,6 +1395,123 @@ async fn test_data_client_request_trades(
 }
 
 #[rstest]
+#[case::partial_conversion("trade_id", json!(""), Some("failed to convert trade"))]
+#[case::partial_decode("trade_id", Value::Null, Some("decode trades[1]"))]
+#[case::partial_metadata(
+    "best_bid",
+    Value::Null,
+    Some("failed to decode trades response metadata")
+)]
+#[case::empty("trades", json!([]), None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_trades_completion(
+    #[case] field: &str,
+    #[case] value: Value,
+    #[case] expected_error: Option<&str>,
+) {
+    let mut ticker = load_json("http_ticker.json");
+    if field == "trade_id" {
+        let rows = ticker["trades"].as_array_mut().unwrap();
+        let mut invalid = rows[0].clone();
+        invalid["trade_id"] = value;
+        rows.insert(1, invalid);
+    } else {
+        ticker[field] = value;
+    }
+
+    let state = TestServerState {
+        ticker_response: Some(ticker),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let request_id = UUID4::new();
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_trades(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, expected_error)
+        .await
+        .expect("missing trades payload");
+
+    let expected = if expected_error.is_some() {
+        vec!["995098661", "995098662", "995098663"]
+    } else {
+        Vec::new()
+    };
+
+    let DataResponse::Trades(response) = response else {
+        panic!("Expected trades payload, was: {response:?}");
+    };
+
+    let ids = response
+        .data
+        .iter()
+        .map(|trade| trade.trade_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(ids, expected);
+}
+
+#[rstest]
+#[case::conversion(json!("invalid"))]
+#[case::decode(Value::Null)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_trades_ignores_malformed_out_of_range_rows(#[case] price: Value) {
+    let mut ticker = load_json("http_ticker.json");
+    ticker["trades"][0]["price"] = price;
+
+    let state = TestServerState {
+        ticker_response: Some(ticker),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let end = "2026-04-07T00:28:58.4Z".parse().unwrap();
+    let request_id = UUID4::new();
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        Some(end),
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_trades(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, None).await;
+
+    let Some(DataResponse::Trades(response)) = response else {
+        panic!("Expected trades payload, was: {response:?}");
+    };
+
+    let ids = response
+        .data
+        .iter()
+        .map(|trade| trade.trade_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(ids, ["995098661", "995098662"]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_data_client_unsubscribe_instrument_is_noop() {
     let state = TestServerState::default();
@@ -1101,8 +1629,6 @@ async fn test_data_client_subscribe_bars() {
     client.disconnect().await.unwrap();
 }
 
-// Data-client historical requests spawn outside the cancellation token, so
-// they must not retry. Force 503s and assert exactly one attempt.
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_book_snapshot_does_not_retry_on_failure() {
@@ -1114,33 +1640,203 @@ async fn test_data_client_request_book_snapshot_does_not_retry_on_failure() {
     };
 
     let addr = start_mock_server(state).await;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
     let config = create_data_client_config(addr);
     let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
+    while rx.try_recv().is_ok() {}
+
     let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let request_id = UUID4::new();
+
     let request = RequestBookSnapshot::new(
         instrument_id,
         None,
         Some(*COINBASE_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
     client.request_book_snapshot(request).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), failures.recv())
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
-        .expect("timeout waiting for the first book request")
-        .expect("book request channel closed");
-    tokio::time::timeout(Duration::from_millis(500), failures.recv())
-        .await
-        .expect_err("data-client historical requests must not retry");
+        .expect("timeout waiting for book snapshot failure")
+        .expect("channel closed");
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected book snapshot failure, was: {event:?}");
+    };
 
     client.disconnect().await.unwrap();
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.reason.contains("503"), "{}", failure.reason);
+    assert!(failure.response.is_none());
+    assert_eq!(failures.try_recv(), Ok(()));
+    assert_eq!(
+        failures.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    assert!(rx.try_recv().is_err(), "unexpected second completion");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_shutdown_cancels_pending_and_refuses_new_requests() {
+    let (product_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        product_requests: Some(product_requests),
+        ..TestServerState::default()
+    };
+
+    state.product_stall_enabled.store(true, Ordering::SeqCst);
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let bar_type = BarType::from("BTC-USD.COINBASE-1-HOUR-LAST-EXTERNAL");
+    let client_id = Some(*COINBASE_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+    let request_id = UUID4::new();
+
+    let pending = RequestInstrument::new(
+        instrument_id,
+        None,
+        None,
+        client_id,
+        request_id,
+        ts_init,
+        None,
+    );
+
+    client.request_instrument(pending).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("timeout waiting for pending request to reach the server")
+        .expect("product request channel closed");
+
+    client.stop().unwrap();
+
+    let instruments = RequestInstruments::new(
+        None,
+        None,
+        client_id,
+        Some(*COINBASE_VENUE),
+        UUID4::new(),
+        ts_init,
+        None,
+    );
+
+    let instrument = RequestInstrument::new(
+        instrument_id,
+        None,
+        None,
+        client_id,
+        UUID4::new(),
+        ts_init,
+        None,
+    );
+
+    let book =
+        RequestBookSnapshot::new(instrument_id, None, client_id, UUID4::new(), ts_init, None);
+
+    let trades = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        client_id,
+        UUID4::new(),
+        ts_init,
+        None,
+    );
+
+    let bars = RequestBars::new(
+        bar_type,
+        None,
+        None,
+        None,
+        client_id,
+        UUID4::new(),
+        ts_init,
+        None,
+    );
+
+    let refusals = [
+        client.request_instruments(instruments),
+        client.request_instrument(instrument),
+        client.request_book_snapshot(book),
+        client.request_trades(trades),
+        client.request_bars(bars),
+    ];
+
+    client.disconnect().await.unwrap();
+    let event = receive_completion(&mut rx).await;
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected cancellation failure, was: {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, "instrument request cancelled");
+    assert!(failure.response.is_none());
+
+    for refusal in refusals {
+        assert_eq!(
+            refusal.unwrap_err().to_string(),
+            "task group admission is closed"
+        );
+    }
+
+    assert!(rx.try_recv().is_err(), "unexpected second completion");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_drop_completes_pending_request() {
+    let (product_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        product_requests: Some(product_requests),
+        ..TestServerState::default()
+    };
+
+    state.product_stall_enabled.store(true, Ordering::SeqCst);
+    let (client, mut rx) = start_request_client(state).await;
+    let request_id = UUID4::new();
+
+    let request = RequestInstrument::new(
+        InstrumentId::from("BTC-USD.COINBASE"),
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instrument(request).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("timeout waiting for the pending request to reach the server")
+        .expect("product request channel closed");
+
+    drop(client);
+    let event = receive_completion(&mut rx).await;
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected cancellation failure, was: {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, "instrument request cancelled");
+    assert!(failure.response.is_none());
+    assert!(rx.try_recv().is_err(), "unexpected second completion");
 }
 
 // Build the deriv-poll subscribe/unsubscribe commands for the

@@ -117,9 +117,7 @@ pub fn default_retry_config() -> RetryConfig {
 
 /// Returns the retry configuration for the Coinbase data client.
 ///
-/// Historical requests spawn detached tasks outside the client's
-/// cancellation token; `max_retries = 0` keeps them bounded by a single
-/// HTTP timeout so a shut-down client cannot keep emitting `DataResponse`s.
+/// The data client disables retries and uses the HTTP client's timeout for each operation.
 #[must_use]
 pub fn data_client_retry_config() -> RetryConfig {
     RetryConfig {

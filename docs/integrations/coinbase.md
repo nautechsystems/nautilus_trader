@@ -361,6 +361,14 @@ A `heartbeats` subscription is always sent on connect and replayed on every
 reconnect. It satisfies the venue's five-second subscribe deadline and keeps
 the connection alive when the subscribed product topics are quiet.
 
+### REST data requests
+
+The data client completes each accepted REST data request once with its original request ID.
+When an instrument list, historical trade, or historical bar request fails with usable rows,
+`DataEvent::RequestFailed` carries them in its `response` field. A successful request for one of
+these collections returns an empty collection when no rows match. See the
+[request completion contract](../developer_guide/adapters.md#request-completion).
+
 ### Order book recovery
 
 Coinbase numbers every envelope on a connection with one `sequence_num`, shared by all channels and

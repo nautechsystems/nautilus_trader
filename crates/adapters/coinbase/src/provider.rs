@@ -17,15 +17,20 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny};
+use serde_json::Value;
 
 use crate::{
     common::enums::CoinbaseProductType,
     http::{
         client::CoinbaseHttpClient,
         models::{Product, ProductsResponse},
-        parse::{is_perpetual_product, is_supported_futures_asset, parse_instrument},
+        parse::{
+            collect_response_rows, decode_response_rows, is_perpetual_product,
+            is_supported_futures_asset, parse_instrument,
+        },
     },
 };
 
@@ -80,13 +85,26 @@ impl CoinbaseInstrumentProvider {
         product_type: Option<CoinbaseProductType>,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<Product>)> {
         let ts_init = self.client.ts_now();
-        let json = self
-            .client
-            .get_products()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch products: {e}"))?;
-
+        let json = self.fetch_products().await?;
         Self::parse_products_response(&json, product_type, ts_init)
+    }
+
+    pub(crate) async fn fetch_instrument_definitions(
+        &self,
+    ) -> anyhow::Result<InstrumentDefinitions> {
+        let ts_init = self.client.ts_now();
+        let json = self.fetch_products().await?;
+        let rows = decode_response_rows::<ProductsResponse, Product>(json, "products")
+            .context("failed to decode products response")?;
+        let (products, decode_error) = collect_response_rows(rows);
+        let rows = Self::parse_products(&products, None, ts_init);
+        let (instruments, parse_error) = collect_response_rows(rows);
+
+        Ok(InstrumentDefinitions {
+            instruments,
+            products,
+            error: decode_error.or(parse_error),
+        })
     }
 
     /// Loads all instruments of a specific product type from the REST API.
@@ -182,6 +200,13 @@ impl CoinbaseInstrumentProvider {
         self.client.record_product_aliases(products);
     }
 
+    async fn fetch_products(&self) -> anyhow::Result<Value> {
+        self.client
+            .get_products()
+            .await
+            .context("failed to fetch products")
+    }
+
     fn parse_products_response(
         json: &serde_json::Value,
         product_type: Option<CoinbaseProductType>,
@@ -190,20 +215,34 @@ impl CoinbaseInstrumentProvider {
         let response: ProductsResponse =
             serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut instruments = Vec::with_capacity(response.products.len());
-        for product in &response.products {
+
+        for instrument in Self::parse_products(&response.products, product_type, ts_init) {
+            let instrument = instrument?;
+            instruments.push(instrument);
+        }
+
+        Ok((instruments, response.products))
+    }
+
+    fn parse_products(
+        products: &[Product],
+        product_type: Option<CoinbaseProductType>,
+        ts_init: UnixNanos,
+    ) -> impl Iterator<Item = anyhow::Result<InstrumentAny>> + '_ {
+        products.iter().filter_map(move |product| {
             if product_type.is_some_and(|kind| product.product_type != kind) {
-                continue;
+                return None;
             }
 
             if !is_supported_product(product) {
                 log::debug!("Skipping unsupported product '{}'", product.product_id);
-                continue;
+                return None;
             }
 
-            instruments.push(parse_instrument(product, ts_init)?);
-        }
-
-        Ok((instruments, response.products))
+            let result = parse_instrument(product, ts_init)
+                .with_context(|| format!("failed to parse product '{}'", product.product_id));
+            Some(result)
+        })
     }
 
     fn parse_product_response(
@@ -227,6 +266,12 @@ impl CoinbaseInstrumentProvider {
         let instrument = parse_instrument(&product, ts_init)?;
         Ok((instrument, product))
     }
+}
+
+pub(crate) struct InstrumentDefinitions {
+    pub(crate) instruments: Vec<InstrumentAny>,
+    pub(crate) products: Vec<Product>,
+    pub(crate) error: Option<anyhow::Error>,
 }
 
 /// Returns whether a product is supported for instrument parsing.
@@ -433,6 +478,19 @@ mod tests {
         let provider = provider();
         let invalid = json!({"not_products": []});
         assert!(provider.load_from_products_response(&invalid).is_err());
+    }
+
+    #[rstest]
+    fn test_load_from_products_response_preserves_cache_on_conversion_failure() {
+        let provider = provider();
+        let fixture = load_test_fixture("http_products.json");
+        let mut response: Value = serde_json::from_str(&fixture).unwrap();
+        response["products"][1]["price_increment"] = json!("invalid");
+
+        let failure = provider.load_from_products_response(&response).unwrap_err();
+
+        assert!(format!("{failure:#}").contains("Failed to parse price 'invalid'"));
+        assert_eq!(provider.count(), 0);
     }
 
     #[rstest]

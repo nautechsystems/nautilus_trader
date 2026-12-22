@@ -35,19 +35,19 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataResponse, InstrumentResponse, InstrumentsResponse,
-            RequestBars, RequestBookSnapshot, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            BarsResponse, BookResponse, DataRequestFailed, DataResponse, InstrumentResponse,
+            InstrumentsResponse, RequestBars, RequestBookSnapshot, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
+            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeInstrumentStatus,
+            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
 use nautilus_core::{
-    AtomicMap,
+    AtomicMap, UUID4,
     datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -64,6 +64,7 @@ use nautilus_model::{
     orderbook::OrderBook,
 };
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -83,10 +84,13 @@ use crate::{
     data::poll::DerivPollManager,
     http::{
         client::{CoinbaseHttpClient, data_client_retry_config},
-        models::{CandlesResponse, PriceBook, Product, TickerResponse},
-        parse::{parse_bar, parse_product_book_snapshot, parse_trade_tick},
+        models::{PriceBook, Product, TickerResponse, Trade},
+        parse::{
+            collect_response_rows, parse_bars_response, parse_product_book_snapshot,
+            parse_response_rows, parse_rfc3339_timestamp, parse_trade_tick_at,
+        },
     },
-    provider::CoinbaseInstrumentProvider,
+    provider::{CoinbaseInstrumentProvider, InstrumentDefinitions},
     websocket::{client::CoinbaseWebSocketClient, handler::NautilusWsMessage},
 };
 
@@ -214,6 +218,43 @@ impl CoinbaseDataClient {
         if let Err(e) = self.command_tasks.spawn(future) {
             log::warn!("Skipping Coinbase data command after shutdown began: {e}");
         }
+    }
+
+    fn spawn_request<T>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+        complete: impl FnOnce(&RequestCompletion, anyhow::Result<T>) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let tasks = self.command_tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
+
+        let completion = Arc::new(RequestCompletion {
+            sender: self.data_sender.clone(),
+            description,
+            request_id,
+            pending: AtomicBool::new(true),
+        });
+
+        let task_completion = completion.clone();
+
+        let admission = tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(task_completion.cancelled()),
+                result = request => result,
+            };
+            complete(&task_completion, result);
+        });
+
+        // Keep the guard alive until admission decides who owns completion
+        if let Err(e) = admission {
+            completion.pending.store(false, Ordering::Relaxed);
+            return Err(e.into());
+        }
+
+        Ok(())
     }
 
     async fn finish_tasks(&self) -> anyhow::Result<()> {
@@ -1171,21 +1212,20 @@ impl DataClient for CoinbaseDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let Some(result) = cancel
-                .run_until_cancelled(provider.fetch_instruments(None))
-                .await
-            else {
-                return;
-            };
+        self.spawn_request(
+            "instrument list request",
+            request_id,
+            async move { provider.fetch_instrument_definitions().await },
+            move |completion, result| {
+                let _guard = instrument_publish_lock.lock();
 
-            match result {
-                Ok((mut instruments, products)) => {
-                    let _guard = instrument_publish_lock.lock();
-
-                    if cancel.is_cancelled() {
-                        return;
-                    }
+                let result = result.and_then(|definitions| {
+                    let InstrumentDefinitions {
+                        mut instruments,
+                        products,
+                        error,
+                    } = definitions;
+                    anyhow::ensure!(!cancel.is_cancelled(), "Coinbase data command cancelled");
 
                     if publish {
                         apply_instrument_definitions(
@@ -1207,28 +1247,25 @@ impl DataClient for CoinbaseDataClient {
                         }
                     }
 
-                    let response = DataResponse::Instruments(InstrumentsResponse::new(
+                    let ts_init = clock.get_time_ns();
+
+                    let response = InstrumentsResponse::new(
                         request_id,
                         client_id,
                         venue,
                         instruments,
                         start_nanos,
                         end_nanos,
-                        clock.get_time_ns(),
+                        ts_init,
                         params,
-                    ));
+                    );
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instruments response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to fetch instruments: {e:?}");
-                }
-            }
-        });
+                    complete_rows_response(DataResponse::Instruments(response), error)
+                });
 
-        Ok(())
+                completion.complete(result);
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -1252,21 +1289,20 @@ impl DataClient for CoinbaseDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let Some(result) = cancel
-                .run_until_cancelled(provider.fetch_instrument(&product_id))
-                .await
-            else {
-                return;
-            };
+        self.spawn_request(
+            "instrument request",
+            request_id,
+            async move {
+                provider
+                    .fetch_instrument(&product_id)
+                    .await
+                    .with_context(|| format!("failed to fetch instrument {instrument_id}"))
+            },
+            move |completion, result| {
+                let _guard = instrument_publish_lock.lock();
 
-            match result {
-                Ok((mut instrument, product)) => {
-                    let _guard = instrument_publish_lock.lock();
-
-                    if cancel.is_cancelled() {
-                        return;
-                    }
+                let result = result.and_then(|(mut instrument, product)| {
+                    anyhow::ensure!(!cancel.is_cancelled(), "Coinbase data command cancelled");
 
                     if publish {
                         apply_instrument_definitions(
@@ -1286,28 +1322,26 @@ impl DataClient for CoinbaseDataClient {
                         }
                     }
 
-                    let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    let ts_init = clock.get_time_ns();
+
+                    let response = InstrumentResponse::new(
                         request_id,
                         client_id,
                         instrument.id(),
                         instrument,
                         start_nanos,
                         end_nanos,
-                        clock.get_time_ns(),
+                        ts_init,
                         params,
-                    )));
+                    );
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instrument response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to fetch instrument {instrument_id}: {e:?}");
-                }
-            }
-        });
+                    let response = Box::new(response);
+                    Ok(DataResponse::Instrument(response))
+                });
 
-        Ok(())
+                completion.complete(result);
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -1324,75 +1358,58 @@ impl DataClient for CoinbaseDataClient {
         let depth = request.depth.map(|d| d.get() as u32);
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
         let request_id = request.request_id;
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            match http.get_product_book(&product_id, depth).await {
-                Ok(json) => {
-                    let pricebook_value = json.get("pricebook").cloned().unwrap_or(json);
+        self.spawn_request(
+            "book snapshot request",
+            request_id,
+            async move {
+                let json = http
+                    .get_product_book(&product_id, depth)
+                    .await
+                    .with_context(|| {
+                        format!("failed to fetch book snapshot for {instrument_id}")
+                    })?;
 
-                    let pricebook: PriceBook = match serde_json::from_value(pricebook_value) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            log::error!("Failed to parse product book: {e}");
-                            return;
-                        }
-                    };
+                let pricebook_value = json.get("pricebook").cloned().unwrap_or(json);
+                let pricebook: PriceBook = serde_json::from_value(pricebook_value)
+                    .context("failed to decode price book")?;
+                let ts_init = clock.get_time_ns();
+                let deltas = parse_product_book_snapshot(
+                    &pricebook,
+                    instrument_id,
+                    price_precision,
+                    size_precision,
+                    ts_init,
+                )?;
+                let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
 
-                    let ts_init = clock.get_time_ns();
-
-                    match parse_product_book_snapshot(
-                        &pricebook,
-                        instrument_id,
-                        price_precision,
-                        size_precision,
-                        ts_init,
-                    ) {
-                        Ok(deltas) => {
-                            let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
-
-                            for delta in &deltas.deltas {
-                                if delta.order.side.is_some() {
-                                    book.add(
-                                        delta.order,
-                                        delta.flags,
-                                        delta.sequence,
-                                        delta.ts_event,
-                                    );
-                                }
-                            }
-
-                            let response = DataResponse::Book(BookResponse::new(
-                                request_id,
-                                client_id,
-                                instrument_id,
-                                book,
-                                None,
-                                None,
-                                clock.get_time_ns(),
-                                params,
-                            ));
-
-                            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                                log::error!("Failed to send book snapshot response: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to parse book snapshot for {instrument_id}: {e}");
-                        }
+                for delta in &deltas.deltas {
+                    if delta.order.side.is_some() {
+                        book.add(delta.order, delta.flags, delta.sequence, delta.ts_event);
                     }
                 }
-                Err(e) => {
-                    log::error!("Book snapshot request failed for {instrument_id}: {e:?}");
-                }
-            }
-        });
 
-        Ok(())
+                let ts_init = clock.get_time_ns();
+
+                let response = BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    ts_init,
+                    params,
+                );
+
+                Ok(DataResponse::Book(response))
+            },
+            RequestCompletion::complete,
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -1409,7 +1426,6 @@ impl DataClient for CoinbaseDataClient {
         let size_precision = instrument.size_precision();
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let limit = request.limit.map_or(100, |n| n.get() as u32);
@@ -1418,74 +1434,71 @@ impl DataClient for CoinbaseDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            match http
-                .get_market_trades_in_range(&product_id, limit, start_nanos, end_nanos)
-                .await
-            {
-                Ok(json) => {
-                    let ticker: TickerResponse = match serde_json::from_value(json) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            log::error!("Failed to parse trades response: {e}");
-                            return;
+        self.spawn_request(
+            "trades request",
+            request_id,
+            async move {
+                let json = http
+                    .get_market_trades_in_range(&product_id, limit, start_nanos, end_nanos)
+                    .await
+                    .with_context(|| format!("failed to fetch trades for {instrument_id}"))?;
+                let received_at = clock.get_time_ns();
+                let is_bounded = start_nanos.is_some() || end_nanos.is_some();
+
+                let rows =
+                    parse_response_rows::<TickerResponse, _>(json, "trades", |index, row| {
+                        let time = row
+                            .get("time")
+                            .and_then(Value::as_str)
+                            .with_context(|| format!("missing or invalid trades[{index}].time"))?;
+                        let ts_event = parse_rfc3339_timestamp(time)?;
+
+                        if start_nanos.is_some_and(|start| ts_event < start)
+                            || end_nanos.is_some_and(|end| ts_event > end)
+                        {
+                            return Ok(None);
                         }
-                    };
 
-                    let ts_init = clock.get_time_ns();
-                    let is_bounded = start_nanos.is_some() || end_nanos.is_some();
+                        let trade: Trade = serde_json::from_value(row)
+                            .with_context(|| format!("failed to decode trades[{index}]"))?;
 
-                    let mut trades: Vec<_> = ticker
-                        .trades
-                        .iter()
-                        .filter_map(|trade| {
-                            parse_trade_tick(
-                                trade,
-                                instrument_id,
-                                price_precision,
-                                size_precision,
-                                ts_init,
-                            )
-                            .map_err(|e| log::warn!("Failed to parse trade: {e}"))
-                            .ok()
-                        })
-                        .filter(|trade| {
-                            start_nanos.is_none_or(|start| trade.ts_event >= start)
-                                && end_nanos.is_none_or(|end| trade.ts_event <= end)
-                        })
-                        .map(|mut trade| {
-                            // The data engine trims bounded responses on ts_init
-                            if is_bounded {
-                                trade.ts_init = trade.ts_event;
-                            }
+                        // The data engine trims bounded responses on ts_init
+                        let ts_init = if is_bounded { ts_event } else { received_at };
+                        let tick = parse_trade_tick_at(
+                            &trade,
+                            instrument_id,
+                            price_precision,
+                            size_precision,
+                            ts_event,
+                            ts_init,
+                        )
+                        .with_context(|| format!("failed to convert trade '{}'", trade.trade_id))?;
+                        Ok(Some(tick))
+                    })
+                    .context("failed to decode trades response")?;
 
-                            trade
-                        })
-                        .collect();
+                let (mut trades, error) = collect_response_rows(rows);
 
-                    // Coinbase returns newest-first; sort ascending
-                    trades.sort_by_key(|t| t.ts_event);
+                // Coinbase returns newest-first
+                trades.sort_by_key(|t| t.ts_event);
 
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                let ts_init = clock.get_time_ns();
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Trades request failed for {instrument_id}: {e:?}"),
-            }
-        });
+                let response = TradesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    trades,
+                    start_nanos,
+                    end_nanos,
+                    ts_init,
+                    params,
+                );
 
-        Ok(())
+                complete_rows_response(DataResponse::Trades(response), error)
+            },
+            RequestCompletion::complete,
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -1504,7 +1517,6 @@ impl DataClient for CoinbaseDataClient {
         let size_precision = instrument.size_precision();
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start = request.start;
@@ -1515,78 +1527,134 @@ impl DataClient for CoinbaseDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let now = jiff::Timestamp::now();
-            let end_secs = end.unwrap_or(now).as_second().to_string();
-            let start_secs = if let Some(s) = start {
-                s.as_second().to_string()
-            } else {
-                let spec = bar_type.spec();
-                let step_secs = match spec.aggregation {
-                    BarAggregation::Minute => spec.step.get() as i64 * 60,
-                    BarAggregation::Hour => spec.step.get() as i64 * 3600,
-                    BarAggregation::Day => spec.step.get() as i64 * 86400,
-                    _ => 60,
-                };
-                let count = limit.unwrap_or(300) as i64;
-                let end_ts = end.unwrap_or(now).as_second();
-                (end_ts - count * step_secs).to_string()
-            };
+        self.spawn_request(
+            "bars request",
+            request_id,
+            async move {
+                let end_ts = end.unwrap_or_else(jiff::Timestamp::now).as_second();
+                let end_secs = end_ts.to_string();
 
-            let granularity_str = granularity.to_string();
-
-            match http
-                .get_candles(&product_id, &start_secs, &end_secs, &granularity_str)
-                .await
-            {
-                Ok(json) => {
-                    let candles_response: CandlesResponse = match serde_json::from_value(json) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            log::error!("Failed to parse candles response: {e}");
-                            return;
-                        }
+                let start_secs = if let Some(s) = start {
+                    s.as_second().to_string()
+                } else {
+                    let spec = bar_type.spec();
+                    let step_secs = match spec.aggregation {
+                        BarAggregation::Minute => spec.step.get() as i64 * 60,
+                        BarAggregation::Hour => spec.step.get() as i64 * 3600,
+                        BarAggregation::Day => spec.step.get() as i64 * 86400,
+                        _ => 60,
                     };
 
-                    let ts_init = clock.get_time_ns();
-                    let mut bars: Vec<_> = candles_response
-                        .candles
-                        .iter()
-                        .filter_map(|candle| {
-                            parse_bar(candle, bar_type, price_precision, size_precision, ts_init)
-                                .map_err(|e| log::warn!("Failed to parse bar: {e}"))
-                                .ok()
-                        })
-                        .collect();
+                    let count =
+                        i64::try_from(limit.unwrap_or(300)).context("bar limit out of range")?;
+                    let start_ts = count
+                        .checked_mul(step_secs)
+                        .and_then(|span| end_ts.checked_sub(span))
+                        .context("bar request range out of bounds")?;
+                    start_ts.to_string()
+                };
 
-                    bars.sort_by_key(|b| b.ts_event);
+                let granularity_str = granularity.to_string();
+                let json = http
+                    .get_candles(&product_id, &start_secs, &end_secs, &granularity_str)
+                    .await
+                    .with_context(|| format!("failed to fetch bars for {bar_type}"))?;
+                let ts_init = clock.get_time_ns();
+                let (bars, error) = parse_bars_response(
+                    json,
+                    bar_type,
+                    price_precision,
+                    size_precision,
+                    limit,
+                    ts_init,
+                )?;
 
-                    if let Some(limit) = limit
-                        && bars.len() > limit
-                    {
-                        bars.drain(..bars.len() - limit);
-                    }
+                let ts_init = clock.get_time_ns();
 
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                let response = BarsResponse::new(
+                    request_id,
+                    client_id,
+                    bar_type,
+                    bars,
+                    start_nanos,
+                    end_nanos,
+                    ts_init,
+                    params,
+                );
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
+                complete_rows_response(DataResponse::Bars(response), error)
+            },
+            RequestCompletion::complete,
+        )
+    }
+}
+
+struct RequestCompletion {
+    sender: EventSender<DataEvent>,
+    description: &'static str,
+    request_id: UUID4,
+    pending: AtomicBool,
+}
+
+impl RequestCompletion {
+    fn complete(&self, result: anyhow::Result<DataResponse>) {
+        self.pending.store(false, Ordering::Relaxed);
+
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(e) => {
+                let (reason, response) = match e.downcast::<PartialResponse>() {
+                    Ok(partial) => (format!("{:#}", partial.source), Some(partial.response)),
+                    Err(e) => (format!("{e:#}"), None),
+                };
+
+                DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: self.request_id,
+                    reason,
+                    response,
+                })
             }
-        });
+        };
 
-        Ok(())
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete {} {}: {e}",
+                self.description,
+                self.request_id
+            );
+        }
+    }
+
+    fn cancelled(&self) -> anyhow::Error {
+        anyhow::anyhow!("{} cancelled", self.description)
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if *self.pending.get_mut() {
+            self.complete(Err(self.cancelled()));
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source:#}")]
+struct PartialResponse {
+    source: anyhow::Error,
+    response: DataResponse,
+}
+
+fn complete_rows_response(
+    response: DataResponse,
+    error: Option<anyhow::Error>,
+) -> anyhow::Result<DataResponse> {
+    match error {
+        Some(source) if response.record_count().is_some_and(|count| count > 0) => {
+            Err(PartialResponse { source, response }.into())
+        }
+        Some(e) => Err(e),
+        None => Ok(response),
     }
 }
 
