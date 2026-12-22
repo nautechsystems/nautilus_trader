@@ -413,11 +413,12 @@ impl BarWarmupBuffer {
         Some((bar.bar, bar.lifecycle == state.lifecycle))
     }
 
-    // Ends the delivery of the front bar. Only a clear in its hooks removes that bar first, and the
-    // clear leaves no bar to pop
+    // Ends the delivery of the front bar, unless a clear in its hooks already removed it
     pub(crate) fn finish_replay(&self, replay: &BarReplay) {
         let mut state = self.0.borrow_mut();
-        state.released.pop_front();
+        if state.released.front().is_some_and(|bar| bar.delivering) {
+            state.released.pop_front();
+        }
 
         if state
             .released

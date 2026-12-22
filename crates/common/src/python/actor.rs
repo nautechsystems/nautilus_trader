@@ -3487,7 +3487,10 @@ mod tests {
     use alloy_primitives::{I256, U160, U256};
     use indexmap::IndexMap;
     use log::LevelFilter;
-    use nautilus_core::{UUID4, UnixNanos, python::IntoPyObjectNautilusExt};
+    use nautilus_core::{
+        UUID4, UnixNanos,
+        python::{IntoPyObjectNautilusExt, to_pyvalue_err},
+    };
     #[cfg(feature = "defi")]
     use nautilus_model::defi::{
         AmmType, Block, Blockchain, Chain, Dex, DexType, Pool, PoolFeeCollect, PoolFlash,
@@ -10469,6 +10472,90 @@ def released(first, last):
                 events.repr().unwrap().to_string(),
                 "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \
                  ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_indicator_notifies_after_it(
+        #[values(false, true)] queued: bool,
+        #[values(false, true)] fails: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_indicator = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("indicator_end", 4),))?;
+
+                if fails {
+                    return Err(to_pyvalue_err("indicator failed"));
+                }
+                Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_INDICATOR")
+                .unwrap()
+                .call_method1("append", (join_from_indicator,))
+                .unwrap();
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            let live = if fails { "" } else { "('live', 4), " };
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                format!(
+                    "[('response', True, None), ('indicator', 4), ('indicator_end', 4), {live}\
+                     ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+                )
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_after_registering_again_notifies(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(drain_callbacks(1), Ok(true));
+
+            // Cancels the queued replay and the group step behind it
+            actor.borrow(py).register_in_global_registries().unwrap();
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let drained = drain_callbacks(16);
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(false));
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('response', True, None), ('join', True), \
+                 ('response', True, None), ('join', True)]"
             );
         });
     }

@@ -9603,6 +9603,8 @@ struct BarWarmupActor {
     group_on_bar: Option<UUID4>,
     // Unsubscribes this bar type from `on_bar`, before any group it requests
     unsubscribe_on_bar: Option<BarType>,
+    // Releases subscriptions from `on_bar`, then completes a new warmup that held this minute's bar
+    rewarm_on_bar: Option<u64>,
 }
 
 nautilus_actor!(BarWarmupActor);
@@ -9628,6 +9630,17 @@ impl DataActor for BarWarmupActor {
             self.log
                 .borrow_mut()
                 .push(Warmup::OnBarEnd(warmup_minute(bar.ts_event)));
+        }
+
+        if let Some(minute) = self.rewarm_on_bar.take() {
+            self.release_subscriptions();
+            self.subscribe_bars(bar.bar_type, None, None);
+            let params = update_subscriptions_params(true);
+            let request_id =
+                self.request_bars(bar.bar_type, None, None, None, None, Some(params))?;
+            publish_warmup_bar(bar.bar_type, minute);
+            let envelope = DataResponseEnvelope::terminal(request_id, None);
+            self.handle_response(&envelope);
         }
         Ok(())
     }
@@ -9804,6 +9817,7 @@ fn start_bar_warmup_actor(bar_types: &[BarType]) -> (Ustr, WarmupLog) {
         record_running: false,
         group_on_bar: None,
         unsubscribe_on_bar: None,
+        rewarm_on_bar: None,
     };
     actor.register(trader_id(), clock(), cache()).unwrap();
     let indicator = Rc::new(BarWarmupIndicator { log: log.clone() });
@@ -10285,7 +10299,8 @@ fn test_update_subscriptions_bar_unsubscribe_from_replayed_bar_keeps_later_repla
     let queued_delivery = super::QueuedCallbackScope::enter();
 
     publish_warmup_bar(bar_type, 4);
-    publish_warmup_bar(other_bar_type, 5);
+    publish_warmup_bar(bar_type, 5);
+    publish_warmup_bar(other_bar_type, 6);
     msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
     msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
     let drained = super::drain_callbacks(64);
@@ -10294,7 +10309,27 @@ fn test_update_subscriptions_bar_unsubscribe_from_replayed_bar_keeps_later_repla
     assert_eq!(drained, Ok(false));
     assert_eq!(
         *log.borrow(),
-        [completed(None), completed(None), live(4), live(5)].concat()
+        [completed(None), completed(None), live(4), live(6)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_new_warmup_from_replayed_bar_keeps_its_bars() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).rewarm_on_bar = Some(5);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    let drained = super::drain_callbacks(64);
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), live(4), completed(None), live(5)].concat()
     );
 }
 
