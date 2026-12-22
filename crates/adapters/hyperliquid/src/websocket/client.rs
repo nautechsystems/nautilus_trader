@@ -486,6 +486,7 @@ impl HyperliquidWebSocketClient {
                         subscriptions.mark_unsubscribe(&topic);
                         subscriptions.confirm_unsubscribe(&topic);
                         rate_limits.release_subscription(client_id, &topic);
+
                         if let Some(coin) = subscription_coin(&subscription) {
                             let coin = Ustr::from(coin);
                             book_streams.remove(&coin);
@@ -5430,6 +5431,7 @@ pub(crate) mod tests {
             .expect("subscribe active outcome failed");
 
         let mut initial_coins = Vec::new();
+
         for _ in 0..2 {
             let payload = tokio::time::timeout(Duration::from_secs(3), first_conn_rx.recv())
                 .await
