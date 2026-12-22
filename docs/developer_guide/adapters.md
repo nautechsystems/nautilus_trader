@@ -668,9 +668,10 @@ Model the wire format, not an imagined stable subset:
   identity, and `ts_init`. Keep live client state outside parsers.
 - Treat missing, null, and empty values according to the venue schema. Do not collapse them into one
   fallback when they carry different meanings.
-- Use the venue timestamp for `ts_event` when the payload supplies one. Assign `ts_init` from the adapter
-  clock when it receives or constructs the event. Use receipt time as event time only when the venue has no
-  authoritative timestamp. Test that fallback.
+- Use the venue timestamp for `ts_event` when the payload supplies one. Use receipt time as event time
+  only when the venue has no authoritative timestamp. Test that fallback.
+- Assign `ts_init` from the adapter clock when the adapter receives or constructs the event. For
+  historical market data rows, follow [Historical market data timestamps](#historical-market-data-timestamps).
 
 Avoid permissive fallbacks that silently turn a new venue value into an existing semantic value.
 Stable error handling is part of the parser contract.
@@ -949,6 +950,21 @@ If a venue exposes instrument status only as a polled snapshot, compare it with 
 Emit only the changes, not all the statuses again. Treat an instrument removed from the snapshot according to
 the venue contract. Map removal to `NotAvailableForTrading` only when disappearance means the instrument is
 unavailable. Update the full private cache even when emissions are filtered to active subscriptions.
+
+#### Historical market data timestamps
+
+Set each historical row's `ts_init` to when the row becomes available on the replay timeline.
+
+- Preserve the original receive time when the source records it.
+- For trades without recorded receive time, use the venue event time.
+- For completed candles without recorded receive time, use the exact close boundary. A candle's
+  `ts_event` can still label its open. For example, a Deribit one-minute candle that opens at
+  `08:30:00` has a `ts_init` of `08:31:00`.
+
+Assign the response's `ts_init` from the adapter clock when constructing the response.
+
+Test that a request made after the historical window delivers rows within the bounds in ascending
+`ts_init` order. Include the aggregation result when the adapter supports historical aggregation.
 
 ### Instrument definition updates
 

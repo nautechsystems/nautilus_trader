@@ -20,6 +20,7 @@
 
 use std::{
     net::SocketAddr,
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -42,7 +43,9 @@ use axum::{
 use futures_util::future::OptionFuture;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_system_event_sender, set_data_event_sender},
     messages::{
         DataEvent, DataResponse, SystemEvent,
@@ -55,16 +58,23 @@ use nautilus_common::{
         },
         system::SocketState,
     },
+    nautilus_actor,
     testing::wait_until_async,
 };
-use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
+use nautilus_core::{
+    Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_MINUTE, nanos::DurationNanos,
+    time::get_atomic_clock_realtime,
+};
+use nautilus_live::{
+    SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    node::{LiveNode, LiveNodeHandle},
+};
 use nautilus_model::{
-    data::{BarType, CustomData, Data, DataType, TradeTick},
+    data::{Bar, BarType, CustomData, Data, DataType, TradeTick},
     enums::BookType,
-    identifiers::{InstrumentId, OptionSeriesId},
+    identifiers::{InstrumentId, OptionSeriesId, TraderId},
     instruments::{Instrument, InstrumentAny},
-    types::Price,
+    types::{Price, Quantity},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use parking_lot::Mutex;
@@ -81,7 +91,8 @@ use crate::{
     config::DeribitDataClientConfig,
     data::DeribitDataClient,
     data_types::DeribitBookSummary,
-    http::models::DeribitProductType,
+    factories::DeribitDataClientFactory,
+    http::{models::DeribitProductType, query::GetTradingViewChartDataParams},
     websocket::error::DeribitWsError,
 };
 
@@ -212,6 +223,8 @@ struct TestServerState {
     // exercising the lazy-load HTTP-failure path.
     fail_get_instrument: Arc<AtomicBool>,
     get_instrument_request_count: Arc<AtomicUsize>,
+    chart_request: Arc<Mutex<Option<GetTradingViewChartDataParams>>>,
+    chart_ticks: Arc<Mutex<Option<Vec<u64>>>>,
     ticker_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     // When set, public/get_instruments responds with this body instead of the fixture.
@@ -291,6 +304,32 @@ async fn handle_jsonrpc_request(
     match method {
         "public/get_instruments" => handle_get_instruments(&state, id, params).await,
         "public/get_combos" => handle_get_combos(&state, id).await,
+        "public/get_last_trades_by_instrument_and_time" => {
+            let mut data = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
+            data["id"] = json!(id);
+            Json(data).into_response()
+        }
+        "public/get_tradingview_chart_data" => {
+            *state.chart_request.lock() = Some(serde_json::from_value(params.unwrap()).unwrap());
+            let mut data = load_json("http_get_tradingview_chart_data.json");
+            data["id"] = json!(id);
+
+            let minute_ms = 60_000;
+            let now = jiff::Timestamp::now().as_millisecond();
+            let open = now - now.rem_euclid(minute_ms);
+            let result = &mut data["result"];
+            if let Some(ticks) = state.chart_ticks.lock().as_ref() {
+                result["ticks"] = json!(ticks);
+            }
+
+            result["ticks"].as_array_mut().unwrap().push(json!(open));
+            for field in ["open", "high", "low", "close", "volume", "cost"] {
+                let values = result[field].as_array_mut().unwrap();
+                values.push(values.last().unwrap().clone());
+            }
+
+            Json(data).into_response()
+        }
         "public/get_order_book" => {
             let mut data = load_json("http_get_order_book.json");
             data["id"] = json!(id);
@@ -1029,6 +1068,274 @@ async fn test_data_client_request_instrument_refetches_when_cached() {
     assert!(
         instrument_response(&events).is_none(),
         "request_instrument must not emit a stale cached response when Deribit returns an error; events were: {events:?}",
+    );
+}
+
+#[rstest]
+#[case::bars(true, Some((0, 1)), Some((3, NANOSECONDS_IN_MINUTE)), None, 0..4)]
+#[case::bars_inclusive_start(true, Some((1, 0)), Some((3, NANOSECONDS_IN_MINUTE)), None, 0..4)]
+#[case::bars_limit_before_end(true, Some((0, 1)), Some((3, NANOSECONDS_IN_MINUTE - 1)), Some(NonZeroUsize::MIN), 2..3)]
+#[case::trades(false, Some((1, 0)), Some((5, 0)), None, 1..6)]
+#[case::trade_limit_after_start(false, Some((0, 1)), Some((3, 0)), Some(NonZeroUsize::MIN), 1..2)]
+#[case::trades_start_only(false, Some((1, 0)), None, None, 1..7)]
+#[case::bars_end_only(true, None, Some((3, NANOSECONDS_IN_MINUTE)), None, 0..4)]
+#[case::bars_unbounded(true, None, None, None, 1..5)]
+#[tokio::test]
+async fn test_historical_response_uses_replay_time(
+    #[case] bars: bool,
+    #[case] start: Option<(usize, u64)>,
+    #[case] end: Option<(usize, u64)>,
+    #[case] limit: Option<NonZeroUsize>,
+    #[case] expected_range: std::ops::Range<usize>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let client_id = *DERIBIT_CLIENT_ID;
+    let client = DeribitDataClient::new(client_id, create_test_config(addr)).unwrap();
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
+    let instrument_request = RequestInstrument::new(
+        instrument_id,
+        None,
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_instrument(instrument_request).unwrap();
+
+    let instrument_events = tokio::time::timeout(TEST_TIMEOUT, async {
+        [rx.recv().await.unwrap(), rx.recv().await.unwrap()]
+    })
+    .await;
+
+    let instrument_events = instrument_events.unwrap();
+    assert_eq!(
+        instrument_response(&instrument_events)
+            .unwrap()
+            .instrument_id,
+        instrument_id
+    );
+
+    let minute = DurationNanos::new(NANOSECONDS_IN_MINUTE);
+    let minute_ms = minute.as_millis();
+
+    let event_times_ms = if bars && start.is_none() && end.is_none() {
+        let now = UnixNanos::from(jiff::Timestamp::now()).as_millis();
+        let open = now - now % minute_ms;
+        let ticks = [120, 8, 7, 6, 5].map(|minutes| open - minutes * minute_ms);
+        *state.chart_ticks.lock() = Some(ticks.to_vec());
+        ticks.to_vec()
+    } else if bars {
+        vec![
+            1_766_483_460_000,
+            1_766_483_520_000,
+            1_766_483_580_000,
+            1_766_483_640_000,
+            1_766_483_700_000,
+        ]
+    } else {
+        vec![
+            1_779_107_382_051,
+            1_779_107_382_435,
+            1_779_107_383_084,
+            1_779_107_383_418,
+            1_779_107_384_137,
+            1_779_107_385_189,
+            1_779_107_386_210,
+        ]
+    };
+
+    let close_offset = if bars {
+        minute
+    } else {
+        DurationNanos::default()
+    };
+
+    let event_times: Vec<_> = event_times_ms
+        .iter()
+        .map(|ms| UnixNanos::from_millis(*ms))
+        .collect();
+    let start = start.map(|(index, offset)| event_times[index] + DurationNanos::new(offset));
+    let end = end.map(|(index, offset)| event_times[index] + DurationNanos::new(offset));
+    let request_id = UUID4::new();
+    let bar_type = BarType::from("BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL");
+
+    if bars {
+        let request = RequestBars::new(
+            bar_type,
+            start.map(|value| value.to_datetime_utc()),
+            end.map(|value| value.to_datetime_utc()),
+            limit,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.request_bars(request).unwrap();
+    } else {
+        let request = RequestTrades::new(
+            instrument_id,
+            start.map(|value| value.to_datetime_utc()),
+            end.map(|value| value.to_datetime_utc()),
+            limit,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.request_trades(request).unwrap();
+    }
+
+    let event = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let DataEvent::Response(mut response) = event else {
+        panic!("expected historical response, received {event:?}");
+    };
+
+    assert_eq!(response.correlation_id(), &request_id);
+    assert_eq!(response.client_id(), &client_id);
+    assert_eq!(response.start(), start);
+    assert_eq!(response.end(), end);
+    assert_eq!(response.record_count(), Some(expected_range.len()));
+    response.trim_to_bounds();
+
+    if bars {
+        let chart_request = state.chart_request.lock();
+        let chart_request = chart_request.as_ref().unwrap();
+
+        let end_ms = end.map_or(chart_request.end_timestamp, |end| {
+            end.as_millis().cast_signed()
+        });
+
+        let start_ms = start.map_or(end_ms - 60 * minute_ms.cast_signed(), |start| {
+            start.as_millis().cast_signed()
+        });
+
+        assert_eq!(
+            chart_request.start_timestamp,
+            start_ms - minute_ms.cast_signed()
+        );
+        assert_eq!(chart_request.end_timestamp, end_ms);
+    }
+
+    let received: Vec<_> = match &response {
+        DataResponse::Bars(response) if bars => {
+            assert_eq!(response.bar_type, bar_type);
+            response
+                .data
+                .iter()
+                .map(|bar| (bar.ts_event, bar.ts_init))
+                .collect()
+        }
+        DataResponse::Trades(response) if !bars => {
+            assert_eq!(response.single_instrument_id().unwrap(), instrument_id);
+            response
+                .data
+                .iter()
+                .map(|trade| (trade.ts_event, trade.ts_init))
+                .collect()
+        }
+        _ => panic!("unexpected historical response {response:?}"),
+    };
+
+    let expected: Vec<_> = event_times[expected_range]
+        .iter()
+        .map(|&event| (event, event + close_offset))
+        .collect();
+    assert_eq!(received, expected);
+    assert!(response.ts_init() > expected.last().unwrap().1);
+}
+
+#[derive(Debug)]
+struct HistoricalBarActor {
+    core: DataActorCore,
+    node: LiveNodeHandle,
+    source: BarType,
+    composite: BarType,
+    close: UnixNanos,
+}
+
+nautilus_actor!(HistoricalBarActor);
+
+impl DataActor for HistoricalBarActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let start = self.close - DurationNanos::new(2 * NANOSECONDS_IN_MINUTE - 1);
+        let params = serde_json::from_value(json!({
+            "bar_types": [self.composite.to_string()],
+            "update_subscriptions": false,
+        }))?;
+        self.request_bars(
+            self.source,
+            Some(start.to_datetime_utc()),
+            Some(self.close.to_datetime_utc()),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            Some(params),
+        )?;
+        Ok(())
+    }
+
+    fn on_historical_bars(&mut self, _bars: &[Bar]) -> anyhow::Result<()> {
+        self.node.stop();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_historical_source_bars_complete_composite_at_exact_close() {
+    let (addr, _) = start_test_server().await.unwrap();
+    let source = BarType::from("BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL");
+    let composite = BarType::from("BTC-PERPETUAL.DERIBIT-2-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let close = UnixNanos::from_millis(1_766_483_640_000);
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(DeribitDataClientFactory::new()),
+            Box::new(create_test_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(HistoricalBarActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        node: node.handle(),
+        source,
+        composite,
+        close,
+    })
+    .unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, node.run())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected = Bar::new(
+        composite.standard(),
+        Price::from("87456.5"),
+        Price::from("87456.5"),
+        Price::from("87456.0"),
+        Price::from("87456.0"),
+        Quantity::from("270200"),
+        close,
+        close,
+    );
+
+    assert_eq!(
+        node.kernel().cache.borrow().bars(&composite.standard()),
+        Some(vec![expected])
     );
 }
 

@@ -32,11 +32,13 @@ use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    AtomicMap, AtomicTime, Params, datetime::nanos_to_millis, nanos::UnixNanos,
+    AtomicMap, AtomicTime, Params,
+    datetime::{NANOSECONDS_IN_DAY, datetime_to_unix_nanos, nanos_to_millis},
+    nanos::{DurationNanos, UnixNanos},
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, InstrumentClose, TradeTick},
+    data::{Bar, BarType, InstrumentClose, TradeTick, bar::get_bar_interval_ns},
     enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
@@ -1441,7 +1443,8 @@ impl DeribitHttpClient {
 
         let start_ms = start_dt.as_millisecond();
         let end_ms = end_dt.as_millisecond();
-        let ts_init = self.generate_ts_init();
+        let start_ns = datetime_to_unix_nanos(start);
+        let end_ns = datetime_to_unix_nanos(end);
         let mut all_trades = Vec::new();
         let mut paginator = TradePaginator::new(start_ms, end_ms);
 
@@ -1484,9 +1487,10 @@ impl DeribitHttpClient {
                     instrument_id,
                     price_precision,
                     size_precision,
-                    ts_init,
+                    UnixNanos::default(),
                 ) {
-                    Ok(trade) => {
+                    Ok(mut trade) if timestamp_in_window(trade.ts_event, start_ns, end_ns) => {
+                        trade.ts_init = trade.ts_event;
                         all_trades.push(trade);
 
                         if let Some(max) = limit
@@ -1495,6 +1499,7 @@ impl DeribitHttpClient {
                             return Ok(all_trades);
                         }
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         log::warn!(
                             "Failed to parse trade {} for {}: {}",
@@ -1581,6 +1586,12 @@ impl DeribitHttpClient {
             );
         }
 
+        let interval = if resolution == "1D" {
+            DurationNanos::new(NANOSECONDS_IN_DAY)
+        } else {
+            get_bar_interval_ns(&bar_type)
+        };
+
         let instrument_id = bar_type.instrument_id();
 
         let (price_precision, size_precision, use_cost_for_volume) =
@@ -1597,7 +1608,13 @@ impl DeribitHttpClient {
             };
 
         let instrument_name = instrument_id.symbol.to_string();
-        let start_timestamp = start_dt.as_millisecond();
+
+        // The candle closing at the inclusive start is labeled by its earlier open
+        let start_timestamp = start_dt
+            .as_millisecond()
+            .saturating_sub(interval.as_millis().cast_signed())
+            .max(0);
+
         let end_timestamp = end_dt.as_millisecond();
 
         let params = GetTradingViewChartDataParams::new(
@@ -1617,15 +1634,28 @@ impl DeribitHttpClient {
             return Ok(Vec::new());
         }
 
-        let ts_init = self.generate_ts_init();
         let mut bars = parse_bars(
             &chart_data,
             bar_type,
             price_precision,
             size_precision,
             use_cost_for_volume,
-            ts_init,
+            UnixNanos::default(),
         )?;
+
+        for bar in &mut bars {
+            bar.ts_init = bar
+                .ts_event
+                .checked_add(interval)
+                .context("Deribit candle close timestamp overflows UnixNanos")?;
+        }
+
+        let now_ns = UnixNanos::from(now);
+        let start_ns = datetime_to_unix_nanos(Some(start_dt));
+        let end_ns = datetime_to_unix_nanos(end);
+        bars.retain(|bar| {
+            bar.ts_init <= now_ns && timestamp_in_window(bar.ts_init, start_ns, end_ns)
+        });
 
         if let Some(max) = limit {
             let max = max as usize;
