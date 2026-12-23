@@ -1087,7 +1087,6 @@ mod tests {
         let response: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/ws_portfolio.json")).unwrap();
         let mut data = response["params"]["data"].clone();
-
         if let Some(equity) = equity {
             data["equity"] = serde_json::json!(equity);
         }
@@ -1131,6 +1130,7 @@ mod tests {
             data: SecretString::from("data-value"),
             scope: Some("session:test".to_string()),
         };
+
         let refresh = DeribitRefreshTokenParams {
             grant_type: "refresh_token".to_string(),
             refresh_token: SecretString::from("refresh-token-value"),
@@ -1174,6 +1174,7 @@ mod tests {
             token_type: "bearer".to_string(),
             enabled_features: vec!["feature".to_string()],
         };
+
         let formatted = format!("{result:?}");
 
         assert_eq!(formatted.matches(REDACTED).count(), 2);

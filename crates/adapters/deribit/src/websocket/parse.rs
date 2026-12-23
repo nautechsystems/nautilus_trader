@@ -63,6 +63,7 @@ fn next_8_utc(from_ns: UnixNanos) -> anyhow::Result<UnixNanos> {
     } else {
         dt.date().checked_add(Span::new().days(1))?
     };
+
     let next_8 = Offset::UTC.to_timestamp(date.at(8, 0, 0, 0))?;
     let nanos = u64::try_from(next_8.as_nanosecond())
         .context("GTD expiry timestamp out of UnixNanos range")?;
@@ -291,7 +292,6 @@ pub fn parse_book_snapshot(
 
             let price = Price::from_decimal_dp(price_val, price_precision)?;
             let size = Quantity::from_decimal_dp(amount_val, size_precision)?;
-
             if is_zero_at_size_precision(size, amount_val, side, i, msg.instrument_name.as_str()) {
                 continue;
             }
@@ -717,7 +717,6 @@ pub fn parse_chart_msg(
         Price::from_decimal_dp(chart_msg.low, price_precision).context("Invalid low price")?;
     let close =
         Price::from_decimal_dp(chart_msg.close, price_precision).context("Invalid close price")?;
-
     let raw_volume = if use_cost_for_volume {
         chart_msg.cost
     } else {
@@ -933,6 +932,7 @@ pub fn parse_user_trade_msg(
             "MT" => "both",
             _ => liq,
         };
+
         log::warn!(
             "Liquidation trade: {} trade_id={} order_id={} liquidation_side={} direction={} amount={} price={}",
             instrument_id,
@@ -1626,6 +1626,7 @@ mod tests {
         let Data::Trade(tick) = &data[0] else {
             panic!("expected Data::Trade");
         };
+
         assert_eq!(tick.instrument_id, combo_inst.id());
         // Exact values from fixture; independent of the instrument under test
         // so a regression in price/size precision is caught here too.
@@ -1658,11 +1659,13 @@ mod tests {
         cache.insert(Ustr::from("BTC-PERPETUAL"), perp_inst.clone());
 
         let mut trades = load_combo_trade_msgs();
+
         let perp_msgs: Vec<DeribitTradeMsg> = {
             let json = load_test_json("ws_trades.json");
             let response: serde_json::Value = serde_json::from_str(&json).unwrap();
             serde_json::from_str(&response["params"]["data"].to_string()).unwrap()
         };
+
         trades.extend(perp_msgs);
 
         let data = parse_trades_data(&trades, &cache, UnixNanos::default());
@@ -1686,6 +1689,7 @@ mod tests {
                 panic!("unexpected instrument_id: {}", tick.instrument_id);
             }
         }
+
         assert_eq!(combo_ticks, 1);
         assert_eq!(perp_ticks, 2);
     }

@@ -219,6 +219,7 @@ async fn handle_jsonrpc_request(
     match method {
         "public/get_instruments" => {
             state.get_instruments_count.fetch_add(1, Ordering::SeqCst);
+
             if state.fail_get_instruments.swap(false, Ordering::SeqCst) {
                 return Json(json!({
                     "jsonrpc": "2.0",
@@ -264,6 +265,7 @@ async fn handle_jsonrpc_request(
         }
         "private/get_positions" => {
             await_response_gate(&state.positions_response_gate).await;
+
             let mut data = if let Some(result) = state.positions_result.lock().await.clone() {
                 json!({"jsonrpc": "2.0", "result": result})
             } else {
@@ -410,6 +412,7 @@ async fn handle_get_instruments(id: u64, params: Option<Value>) -> Response {
 
 async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
     state.ws_upgrade_attempts.fetch_add(1, Ordering::SeqCst);
+
     if state.hold_ws_upgrades.load(Ordering::SeqCst) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
 
@@ -933,7 +936,6 @@ async fn start_test_server()
     let addr = listener.local_addr()?;
     let state = TestServerState::default();
     let router = create_test_router(state.clone());
-
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -2161,6 +2163,7 @@ fn assert_report_pairs_match(
             let fields = report.as_object_mut().unwrap();
             fields.remove("report_id");
             fields.remove("ts_init");
+
             if fields.contains_key("position_side") {
                 let ts_last: UnixNanos =
                     serde_json::from_value(fields.remove("ts_last").unwrap()).unwrap();
@@ -2220,6 +2223,7 @@ async fn test_report_tasks_match_inline_fields() {
         None,
         None,
     );
+
     let fills = fill_command(Some(btc), None);
     let positions = position_reports_command(None);
 
@@ -2300,6 +2304,7 @@ async fn test_report_tasks_match_inline_errors() {
         None,
         None,
     );
+
     let inline_error = unconnected_client
         .generate_order_status_report(&missing_ids)
         .await
@@ -2336,6 +2341,7 @@ async fn test_report_tasks_match_inline_errors() {
         None,
         None,
     );
+
     let inline_absent = unconnected_client
         .generate_order_status_report(&absent)
         .await
@@ -2910,6 +2916,7 @@ async fn test_submit_order_list_sends_all_valid_orders() {
         orders.iter().map(Order::client_order_id).collect(),
         UnixNanos::default(),
     );
+
     client
         .submit_order_list(SubmitOrderList::new(
             test_trader_id(),

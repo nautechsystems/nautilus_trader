@@ -151,7 +151,6 @@ async fn collect_trades(
     expected_count: usize,
 ) -> Vec<TradeTick> {
     let mut trades = Vec::new();
-
     while trades.len() < expected_count {
         let event = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
             .await
@@ -199,6 +198,7 @@ fn trade_payload_for_channel(base_payload: &Value, channel: &str, has_combo_pare
         "BTC-27DEC24" => "900003",
         _ => "900099",
     };
+
     trade["trade_id"] = json!(trade_id);
 
     let trade_obj = trade
@@ -396,6 +396,7 @@ async fn handle_jsonrpc_request(
                 } else {
                     "http_get_instrument.json"
                 };
+
             let mut data = load_json(fixture);
             data["id"] = json!(id);
             Json(data).into_response()
@@ -702,6 +703,7 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                                             trade_symbol_from_channel(channel)
                                                 == Some("BTC-COMBO-1")
                                         });
+
                                     Some(trade_payload_for_channel(
                                         &trades_payload,
                                         channel,
@@ -887,7 +889,6 @@ async fn start_test_server()
     let addr = listener.local_addr()?;
     let state = TestServerState::default();
     let router = create_test_router(state.clone());
-
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -963,6 +964,7 @@ async fn test_option_chain_reference_price_response(
             "testnet": true
         })
     });
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
@@ -983,6 +985,7 @@ async fn test_option_chain_reference_price_response(
         UnixNanos::from(42),
         Some(params.clone()),
     );
+
     let request_id = request.request_id;
     let clock = get_atomic_clock_realtime();
     let before_ns = clock.get_time_ns();
@@ -995,9 +998,11 @@ async fn test_option_chain_reference_price_response(
         .expect("timeout waiting for option-chain reference price")
         .expect("data event channel closed");
     let after_ns = clock.get_time_ns();
+
     let DataEvent::Response(DataResponse::OptionChainReferencePrice(response)) = event else {
         panic!("expected option-chain reference price response, received {event:?}");
     };
+
     let ticker_requests = state.ticker_requests.lock().await;
 
     assert_eq!(response.correlation_id, request_id);
@@ -2157,6 +2162,7 @@ async fn test_data_client_subscribe_combo_legs_expands_trade_channels() {
         None,
         Some(params.clone()),
     );
+
     client.subscribe_trades(subscribe).unwrap();
 
     wait_until_async(
@@ -2177,6 +2183,7 @@ async fn test_data_client_subscribe_combo_legs_expands_trade_channels() {
         None,
         None,
     );
+
     client.unsubscribe_trades(&unsubscribe).unwrap();
 
     wait_until_async(
@@ -2224,6 +2231,7 @@ async fn test_data_client_subscribe_combo_legs_delivers_parent_and_leg_trades() 
         None,
         Some(params),
     );
+
     client.subscribe_trades(subscribe).unwrap();
 
     wait_until_async(
@@ -2308,6 +2316,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
     let params = Params::new([("subscribe_combo_legs".to_string(), json!(true))].into());
 
     let first_command_id = UUID4::new();
+
     let first_subscribe = SubscribeTrades::new(
         instrument_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2317,6 +2326,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         None,
         Some(params.clone()),
     );
+
     logger.clear();
     client.subscribe_trades(first_subscribe).unwrap();
 
@@ -2328,6 +2338,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         TEST_TIMEOUT,
     )
     .await;
+
     wait_until_async(
         || async {
             logger.contains(&format!(
@@ -2342,6 +2353,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
     state.subscription_events.lock().await.clear();
 
     let second_command_id = UUID4::new();
+
     let second_subscribe = SubscribeTrades::new(
         instrument_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2351,6 +2363,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         None,
         Some(params),
     );
+
     logger.clear();
     client.subscribe_trades(second_subscribe).unwrap();
 
@@ -2364,9 +2377,11 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         TEST_TIMEOUT,
     )
     .await;
+
     assert!(state.subscription_events.lock().await.is_empty());
 
     let unsubscribe_command_id = UUID4::new();
+
     let unsubscribe = UnsubscribeTrades::new(
         instrument_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2376,6 +2391,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         None,
         None,
     );
+
     logger.clear();
     client.unsubscribe_trades(&unsubscribe).unwrap();
 
@@ -2389,6 +2405,7 @@ async fn test_data_client_subscribe_combo_legs_repeated_unsubscribes_last_refere
         TEST_TIMEOUT,
     )
     .await;
+
     assert!(state.subscription_events.lock().await.is_empty());
 
     client.unsubscribe_trades(&unsubscribe).unwrap();
@@ -2435,6 +2452,7 @@ async fn test_data_client_subscribe_combo_legs_requires_opt_in(#[case] opt_in: O
         .map(|value| Params::new([("subscribe_combo_legs".to_string(), json!(value))].into()));
 
     let command_id = UUID4::new();
+
     let subscribe = SubscribeTrades::new(
         instrument_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2444,6 +2462,7 @@ async fn test_data_client_subscribe_combo_legs_requires_opt_in(#[case] opt_in: O
         None,
         params,
     );
+
     logger.clear();
     client.subscribe_trades(subscribe).unwrap();
 
@@ -2457,6 +2476,7 @@ async fn test_data_client_subscribe_combo_legs_requires_opt_in(#[case] opt_in: O
         TEST_TIMEOUT,
     )
     .await;
+
     wait_until_async(
         || async {
             logger.contains(&format!(
@@ -2467,6 +2487,7 @@ async fn test_data_client_subscribe_combo_legs_requires_opt_in(#[case] opt_in: O
         TEST_TIMEOUT,
     )
     .await;
+
     let events = state.subscription_events.lock().await;
     let subscribed = events
         .iter()
@@ -2511,6 +2532,7 @@ async fn test_data_client_subscribe_combo_legs_after_lazy_loading_combo() {
         None,
         Some(params),
     );
+
     client.subscribe_trades(subscribe).unwrap();
 
     wait_until_async(
@@ -2548,6 +2570,7 @@ async fn test_data_client_subscribe_quotes() {
     while rx.try_recv().is_ok() {}
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
     let cmd = SubscribeQuotes::new(
         instrument_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2557,6 +2580,7 @@ async fn test_data_client_subscribe_quotes() {
         None,
         None,
     );
+
     client.subscribe_quotes(cmd).unwrap();
 
     wait_until_async(
@@ -2717,6 +2741,7 @@ async fn test_subscribe_quotes_uncached_instrument_fails_fast() {
     client.connect().await.unwrap();
 
     let option_id = InstrumentId::from("BTC-27DEC24-100000-C.DERIBIT");
+
     let cmd = SubscribeQuotes::new(
         option_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2805,6 +2830,7 @@ async fn test_subscribe_quotes_uncached_instrument_lazy_loads() {
     while rx.try_recv().is_ok() {}
 
     let option_id = InstrumentId::from("BTC-27DEC24-100000-C.DERIBIT");
+
     let cmd = SubscribeQuotes::new(
         option_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -2872,6 +2898,7 @@ async fn test_subscribe_quotes_lazy_load_http_failure_skips_ws_subscribe() {
 
     let option_id = InstrumentId::from("BTC-27DEC24-100000-C.DERIBIT");
     let command_id = UUID4::new();
+
     let cmd = SubscribeQuotes::new(
         option_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -3086,6 +3113,7 @@ async fn test_subscribe_funding_rates_rejects_non_perpetual() {
 
     let future_id = InstrumentId::from("BTC-27DEC24.DERIBIT");
     let command_id = UUID4::new();
+
     let cmd = SubscribeFundingRates::new(
         future_id,
         Some(*DERIBIT_CLIENT_ID),
@@ -3202,6 +3230,7 @@ async fn test_data_client_emits_instruments_on_connect() {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
             }
+
             let count = counter.load(Ordering::Relaxed);
             async move { count > 0 }
         },
@@ -3231,6 +3260,7 @@ fn book_summary_data_type(currency: &str, kind: &str) -> DataType {
         ]
         .into(),
     );
+
     DataType::new(
         "DeribitBookSummary",
         Some(metadata),
@@ -3393,6 +3423,7 @@ async fn test_data_client_request_book_summaries_defaults_kind_and_uppercases_cu
         )]
         .into(),
     );
+
     let request_data_type = DataType::new("DeribitBookSummary", Some(metadata), None);
 
     client
@@ -3933,6 +3964,7 @@ async fn test_scheduled_instrument_refresh_during_reconnect_reaches_handler() {
             break;
         }
     }
+
     assert_eq!(*state.connection_count.lock().await, 0);
 
     state.disconnect_trigger.store(false, Ordering::SeqCst);
@@ -4113,7 +4145,6 @@ async fn test_scheduled_instrument_refresh_shutdown(
     while rx.try_recv().is_ok() {}
 
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-
     if in_flight {
         *state.instruments_gate.lock().await = Some(Arc::clone(&gate));
         advance_refresh_clock(Duration::from_secs(60)).await;
@@ -4240,11 +4271,13 @@ async fn recv_instrument(
 async fn test_scheduled_instrument_refresh_mainnet() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
+
     let config = DeribitDataClientConfig {
         environment: DeribitEnvironment::Mainnet,
         update_instruments_interval_mins: 1,
         ..Default::default()
     };
+
     let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
     let started = tokio::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(45), client.connect())
@@ -4268,10 +4301,8 @@ async fn test_scheduled_instrument_refresh_mainnet() {
         .unwrap()
         .clone();
     let mut refreshed_perp = None;
-
     while refreshed_perp.is_none() {
         let instrument = recv_instrument(&mut rx, Duration::from_secs(90)).await;
-
         if instrument.id() == perp_id {
             refreshed_perp = Some(instrument);
         }

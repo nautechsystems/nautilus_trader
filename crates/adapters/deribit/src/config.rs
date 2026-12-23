@@ -40,6 +40,7 @@ fn validate_load_ids(load_ids: Option<&[InstrumentId]>) -> ConfigResult<()> {
     };
 
     check_unique_values("load_ids", load_ids)?;
+
     for instrument_id in load_ids {
         if instrument_id.venue != *DERIBIT_VENUE {
             return Err(ConfigError::invalid_value(
@@ -384,6 +385,7 @@ mod tests {
             proxy_url: Some("http://user:data-proxy@localhost".into()),
             ..Default::default()
         };
+
         let execution = DeribitExecutionClientConfig {
             api_key: Some("exec-api-key".into()),
             api_secret: Some("exec-api-secret".into()),
@@ -444,6 +446,7 @@ mod tests {
             environment: DeribitEnvironment::Testnet,
             ..Default::default()
         };
+
         assert_eq!(config.http_base_url(), "https://test.deribit.com");
     }
 
@@ -459,6 +462,7 @@ mod tests {
             environment: DeribitEnvironment::Testnet,
             ..Default::default()
         };
+
         assert_eq!(config.ws_url(), "wss://test.deribit.com/ws/api/v2");
     }
 
@@ -498,6 +502,7 @@ mod tests {
             api_secret: Some("test_secret".into()),
             ..Default::default()
         };
+
         assert!(config.has_api_credentials());
     }
 

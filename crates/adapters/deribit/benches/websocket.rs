@@ -109,6 +109,7 @@ fn bench_jsonrpc_method_detection(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("detect_type", name), msg, |b, msg| {
             b.iter(|| {
                 let value: Value = serde_json::from_str(black_box(msg)).unwrap();
+
                 // Simulate the method detection logic from parse_raw_message
                 let msg_type = if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
                     match method {
@@ -125,6 +126,7 @@ fn bench_jsonrpc_method_detection(c: &mut Criterion) {
                 } else {
                     "unknown"
                 };
+
                 black_box(msg_type);
             });
         });
@@ -168,7 +170,6 @@ fn bench_book_deltas_batch(c: &mut Criterion) {
     let mut group = c.benchmark_group("Deribit Book Deltas Batch");
 
     let batch_sizes = [10, 100, 1000];
-
     for batch_size in batch_sizes {
         group.throughput(Throughput::Elements(batch_size as u64));
 
@@ -205,6 +206,7 @@ fn bench_message_routing(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("parse_and_route", name), msg, |b, msg| {
             b.iter(|| {
                 let ws_msg = parse_raw_message(black_box(msg)).unwrap();
+
                 // Simulate routing by matching on variant
                 let route = match &ws_msg {
                     DeribitWsMessage::Notification(notif) => {
@@ -217,6 +219,7 @@ fn bench_message_routing(c: &mut Criterion) {
                     DeribitWsMessage::Error(_) => "error_handler",
                     DeribitWsMessage::Reconnected => "reconnect_handler",
                 };
+
                 black_box(route);
             });
         });
@@ -357,6 +360,7 @@ fn book_change_payload(levels_per_side: usize) -> String {
         (0..levels_per_side)
             .map(|i| {
                 let price = start + step * i as f64;
+
                 match i % 5 {
                     0 => format!(r#"["delete",{price:.1},0.0]"#),
                     1 | 2 => format!(r#"["new",{price:.1},{}.0]"#, 100 + i * 10),

@@ -541,6 +541,7 @@ impl DeribitWebSocketClient {
                 if pending.is_empty() {
                     return Ok(());
                 }
+
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -643,6 +644,7 @@ impl DeribitWebSocketClient {
                 anyhow::anyhow!("failed to start WebSocket handler task generation: {e}")
             })?;
         }
+
         let handler_spawner = self.handler_tasks.spawner().map_err(|e| {
             anyhow::anyhow!("failed to acquire WebSocket handler task spawner: {e}")
         })?;
@@ -865,7 +867,6 @@ impl DeribitWebSocketClient {
 
                                 let _guard = subscriptions_lock.lock();
                                 let channels = subscriptions_state.all_topics();
-
                                 if !channels.is_empty() {
                                     let _ = cmd_tx.send(HandlerCommand::Subscribe { channels });
                                 }
@@ -963,9 +964,11 @@ impl DeribitWebSocketClient {
             if let Some(control) = &self.socket_control {
                 control.deregister();
             }
+
             self.out_rx = None;
             anyhow::bail!("failed to register WebSocket handler task: {e}");
         }
+
         log::debug!("Connected to WebSocket");
 
         Ok(())
@@ -1048,6 +1051,7 @@ impl DeribitWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+
         Ok(())
     }
 
@@ -1071,6 +1075,7 @@ impl DeribitWebSocketClient {
                 "Stream receiver already taken or not connected".to_string(),
             )
         })?;
+
         let mut rx = Arc::try_unwrap(rx).map_err(|_| {
             DeribitWsError::ClientError(
                 "Cannot take stream ownership - other references exist".to_string(),
@@ -1214,6 +1219,7 @@ impl DeribitWebSocketClient {
                 self.subscriptions_state.mark_unsubscribe(channel);
                 self.subscriptions_state.confirm_unsubscribe(channel);
             }
+
             return Err(DeribitWsError::Send(e.to_string()));
         }
 
@@ -1286,6 +1292,7 @@ impl DeribitWebSocketClient {
                 self.subscriptions_state.mark_subscribe(channel);
                 self.subscriptions_state.confirm_subscribe(channel);
             }
+
             return Err(DeribitWsError::Send(e.to_string()));
         }
 
@@ -1687,6 +1694,7 @@ impl DeribitWebSocketClient {
                 "Raw streams require authentication. Call authenticate() first.".to_string(),
             ));
         }
+
         Ok(())
     }
 
@@ -2104,6 +2112,7 @@ impl DeribitWebSocketClient {
         }
 
         let instrument_name = instrument_id.symbol.to_string();
+
         let params = DeribitCancelAllByInstrumentParams {
             instrument_name: instrument_name.clone(),
             order_type,
@@ -2454,6 +2463,7 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("handler task should register");
+
         started_rx.await.expect("handler task started");
         let clone = client.clone();
 

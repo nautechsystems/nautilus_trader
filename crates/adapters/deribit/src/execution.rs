@@ -145,6 +145,7 @@ impl DeribitExecutionClient {
             .proxy_url
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
+
         let http_client = if config.has_api_credentials() {
             DeribitHttpClient::new_with_env(
                 api_key.clone(),
@@ -189,6 +190,7 @@ impl DeribitExecutionClient {
         ws_client.set_account_id(core.account_id);
 
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -272,6 +274,7 @@ impl DeribitExecutionClient {
         if let Err(e) = self.ws_client.close().await {
             errors.push(format!("WebSocket shutdown failed: {e}"));
         }
+
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
 
@@ -381,6 +384,7 @@ impl DeribitExecutionClient {
                                 For custom expiry times, use managed GTD with emulation_trigger"
                             );
                         }
+
                         "good_til_day"
                     }
                     other => {
@@ -528,6 +532,7 @@ impl DeribitExecutionClient {
 
         self.session_tasks.spawn(async move {
             pin_mut!(stream);
+
             while let Some(message) = stream.next().await {
                 dispatch_ws_message(message, &emitter);
             }
@@ -668,6 +673,7 @@ impl DeribitExecutionClient {
         refresh_engine_definitions: bool,
     ) -> bool {
         self.account_instrument_ids.borrow_mut().insert(id);
+
         if let Some(instrument) = self.http_client.get_instrument(&id.symbol.inner()) {
             self.publish_missing_account_instrument(sender, instrument);
             return false;
@@ -1019,6 +1025,7 @@ impl ExecutionClient for DeribitExecutionClient {
                     .await
                     .context("failed to close stale Deribit WebSocket")?;
             }
+
             self.await_session_tasks().await?;
             self.session_tasks
                 .start_generation()
@@ -1111,6 +1118,7 @@ impl ExecutionClient for DeribitExecutionClient {
                     "Deribit execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -2155,6 +2163,7 @@ async fn collect_option_deliveries(
 
     for option in options.iter().filter(|option| option.expiration_ns <= now) {
         let instrument_id = option.id();
+
         match http_client.request_option_delivery(option).await {
             Ok(Some(delivery)) => deliveries.push(delivery),
             Ok(None) => log::warn!("Option delivery evidence unavailable for {instrument_id}"),
@@ -2197,6 +2206,7 @@ fn add_flat_reports_without_position(
     }
 
     missing.sort();
+
     if missing.is_empty() {
         return;
     }
@@ -2275,12 +2285,14 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
         }
         NautilusWsMessage::OrderStatusReports(reports) => {
             log::debug!("Processing {} order status report(s)", reports.len());
+
             for report in reports {
                 emitter.send_order_status_report(report);
             }
         }
         NautilusWsMessage::FillReports(reports) => {
             log::debug!("Processing {} fill report(s)", reports.len());
+
             for report in reports {
                 emitter.send_fill_report(report);
             }
@@ -3119,6 +3131,7 @@ mod tests {
     ) {
         let trader_id = TraderId::from("TRADER-001");
         let account_id = AccountId::from("DERIBIT-001");
+
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             trader_id,
@@ -3126,6 +3139,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(tx);
         (emitter, rx)
@@ -3178,6 +3192,7 @@ mod tests {
                 None,
                 None,
             );
+
             let error = deny_modify_command(&emitter, clock, &command, "not sent", Some(&order))
                 .unwrap_err();
             assert_eq!(error.to_string(), "not sent");
@@ -3194,11 +3209,11 @@ mod tests {
                 None,
                 None,
             );
+
             deny_cancel_command(&emitter, clock, &command, Some(&order), "not sent");
         }
 
         let event = rx.try_recv().unwrap();
-
         let (trader, strategy, instrument, client, venue, account, reason, cause) = match event {
             ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) if modify => (
                 event.trader_id,
@@ -3264,6 +3279,7 @@ mod tests {
     fn dispatch_tracked_fill_uses_order_event_path() {
         let (emitter, mut rx) = dispatch_test_rig();
         let report = fill_report();
+
         let filled = OrderFilled::new(
             TraderId::from("TRADER-001"),
             StrategyId::from("S-001"),
@@ -3699,6 +3715,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(2),
             );
+
             cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::Denied(denied))
@@ -3958,6 +3975,7 @@ mod tests {
                 orders.iter().map(Order::client_order_id).collect(),
                 UnixNanos::default(),
             );
+
             client.submit_order_list(SubmitOrderList::new(
                 first.trader_id(),
                 Some(client.client_id()),

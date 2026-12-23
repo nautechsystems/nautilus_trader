@@ -182,6 +182,7 @@ impl DataActor for GreeksTester {
         for instrument_id in ids {
             self.unsubscribe_option_greeks(instrument_id, Some(client_id), None);
         }
+
         log::info!("Unsubscribed from all option greeks");
         Ok(())
     }

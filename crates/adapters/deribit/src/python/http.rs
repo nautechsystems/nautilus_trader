@@ -136,7 +136,6 @@ impl DeribitHttpClient {
         product_type: Option<DeribitProductType>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instruments = client
                 .request_instruments(currency, product_type)
@@ -166,7 +165,6 @@ impl DeribitHttpClient {
         currency: DeribitCurrency,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let expirations = client
                 .request_option_expirations(currency)
@@ -198,7 +196,6 @@ impl DeribitHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instrument = client
                 .request_instrument(instrument_id)
@@ -226,7 +223,6 @@ impl DeribitHttpClient {
         account_id: AccountId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_state = client
                 .request_account_state(account_id)
@@ -271,7 +267,6 @@ impl DeribitHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = client
                 .request_trades(instrument_id, start, end, limit)
@@ -315,7 +310,6 @@ impl DeribitHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bars = client
                 .request_bars(bar_type, start, end, limit)
@@ -357,7 +351,6 @@ impl DeribitHttpClient {
         depth: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let book = client
                 .request_book_snapshot(instrument_id, depth)
@@ -392,7 +385,6 @@ impl DeribitHttpClient {
         open_only: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_order_status_reports(
@@ -447,7 +439,6 @@ impl DeribitHttpClient {
         end: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_fill_reports(
@@ -493,7 +484,6 @@ impl DeribitHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_position_status_reports(account_id, instrument_id)
@@ -536,6 +526,7 @@ impl DeribitHttpClient {
                     "request_book_summaries requires a non-empty currency",
                 ));
             }
+
             let kind = kind
                 .as_deref()
                 .map(str::trim)

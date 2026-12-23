@@ -62,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .request_instruments(DeribitCurrency::BTC, Some(DeribitProductType::FutureCombo))
             .await?;
         println!("BTC future_combo count: {}", future_combos.len());
+
         for inst in future_combos.iter().take(3) {
             println!("  {inst:?}");
         }
@@ -71,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .request_instruments(DeribitCurrency::BTC, Some(DeribitProductType::OptionCombo))
             .await?;
         println!("BTC option_combo count: {}", option_combos.len());
+
         for inst in option_combos.iter().take(3) {
             println!("  {inst:?}");
         }
@@ -86,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let trades_resp = client.inner().get_last_trades_by_currency(params).await?;
         if let Some(result) = trades_resp.result {
             println!("Combo trades returned: {}", result.trades.len());
+
             for trade in result.trades.iter().take(2) {
                 let leg_count = trade.legs.as_ref().map_or(0, Vec::len);
                 println!(

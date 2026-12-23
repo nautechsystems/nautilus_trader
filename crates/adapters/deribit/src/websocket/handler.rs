@@ -809,6 +809,7 @@ impl DeribitWsFeedHandler {
             venue_order_id,
             self.account_id,
         );
+
         event.causation_id = causation_id;
         event
     }
@@ -841,6 +842,7 @@ impl DeribitWsFeedHandler {
             venue_order_id,
             self.account_id,
         );
+
         event.causation_id = causation_id;
         event
     }
@@ -998,6 +1000,7 @@ impl DeribitWsFeedHandler {
                 return;
             }
         };
+
         self.pending_requests
             .insert(request_id, PendingRequestType::Authenticate);
 
@@ -1006,6 +1009,7 @@ impl DeribitWsFeedHandler {
             DeribitWsMethod::PublicAuth.as_method_str(),
             auth_params,
         );
+
         let serialized = serde_json::to_string(&request).map(SecretString::from);
         zeroize_json_value(&mut request.params);
         drop(request);
@@ -1079,6 +1083,7 @@ impl DeribitWsFeedHandler {
 
         let batches = subscription_batches(channels, &method)?;
         let mut request_ids = Vec::with_capacity(batches.len());
+
         for channels in batches {
             let request_id = self.next_request_id();
             request_ids.push(request_id);
@@ -1088,6 +1093,7 @@ impl DeribitWsFeedHandler {
                 method.as_method_str(),
                 DeribitSubscribeParams { channels },
             );
+
             let payload =
                 serde_json::to_string(&request).map_err(|e| DeribitWsError::Json(e.to_string()))?;
             let channels = request.params.channels;
@@ -1315,6 +1321,7 @@ impl DeribitWsFeedHandler {
             DeribitWsMethod::CancelAllByInstrument.as_method_str(),
             params,
         );
+
         let payload =
             serde_json::to_string(&request).map_err(|e| DeribitWsError::Encode(e.to_string()))?;
 
@@ -1793,6 +1800,7 @@ impl DeribitWsFeedHandler {
                                                         client_order_id,
                                                         ts_init,
                                                     );
+
                                                 let context = self
                                                     .find_order_context(
                                                         venue_order_id,
@@ -1805,6 +1813,7 @@ impl DeribitWsFeedHandler {
                                                                 "sell" => OrderSide::Sell,
                                                                 _ => return None,
                                                             };
+
                                                         Some(OrderContext {
                                                             client_order_id,
                                                             trader_id,
@@ -1828,6 +1837,7 @@ impl DeribitWsFeedHandler {
                                                         true,
                                                     );
                                                 }
+
                                                 return Some(NautilusWsMessage::OrderCanceled(
                                                     event,
                                                 ));
@@ -1971,6 +1981,7 @@ impl DeribitWsFeedHandler {
                                                     })
                                                     .ok();
                                                 };
+
                                                 let was_terminal = self
                                                     .terminal_order_contexts
                                                     .contains_key(&venue_order_id);
@@ -1979,6 +1990,7 @@ impl DeribitWsFeedHandler {
                                                 let duplicate_update = was_terminal
                                                     || context.last_order_signature
                                                         == Some(signature);
+
                                                 let event = (!duplicate_update).then(|| {
                                                     parse_order_updated_with_client_order_id(
                                                         &order_response.order,
@@ -1990,6 +2002,7 @@ impl DeribitWsFeedHandler {
                                                         ts_init,
                                                     )
                                                 });
+
                                                 context.accepted = true;
                                                 context.last_order_signature = Some(signature);
 
@@ -2005,6 +2018,7 @@ impl DeribitWsFeedHandler {
                                                         context,
                                                     );
                                                 }
+
                                                 let outgoing = self.route_user_trades(
                                                     &order_response.trades,
                                                     ts_init,
@@ -2152,6 +2166,7 @@ impl DeribitWsFeedHandler {
                         message: error.message.clone(),
                     }));
                 }
+
                 None
             }
             DeribitWsMessage::Notification(notification) => {
@@ -2354,6 +2369,7 @@ impl DeribitWsFeedHandler {
                                         )]
                                         .into(),
                                     );
+
                                     let data_type = DataType::new(
                                         "DeribitVolatilityIndex",
                                         Some(metadata),
@@ -2395,6 +2411,7 @@ impl DeribitWsFeedHandler {
                                             "Instrument '{}' not in cache, constructing ID",
                                             state_msg.instrument_name
                                         );
+
                                         InstrumentId::new(
                                             Symbol::new(state_msg.instrument_name),
                                             *DERIBIT_VENUE,
@@ -2405,6 +2422,7 @@ impl DeribitWsFeedHandler {
                                     let is_trading =
                                         Some(state_msg.state == DeribitInstrumentState::Started);
                                     let ts_event = UnixNanos::from(state_msg.timestamp * 1_000_000);
+
                                     let status = InstrumentStatus::new(
                                         instrument_id,
                                         action,
@@ -2416,6 +2434,7 @@ impl DeribitWsFeedHandler {
                                         None,
                                         None,
                                     );
+
                                     return Some(NautilusWsMessage::InstrumentStatus(status));
                                 }
                                 Err(e) => {
@@ -2440,7 +2459,6 @@ impl DeribitWsFeedHandler {
 
                                     if let Some(instrument) = instruments.get(&instrument_name) {
                                         let instrument_id = instrument.id();
-
                                         match resolution_to_bar_type(instrument_id, resolution) {
                                             Ok(bar_type) => {
                                                 let price_precision = instrument.price_precision();
@@ -2480,6 +2498,7 @@ impl DeribitWsFeedHandler {
                                                                     ]),
                                                                 );
                                                             }
+
                                                             // Same timestamp - update pending bar with latest values
                                                             self.pending_bars
                                                                 .insert(channel_key, new_bar);
@@ -2555,6 +2574,7 @@ impl DeribitWsFeedHandler {
                                         let was_terminal = self
                                             .terminal_order_contexts
                                             .contains_key(&venue_order_id);
+
                                         let Some(mut context) = self.find_order_context(
                                             venue_order_id,
                                             label_client_order_id,
@@ -2571,6 +2591,7 @@ impl DeribitWsFeedHandler {
                                                     "Failed to parse external order {venue_order_id} on {instrument_name}: {e:#}"
                                                 ),
                                             }
+
                                             continue;
                                         };
 
@@ -2804,10 +2825,12 @@ impl DeribitWsFeedHandler {
                             match trades_result {
                                 Ok(trades) => {
                                     log::debug!("Received {} user trade updates", trades.len());
+
                                     if self.account_id.is_none() {
                                         log::warn!("Cannot parse user trades: account_id not set");
                                         return Some(NautilusWsMessage::Raw(data.clone()));
                                     }
+
                                     let outgoing = self.route_user_trades(&trades, ts_init);
                                     if !outgoing.is_empty() {
                                         self.pending_outgoing.extend(outgoing);
@@ -2884,6 +2907,7 @@ impl DeribitWsFeedHandler {
                     log::trace!("Unknown channel: {channel}");
                     return Some(NautilusWsMessage::Raw(data.clone()));
                 }
+
                 None
             }
             DeribitWsMessage::Heartbeat(heartbeat) => {
@@ -2906,6 +2930,7 @@ impl DeribitWsFeedHandler {
                         log::trace!("Received heartbeat acknowledgment");
                     }
                 }
+
                 None
             }
             DeribitWsMessage::Error(err) => {
@@ -4090,6 +4115,7 @@ mod tests {
             true,
             Arc::new(Mutex::new(Vec::new())),
         );
+
         let json = load_test_json("http_get_instruments.json");
         let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
             serde_json::from_str(&json).unwrap();
@@ -4393,6 +4419,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
@@ -4404,6 +4431,7 @@ mod tests {
                 order_type: OrderType::Market,
             },
         );
+
         let response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
@@ -4572,6 +4600,7 @@ mod tests {
     ) {
         let mut handler = routing_test_handler();
         let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
+
         let context = OrderContext {
             client_order_id,
             trader_id: TraderId::from("TRADER-001"),
@@ -4582,6 +4611,7 @@ mod tests {
             accepted: false,
             last_order_signature: None,
         };
+
         handler
             .submitted_order_contexts
             .insert(client_order_id, context.clone());
@@ -4716,6 +4746,7 @@ mod tests {
                 NautilusWsMessage::OrderFilled(fill) => {
                     assert!(tracked && index == 0);
                     assert_eq!(fill.client_order_id, client_order_id);
+
                     (
                         fill.trade_id,
                         fill.last_qty,
@@ -4728,6 +4759,7 @@ mod tests {
                     assert_eq!(reports.len(), 1);
                     let report = reports.pop().unwrap();
                     assert_eq!(report.client_order_id, Some(client_order_id));
+
                     (
                         report.trade_id,
                         report.last_qty,
@@ -4822,6 +4854,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler
             .pending_requests
             .insert(42, PendingRequestType::Test);
@@ -5986,6 +6019,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         let mut order = order_data("open", false);
         order["label"] = serde_json::Value::Null;
 
@@ -6022,6 +6056,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
@@ -6289,6 +6324,7 @@ mod tests {
                 instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             },
         );
+
         let response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
@@ -6379,6 +6415,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler.pending_requests.insert(
             42,
             PendingRequestType::Edit {
@@ -6390,6 +6427,7 @@ mod tests {
                 instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             },
         );
+
         let response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
@@ -6447,6 +6485,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler.pending_requests.insert(
             42,
             PendingRequestType::Edit {
@@ -6458,6 +6497,7 @@ mod tests {
                 instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             },
         );
+
         handler
             .process_raw_message(&subscription(
                 "user.orders.any.any.raw",
@@ -6509,6 +6549,7 @@ mod tests {
                 last_order_signature: None,
             },
         );
+
         handler
             .process_raw_message(&subscription(
                 "user.trades.any.any.raw",
@@ -6527,6 +6568,7 @@ mod tests {
                 instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             },
         );
+
         let mut partial_trade = trade_data();
         partial_trade["state"] = serde_json::Value::String("open".to_string());
         if new_trade {
@@ -8227,6 +8269,7 @@ mod tests {
             true,
             Arc::new(Mutex::new(Vec::new())),
         );
+
         let client_order_id = ClientOrderId::new("stop-before-write-001");
         cmd_tx
             .send(HandlerCommand::Buy {
@@ -8290,6 +8333,7 @@ mod tests {
             true,
             Arc::new(Mutex::new(Vec::new())),
         );
+
         let client_order_id = ClientOrderId::new("stop-before-write-002");
         let venue_order_id = VenueOrderId::from("DERIBIT-ORDER-1");
         let causation_id = UUID4::new();
@@ -8327,7 +8371,6 @@ mod tests {
         cmd_tx.send(command).unwrap();
         assert!(handler.next().await.is_none());
         let message = out_rx.try_recv().expect("queued command denial");
-
         let (id, reason, venue, cause) = match message {
             NautilusWsMessage::OrderCancelDenied(event) if cancel => (
                 event.client_order_id,
@@ -8376,6 +8419,7 @@ mod tests {
             true,
             Arc::new(Mutex::new(Vec::new())),
         );
+
         let client_order_id = ClientOrderId::new("flush-denial-001");
         let venue_order_id = VenueOrderId::from("DERIBIT-ORDER-1");
         let causation_id = UUID4::new();
@@ -8415,7 +8459,6 @@ mod tests {
         assert!(handler.next().await.is_none());
 
         let message = out_rx.try_recv().expect("shutdown should flush the denial");
-
         let id = match message {
             NautilusWsMessage::OrderCancelDenied(event) if cancel => event.client_order_id,
             NautilusWsMessage::OrderModifyDenied(event) if !cancel => event.client_order_id,
@@ -8602,6 +8645,7 @@ mod tests {
                 method.as_method_str(),
                 DeribitSubscribeParams { channels },
             );
+
             let payload = serde_json::to_string(&request).unwrap();
             assert!(payload.len() <= SUBSCRIPTION_REQUEST_MAX_BYTES);
             actual.extend(request.params.channels);
@@ -8979,6 +9023,7 @@ mod tests {
         #[values(false, true)] cancel: bool,
     ) {
         let mut handler = routing_test_handler();
+
         let channels = [
             BOOK_CHANNEL.to_owned(),
             "book.ETH-PERPETUAL.100ms".to_owned(),
@@ -9380,6 +9425,7 @@ mod tests {
         cmd_tx
             .send(HandlerCommand::SetHeartbeat { interval: 37 })
             .unwrap();
+
         {
             let next = handler.next();
             tokio::pin!(next);
@@ -9394,6 +9440,7 @@ mod tests {
 
         assert_eq!(receiver.len(), 1);
         handler.subscription_send = None;
+
         {
             let next = handler.next();
             tokio::pin!(next);
@@ -9429,6 +9476,7 @@ mod tests {
 
         handler.subscription_send =
             Some(Box::pin(async { (73, Err(DeribitWsError::NotConnected)) }));
+
         {
             let next = handler.next();
             tokio::pin!(next);

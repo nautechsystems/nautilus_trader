@@ -703,6 +703,7 @@ mod tests {
             include_old: Some(true),
             sorting: Some("asc".to_string()),
         };
+
         let value: Value = serde_json::to_value(&params).unwrap();
         assert_eq!(
             value,

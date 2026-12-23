@@ -96,6 +96,7 @@ impl DataActor for OptionChainTester {
         // Each entry: (instrument_id, underlying, settlement_currency, expiry_ns)
         // Filter out already-expired options.
         let now_ns = self.clock().timestamp_ns().as_u64();
+
         let options: Vec<(InstrumentId, Ustr, Ustr, u64)> = {
             let cache = self.cache();
             let instruments = cache.instruments(&venue, Some(&underlying_filter));
@@ -109,6 +110,7 @@ impl DataActor for OptionChainTester {
                         if expiry <= now_ns {
                             return None;
                         }
+
                         Some((
                             inst.id(),
                             underlying_filter,
@@ -164,6 +166,7 @@ impl DataActor for OptionChainTester {
         );
 
         log::info!("Subscribing to option chain: {series_id}");
+
         let strike_range = StrikeRange::AtmRelative {
             strikes_above: STRIKES_ABOVE,
             strikes_below: STRIKES_BELOW,
@@ -252,6 +255,7 @@ impl DataActor for OptionChainTester {
             self.unsubscribe_option_chain(series_id, Some(client_id));
             log::info!("Unsubscribed from option chain {series_id}");
         }
+
         Ok(())
     }
 

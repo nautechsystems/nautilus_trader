@@ -79,7 +79,6 @@ async fn start_test_server(state: TestServerState) -> SocketAddr {
         .await
         .expect("Failed to bind test server");
     let addr = listener.local_addr().expect("Failed to get local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -479,11 +478,11 @@ async fn start_raw_response_server(status: StatusCode, body: impl Into<String>) 
             }),
         )
         .route("/health", get(|| async { "OK" }));
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("Failed to bind test server");
     let addr = listener.local_addr().expect("Failed to get local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -673,9 +672,11 @@ async fn test_get_instrument_success() {
         None,
     )
     .unwrap();
+
     let params = GetInstrumentParams {
         instrument_name: "BTC-PERPETUAL".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -739,11 +740,11 @@ async fn test_get_instrument_invalid_params() {
     let params = GetInstrumentParams {
         instrument_name: "INVALID".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::ValidationError(msg) => {
             assert!(msg.contains("Invalid params"));
@@ -774,11 +775,11 @@ async fn test_get_instrument_not_found() {
     let params = GetInstrumentParams {
         instrument_name: "NONEXISTENT-INSTRUMENT".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -1084,6 +1085,7 @@ async fn test_get_last_trades_success() {
         Some(10),          // count
         Some("asc".to_string()),
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -1164,11 +1166,11 @@ async fn test_get_last_trades_invalid_params() {
         None,
         None,
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::ValidationError(msg) => {
             assert!(msg.contains("Invalid params"));
@@ -1203,11 +1205,11 @@ async fn test_get_last_trades_instrument_not_found() {
         None,
         None,
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -1245,6 +1247,7 @@ async fn test_get_tradingview_chart_data_success() {
         1_766_483_700_000, // end_timestamp
         "1".to_string(),   // resolution (1 minute)
     );
+
     let result = client.get_tradingview_chart_data(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -1331,11 +1334,11 @@ async fn test_get_tradingview_chart_data_instrument_not_found() {
         1_766_483_700_000,
         "1".to_string(),
     );
+
     let result = client.get_tradingview_chart_data(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -1442,7 +1445,6 @@ async fn test_get_order_book_instrument_not_found() {
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,

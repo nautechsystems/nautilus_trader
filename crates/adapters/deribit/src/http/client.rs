@@ -158,6 +158,7 @@ impl DeribitRawHttpClient {
     ) -> Result<Self, DeribitHttpError> {
         let base_url = base_url
             .unwrap_or_else(|| format!("{}{}", get_http_base_url(environment), DERIBIT_API_PATH));
+
         let retry_config = RetryConfig {
             max_retries,
             initial_delay_ms: retry_delay_ms,
@@ -288,6 +289,7 @@ impl DeribitRawHttpClient {
     ) -> Result<Self, DeribitHttpError> {
         let base_url = base_url
             .unwrap_or_else(|| format!("{}{}", get_http_base_url(environment), DERIBIT_API_PATH));
+
         let retry_config = RetryConfig {
             max_retries,
             initial_delay_ms: retry_delay_ms,
@@ -441,6 +443,7 @@ impl DeribitRawHttpClient {
             async move {
                 // Build JSON-RPC request
                 let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+
                 let request = DeribitJsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION,
                     id,
@@ -1054,6 +1057,7 @@ impl DeribitHttpClient {
                     if let Some(combo) = combo_by_id.get(&raw_instrument.instrument_name) {
                         Self::attach_combo_leg_info(&mut instrument, combo);
                     }
+
                     instruments.push(instrument);
                 }
                 Ok(None) => {
@@ -1492,7 +1496,6 @@ impl DeribitHttpClient {
                     Ok(mut trade) if timestamp_in_window(trade.ts_event, start_ns, end_ns) => {
                         trade.ts_init = trade.ts_event;
                         all_trades.push(trade);
-
                         if let Some(max) = limit
                             && all_trades.len() >= max as usize
                         {
@@ -1568,6 +1571,7 @@ impl DeribitHttpClient {
         // Convert BarType to Deribit resolution
         let spec = bar_type.spec();
         let step = spec.step.get();
+
         let resolution = match spec.aggregation {
             BarAggregation::Minute => format!("{step}"),
             BarAggregation::Hour => format!("{}", step * 60),
@@ -1593,10 +1597,10 @@ impl DeribitHttpClient {
         };
 
         let instrument_id = bar_type.instrument_id();
-
         let (price_precision, size_precision, use_cost_for_volume) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
                 capabilities::validate_public_trades(&instrument)?;
+
                 (
                     instrument.price_precision(),
                     instrument.size_precision(),
@@ -1767,6 +1771,7 @@ impl DeribitHttpClient {
                 m.insert(inst.raw_symbol().inner(), inst.clone());
             }
         });
+
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -2350,6 +2355,7 @@ impl DeribitHttpClient {
         let params = GetTickerParams {
             instrument_name: instrument_name.to_string(),
         };
+
         let response = self
             .inner
             .get_ticker(params)
@@ -2392,6 +2398,7 @@ impl DeribitHttpClient {
             currency: currency.to_string(),
             kind: kind.map(str::to_string),
         };
+
         let full_response = self
             .inner
             .get_book_summary_by_currency(params)

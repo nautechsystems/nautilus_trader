@@ -256,6 +256,7 @@ async fn handle_ws_upgrade(
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
     let connection = state.connection_total.fetch_add(1, Ordering::Relaxed) + 1;
+
     {
         let mut count = state.connection_count.lock().await;
         *count += 1;
@@ -326,7 +327,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                         .lock()
                                         .await
                                         .push((channel_str.to_string(), !should_fail));
-
                                     if !should_fail {
                                         subscribed_channels.push(channel_str.to_string());
                                         state
@@ -400,6 +400,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     {
                                         break;
                                     }
+
                                     Some(&chart_payload_next)
                                 } else if channel.starts_with("deribit_volatility_index.") {
                                     Some(&volatility_index_payload)
@@ -524,6 +525,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
                             continue;
                         }
 
@@ -652,7 +654,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                         .lock()
                                         .await
                                         .push((channel_str.to_string(), !should_fail));
-
                                     if !should_fail {
                                         subscribed_channels.push(channel_str.to_string());
                                         state
@@ -725,7 +726,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .await
         .expect("failed to bind websocket listener");
     let addr = listener.local_addr().expect("missing local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, router)
             .await
@@ -849,6 +849,7 @@ async fn test_order_command_send_failure_emits_one_rejection() {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+
     let mut handler = DeribitWsFeedHandler::new(
         signal.clone(),
         cmd_rx,
@@ -1339,6 +1340,7 @@ async fn test_volatility_index_subscription_flow() {
                     }
                 })
                 .expect("expected custom data payload");
+
             let dvol = custom
                 .data
                 .as_any()
@@ -1601,6 +1603,7 @@ async fn test_heartbeat_test_request_response() {
 #[tokio::test]
 async fn test_subscription_failure_handling() {
     let state = Arc::new(TestServerState::default());
+
     {
         let mut pending = state.fail_next_subscriptions.lock().await;
         pending.push("trades.BTC-PERPETUAL.100ms".to_string());
@@ -1656,6 +1659,7 @@ async fn test_reconnection_after_disconnect() {
     wait_until_async(
         || {
             let state = state.clone();
+
             async move {
                 // Should have at least 2 subscriptions total (initial + reconnect)
                 state.subscriptions.lock().await.len() >= 2
@@ -2064,6 +2068,7 @@ async fn test_reconnection_with_reauthentication() {
     wait_until_async(
         || {
             let state = state.clone();
+
             async move {
                 // Should have 2 auth requests (initial + reconnect)
                 state.auth_request_count.load(Ordering::Relaxed) >= 2
@@ -2446,6 +2451,7 @@ async fn test_adjacent_subscription_burst_reduces_wire_requests() {
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
     let channels: Vec<String> = (0..1500)
         .map(|i| format!("ticker.BTC-27DEC30-{}-C.100ms", 100_000 + i))
@@ -2552,6 +2558,7 @@ async fn test_close_during_subscription_batches_sends_close_frame() {
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
     let channels: Vec<String> = (0..15000)
         .map(|i| format!("user.changes.BTC-27DEC30-{}-C.100ms", 100_000 + i))
@@ -2632,6 +2639,7 @@ async fn test_subscription_batches_exhaust_named_quota(
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
 
     let channels: Vec<String> = (0..11000)

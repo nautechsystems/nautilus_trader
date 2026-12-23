@@ -312,18 +312,19 @@ impl DeribitDataClient {
                 .context("failed to start Deribit data command task generation")?;
             self.cancellation_token = self.session_tasks.cancellation_token();
         }
+
         Ok(())
     }
 
     async fn teardown_partial_connect(&self) -> anyhow::Result<()> {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
 
         let mut errors = Vec::new();
-
         if let Some(ws) = self.ws_client.as_ref()
             && let Err(e) = ws.close().await
         {
@@ -362,6 +363,7 @@ impl DeribitDataClient {
         {
             return Some(DeribitUpdateInterval::Raw);
         }
+
         None
     }
 
@@ -415,7 +417,6 @@ impl DeribitDataClient {
 
     fn instrument_refresh(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
         let minutes = self.config.update_instruments_interval_mins;
-
         if minutes == 0 {
             return None;
         }
@@ -425,6 +426,7 @@ impl DeribitDataClient {
         } else {
             self.config.product_types.clone()
         };
+
         let interval = Duration::from_secs(minutes.saturating_mul(60));
         let cancellation = self.cancellation_token.clone();
         let http_client = self.http_client.clone();
@@ -608,6 +610,7 @@ impl DeribitDataClient {
                 "Instrument {instrument_id} not found and `auto_load_missing_instruments` is disabled"
             );
         }
+
         Ok(true)
     }
 
@@ -689,6 +692,7 @@ impl DeribitDataClient {
             ]
             .into(),
         );
+
         DataType::new(
             Self::BOOK_SUMMARY_TYPE_NAME,
             Some(metadata),
@@ -710,9 +714,11 @@ impl DeribitDataClient {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info,
             _ => return Vec::new(),
         };
+
         let Some(info) = info else {
             return Vec::new();
         };
+
         let Some(legs) = info
             .get("deribit_combo_legs")
             .and_then(serde_json::Value::as_array)
@@ -756,7 +762,6 @@ impl DeribitDataClient {
 
         subscriptions.rcu(|subscriptions| {
             let counts = subscriptions.entry(instrument_id).or_default();
-
             for leg_id in leg_ids {
                 counts
                     .entry(*leg_id)
@@ -783,6 +788,7 @@ impl DeribitDataClient {
                         false
                     }
                 });
+
                 counts.is_empty()
             } else {
                 leg_ids.clear();
@@ -900,6 +906,7 @@ impl DataClient for DeribitDataClient {
         self.session_tasks.begin_shutdown();
         let _guard = self.instruments_lock.lock();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
@@ -912,6 +919,7 @@ impl DataClient for DeribitDataClient {
         log::info!("Resetting data client: {}", self.client_id);
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
@@ -922,6 +930,7 @@ impl DataClient for DeribitDataClient {
             let _guard = self.instruments_lock.lock();
             self.instruments.store(AHashMap::new());
         }
+
         self.combo_leg_trade_subs.store(AHashMap::new());
         Ok(())
     }
@@ -961,6 +970,7 @@ impl DataClient for DeribitDataClient {
         self.prepare_task_groups().await?;
         let cancellation_token = self.cancellation_token.clone();
         let ws_client = self.ws_client.clone();
+
         let setup_guard =
             TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
                 cancellation_token.cancel();
@@ -1029,6 +1039,7 @@ impl DataClient for DeribitDataClient {
                     "Deribit data startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -2460,6 +2471,7 @@ impl DataClient for DeribitDataClient {
                     None
                 }
             };
+
             let response = DataResponse::OptionChainReferencePrice(
                 OptionChainReferencePriceResponse::new(
                     request_id,
@@ -2783,6 +2795,7 @@ fn preserve_combo_leg_info(instrument: &mut InstrumentAny, cached: &InstrumentAn
             merged.insert(key.to_string(), value.clone());
         }
     }
+
     *info = Some(Params::new(merged));
 }
 
@@ -2861,7 +2874,6 @@ mod tests {
         let instrument_id = original.id();
         client.instruments.insert(instrument_id, original);
         let cancellation = client.cancellation_token.clone();
-
         match shutdown {
             "stop" => client.stop().unwrap(),
             "reset" => client.reset().unwrap(),
@@ -2949,6 +2961,7 @@ mod tests {
         let mut instrument = parse_deribit_instrument_any(&definition, ts_init, ts_init)
             .unwrap()
             .unwrap();
+
         let info = legs.map(|leg| {
             Params::new(IndexMap::from([(
                 "deribit_combo_legs".to_string(),
@@ -2961,6 +2974,7 @@ mod tests {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info = info,
             _ => panic!("expected spread, was {instrument:?}"),
         }
+
         instrument
     }
 
@@ -2970,6 +2984,7 @@ mod tests {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info.as_ref(),
             _ => None,
         }?;
+
         info.get("deribit_combo_legs")?[0]["instrument_name"].as_str()
     }
 
