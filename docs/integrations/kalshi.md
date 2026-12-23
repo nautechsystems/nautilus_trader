@@ -57,8 +57,14 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   can also trigger replacement. The WebSocket session becomes active after the venue acknowledges
   all retained subscriptions. Execution readiness also requires the existing account and order
   recovery to complete.
-- **Command rejections**: Market-limit and rate-limit errors 26 and 27 emit errors and retain
-  pending intent for a later connection instead of triggering that replay.
+- **Command rejections** with code 18 (command timeout) or 27 (too many requests) trigger another
+  connection attempt when a managed session automatically replays a `subscribe` for a topic you
+  still want. The client reports the error and replays the latest subscriptions on the replacement
+  connection. The first retry can be immediate. Repeated short-lived connections use exponential
+  backoff capped at 5 seconds. On initial connection, explicit restart, or a new subscription,
+  these errors leave the topic pending until its filters change or the connection is replaced.
+  Code 26 (subscription market limit) leaves the topic pending even during automatic replay and
+  does not itself trigger a reconnect. This retry rule excludes updates and unsubscriptions.
 
 Python live nodes use the configuration and factory classes from `nautilus_trader.adapters.kalshi`.
 The lower-level clients and provider are Rust components.
@@ -469,8 +475,10 @@ parameters. Ticker quotes remain independent of book subscriptions.
   Connection-wide protocol or command errors pause every demanded book.
 - **Managed rejection exception**: A correlated nonterminal managed `get_snapshot` rejection reaches
   only that book's recovery and leaves the confirmed subscription active.
-- **Ticker rejection exception**: A correlated nonterminal `ticker` subscribe rejection fails only
-  that topic and leaves healthy books processing deltas.
+- **Ticker rejections** normally affect only the rejected topic when the venue returns a
+  nonterminal error for a specific `ticker` subscribe command. Healthy books keep processing
+  deltas. If error 18 or 27 triggers another connection attempt during automatic replay, the
+  client reports a connection-wide error and books wait for fresh snapshots.
 
 #### Recovery
 

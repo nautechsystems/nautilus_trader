@@ -1106,6 +1106,262 @@ async fn confirm_subscription(
     expect_decoded(events, generation, &ack).await;
 }
 
+fn subscribe_rejection(code: u32, id: u64) -> String {
+    if code == 18 {
+        let mut wire: serde_json::Value =
+            serde_json::from_str(&frame_at_id("limit_27", id)).unwrap();
+        wire["msg"]["code"] = 18.into();
+        wire["msg"]["msg"] = "Command timeout".into();
+        wire.to_string()
+    } else {
+        frame_at_id(&format!("limit_{code}"), id)
+    }
+}
+
+async fn expect_rejection(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    generation: u64,
+    code: u32,
+    wire: &str,
+) {
+    assert_eq!(
+        event(events).await,
+        KalshiWsEvent::Error {
+            generation,
+            message: format!("Kalshi WebSocket protocol error {code}"),
+        }
+    );
+    expect_decoded(events, generation, wire).await;
+}
+
+#[rstest]
+#[case::rate_limited(27)]
+#[case::command_timeout(18)]
+#[tokio::test]
+async fn managed_reconnect_retries_transient_replay_under_backoff(#[case] code: u32) {
+    let mut waiting_after_rejection = None;
+    time::timeout(Duration::from_secs(8), async {
+        let (listener, address) = bind_peer(0).await;
+        let (client, mut events) = KalshiWebSocketClient::new(KalshiDataClientConfig {
+            ws_timeout_secs: 15,
+            ..config(address)
+        })
+        .unwrap();
+        let book = book();
+        client.subscribe(book.clone()).unwrap();
+        let initial = connect_book_peer(&client, &listener, "book_subscribed").await;
+        expect_decoded(&mut events, 0, &frame("book_subscribed")).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 0 }
+        );
+        assert!(client.is_active());
+        drop(initial);
+
+        let (mut replacement, _) = listener.accept().await.unwrap();
+        for generation in 1..=2 {
+            let mut socket = accept_async(replacement).await.unwrap();
+            let id = generation + 1;
+            expect_command_at_id(&mut socket, "book_subscribe", id).await;
+            expect_heartbeat_pong(&mut socket).await;
+
+            if code == 18 && generation == 2 {
+                client
+                    .update_subscription(
+                        &book,
+                        KalshiUpdateAction::AddMarkets,
+                        vec!["MARKET-C".into()],
+                    )
+                    .unwrap();
+            }
+
+            let wire = subscribe_rejection(code, id);
+            let rejected_at = (generation == 2).then(time::Instant::now);
+            socket.send(Message::text(wire.clone())).await.unwrap();
+            expect_rejection(&mut events, generation, code, &wire).await;
+            assert!(!client.is_active());
+            assert!(events.try_recv().is_err());
+
+            waiting_after_rejection = Some(generation);
+            replacement = tokio::select! {
+                biased;
+                () = async {
+                    while let Some(Ok(message)) = socket.next().await {
+                        assert!(!message.is_text(), "unexpected command on rejecting socket");
+                    }
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+                accepted = listener.accept() => accepted.unwrap().0,
+            };
+            waiting_after_rejection = None;
+
+            if let Some(rejected_at) = rejected_at {
+                assert!(rejected_at.elapsed() >= Duration::from_millis(250));
+            }
+        }
+
+        let mut socket = accept_async(replacement).await.unwrap();
+        let subscribe = if code == 18 {
+            "replay_updated_filter"
+        } else {
+            "book_subscribe"
+        };
+        expect_command_at_id(&mut socket, subscribe, 4).await;
+        assert!(!client.is_active());
+        assert!(events.try_recv().is_err());
+        confirm_subscription(&mut socket, &mut events, 3, "orderbook_delta", 4, 21).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 3 }
+        );
+        assert!(client.is_active());
+        send_frame(&mut socket, "replayed_data").await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Message {
+                generation: 3,
+                message: replayed_data(),
+            }
+        );
+        client.stop().await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| {
+        if let Some(generation) = waiting_after_rejection {
+            panic!("no replacement after code {code} rejected generation {generation} replay");
+        }
+        panic!("managed replay test timed out for code {code}");
+    });
+}
+
+#[rstest]
+#[case::market_limit(26)]
+#[case::removed_demand(18)]
+#[tokio::test]
+async fn managed_replay_skips_recovery_for_market_limit_or_removed_demand(#[case] code: u32) {
+    time::timeout(Duration::from_secs(8), async {
+        let (listener, address) = bind_peer(0).await;
+        let (client, mut events) = KalshiWebSocketClient::new(KalshiDataClientConfig {
+            ws_timeout_secs: 15,
+            ..config(address)
+        })
+        .unwrap();
+        let book = book();
+        client.subscribe(book.clone()).unwrap();
+        let initial = connect_book_peer(&client, &listener, "book_subscribed").await;
+        expect_decoded(&mut events, 0, &frame("book_subscribed")).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 0 }
+        );
+        assert!(client.is_active());
+        drop(initial);
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        expect_command_at_id(&mut socket, "book_subscribe", 2).await;
+        assert_no_connection(&listener, address, async {
+            if code == 18 {
+                client.unsubscribe(&book).unwrap();
+            }
+
+            let wire = subscribe_rejection(code, 2);
+            socket.send(Message::text(wire.clone())).await.unwrap();
+            expect_rejection(&mut events, 1, code, &wire).await;
+            if code == 26 {
+                assert!(!client.is_active());
+                expect_heartbeat_pong(&mut socket).await;
+                client.unsubscribe(&book).unwrap();
+            }
+
+            assert_eq!(
+                event(&mut events).await,
+                KalshiWsEvent::Ready { generation: 1 }
+            );
+            assert!(client.is_active());
+        })
+        .await;
+        assert_no_connection(&listener, address, async {
+            client.stop().await.unwrap();
+        })
+        .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ticker_timeout_reconnects_only_for_automatic_replay() {
+    time::timeout(Duration::from_secs(8), async {
+        let (listener, address) = bind_peer(0).await;
+        let (client, mut events) = KalshiWebSocketClient::new(KalshiDataClientConfig {
+            ws_timeout_secs: 15,
+            ..config(address)
+        })
+        .unwrap();
+        client.subscribe(book()).unwrap();
+        let initial = connect_book_peer(&client, &listener, "book_subscribed").await;
+        expect_decoded(&mut events, 0, &frame("book_subscribed")).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 0 }
+        );
+        assert!(client.is_active());
+        drop(initial);
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        expect_command_at_id(&mut socket, "book_subscribe", 2).await;
+        confirm_subscription(&mut socket, &mut events, 1, "orderbook_delta", 2, 21).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 1 }
+        );
+        assert!(client.is_active());
+
+        client
+            .subscribe(KalshiSubscription {
+                channel: KalshiChannel::Ticker,
+                market_tickers: vec!["MARKET-B".into()],
+            })
+            .unwrap();
+        expect_command_at_id(&mut socket, "ticker_subscribe", 3).await;
+        let wire = subscribe_rejection(18, 3);
+        socket.send(Message::text(wire.clone())).await.unwrap();
+        expect_decoded(&mut events, 1, &wire).await;
+        send_frame(&mut socket, "replayed_data").await;
+        expect_decoded(&mut events, 1, &frame("replayed_data")).await;
+        drop(socket);
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut rejecting = accept_async(stream).await.unwrap();
+        expect_command_at_id(&mut rejecting, "book_subscribe", 4).await;
+        expect_command_at_id(&mut rejecting, "ticker_subscribe", 5).await;
+        confirm_subscription(&mut rejecting, &mut events, 2, "orderbook_delta", 4, 31).await;
+        let wire = subscribe_rejection(18, 5);
+        rejecting.send(Message::text(wire.clone())).await.unwrap();
+        expect_rejection(&mut events, 2, 18, &wire).await;
+        assert!(!client.is_active());
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        expect_command_at_id(&mut socket, "book_subscribe", 6).await;
+        expect_command_at_id(&mut socket, "ticker_subscribe", 7).await;
+        confirm_subscription(&mut socket, &mut events, 3, "orderbook_delta", 6, 41).await;
+        assert!(!client.is_active());
+        assert!(events.try_recv().is_err());
+        confirm_subscription(&mut socket, &mut events, 3, "ticker", 7, 42).await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Ready { generation: 3 }
+        );
+        assert!(client.is_active());
+        client.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[rstest]
 #[case::rsa(&keys::rsa_pkcs8(), true)]
 #[case::ed25519(&keys::ed25519_pkcs8(), false)]

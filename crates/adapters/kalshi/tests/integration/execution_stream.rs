@@ -7897,16 +7897,22 @@ async fn native_automatic_reconnect_recovers_missed_fill_once() {
                 && native_balance(&harness).total.as_decimal() == cash
         })
         .await;
+        let before_notice = session();
         let reads = hold_balance();
         *peer.notification.lock().unwrap() = Some(notice);
         peer.notification_ready.notify_one();
 
-        while peer.balance_reads.load(Ordering::SeqCst) == reads {
-            peer.balance_read.notified().await;
-        }
+        wait_until_async(
+            || async {
+                let notice_dequeued = peer.notification.lock().unwrap().is_none();
+                notice_dequeued && peer.balance_reads.load(Ordering::SeqCst) > reads && !connected()
+            },
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!connected());
         release_balance();
-        events.extend(native_wait(&mut output, connected).await);
+        events.extend(native_wait(&mut output, || connected() && session() != before_notice).await);
         assert_replays(2);
 
         let restored_session = session();
