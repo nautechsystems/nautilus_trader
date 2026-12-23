@@ -951,6 +951,34 @@ async fn test_exec_client_request_account_state_paginates_and_aggregates() {
 
 #[rstest]
 #[tokio::test]
+async fn test_exec_client_request_account_state_rejects_all_unusable_wallets() {
+    let state = TestState::default();
+    state.enqueue(
+        "/accounts",
+        json!({
+            "accounts": [account_json("USD", "9999999999999999999999999999", "3.25", "uuid-1")],
+            "has_next": false,
+            "cursor": "",
+        }),
+    );
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+
+    let error = client
+        .request_account_state(account_id())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Coinbase Cash wallet response contains no usable balances"
+    );
+    assert_eq!(state.requests_for("/accounts").len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_exec_client_get_or_fetch_instrument_lazy_fetches_missing_product() {
     let state = TestState::default();
     // Two identical order pages so we can issue two independent calls.

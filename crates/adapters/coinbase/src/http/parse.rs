@@ -919,16 +919,19 @@ pub fn parse_fill_report(
 
 /// Parses a list of Coinbase [`Account`] entries into a Nautilus [`AccountState`].
 ///
-/// Builds one [`AccountBalance`] per currency where
-/// `total = available_balance + hold`, `free = available_balance`, and
-/// `locked = hold`. Accounts with invalid balances are skipped with a debug
-/// log. Always emits at least one balance so the resulting
-/// [`AccountState`] is valid.
+/// Sums available balances and holds by currency. Builds one [`AccountBalance`]
+/// per currency from the combined total and the summed hold using
+/// [`AccountBalance::from_total_and_locked`]. A missing hold counts as zero.
+///
+/// Logs a debug message and skips wallets with a blank currency code or amounts
+/// that cannot be represented as [`Money`]. An empty wallet list produces one
+/// zero USD balance.
 ///
 /// # Errors
 ///
-/// Returns an error if building a balance fails after all accounts have been exhausted (i.e. every
-/// entry was malformed).
+/// Returns an error if:
+/// - A non-empty wallet list contains no usable wallets.
+/// - An aggregated balance cannot be built.
 pub fn parse_account_state(
     accounts: &[Account],
     account_id: AccountId,
@@ -964,10 +967,12 @@ pub fn parse_account_state(
         };
 
         let locked = match account.hold.as_ref() {
-            Some(hold) => {
-                parse_money_field(hold.value, "hold", currency).unwrap_or(Money::zero(currency))
-            }
-            None => Money::zero(currency),
+            Some(hold) => parse_money_field(hold.value, "hold", currency),
+            None => Some(Money::zero(currency)),
+        };
+
+        let Some(locked) = locked else {
+            continue;
         };
 
         aggregated
@@ -989,6 +994,10 @@ pub fn parse_account_state(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     if balances.is_empty() {
+        anyhow::ensure!(
+            accounts.is_empty(),
+            "Coinbase Cash wallet response contains no usable balances"
+        );
         let fallback_currency = Currency::USD();
         let zero = Money::zero(fallback_currency);
         balances.push(AccountBalance::new(zero, zero, zero));
@@ -1408,6 +1417,7 @@ mod tests {
         instruments::Instrument,
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use ustr::Ustr;
 
     use super::*;
@@ -2093,6 +2103,8 @@ mod tests {
         assert_eq!(state.balances.len(), 1);
         let balance = &state.balances[0];
         assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert_eq!(balance.total.as_decimal(), Decimal::ZERO);
     }
 
@@ -2382,7 +2394,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_account_state_skips_entry_with_out_of_range_money() {
+    #[case::available(dec!(9999999999999999999999999999), dec!(3.25))]
+    #[case::hold(dec!(25.75), dec!(9999999999999999999999999999))]
+    fn test_parse_account_state_skips_entry_with_out_of_range_money(
+        #[case] available: Decimal,
+        #[case] hold: Decimal,
+    ) {
         let valid = Account {
             uuid: "uuid-valid".to_string(),
             name: "USD Wallet".to_string(),
@@ -2398,29 +2415,25 @@ mod tests {
             deleted_at: None,
             account_type: crate::common::enums::CoinbaseAccountType::Fiat,
             ready: true,
-            hold: Some(Balance {
-                value: Decimal::from_str("50.00").unwrap(),
-                currency: Ustr::from("USD"),
-            }),
+            hold: None,
             retail_portfolio_id: String::new(),
         };
 
-        let over_precision = Account {
+        let out_of_range = Account {
             available_balance: Balance {
-                value: Decimal::from_str("9999999999999999999999999999").unwrap(),
-                currency: Ustr::from("USD"),
+                value: available,
+                currency: valid.currency,
             },
             hold: Some(Balance {
-                value: Decimal::ZERO,
-                currency: Ustr::from("USD"),
+                value: hold,
+                currency: valid.currency,
             }),
-            currency: Ustr::from("USD"),
-            uuid: "uuid-over-precision".to_string(),
+            uuid: "uuid-out-of-range".to_string(),
             ..valid.clone()
         };
 
         let state = parse_account_state(
-            &[over_precision, valid],
+            &[out_of_range, valid],
             AccountId::new("COINBASE-001"),
             true,
             UnixNanos::from(1),
@@ -2428,13 +2441,12 @@ mod tests {
         )
         .unwrap();
 
-        // Out-of-range entry was skipped; only the valid USD row survives.
         assert_eq!(state.balances.len(), 1);
-        assert_eq!(state.balances[0].currency.code, "USD");
-        assert_eq!(
-            state.balances[0].free.as_decimal(),
-            Decimal::from_str("1000.00").unwrap()
-        );
+        let balance = &state.balances[0];
+        assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), dec!(1000.00));
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.total.as_decimal(), dec!(1000.00));
     }
 
     #[rstest]

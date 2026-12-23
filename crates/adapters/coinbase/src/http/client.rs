@@ -1255,14 +1255,16 @@ impl CoinbaseHttpClient {
 
     /// Requests the current account state.
     ///
-    /// Builds a cash-type [`AccountState`] from `/accounts` with one balance
-    /// per currency. Follows Coinbase's cursor pagination so multi-wallet
-    /// accounts are reported in full. `reported` is set to `true` since the
-    /// values come from the venue.
+    /// Follows Coinbase's cursor pagination on `/accounts` and returns a reported
+    /// cash-type [`AccountState`]. See [`parse_account_state`] for wallet filtering
+    /// and aggregation. An empty wallet list produces one zero USD balance.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the response cannot be parsed.
+    /// Returns an error if:
+    /// - An accounts request fails or its response cannot be deserialized.
+    /// - A non-empty wallet list contains no usable wallets.
+    /// - An aggregated balance cannot be built.
     pub async fn request_account_state(
         &self,
         account_id: AccountId,
