@@ -205,6 +205,7 @@ fn test_polymarket_python_fee_model_uses_runtime_handle() {
                 Quantity::from("100"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
 

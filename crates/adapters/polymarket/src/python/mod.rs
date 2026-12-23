@@ -107,7 +107,7 @@ impl PolymarketFeeModel {
             to_pytype_err(format!("`order` must be an `Order`, was `{type_name}`"))
         })?;
 
-        FeeModel::get_commission(self, &order, fill_quantity, fill_px, &instrument)
+        FeeModel::get_commission(self, &order, fill_quantity, fill_px, &instrument, None)
             .map_err(to_pyruntime_err)
     }
 }

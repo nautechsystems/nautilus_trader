@@ -240,6 +240,7 @@ impl FeeModel for RecordingFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         self.calls.set(self.calls.get() + 1);
         Ok(self.commission)

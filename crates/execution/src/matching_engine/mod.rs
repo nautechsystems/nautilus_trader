@@ -5892,7 +5892,7 @@ impl OrderMatchingEngine {
             commission_order.set_liquidity_side(liquidity_side);
         }
 
-        let commission = self.fee_model.get_commission_with_context(
+        let commission = self.fee_model.get_commission(
             &commission_order,
             last_qty,
             last_px,

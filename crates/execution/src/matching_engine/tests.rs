@@ -2181,6 +2181,7 @@ impl FeeModel for FailingFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         Err(anyhow::anyhow!("fee model failed"))
     }

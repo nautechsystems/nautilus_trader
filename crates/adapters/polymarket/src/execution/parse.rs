@@ -1413,6 +1413,7 @@ mod tests {
                 Quantity::from("100.00"),
                 Price::from(price),
                 &instrument,
+                None,
             )
             .unwrap();
 

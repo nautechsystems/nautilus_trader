@@ -5,6 +5,8 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
+- Added access to `FeeModel` and `FillModel` in `nautilus-model` and `LatencyModel` in `nautilus-common`
+- Added defaults for `FillModel::get_orderbook_for_fill_simulation` and `LatencyModel::get_base_latency`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
@@ -30,6 +32,7 @@ Released on TBD (UTC).
 ### Breaking Changes
 
 - Removed Python `PositionStatusReport.strategy_id`. Use `instrument_id` for the value it returned
+- Removed `FeeModel::get_commission_with_context` in Rust. Use `get_commission` with a final `Option<Price>`
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
 - Removed Kraken `WsDispatchState::forget_order_client_id`. Closing frames clear links (#5926), thanks @zhaow-de
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`

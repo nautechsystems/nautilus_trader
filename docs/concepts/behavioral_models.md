@@ -63,6 +63,16 @@ Configuration copies share the supplied custom Python model instance. Its random
 and other state persist across runs and `engine.reset()`. For an independent run, reset that state yourself
 or construct a new engine with a fresh model.
 
+### Custom Rust fee models
+
+Implement `FeeModel::get_commission(order, fill_quantity, fill_px, instrument, underlying_px)`.
+The last argument is an `Option<Price>`. For options, the engine passes the underlying instrument's
+price when available. It passes `None` for other instruments or when the price is unavailable.
+
+If your model requires an underlying price, reject missing or invalid prices in `get_commission`.
+The engine calls this method directly for each spread leg. For standalone options, also implement
+`validate_commission_context` to reject those prices before the matching engine consumes liquidity.
+
 ### Custom Python fill models
 
 Pass a `FillModel` subclass or a compatible Python object as `fill_model` to

@@ -55,6 +55,7 @@ impl FeeModel for PolymarketFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         let InstrumentAny::BinaryOption(binary) = instrument else {
             anyhow::bail!("PolymarketFeeModel requires a binary option instrument");
@@ -233,6 +234,7 @@ mod tests {
                     Quantity::from("100"),
                     Price::from("0.50"),
                     &instrument,
+                    None,
                 )
                 .unwrap();
 
@@ -255,6 +257,7 @@ mod tests {
                 Quantity::from("30000000000000"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
         assert_eq!(commission.as_decimal(), dec!(925925917592.59259));
@@ -298,6 +301,7 @@ mod tests {
                 Quantity::from("100"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -316,6 +320,7 @@ mod tests {
                 Quantity::from("100"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -342,6 +347,7 @@ mod tests {
                 Quantity::from(fill_quantity),
                 Price::from("0.01"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -365,6 +371,7 @@ mod tests {
                 Quantity::from(fill_quantity),
                 Price::from("0.01"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -382,6 +389,7 @@ mod tests {
                 Quantity::from("100"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -401,6 +409,7 @@ mod tests {
                 Quantity::from("100"),
                 Price::from("0.50"),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -417,6 +426,7 @@ mod tests {
             Quantity::from("100"),
             Price::from("0.50"),
             &instrument,
+            None,
         );
 
         assert_eq!(
@@ -441,6 +451,7 @@ mod tests {
             Quantity::from("100"),
             Price::from("0.50"),
             &instrument,
+            None,
         );
 
         assert_eq!(result.unwrap_err().to_string(), "Liquidity side not set");
@@ -504,6 +515,7 @@ mod tests {
             Quantity::from("100"),
             Price::from("0.50"),
             &instrument,
+            None,
         );
 
         assert_eq!(result.unwrap_err().to_string(), expected);

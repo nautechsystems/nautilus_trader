@@ -25,6 +25,7 @@ use nautilus_core::{
     UnixNanos,
     correctness::{check_in_range_inclusive_f64, check_non_negative_f64},
 };
+pub use nautilus_model::fills::FillModel;
 use nautilus_model::{
     data::order::BookOrder,
     enums::{BookType, OrderSide},
@@ -46,67 +47,6 @@ const UNLIMITED_LIQUIDITY_UNITS: u64 = 10_000_000_000;
 
 fn unlimited_liquidity(precision: u8) -> Quantity {
     Quantity::from_mantissa_exponent(UNLIMITED_LIQUIDITY_UNITS, 0, precision)
-}
-
-pub trait FillModel {
-    /// Restarts explicitly seeded simulation state.
-    ///
-    /// Custom models retain their state unless they implement this method.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot be reset.
-    fn reset(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Returns `true` if a limit order should be filled based on the model.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot determine whether the order should fill.
-    fn is_limit_filled(&mut self) -> anyhow::Result<bool>;
-
-    /// Returns `true` if an order fill should slip by one tick.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot determine whether the order should slip.
-    fn is_slipped(&mut self) -> anyhow::Result<bool>;
-
-    /// Returns whether limit orders at or inside the spread are fillable.
-    ///
-    /// When true, the matching core treats a limit order as fillable if its
-    /// price is at or better than the current best quote on its own side
-    /// (BUY >= bid, SELL <= ask), not just when it crosses the spread.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot determine its spread-fill behavior.
-    fn fill_limit_inside_spread(&self) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    /// Returns a simulated `OrderBook` for fill simulation.
-    ///
-    /// Custom fill models provide their own liquidity simulation by returning an
-    /// `OrderBook` that represents expected market liquidity. The matching engine
-    /// uses this to determine fills.
-    ///
-    /// Returns `None` to use the matching engine's standard fill logic.
-    /// A returned book supplies the available liquidity, including when it yields no fills.
-    /// Missing historical bid or ask prices are passed as `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot provide simulated liquidity.
-    fn get_orderbook_for_fill_simulation(
-        &mut self,
-        instrument: &InstrumentAny,
-        order: &OrderAny,
-        best_bid: Option<Price>,
-        best_ask: Option<Price>,
-    ) -> anyhow::Result<Option<OrderBook>>;
 }
 
 /// Shared runtime handle for a fill model.
@@ -360,16 +300,6 @@ impl FillModel for DefaultFillModel {
 
     fn is_slipped(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_slipped())
-    }
-
-    fn get_orderbook_for_fill_simulation(
-        &mut self,
-        _instrument: &InstrumentAny,
-        _order: &OrderAny,
-        _best_bid: Option<Price>,
-        _best_ask: Option<Price>,
-    ) -> anyhow::Result<Option<OrderBook>> {
-        Ok(None)
     }
 }
 

@@ -1574,6 +1574,7 @@ impl FeeModel for TestFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         anyhow::ensure!(!self.used.replace(true), "Fee model reused across clients");
         Ok(Money::from("0.01 USDC"))
