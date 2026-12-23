@@ -163,7 +163,7 @@ When the safety test does not hold, the adapter sends the request once. The outc
 until stream updates, queries, polling, or reconciliation resolve the same semantic command.
 
 :::warning[Incomplete conformance]
-A transient failure can send some order commands twice, including on Bybit, OKX, and Kraken spot.
+A transient failure can send some order commands twice, including on Bybit and Kraken spot.
 That list is not a complete census. The
 [retry gate conformance](../../developer_guide/adapters.md#retry-gate-conformance) table records
 the checked HTTP gates.

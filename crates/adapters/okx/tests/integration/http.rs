@@ -4749,20 +4749,28 @@ async fn test_http_cancel_orders_empty_request_does_not_call_endpoint() {
 
 #[rstest]
 #[tokio::test]
-async fn test_http_cancel_orders_preserves_rejected_items() {
+async fn test_http_cancel_orders_preserves_mixed_results() {
     let state = Arc::new(TestServerState::default());
+    let results = json!([
+        {
+            "ordId": "12344",
+            "clOrdId": "O-canceled",
+            "sCode": "0",
+            "sMsg": "",
+            "ts": "1700000000000"
+        },
+        {
+            "ordId": "12345",
+            "clOrdId": "O-already-gone",
+            "sCode": "51400",
+            "sMsg": "Order does not exist",
+            "ts": "1700000000001"
+        }
+    ]);
     *state.cancel_order_response.lock().await = Some(json!({
-        "code": "0",
-        "msg": "",
-        "data": [
-            {
-                "ordId": "12345",
-                "clOrdId": "O-already-gone",
-                "sCode": "51400",
-                "sMsg": "Order does not exist",
-                "ts": "1700000000000"
-            }
-        ],
+        "code": "2",
+        "msg": "Partial success",
+        "data": results.clone(),
     }));
     let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
@@ -4782,6 +4790,78 @@ async fn test_http_cancel_orders_preserves_rejected_items() {
     .unwrap();
 
     let responses = client
+        .cancel_orders(
+            ["12344", "12345"]
+                .into_iter()
+                .map(|id| OKXCancelOrderRequest {
+                    inst_id: "ETH-USDT-SWAP".to_string(),
+                    inst_id_code: None,
+                    ord_id: Some(id.to_string()),
+                    cl_ord_id: None,
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(serde_json::to_value(responses).unwrap(), results);
+}
+
+#[rstest]
+#[case::venue_timeout(
+    Some((StatusCode::GATEWAY_TIMEOUT, r#"{"code":"50004","msg":"timeout","data":[]}"#)),
+    Some("Temporary OKX error 50004: timeout")
+)]
+#[case::service_unavailable(
+    Some((StatusCode::SERVICE_UNAVAILABLE, "service unavailable")),
+    Some("Temporary HTTP status code 503 Service Unavailable: service unavailable")
+)]
+#[case::lost_response(None, None)]
+#[tokio::test]
+async fn test_http_cancel_orders_preserves_ambiguous_first_attempt(
+    #[case] first_response: Option<(StatusCode, &'static str)>,
+    #[case] expected_error: Option<&str>,
+) {
+    let attempt_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempt_count);
+    let router = Router::new().route(
+        "/api/v5/trade/cancel-batch-orders",
+        post(move |_: Bytes| {
+            let counter = Arc::clone(&counter);
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    match first_response {
+                        Some(response) => response,
+                        None => std::future::pending().await,
+                    }
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"code":"51400","msg":"order does not exist","data":[]}"#,
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = OKXHttpClient::with_credentials(
+        Some("test_key".into()),
+        Some("test_secret".into()),
+        Some("test_passphrase".into()),
+        Some(format!("http://{addr}")),
+        1,
+        3,
+        1,
+        1,
+        OKXEnvironment::Live,
+        None,
+    )
+    .unwrap();
+
+    let error = client
         .cancel_orders(vec![OKXCancelOrderRequest {
             inst_id: "ETH-USDT-SWAP".to_string(),
             inst_id_code: None,
@@ -4789,13 +4869,25 @@ async fn test_http_cancel_orders_preserves_rejected_items() {
             cl_ord_id: None,
         }])
         .await
-        .unwrap();
+        .unwrap_err();
+    server.abort();
 
-    assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0].ord_id, "12345");
-    assert_eq!(responses[0].cl_ord_id.as_deref(), Some("O-already-gone"));
-    assert_eq!(responses[0].s_code.as_deref(), Some("51400"));
-    assert_eq!(responses[0].s_msg.as_deref(), Some("Order does not exist"));
+    assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
+
+    if let Some(expected) = expected_error {
+        assert_eq!(error.to_string(), expected);
+    } else {
+        assert!(matches!(
+            error,
+            OKXHttpError::HttpClientError(HttpClientError::TimeoutError(_))
+                | OKXHttpError::OperationTimeout { timeout_ms: 1_000 }
+        ));
+    }
+
+    assert_eq!(
+        classify_okx_http_failure(&error),
+        CommandFailure::Ambiguous(error.to_string())
+    );
 }
 
 #[rstest]

@@ -1700,6 +1700,7 @@ impl OKXRawHttpClient {
                     | "/api/v5/trade/amend-order"
                     | "/api/v5/trade/amend-batch-orders"
                     | "/api/v5/trade/amend-algos"
+                    | "/api/v5/trade/cancel-batch-orders"
                     | "/api/v5/trade/cancel-algos"
                     | "/api/v5/trade/cancel-advance-algos"
                     | "/api/v5/sprd/order"

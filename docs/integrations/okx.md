@@ -2030,9 +2030,14 @@ See [USD to USDC spot migration](#usd-to-usdc-spot-migration) for `spot_trade_qu
 ### HTTP retries
 
 `http_timeout_secs` bounds each attempt. The total retry budget, including requests and backoff, is
-`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached. The HTTP
-client sends order submissions, amendments, algo cancels, and spread cancels once. Regular HTTP
-cancels can retry. The transport can resend requests that HTTP/2 reports as unprocessed.
+`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached.
+
+The adapter makes at most one attempt per HTTP submission, amendment, or cancellation request.
+The transport can resend a request that HTTP/2 reports as unprocessed.
+
+Reads can retry after transient failures, including the pending-order lookup in a regular HTTP
+cancel-all. The cancellation POST still uses one adapter attempt. Use WebSocket order updates or
+query the order to resolve an ambiguous outcome.
 
 `retry_delay_initial_ms` must be positive, and `retry_delay_max_ms` must be at least the initial delay
 and fit the supported backoff duration. These constraints also apply when `max_retries=0`.

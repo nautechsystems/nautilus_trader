@@ -2233,7 +2233,7 @@ The status column uses these definitions:
 | Kraken Futures | Most `GET` requests retry. `POST` does not.     | Sent once.                                                                                                       | Over-restricts | Fill and order-event history `GET` requests and the read-only `/orders/status` `POST` are sent once.                           |
 | Kraken spot    | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
 | Lighter        | Order and referral writes are sent once.        | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
-| OKX            | Path exemptions. Other `POST` requests retry.   | Submits, amendments, algo cancels, and spread cancels send once. Regular execution order commands use WebSocket. | Unsafe         | Regular HTTP cancels still retry via `cancel-batch-orders`.                                                                    |
+| OKX            | Path exemptions. Other `POST` paths can retry.  | One adapter attempt per HTTP order command. The execution client sends regular order commands via its WebSocket. | Conforms       | Regular HTTP single, batch, and cancel-all use `cancel-batch-orders`.                                                          |
 
 ### Rate limiting
 
