@@ -57,6 +57,7 @@ pub enum KrakenFuturesWsMessage {
     Trade(KrakenFuturesTradeData),
     BookSnapshot(KrakenFuturesBookSnapshot),
     BookDelta(KrakenFuturesBookDelta),
+    OpenOrdersSnapshot(Vec<KrakenFuturesOpenOrder>),
     OpenOrdersCancel(KrakenFuturesOpenOrdersCancel),
     OpenOrdersDelta(KrakenFuturesOpenOrdersDelta),
     FillsDelta(KrakenFuturesFillsDelta),

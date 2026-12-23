@@ -29,7 +29,7 @@ use nautilus_network::{
     websocket::{SubscriptionState, WebSocketClient},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tokio_tungstenite::tungstenite::Message;
 use ustr::Ustr;
 
@@ -37,9 +37,9 @@ use super::{
     book::{BookCommand, BookMessage, BookStream, BookSubscriptions},
     messages::{
         KrakenFuturesBookDelta, KrakenFuturesBookSnapshot, KrakenFuturesChannel,
-        KrakenFuturesFillsDelta, KrakenFuturesMessageType, KrakenFuturesOpenOrdersCancel,
-        KrakenFuturesOpenOrdersDelta, KrakenFuturesTickerData, KrakenFuturesTradeData,
-        KrakenFuturesWsMessage, classify_futures_message,
+        KrakenFuturesFillsDelta, KrakenFuturesMessageType, KrakenFuturesOpenOrder,
+        KrakenFuturesOpenOrdersCancel, KrakenFuturesOpenOrdersDelta, KrakenFuturesTickerData,
+        KrakenFuturesTradeData, KrakenFuturesWsMessage, classify_futures_message,
     },
 };
 use crate::common::consts::KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION;
@@ -335,9 +335,7 @@ impl FuturesFeedHandler {
 
         match kind {
             KrakenFuturesMessageType::OpenOrdersSnapshot => {
-                log::debug!(
-                    "Skipping open_orders_snapshot (REST reconciliation handles initial state)"
-                );
+                self.handle_open_orders_snapshot_text(text);
             }
             KrakenFuturesMessageType::OpenOrdersCancel => {
                 self.handle_open_orders_cancel_text(text);
@@ -526,6 +524,40 @@ impl FuturesFeedHandler {
 
         self.pending_messages
             .push_back(KrakenFuturesWsMessage::BookDelta(delta));
+    }
+
+    fn handle_open_orders_snapshot_text(&mut self, text: &str) {
+        #[derive(Deserialize)]
+        struct OpenOrdersSnapshot<'a> {
+            #[serde(borrow)]
+            orders: Vec<&'a RawValue>,
+        }
+
+        let snapshot = match serde_json::from_str::<OpenOrdersSnapshot<'_>>(text) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("Failed to parse open_orders snapshot: {e}");
+                return;
+            }
+        };
+
+        // Rows decode one by one, so an unreadable row does not cost the other orders their cancels
+        let mut orders = Vec::with_capacity(snapshot.orders.len());
+
+        for row in snapshot.orders {
+            match serde_json::from_str::<KrakenFuturesOpenOrder>(row.get()) {
+                Ok(order) => orders.push(order),
+                Err(e) => log::warn!("Skipping unreadable open_orders snapshot order: {e}: {row}"),
+            }
+        }
+
+        log::debug!(
+            "Received open_orders snapshot: order_count={}",
+            orders.len()
+        );
+
+        self.pending_messages
+            .push_back(KrakenFuturesWsMessage::OpenOrdersSnapshot(orders));
     }
 
     fn handle_open_orders_delta_text(&mut self, text: &str) {
@@ -916,6 +948,38 @@ mod tests {
         assert!(
             handler.pending_messages.is_empty(),
             "Book delta for unsubscribed product should be filtered"
+        );
+    }
+
+    /// An order the client cannot read is left out alone, so the others keep the fields their
+    /// cancel-only messages need.
+    #[rstest]
+    #[case::all_readable("", "", 3)]
+    #[case::missing_size(r#""qty": 12,"#, "", 2)]
+    #[case::unknown_type(r#""type": "trailing_stop""#, r#""type": "fok""#, 2)]
+    fn test_parse_open_orders_snapshot_keeps_the_orders_beside_an_unreadable_one(
+        #[case] original: &str,
+        #[case] replacement: &str,
+        #[case] expected: usize,
+    ) {
+        let mut handler = create_test_handler();
+        let json =
+            include_str!("../../../test_data/ws_futures_open_orders_snapshot_trailing_stop.json");
+        assert!(json.contains(original));
+
+        handler.parse_message(&json.replacen(original, replacement, 1), true);
+
+        assert_eq!(handler.pending_messages.len(), 1);
+        let msg = handler.pending_messages.pop_front().unwrap();
+
+        let KrakenFuturesWsMessage::OpenOrdersSnapshot(orders) = msg else {
+            panic!("Expected OpenOrdersSnapshot message, was {msg:?}");
+        };
+
+        assert_eq!(orders.len(), expected);
+        assert_eq!(
+            orders.last().unwrap().order_id,
+            "7a2f793e-26f3-4987-a938-56d296a11560",
         );
     }
 

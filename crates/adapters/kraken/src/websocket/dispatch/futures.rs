@@ -17,7 +17,8 @@
 //!
 //! Routes `OpenOrdersDelta`, `OpenOrdersCancel`, and `FillsDelta` messages to
 //! typed order events (for tracked orders) or status / fill reports (for
-//! external orders) under the two-tier dispatch contract.
+//! external orders) under the two-tier dispatch contract. `OpenOrdersSnapshot` emits nothing: it
+//! only fills the caches a cancel-only message reads.
 
 use std::sync::Arc;
 
@@ -42,8 +43,8 @@ use crate::{
     common::{lookup_instrument_in_snapshot, parse::parse_venue_order_id},
     websocket::futures::{
         messages::{
-            KrakenFuturesFill, KrakenFuturesFillsDelta, KrakenFuturesOpenOrdersCancel,
-            KrakenFuturesOpenOrdersDelta,
+            KrakenFuturesFill, KrakenFuturesFillsDelta, KrakenFuturesOpenOrder,
+            KrakenFuturesOpenOrdersCancel, KrakenFuturesOpenOrdersDelta,
         },
         parse::{
             parse_futures_ws_fill_report, parse_futures_ws_order_quantity,
@@ -456,6 +457,48 @@ fn cancel_tracked(
     state.cleanup_terminal(&client_order_id);
 }
 
+/// Caches the instrument and quantity of each order an `OpenOrdersSnapshot` lists.
+///
+/// A cancel-only message names neither, so an external order already resting when the feed
+/// subscribed needs them from here. REST reconciliation reports the order itself.
+pub fn open_orders_snapshot(
+    orders: &[KrakenFuturesOpenOrder],
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    order_instrument_map: &Arc<AtomicMap<String, InstrumentId>>,
+    venue_order_qty: &Arc<AtomicMap<String, Quantity>>,
+) {
+    let instruments = instruments.load();
+    let mut resting = Vec::with_capacity(orders.len());
+
+    for order in orders {
+        let order_id = &order.order_id;
+        let product_id = order.instrument.as_str();
+
+        let Some(instrument) = lookup_instrument_in_snapshot(&instruments, product_id) else {
+            log::warn!("No instrument for product_id: {product_id}, order_id={order_id}");
+            continue;
+        };
+
+        match parse_futures_ws_order_quantity(order, instrument.size_precision()) {
+            Ok(qty) => resting.push((order_id, instrument.id(), qty)),
+            Err(e) => {
+                log::warn!("Skipping open_orders snapshot order: {e:#}, order_id={order_id}");
+            }
+        }
+    }
+
+    order_instrument_map.rcu(|map| {
+        for (order_id, instrument_id, _) in &resting {
+            map.insert((*order_id).clone(), *instrument_id);
+        }
+    });
+    venue_order_qty.rcu(|map| {
+        for (order_id, _, qty) in &resting {
+            map.insert((*order_id).clone(), *qty);
+        }
+    });
+}
+
 /// Dispatches a Kraken Futures `OpenOrdersCancel` (cancel-only) message.
 #[expect(clippy::too_many_arguments)]
 pub fn open_orders_cancel(
@@ -535,7 +578,7 @@ pub fn open_orders_cancel(
     let Some(instrument_id) = order_instrument_map.load().get(&cancel.order_id).copied() else {
         log::warn!(
             "Cannot resolve instrument for cancel: order_id={}, \
-             order not seen in previous delta",
+             order not seen in a previous delta or snapshot",
             cancel.order_id
         );
         return;
