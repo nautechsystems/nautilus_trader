@@ -818,6 +818,7 @@ impl KrakenSpotRawHttpClient {
         &self,
         trades: Option<bool>,
         userref: Option<i64>,
+        cl_ord_id: Option<&str>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
@@ -825,19 +826,28 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let mut params = vec![];
+        let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(trades_flag) = trades {
-            params.push(format!("trades={trades_flag}"));
+            params.push(("trades", trades_flag.to_string()));
         }
 
         if let Some(userref_val) = userref {
-            params.push(format!("userref={userref_val}"));
+            params.push(("userref", userref_val.to_string()));
+        }
+
+        if let Some(cl_ord_id_val) = cl_ord_id {
+            params.push(("cl_ord_id", cl_ord_id_val.to_string()));
         }
 
         let body = if params.is_empty() {
             None
         } else {
-            Some(params.join("&").into_bytes())
+            let encoded = serde_urlencoded::to_string(&params).map_err(|e| {
+                KrakenHttpError::RequestNotStarted(format!(
+                    "Failed to serialize OpenOrders params: {e}"
+                ))
+            })?;
+            Some(encoded.into_bytes())
         };
 
         let response: KrakenResponse<SpotOpenOrdersResult> = self
@@ -852,6 +862,7 @@ impl KrakenSpotRawHttpClient {
     }
 
     /// Requests closed orders history (requires authentication).
+    #[expect(clippy::too_many_arguments)]
     pub async fn get_closed_orders(
         &self,
         trades: Option<bool>,
@@ -860,6 +871,7 @@ impl KrakenSpotRawHttpClient {
         end: Option<i64>,
         ofs: Option<i32>,
         closetime: Option<String>,
+        cl_ord_id: Option<&str>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
@@ -867,35 +879,44 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let mut params = vec![];
+        let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(trades_flag) = trades {
-            params.push(format!("trades={trades_flag}"));
+            params.push(("trades", trades_flag.to_string()));
         }
 
         if let Some(userref_val) = userref {
-            params.push(format!("userref={userref_val}"));
+            params.push(("userref", userref_val.to_string()));
         }
 
         if let Some(start_val) = start {
-            params.push(format!("start={start_val}"));
+            params.push(("start", start_val.to_string()));
         }
 
         if let Some(end_val) = end {
-            params.push(format!("end={end_val}"));
+            params.push(("end", end_val.to_string()));
         }
 
         if let Some(ofs_val) = ofs {
-            params.push(format!("ofs={ofs_val}"));
+            params.push(("ofs", ofs_val.to_string()));
         }
 
         if let Some(closetime_val) = closetime {
-            params.push(format!("closetime={closetime_val}"));
+            params.push(("closetime", closetime_val));
+        }
+
+        if let Some(cl_ord_id_val) = cl_ord_id {
+            params.push(("cl_ord_id", cl_ord_id_val.to_string()));
         }
 
         let body = if params.is_empty() {
             None
         } else {
-            Some(params.join("&").into_bytes())
+            let encoded = serde_urlencoded::to_string(&params).map_err(|e| {
+                KrakenHttpError::RequestNotStarted(format!(
+                    "Failed to serialize ClosedOrders params: {e}"
+                ))
+            })?;
+            Some(encoded.into_bytes())
         };
 
         let response: KrakenResponse<SpotClosedOrdersResult> = self
@@ -2376,13 +2397,23 @@ impl KrakenSpotHttpClient {
         end: Option<Timestamp>,
         open_only: bool,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        self.request_order_status_reports_checked(account_id, instrument_id, start, end, open_only)
-            .await
-            .map(|read| read.reports)
+        self.request_order_status_reports_checked(
+            account_id,
+            instrument_id,
+            start,
+            end,
+            open_only,
+            None,
+        )
+        .await
+        .map(|read| read.reports)
     }
 
     /// Requests order status reports, also reporting what the read covered and the Kraken order
     /// type of each open order it read.
+    ///
+    /// When `cl_ord_id` is provided, both `OpenOrders` and `ClosedOrders` are filtered server-side
+    /// by that client order ID.
     ///
     /// An in-scope open order whose pair cannot be resolved, or that cannot be parsed, fails the
     /// read, except that a read scoped to one instrument skips an order whose pair it cannot
@@ -2399,6 +2430,7 @@ impl KrakenSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         open_only: bool,
+        cl_ord_id: Option<&str>,
     ) -> anyhow::Result<SpotOrderReports> {
         const PAGE_SIZE: i32 = 50;
 
@@ -2427,7 +2459,11 @@ impl KrakenSpotHttpClient {
             });
         }
 
-        let open_orders = self.inner.get_open_orders(Some(true), None).await?;
+        let open_orders = self
+            .inner
+            .get_open_orders(Some(true), None, cl_ord_id)
+            .await?;
+
         for (order_id, order) in &open_orders {
             // Kraken spells a pair two ways, so resolve the row and compare instrument ids rather
             // than the row's spelling against the cached `raw_symbol`.
@@ -2488,7 +2524,15 @@ impl KrakenSpotHttpClient {
 
             let closed_orders = self
                 .inner
-                .get_closed_orders(Some(true), None, start_ts, end_ts, Some(offset), None)
+                .get_closed_orders(
+                    Some(true),
+                    None,
+                    start_ts,
+                    end_ts,
+                    Some(offset),
+                    None,
+                    cl_ord_id,
+                )
                 .await?;
 
             if closed_orders.is_empty() {

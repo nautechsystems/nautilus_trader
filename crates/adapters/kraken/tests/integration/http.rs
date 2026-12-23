@@ -2275,7 +2275,7 @@ async fn test_spot_raw_get_open_orders() {
     )
     .unwrap();
 
-    let result = client.get_open_orders(Some(true), None).await;
+    let result = client.get_open_orders(Some(true), None, None).await;
     assert!(result.is_ok(), "Failed to get open orders: {result:?}");
 
     let orders = result.unwrap();
@@ -2319,7 +2319,7 @@ async fn test_spot_raw_get_closed_orders() {
     .unwrap();
 
     let result = client
-        .get_closed_orders(Some(true), None, None, None, None, None)
+        .get_closed_orders(Some(true), None, None, None, None, None, None)
         .await;
     assert!(result.is_ok(), "Failed to get closed orders: {result:?}");
 
@@ -2927,7 +2927,7 @@ async fn test_spot_raw_rate_limit_error() {
     let mut last_error = None;
 
     for _ in 0..10 {
-        match client.get_open_orders(None, None).await {
+        match client.get_open_orders(None, None, None).await {
             Ok(_) => {}
             Err(e) => {
                 last_error = Some(e);

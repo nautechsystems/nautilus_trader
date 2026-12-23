@@ -882,7 +882,7 @@ pub fn parse_order_status_report(
     Ok(OrderStatusReport {
         account_id,
         instrument_id,
-        client_order_id: None,
+        client_order_id: echoed_client_order_id(order.cl_ord_id.as_deref()),
         venue_order_id,
         order_side,
         order_type,
@@ -2121,6 +2121,35 @@ mod tests {
         assert_eq!(report.venue_order_id.as_str(), order_id);
         assert_eq!(report.order_status, OrderStatus::Accepted);
         assert_eq!(report.quantity, Quantity::from("0.50000000"));
+    }
+
+    #[rstest]
+    #[case::short_id(Some("O-SPOT-001"), Some("O-SPOT-001"))]
+    #[case::truncated_id(Some("O26022700232100400"), Some("O26022700232100400"))]
+    #[case::absent(None, None)]
+    #[case::empty(Some(""), None)]
+    #[case::whitespace(Some("   "), None)]
+    #[case::non_ascii(Some("\u{e9}"), None)]
+    fn test_parse_order_status_report_echoes_client_order_id(
+        #[case] cl_ord_id: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let order_id = "OCAP08-LIMIT-000008";
+        let mut order = spot_order_rows("http_open_orders_conditional.json")
+            .swap_remove(order_id)
+            .unwrap();
+        order.cl_ord_id = cl_ord_id.map(str::to_string);
+
+        let report = parse_order_status_report(
+            order_id,
+            &order,
+            &usdc_eur_instrument(),
+            AccountId::new("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, expected.map(ClientOrderId::new));
     }
 
     /// An order ID with the price, trigger price and average fill price its report carries.

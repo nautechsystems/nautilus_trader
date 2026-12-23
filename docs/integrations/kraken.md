@@ -885,10 +885,13 @@ a later real fill to the inferred fill, so it can apply as a second fill and ove
 mass status at the next startup corrects it.
 
 A successful submit or edit response naming the order only by such an ID leaves the outcome ambiguous: the command is
-not rejected, and the streams or reconciliation resolve the order. The in-flight check's `query_order` needs a venue
-order ID, so if a submitted order's stream frames are lost too and no open check (`open_check_interval_secs`) reads it
-before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue
-holds it. The default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence.
+not rejected, and the streams or reconciliation resolve the order. On Futures, the in-flight check's `query_order` needs
+a venue order ID, so if a submitted order's stream frames are lost too and no open check (`open_check_interval_secs`)
+reads it before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while
+the venue holds it; the default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later
+venue evidence. On Spot, `query_order` and single-order lookups without a venue order ID query `OpenOrders` and
+`ClosedOrders` filtered by the order's shortened `cl_ord_id` and map the echoed ID back to the full cached client order
+ID when it matches uniquely on instrument, side, and placement time.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -896,10 +899,10 @@ dropped. A client order ID echo that is not a valid ID, which another tool on th
 the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
 one naming an unknown symbol does.
 
-`query_order` reads open orders only, so it emits no report for an order the venue has closed. Under
-`RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
-are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
-lost terminal update, subject to the configured lookback.
+When given a venue order ID, `query_order` reads open orders only, so it emits no report for an order the venue has
+closed. Under `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order
+checks are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the lost
+terminal update, subject to the configured lookback.
 
 #### Single-order lookups
 
