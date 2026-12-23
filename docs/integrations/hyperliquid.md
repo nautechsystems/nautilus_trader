@@ -246,8 +246,8 @@ ownership; the manager can conservatively skip position reconciliation when thei
 reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexes:
 
 - `None` (default): keeps all builder dexes in scope. Periodic checks query the builder dexes of
-  cached instruments, and startup reconciliation falls back to querying every listed builder dex
-  (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
+  cached instruments. [Startup reconciliation](#startup-mass-status) selects dexes from recent
+  account activity and the venue's dex list.
 - `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
 - `["xyz", ...]`: covers the default dex plus the named builder dexes. Match the case of the
   names in `perpDexs`. The client trims surrounding whitespace from configured names.
@@ -422,25 +422,31 @@ instruments = await client.load_instrument_definitions(
 
 #### Startup mass status
 
-At `LiveNode` startup, unfiltered open-order and position reconciliation queries the default perp dex
-and each unique HIP-3 dex named by the wallet's recent historical orders or fills:
+When `PERP` is enabled, [`perp_dexes`](#builder-dex-scope-perp_dexes) selects which dexes
+`LiveNode` reconciles at startup.
 
-- Cached dexes without wallet activity do not generate startup requests.
-- If either history response reaches its 2,000-record limit, reconciliation instead queries every
-  dex returned by the venue's current perp dex list so bounded history cannot hide older open
-  orders or positions.
-- With [`perp_dexes`](#builder-dex-scope-perp_dexes) set, reconciliation queries the default dex and
-  the listed builder dexes instead, including when history reaches the limit.
-- Position reconciliation also includes spot holdings.
+- When unset, startup covers the default perp dex and the builder dexes named by the wallet's
+  recent orders or fills. If `historicalOrders` or `userFills` reaches 2,000 records, startup covers
+  every dex in `perpDexs` to recover open orders and positions absent from that history.
+- When set, startup reads the default perp dex and any named builder dexes through REST, including
+  at the history cap. An empty list covers the default perp dex only.
+
+When a capped perp sweep covers builder dexes with `perp_dexes` unset, a temporary WebSocket
+reads each builder dex's open orders and one clearinghouse snapshot for all perp positions.
+The client requests closure before returning the mass status and keeps the shared
+[WebSocket reservations](#websocket-limits) through transport teardown. REST supplies default-dex
+open orders and, for products in scope, spot and outcome orders and holdings. This sweep fails
+if the WebSocket snapshots lack complete coverage or if an open order or perp position cannot be
+converted to a report.
 
 The returned mass status records its coverage under the
 [mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract). With a
 configured lookback, `lookback_start` carries its lower bound. Complete snapshots without one remain unbounded.
 If either history response reaches its record limit, an unbounded request instead declares the oldest
 raw fill timestamp as its lower bound when raw fills are available. This declaration preserves all valid
-fills and does not claim complete coverage. Without raw fills, no lower bound is declared.
+fills and marks the history incomplete. Without raw fills, no lower bound is declared.
 Unusable rows without a capped response do not add a time bound.
-`reports_complete` is `false` for either of these conditions:
+When startup returns a mass status, `reports_complete` is `false` for either of these conditions:
 
 - A history response reached its record limit and may be truncated.
 - A required venue row could not be decoded, resolved to an instrument, or converted into a report.

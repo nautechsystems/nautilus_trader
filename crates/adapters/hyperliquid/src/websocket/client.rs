@@ -30,7 +30,7 @@ use dashmap::DashMap;
 use nautilus_common::live::get_runtime;
 use nautilus_common::{
     cache::{InstrumentLookupError, fifo::FifoCacheMap},
-    live::dst::time::Instant,
+    live::dst::{self, time::Instant},
 };
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
@@ -54,8 +54,8 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_epoch_message_handler,
+        AuthTracker, EpochMessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
+        WebSocketConfig, channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -67,7 +67,7 @@ use ustr::Ustr;
 use crate::{
     book::sync::BookSyncTracker,
     common::{
-        consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, ws_url},
+        consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, HYPERLIQUID_WS_CONNECTIONS_MAX, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
         parse::{
             bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
@@ -106,6 +106,9 @@ use crate::{
         parse::clear_invalid_trigger_price,
         post::{PostIds, PostRouter},
         rate_limits::{WebSocketRateLimits, shared_websocket_limits},
+        reconciliation::{
+            RECONCILIATION_SNAPSHOT_TIMEOUT, ReconciliationSnapshot, ReconciliationSubscriptions,
+        },
         trades::{TradeStreamRegistry, TradeStreamUse},
     },
 };
@@ -324,14 +327,7 @@ impl HyperliquidWebSocketClient {
         }
 
         if self.connection_permit.lock().is_none() {
-            let permit = Arc::clone(&self.rate_limits.connection_slots)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Hyperliquid allows at most {} WebSocket connections per route",
-                        crate::common::consts::HYPERLIQUID_WS_CONNECTIONS_MAX,
-                    )
-                })?;
+            let permit = self.reserve_connection()?;
             *self.connection_permit.lock() = Some(permit);
         }
 
@@ -340,50 +336,22 @@ impl HyperliquidWebSocketClient {
         self.book_streams.clear();
 
         let (message_handler, raw_rx) = channel_epoch_message_handler();
-        let headers = create_standard_nautilus_headers();
-
-        let cfg = WebSocketConfig {
-            url: self.url.expose().to_owned(),
-            headers,
-            heartbeat_interval_secs: None,
-            heartbeat_payload: None,
-            connect_timeout_ms: Some(15_000),
-            reconnect_delay_initial_ms: Some(250),
-            reconnect_delay_max_ms: Some(5_000),
-            reconnect_backoff_factor: Some(2.0),
-            reconnect_jitter_ms: Some(200),
-            reconnect_max_attempts: None,
-            heartbeat_timeout_secs: Some(HEARTBEAT_INTERVAL.as_secs() * 3),
-            idle_timeout_ms: None,
-            writer_capacity: None,
-            backend: self.transport_backend,
-            proxy_url: self
-                .proxy_url
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            max_message_size_bytes: None,
-            max_frame_size_bytes: None,
-        };
-        let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
-        let client_result = WebSocketClient::epoch_builder()
-            .config(cfg)
-            .epoch_handler(message_handler)
-            .rate_limiter(Arc::clone(&self.rate_limits.messages))
-            .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
-            .connection_rate_keys(connection_rate_keys)
-            .maybe_state_sink(
+        let client_result = self
+            .connect_transport(
+                self.connection_config(),
+                message_handler,
                 self.socket_control
                     .as_ref()
                     .map(SocketControl::sink)
                     .or_else(|| self.socket_sink.clone()),
             )
-            .connect()
             .await;
+
         let client = match client_result {
             Ok(client) => client,
             Err(e) => {
                 self.connection_permit.lock().take();
-                return Err(e.into());
+                return Err(e);
             }
         };
 
@@ -576,6 +544,141 @@ impl HyperliquidWebSocketClient {
         log::debug!("Hyperliquid WebSocket connected: {}", self.url.origin());
 
         Ok(())
+    }
+
+    pub(crate) async fn request_reconciliation_snapshot(
+        &self,
+        user: &str,
+        dexes: &[Option<Ustr>],
+    ) -> anyhow::Result<ReconciliationSnapshot> {
+        let subscriptions = ReconciliationSubscriptions::new(user, dexes);
+        let sink = self.reserve_reconciliation_socket(&subscriptions)?;
+
+        let mut config = self.connection_config();
+        config.reconnect_max_attempts = Some(0);
+        let (handler, receiver) = channel_epoch_message_handler();
+        let deadline = tokio::time::Instant::now() + RECONCILIATION_SNAPSHOT_TIMEOUT;
+        let socket = tokio::time::timeout_at(
+            deadline,
+            self.connect_transport(config, handler, Some(sink)),
+        )
+        .await
+        .context("timed out connecting the reconciliation WebSocket")??;
+        let message_key = self.rate_limits.message_key();
+        let (mut result, response) = tokio::sync::oneshot::channel();
+
+        // Keep the socket alive for graceful disconnect if the caller is cancelled.
+        dst::task::spawn(async move {
+            let snapshot = tokio::select! {
+                biased;
+                () = result.closed() => None,
+                snapshot = async {
+                    tokio::time::timeout_at(
+                        deadline,
+                        subscriptions.collect(&socket, receiver, message_key),
+                    )
+                    .await
+                    .context("timed out collecting Hyperliquid reconciliation snapshots")?
+                } => Some(snapshot),
+            };
+
+            socket.disconnect().await;
+            let stopped = socket.is_disconnected();
+            drop(socket);
+
+            if let Some(snapshot) = snapshot {
+                let snapshot = if stopped {
+                    snapshot
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Hyperliquid reconciliation WebSocket did not stop"
+                    ))
+                };
+
+                let _ = result.send(snapshot);
+            }
+        });
+
+        response
+            .await
+            .context("Hyperliquid reconciliation WebSocket task stopped")?
+    }
+
+    fn reserve_reconciliation_socket(
+        &self,
+        subscriptions: &ReconciliationSubscriptions,
+    ) -> anyhow::Result<SocketStateSink> {
+        let connection_slot = self.reserve_connection()?;
+        let client_id = NEXT_WEBSOCKET_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        let rate_limits = Arc::clone(&self.rate_limits);
+        let reservations = TaskGroupGuard::new(&[], move || {
+            rate_limits.release_client(client_id);
+            drop(connection_slot);
+        });
+
+        for key in subscriptions.keys() {
+            self.rate_limits
+                .reserve_subscription_key(client_id, key, Some(subscriptions.user()))
+                .map_err(anyhow::Error::msg)?;
+        }
+
+        // The reader and writer each hold the sink until their tasks are dropped.
+        Ok(SocketStateSink::new(move |_| {
+            let _ = &reservations;
+        }))
+    }
+
+    fn reserve_connection(&self) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.rate_limits.connection_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Hyperliquid allows at most {HYPERLIQUID_WS_CONNECTIONS_MAX} WebSocket connections per route"
+                )
+            })
+    }
+
+    fn connection_config(&self) -> WebSocketConfig {
+        WebSocketConfig {
+            url: self.url.expose().to_owned(),
+            headers: create_standard_nautilus_headers(),
+            heartbeat_interval_secs: None,
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(15_000),
+            reconnect_delay_initial_ms: Some(250),
+            reconnect_delay_max_ms: Some(5_000),
+            reconnect_backoff_factor: Some(2.0),
+            reconnect_jitter_ms: Some(200),
+            reconnect_max_attempts: None,
+            heartbeat_timeout_secs: Some(HEARTBEAT_INTERVAL.as_secs() * 3),
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend: self.transport_backend,
+            proxy_url: self
+                .proxy_url
+                .as_ref()
+                .map(|value| value.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        }
+    }
+
+    async fn connect_transport(
+        &self,
+        config: WebSocketConfig,
+        handler: EpochMessageHandler,
+        sink: Option<SocketStateSink>,
+    ) -> anyhow::Result<WebSocketClient> {
+        let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
+        Ok(WebSocketClient::epoch_builder()
+            .config(config)
+            .epoch_handler(handler)
+            .rate_limiter(Arc::clone(&self.rate_limits.messages))
+            .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
+            .connection_rate_keys(connection_rate_keys)
+            .maybe_state_sink(sink)
+            .connect()
+            .await?)
     }
 
     async fn wait_for_initialization(
@@ -3104,7 +3207,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         common::{
-            consts::{HYPERLIQUID_WS_POST_INFLIGHT_MAX, HYPERLIQUID_WS_SUBSCRIPTIONS_MAX},
+            consts::{
+                HYPERLIQUID_WS_POST_INFLIGHT_MAX, HYPERLIQUID_WS_SUBSCRIPTION_USERS_MAX,
+                HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
+            },
             enums::HyperliquidBarInterval,
         },
         websocket::handler::subscription_to_key,
@@ -4302,6 +4408,142 @@ pub(crate) mod tests {
             client.rate_limits.connection_slots.available_permits(),
             available_before
         );
+    }
+
+    #[rstest]
+    fn reconciliation_slots_follow_the_last_transport_state_sink() {
+        let mut client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        client.rate_limits = Arc::new(WebSocketRateLimits::new());
+        let limits = &client.rate_limits;
+        let user = "0x000000000000000000000000000000000000000a";
+        let dexes = [None, Some(Ustr::from("xyz"))];
+        let subscriptions = ReconciliationSubscriptions::new(user, &dexes);
+        let sink = client
+            .reserve_reconciliation_socket(&subscriptions)
+            .unwrap();
+        let reader = sink.clone();
+        let writer = sink.clone();
+        drop((sink, reader));
+
+        for index in 0..HYPERLIQUID_WS_SUBSCRIPTION_USERS_MAX - 1 {
+            limits
+                .reserve_subscription_key(0, format!("other:{index}"), Some(&index.to_string()))
+                .unwrap();
+        }
+
+        let slots_while_writer_alive = limits.connection_slots.available_permits();
+        let limited_while_writer_alive =
+            limits.reserve_subscription_key(0, "next".to_string(), Some("next"));
+        drop(writer);
+        let slots_after_writer_exit = limits.connection_slots.available_permits();
+        let reserved_after_writer_exit = limits
+            .reserve_subscription_key(0, "next".to_string(), Some("next"))
+            .unwrap();
+
+        assert_eq!(slots_while_writer_alive, HYPERLIQUID_WS_CONNECTIONS_MAX - 1);
+        assert_eq!(
+            limited_while_writer_alive.unwrap_err(),
+            format!(
+                "Hyperliquid allows at most {HYPERLIQUID_WS_SUBSCRIPTION_USERS_MAX} unique users in WebSocket subscriptions per route"
+            )
+        );
+        assert_eq!(slots_after_writer_exit, HYPERLIQUID_WS_CONNECTIONS_MAX);
+        assert!(reserved_after_writer_exit);
+    }
+
+    #[tokio::test]
+    async fn cancelled_reconciliation_snapshot_retains_slots_until_transport_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (subscribed, subscription) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            subscribed
+                .send(socket.next().await.unwrap().unwrap())
+                .unwrap();
+
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    return true;
+                }
+            }
+
+            false
+        });
+
+        let client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{addr}")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        let limits = &client.rate_limits;
+        let _other_connections = Arc::clone(&limits.connection_slots)
+            .try_acquire_many_owned(u32::try_from(HYPERLIQUID_WS_CONNECTIONS_MAX - 1).unwrap())
+            .unwrap();
+
+        for index in 0..HYPERLIQUID_WS_SUBSCRIPTION_USERS_MAX - 1 {
+            limits
+                .reserve_subscription_key(0, format!("other:{index}"), Some(&index.to_string()))
+                .unwrap();
+        }
+
+        let user = "0x000000000000000000000000000000000000000a";
+        let dexes = [None, Some(Ustr::from("xyz"))];
+        let mut snapshot = Box::pin(client.request_reconciliation_snapshot(user, &dexes));
+        let request = tokio::select! {
+            result = &mut snapshot => panic!("snapshot ended before cancellation: {result:?}"),
+            request = tokio::time::timeout(Duration::from_secs(2), subscription) => request.unwrap().unwrap(),
+        };
+        drop(snapshot);
+        let connection_limited = client.reserve_connection().unwrap_err();
+        let subscription_limited = limits
+            .reserve_subscription_key(0, "next".to_string(), Some("next"))
+            .unwrap_err();
+
+        let server_closed = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let available =
+            tokio::time::timeout(Duration::from_secs(2), limits.connection_slots.acquire()).await;
+        let subscription_released = limits
+            .reserve_subscription_key(0, "next".to_string(), Some("next"))
+            .unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request.to_text().unwrap()).unwrap(),
+            serde_json::json!({
+                "method": "subscribe",
+                "subscription": {"type": "openOrders", "user": user, "dex": "xyz"},
+            })
+        );
+        assert_eq!(
+            connection_limited.to_string(),
+            format!(
+                "Hyperliquid allows at most {HYPERLIQUID_WS_CONNECTIONS_MAX} WebSocket connections per route"
+            )
+        );
+        assert_eq!(
+            subscription_limited,
+            format!(
+                "Hyperliquid allows at most {HYPERLIQUID_WS_SUBSCRIPTION_USERS_MAX} unique users in WebSocket subscriptions per route"
+            )
+        );
+        assert!(server_closed);
+        assert!(available.unwrap().is_ok());
+        assert!(subscription_released);
     }
 
     #[rstest]

@@ -27,6 +27,14 @@ markets, so tests resolve instruments by symbol rather than venue asset index. M
 long and short averages whose difference from the PnL-derived cost basis exceeds 0.01%. BTC, ETH,
 and ATOM cover other instrument price precisions.
 
+### Startup reconciliation snapshots
+
+`ws_reconciliation_snapshots.json` contains testnet `openOrders` frames for two builder DEXes
+and the corresponding `allDexsClearinghouseState` frame captured on 2026-12-23. The sample keeps
+one active builder order and the primary, active builder, and empty builder DEX entries. The
+primary and active builder entries each retain one position. The account and order identifiers
+and timestamps are replaced.
+
 ### Documented exchange errors
 
 `exchange_error_messages.json` contains the order and cancel error messages listed in the

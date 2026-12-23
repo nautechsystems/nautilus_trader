@@ -111,8 +111,20 @@ impl WebSocketRateLimits {
         client_id: u64,
         subscription: &SubscriptionRequest,
     ) -> Result<bool, String> {
-        let key = subscription_to_key(subscription);
-        let user = subscription_user(subscription).map(str::to_lowercase);
+        self.reserve_subscription_key(
+            client_id,
+            subscription_to_key(subscription),
+            subscription_user(subscription),
+        )
+    }
+
+    pub(super) fn reserve_subscription_key(
+        &self,
+        client_id: u64,
+        key: String,
+        user: Option<&str>,
+    ) -> Result<bool, String> {
+        let user = user.map(str::to_lowercase);
         let mut counts = self.subscriptions.lock();
 
         if counts

@@ -87,7 +87,9 @@ use crate::{
     },
     config::HyperliquidExecutionClientConfig,
     http::{
-        client::{HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, OrderStatusLookup},
+        client::{
+            HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, OrderStatusLookup, ReportSweep,
+        },
         models::{
             ClearinghouseState, Cloid, HyperliquidExchangeAction,
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
@@ -734,6 +736,50 @@ impl HyperliquidExecutionClient {
             http_client: self.http_client.clone(),
             account_address: self.get_account_address()?,
         })
+    }
+
+    async fn request_mass_status_orders(
+        &self,
+        account_address: &str,
+        dexes: &[Option<Ustr>],
+        history_capped: bool,
+    ) -> anyhow::Result<(
+        ReportSweep<OrderStatusReport>,
+        Option<Vec<serde_json::Value>>,
+    )> {
+        let snapshot = if history_capped && self.config.perp_dexes.is_none() && dexes.len() > 1 {
+            Some(
+                self.ws_client
+                    .request_reconciliation_snapshot(account_address, dexes)
+                    .await
+                    .context("failed to collect capped-history active snapshots")?,
+            )
+        } else {
+            None
+        };
+
+        let order_dexes = if snapshot.is_some() {
+            &[None][..]
+        } else {
+            dexes
+        };
+
+        let mut order_sweep = self
+            .http_client
+            .request_order_status_reports_for_dexes(account_address, None, order_dexes)
+            .await
+            .context("failed to generate order status reports")?;
+
+        let snapshot_positions = if let Some(snapshot) = snapshot {
+            self.http_client
+                .add_snapshot_open_order_status_reports(snapshot.orders, &mut order_sweep)
+                .context("failed to generate snapshot order status reports")?;
+            Some(snapshot.positions)
+        } else {
+            None
+        };
+
+        Ok((order_sweep, snapshot_positions))
     }
 
     fn merge_pending_instruments_for_reports(&self) {
@@ -2687,8 +2733,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // The venue bounds both history endpoints to their most recent entries;
         // a saturated response may be truncated, so coverage is not provable
         let history_capped = historical_orders.is_capped() || fills_capped;
-
         let history_start = if history_capped {
+            log::warn!(
+                "Mass-status history response at venue cap ({HYPERLIQUID_RECENT_HISTORY_LIMIT}): \
+                 marking reports incomplete"
+            );
             fills_response
                 .oldest_time_ms
                 .and_then(|ms| ms.checked_mul(1_000_000))
@@ -2697,18 +2746,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
             None
         };
 
-        if history_capped {
-            log::warn!(
-                "Mass-status history response at venue cap ({HYPERLIQUID_RECENT_HISTORY_LIMIT}): \
-                 marking reports incomplete"
-            );
-        }
+        let (order_sweep, snapshot_positions) = self
+            .request_mass_status_orders(&account_address, &dexes, history_capped)
+            .await?;
 
-        let order_sweep = self
-            .http_client
-            .request_order_status_reports_for_dexes(&account_address, None, &dexes)
-            .await
-            .context("failed to generate order status reports")?;
         let fill_sweep = self
             .http_client
             .mass_status_fill_reports_from_response(
@@ -2717,11 +2758,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 lookback_start,
             )
             .context("failed to generate fill reports")?;
-        let position_sweep = self
-            .http_client
-            .request_position_status_reports_for_dexes(&account_address, None, &dexes)
-            .await
-            .context("failed to generate position status reports")?;
+
+        let position_sweep = match snapshot_positions {
+            Some(positions) => {
+                self.http_client
+                    .request_snapshot_position_status_reports(&account_address, positions)
+                    .await
+            }
+            None => {
+                self.http_client
+                    .request_position_status_reports_for_dexes(&account_address, None, &dexes)
+                    .await
+            }
+        }
+        .context("failed to generate position status reports")?;
 
         // Per-order fill totals from the whole fill history, before any lookback trim, and only
         // when that history is complete

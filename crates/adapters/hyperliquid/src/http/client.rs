@@ -1812,6 +1812,11 @@ impl HyperliquidHttpClient {
         }
     }
 
+    fn allows_spot_position_reports(&self) -> bool {
+        self.allows_product(HyperliquidProductType::Spot)
+            || self.allows_product(HyperliquidProductType::Outcome)
+    }
+
     fn allows_perp_dex_for_symbol(&self, symbol: &str) -> bool {
         self.perp_dexes.is_none() || self.allows_perp_dex(perp_dex_from_symbol(symbol))
     }
@@ -3092,8 +3097,12 @@ impl HyperliquidHttpClient {
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
-        let mut reports = Vec::new();
-        let mut complete = true;
+
+        let mut sweep = ReportSweep {
+            reports: Vec::new(),
+            complete: true,
+        };
+
         let ts_init = self.clock.get_time_ns();
 
         for dex in dexes {
@@ -3103,61 +3112,101 @@ impl HyperliquidHttpClient {
             let orders: Vec<serde_json::Value> = serde_json::from_value(response)
                 .map_err(|e| Error::bad_request(format!("Failed to parse orders: {e}")))?;
 
-            for order_value in orders {
-                let order: WsBasicOrderData = match serde_json::from_value(order_value) {
-                    Ok(order) => order,
-                    Err(e) => {
-                        log::warn!("Failed to parse order: {e}");
-                        complete = false;
-                        continue;
-                    }
-                };
+            self.add_open_order_status_reports(
+                orders,
+                instrument_id,
+                account_id,
+                ts_init,
+                &mut sweep,
+            );
+        }
 
-                let product_type = self.product_type_for_venue_coin(&order.coin);
-                if !self.allows_product(product_type) {
+        Ok(sweep)
+    }
+
+    pub(crate) fn add_snapshot_open_order_status_reports(
+        &self,
+        orders: Vec<serde_json::Value>,
+        sweep: &mut ReportSweep<OrderStatusReport>,
+    ) -> Result<()> {
+        let account_id = self
+            .account_id
+            .ok_or_else(|| Error::bad_request("Account ID not set"))?;
+        self.add_open_order_status_reports(
+            orders,
+            None,
+            account_id,
+            self.clock.get_time_ns(),
+            sweep,
+        );
+
+        if !sweep.complete {
+            return Err(Error::bad_request(
+                "Hyperliquid reconciliation open-order snapshot contains an unusable active row",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn add_open_order_status_reports(
+        &self,
+        orders: Vec<serde_json::Value>,
+        instrument_id: Option<InstrumentId>,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        sweep: &mut ReportSweep<OrderStatusReport>,
+    ) {
+        for order_value in orders {
+            let order: WsBasicOrderData = match serde_json::from_value(order_value) {
+                Ok(order) => order,
+                Err(e) => {
+                    log::warn!("Failed to parse order: {e}");
+                    sweep.complete = false;
                     continue;
                 }
+            };
 
-                let instrument =
-                    match self.get_or_create_instrument(&order.coin, Some(product_type)) {
-                        Some(instrument) => instrument,
-                        // get_or_create_instrument warns with the coin
-                        None => {
-                            complete = false;
-                            continue;
-                        }
-                    };
+            let product_type = self.product_type_for_venue_coin(&order.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
 
-                if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
+            let instrument = match self.get_or_create_instrument(&order.coin, Some(product_type)) {
+                Some(instrument) => instrument,
+                // get_or_create_instrument warns with the coin
+                None => {
+                    sweep.complete = false;
                     continue;
                 }
+            };
 
-                match parse_order_status_report_from_basic(
-                    &order,
-                    &HyperliquidOrderStatusEnum::Open,
-                    &instrument,
-                    account_id,
-                    ts_init,
-                ) {
-                    Ok(report)
-                        if self
-                            .allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
-                    {
-                        reports.push(report);
-                    }
-                    Ok(_) => log::warn!(
-                        "Ignoring open order for {} outside perp_dexes scope",
-                        order.coin
-                    ),
-                    Err(e) => {
-                        log::error!("Failed to parse order status report: {e}");
-                        complete = false;
-                    }
+            if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
+                continue;
+            }
+
+            match parse_order_status_report_from_basic(
+                &order,
+                &HyperliquidOrderStatusEnum::Open,
+                &instrument,
+                account_id,
+                ts_init,
+            ) {
+                Ok(report)
+                    if self.allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
+                {
+                    sweep.reports.push(report);
+                }
+                Ok(_) => log::warn!(
+                    "Ignoring open order for {} outside perp_dexes scope",
+                    order.coin
+                ),
+                Err(e) => {
+                    log::error!("Failed to parse order status report: {e}");
+                    sweep.complete = false;
                 }
             }
         }
-
-        Ok(ReportSweep { reports, complete })
     }
 
     /// Request historical order status reports for a user.
@@ -3763,11 +3812,13 @@ impl HyperliquidHttpClient {
                 Some(HyperliquidProductType::Spot | HyperliquidProductType::Outcome)
             );
         let fetch_spot = filter_product != Some(HyperliquidProductType::Perp)
-            && (self.allows_product(HyperliquidProductType::Spot)
-                || self.allows_product(HyperliquidProductType::Outcome));
+            && self.allows_spot_position_reports();
 
-        let mut reports = Vec::new();
-        let mut complete = true;
+        let mut sweep = ReportSweep {
+            reports: Vec::new(),
+            complete: true,
+        };
+
         let ts_init = self.clock.get_time_ns();
 
         if !fetch_perp {
@@ -3788,60 +3839,110 @@ impl HyperliquidHttpClient {
                 })?
                 .clone();
 
-            for position_value in asset_positions {
-                let coin = position_value
-                    .get("position")
-                    .and_then(|position| position.get("coin"))
-                    .and_then(|coin| coin.as_str())
-                    .ok_or_else(|| Error::bad_request("coin not found in position"))?;
-
-                let instrument = match self
-                    .get_or_create_instrument(&Ustr::from(coin), Some(HyperliquidProductType::Perp))
-                {
-                    Some(instrument) => instrument,
-                    // get_or_create_instrument warns with the coin
-                    None => {
-                        complete = false;
-                        continue;
-                    }
-                };
-
-                if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
-                    continue;
-                }
-
-                match parse_position_status_report(
-                    &position_value,
-                    &instrument,
-                    account_id,
-                    ts_init,
-                ) {
-                    Ok(report)
-                        if self
-                            .allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
-                    {
-                        reports.push(report);
-                    }
-                    Ok(_) => log::warn!("Ignoring position for {coin} outside perp_dexes scope"),
-                    Err(e) => {
-                        log::error!("Failed to parse position status report: {e}");
-                        complete = false;
-                    }
-                }
-            }
+            self.add_perp_position_status_reports(
+                asset_positions,
+                instrument_id,
+                account_id,
+                ts_init,
+                &mut sweep,
+            )?;
         }
 
         // Spot positions are part of the report truth; propagate fetch errors
         // rather than silently omitting spot holdings from reconciliation.
         if fetch_spot {
-            let spot_sweep = self
-                .request_spot_position_status_reports_sweep(user, instrument_id)
-                .await?;
-            reports.extend(spot_sweep.reports);
-            complete &= spot_sweep.complete;
+            sweep.extend(
+                self.request_spot_position_status_reports_sweep(user, instrument_id)
+                    .await?,
+            );
         }
 
-        Ok(ReportSweep { reports, complete })
+        Ok(sweep)
+    }
+
+    pub(crate) async fn request_snapshot_position_status_reports(
+        &self,
+        user: &str,
+        perp_positions: Vec<serde_json::Value>,
+    ) -> Result<ReportSweep<PositionStatusReport>> {
+        let account_id = self
+            .account_id
+            .ok_or_else(|| Error::bad_request("Account ID not set"))?;
+
+        let mut sweep = ReportSweep {
+            reports: Vec::new(),
+            complete: true,
+        };
+
+        self.add_perp_position_status_reports(
+            perp_positions,
+            None,
+            account_id,
+            self.clock.get_time_ns(),
+            &mut sweep,
+        )?;
+
+        if !sweep.complete {
+            return Err(Error::bad_request(
+                "Hyperliquid reconciliation position snapshot contains an unusable active row",
+            ));
+        }
+
+        if self.allows_spot_position_reports() {
+            sweep.extend(
+                self.request_spot_position_status_reports_sweep(user, None)
+                    .await?,
+            );
+        }
+
+        Ok(sweep)
+    }
+
+    fn add_perp_position_status_reports(
+        &self,
+        asset_positions: Vec<serde_json::Value>,
+        instrument_id: Option<InstrumentId>,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        sweep: &mut ReportSweep<PositionStatusReport>,
+    ) -> Result<()> {
+        for position_value in asset_positions {
+            let coin = position_value
+                .get("position")
+                .and_then(|position| position.get("coin"))
+                .and_then(|coin| coin.as_str())
+                .ok_or_else(|| Error::bad_request("coin not found in position"))?;
+
+            let instrument = match self
+                .get_or_create_instrument(&Ustr::from(coin), Some(HyperliquidProductType::Perp))
+            {
+                Some(instrument) => instrument,
+                // get_or_create_instrument warns with the coin
+                None => {
+                    sweep.complete = false;
+                    continue;
+                }
+            };
+
+            if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
+                continue;
+            }
+
+            match parse_position_status_report(&position_value, &instrument, account_id, ts_init) {
+                Ok(report)
+                    if self.allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
+                {
+                    sweep.reports.push(report);
+                }
+                Ok(_) => log::warn!("Ignoring position for {coin} outside perp_dexes scope"),
+                Err(e) => {
+                    log::error!("Failed to parse position status report: {e}");
+                    sweep.complete = false;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Request account state (balances and margins) for a user.
@@ -5032,6 +5133,13 @@ fn parse_cancel_fill_report(
 pub(crate) struct ReportSweep<T> {
     pub reports: Vec<T>,
     pub complete: bool,
+}
+
+impl<T> ReportSweep<T> {
+    fn extend(&mut self, other: Self) {
+        self.reports.extend(other.reports);
+        self.complete &= other.complete;
+    }
 }
 
 /// The instrument universe with the market status of each instrument.

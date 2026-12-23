@@ -126,6 +126,8 @@ struct TestServerState {
     ws_connections: Arc<AtomicUsize>,
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    ws_omit_open_orders_snapshot: Arc<std::sync::atomic::AtomicBool>,
+    ws_snapshot_closed: Arc<tokio::sync::Notify>,
     last_exchange_action: Arc<tokio::sync::Mutex<Option<Value>>>,
     scheduled_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     reject_next_order: Arc<std::sync::atomic::AtomicBool>,
@@ -205,6 +207,8 @@ impl Default for TestServerState {
             ws_connections: Arc::new(AtomicUsize::new(0)),
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            ws_omit_open_orders_snapshot: Arc::default(),
+            ws_snapshot_closed: Arc::default(),
             last_exchange_action: Arc::new(tokio::sync::Mutex::new(None)),
             scheduled_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reject_next_order: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1035,10 +1039,12 @@ async fn send_ws_subscription_response(
         return false;
     }
 
-    let streamed = if payload["subscription"]["type"] == "userEvents" {
-        state.frame_after_user_events_ack.lock().await.take()
-    } else {
-        None
+    let streamed = match payload["subscription"]["type"].as_str() {
+        Some("userEvents") => state.frame_after_user_events_ack.lock().await.take(),
+        Some("openOrders" | "allDexsClearinghouseState") => {
+            ws_reconciliation_snapshot(state, &payload["subscription"]).await
+        }
+        _ => None,
     };
 
     match streamed {
@@ -1050,8 +1056,58 @@ async fn send_ws_subscription_response(
     }
 }
 
+async fn ws_reconciliation_snapshot(
+    state: &TestServerState,
+    subscription: &Value,
+) -> Option<Value> {
+    let user = &subscription["user"];
+
+    if let Some(dex) = subscription["dex"].as_str() {
+        if state.ws_omit_open_orders_snapshot.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let orders = state
+            .frontend_open_orders_dex_responses
+            .lock()
+            .await
+            .get(dex)
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return Some(json!({
+            "channel": "openOrders",
+            "data": {"user": user, "dex": dex, "orders": orders},
+        }));
+    }
+
+    let primary = state
+        .perp_clearinghouse_response
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| json!({"assetPositions": []}));
+    let dexes = state.perp_dexs_response.lock().await.clone().unwrap();
+    let states = state.perp_clearinghouse_dex_responses.lock().await;
+    let mut clearinghouse_states = vec![json!(["", primary])];
+
+    for dex in dexes.as_array().unwrap().iter().skip(1) {
+        let name = dex["name"].as_str().unwrap();
+        let snapshot = states
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| json!({"assetPositions": []}));
+        clearinghouse_states.push(json!([name, snapshot]));
+    }
+
+    Some(json!({
+        "channel": "allDexsClearinghouseState",
+        "data": {"user": user, "clearinghouseStates": clearinghouse_states},
+    }))
+}
+
 async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
     let mut frames = state.stream_frames.subscribe();
+    let mut reconciliation = false;
 
     loop {
         let message = tokio::select! {
@@ -1067,38 +1123,11 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
             }
         };
         let Ok(message) = message else { break };
-
         match message {
-            Message::Text(text) => {
-                if let Ok(payload) = serde_json::from_str::<Value>(&text) {
-                    let method = payload.get("method").and_then(|m| m.as_str());
-                    match method {
-                        Some("ping") => {
-                            let pong = json!({"channel": "pong"});
-
-                            if socket
-                                .send(Message::Text(pong.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Some("subscribe")
-                            if !send_ws_subscription_response(&mut socket, &state, &payload)
-                                .await =>
-                        {
-                            break;
-                        }
-                        Some("subscribe") => {}
-                        Some("unsubscribe") => {}
-                        Some("post") if !handle_ws_post(&mut socket, &state, &payload).await => {
-                            break;
-                        }
-                        Some("post") => {}
-                        _ => {}
-                    }
-                }
+            Message::Text(text)
+                if !handle_ws_command(&mut socket, &state, &text, &mut reconciliation).await =>
+            {
+                break;
             }
             // Inner if consumes `data`, cannot hoist into a match guard
             #[allow(clippy::collapsible_match)]
@@ -1110,6 +1139,40 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
             Message::Close(_) => break,
             _ => {}
         }
+    }
+
+    if reconciliation {
+        state.ws_snapshot_closed.notify_one();
+    }
+}
+
+async fn handle_ws_command(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    text: &str,
+    reconciliation: &mut bool,
+) -> bool {
+    let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        return true;
+    };
+
+    match payload["method"].as_str() {
+        Some("ping") => {
+            let pong = json!({"channel": "pong"});
+            socket
+                .send(Message::Text(pong.to_string().into()))
+                .await
+                .is_ok()
+        }
+        Some("subscribe") => {
+            *reconciliation |= matches!(
+                payload["subscription"]["type"].as_str(),
+                Some("openOrders" | "allDexsClearinghouseState")
+            );
+            send_ws_subscription_response(socket, state, &payload).await
+        }
+        Some("post") => handle_ws_post(socket, state, &payload).await,
+        _ => true,
     }
 }
 
@@ -14559,16 +14622,27 @@ async fn test_generate_mass_status_queries_each_active_builder_dex_once(
 }
 
 #[rstest]
-#[case::historical_orders(true)]
-#[case::user_fills(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_falls_back_for_saturated_history(
+#[case::historical_orders(true, 64, false)]
+#[case::user_fills(false, 2, false)]
+#[case::unmapped_spot_balance(true, 2, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_uses_snapshots_for_saturated_history(
     #[case] saturate_historical_orders: bool,
+    #[case] builders: usize,
+    #[case] unmapped_spot_balance: bool,
 ) {
     let state = TestServerState::default();
     *state.all_perp_metas_response.lock().await =
         Some(perp_metas([builder_perp_meta("old", &["LIVE"])]));
-    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}]));
+    let builder_dexes: AHashSet<_> = std::iter::once("old".to_string())
+        .chain((1..builders).map(|index| format!("inactive{index}")))
+        .collect();
+    *state.perp_dexs_response.lock().await = Some(Value::Array(
+        std::iter::once(Value::Null)
+            .chain(builder_dexes.iter().map(|dex| json!({"name": dex})))
+            .collect(),
+    ));
+
     if saturate_historical_orders {
         *state.historical_orders_response.lock().await = Some(Value::Array(
             (0..2_000).map(|oid| historical_order("BTC", oid)).collect(),
@@ -14578,25 +14652,42 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
             (0..2_000).map(|oid| user_fill("BTC", oid)).collect(),
         ));
     }
+
+    let mut builder_order = frontend_order("old:LIVE", 9_999);
+    builder_order["side"] = json!("A");
+    builder_order["limitPx"] = json!("123.4");
+    builder_order["orderType"] = json!("Stop Limit");
+    builder_order["triggerPx"] = json!("125.0");
+    builder_order["sz"] = json!("0.075");
+    builder_order["origSz"] = json!("0.2");
+    builder_order["reduceOnly"] = json!(true);
     state
         .frontend_open_orders_dex_responses
         .lock()
         .await
-        .insert(
-            "old".to_string(),
-            json!([frontend_order("old:LIVE", 9_999)]),
-        );
+        .insert("old".to_string(), json!([builder_order]));
     state
         .perp_clearinghouse_dex_responses
         .lock()
         .await
         .insert("old".to_string(), clearinghouse_position("old:LIVE"));
+    *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 8_001)]));
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
+    if unmapped_spot_balance {
+        *state.spot_clearinghouse_response.lock().await = Some(json!({
+            "balances": [
+                { "coin": "NOCOIN", "token": 999, "total": "10", "hold": "0", "entryNtl": "0" },
+            ],
+        }));
+    }
 
     let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    let account = AccountId::from("HYPERLIQUID-001");
+    add_test_account_to_cache(&cache, account);
     client.connect().await.unwrap();
     state.info_requests.lock().await.clear();
+    state.ws_subscriptions.lock().await.clear();
 
     let mass = client
         .generate_mass_status(None)
@@ -14604,6 +14695,20 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         .unwrap()
         .expect("mass status payload");
     let requests = state.info_requests.lock().await.clone();
+    let subscriptions = state.ws_subscriptions.lock().await.clone();
+    tokio::time::timeout(Duration::from_secs(2), state.ws_snapshot_closed.notified())
+        .await
+        .expect("reconciliation connection should close");
+
+    let dex_subscriptions: Vec<_> = subscriptions
+        .iter()
+        .filter(|subscription| subscription["type"] == "openOrders")
+        .map(|subscription| subscription["dex"].as_str().unwrap().to_string())
+        .collect();
+    let subscribed_dexes: AHashSet<_> = dex_subscriptions.iter().cloned().collect();
+    let order = &mass.order_reports()[&VenueOrderId::from("9999")];
+    let builder_instrument = InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID");
+    let position = &mass.position_reports()[&builder_instrument][0];
 
     assert!(
         !mass.reports_complete(),
@@ -14613,9 +14718,30 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         mass.lookback_start(),
         (!saturate_historical_orders).then_some(UnixNanos::from(1_700_000_000_000_000_000)),
     );
+    assert_eq!(order.account_id, account);
+    assert_eq!(order.instrument_id, builder_instrument);
+    assert_eq!(order.order_status, OrderStatus::Accepted);
+    assert_eq!(order.order_side, Some(OrderSide::Sell));
+    assert_eq!(order.order_type, OrderType::StopLimit);
+    assert_eq!(order.price.unwrap().as_decimal(), dec!(123.4));
+    assert_eq!(order.trigger_price.unwrap().as_decimal(), dec!(125));
+    assert_eq!(order.quantity.as_decimal(), dec!(0.2));
+    assert_eq!(order.filled_qty.as_decimal(), dec!(0));
+    assert!(order.reduce_only);
+    assert_eq!(position.account_id, account);
+    assert_eq!(position.instrument_id, builder_instrument);
+    assert_eq!(position.position_side, PositionSide::Long);
+    assert_eq!(position.quantity.as_decimal(), dec!(0.1));
+    assert_eq!(position.avg_px_open, Some(dec!(100)));
     assert!(
         mass.order_reports()
-            .contains_key(&VenueOrderId::from("9999"))
+            .contains_key(&VenueOrderId::from("8001"))
+    );
+    assert_eq!(
+        mass.position_reports()[&InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")][0]
+            .quantity
+            .as_decimal(),
+        dec!(0.1)
     );
 
     if !saturate_historical_orders {
@@ -14626,26 +14752,179 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         );
     }
 
-    assert!(
-        mass.position_reports()
-            .contains_key(&InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID"))
-    );
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.get("type") == Some(&json!("perpDexs")))
-            .count(),
-        1
+            .map(|request| request["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "historicalOrders",
+            "userFills",
+            "perpDexs",
+            "frontendOpenOrders",
+            "spotClearinghouseState"
+        ]
     );
+    assert_eq!(requests[3].get("dex"), None);
+    assert_eq!(dex_subscriptions.len(), builders);
+    assert_eq!(subscribed_dexes, builder_dexes);
     assert_eq!(
-        requests
+        subscriptions
             .iter()
-            .filter(|request| request.get("dex") == Some(&json!("old")))
+            .filter(|subscription| subscription["type"] == "allDexsClearinghouseState")
             .count(),
-        2
+        1,
+    );
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancel_mass_status_closes_snapshot_connection() {
+    let state = capped_builder_snapshot_state().await;
+    state
+        .ws_omit_open_orders_snapshot
+        .store(true, Ordering::Relaxed);
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+    state.ws_subscriptions.lock().await.clear();
+
+    tokio::select! {
+        result = client.generate_mass_status(None) => panic!("mass status ended before cancellation: {result:?}"),
+        () = wait_for_reconciliation_subscription(&state) => {}
+    }
+    tokio::time::timeout(Duration::from_secs(2), state.ws_snapshot_closed.notified())
+        .await
+        .expect("cancelling mass status must close its WebSocket");
+    state
+        .ws_omit_open_orders_snapshot
+        .store(false, Ordering::Relaxed);
+
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), state.ws_snapshot_closed.notified())
+        .await
+        .expect("reconciliation connection should close");
+
+    assert!(!mass.reports_complete());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 3);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_snapshot_timeout_closes_connection() {
+    let state = capped_builder_snapshot_state().await;
+    state
+        .ws_omit_open_orders_snapshot
+        .store(true, Ordering::Relaxed);
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let error = {
+        let reporting = client.generate_mass_status(None);
+        tokio::pin!(reporting);
+        tokio::select! {
+            result = &mut reporting => panic!("mass status ended before time advanced: {result:?}"),
+            () = wait_for_reconciliation_subscription(&state) => {}
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), reporting)
+            .await
+            .expect("mass status must report an expired snapshot")
+            .unwrap_err()
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), state.ws_snapshot_closed.notified())
+        .await
+        .expect("expired snapshot must close its WebSocket");
+
+    assert_eq!(
+        error.chain().nth(1).unwrap().to_string(),
+        "timed out collecting Hyperliquid reconciliation snapshots"
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::order(false, "failed to generate snapshot order status reports")]
+#[case::position(true, "failed to generate position status reports")]
+#[tokio::test]
+async fn test_mass_status_rejects_unusable_snapshot_rows(
+    #[case] position: bool,
+    #[case] expected_error: &str,
+) {
+    let state = capped_builder_snapshot_state().await;
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("old", &["LIVE"])]));
+
+    if position {
+        let mut snapshot = clearinghouse_position("old:LIVE");
+        snapshot["assetPositions"][0]["position"]["szi"] = json!("unusable");
+        state
+            .perp_clearinghouse_dex_responses
+            .lock()
+            .await
+            .insert("old".into(), snapshot);
+    } else {
+        let mut order = frontend_order("old:LIVE", 9_999);
+        order["sz"] = json!("unusable");
+        state
+            .frontend_open_orders_dex_responses
+            .lock()
+            .await
+            .insert("old".into(), json!([order]));
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let error = client.generate_mass_status(None).await.unwrap_err();
+
+    tokio::time::timeout(Duration::from_secs(2), state.ws_snapshot_closed.notified())
+        .await
+        .expect("snapshot WebSocket should close despite unusable rows");
+    assert_eq!(error.to_string(), expected_error);
+
+    client.disconnect().await.unwrap();
+}
+
+async fn capped_builder_snapshot_state() -> TestServerState {
+    let state = TestServerState::default();
+    *state.historical_orders_response.lock().await = Some(Value::Array(
+        (0..2_000).map(|oid| historical_order("BTC", oid)).collect(),
+    ));
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}]));
+    state
+}
+
+async fn wait_for_reconciliation_subscription(state: &TestServerState) {
+    wait_until_async(
+        || async {
+            state
+                .ws_subscriptions
+                .lock()
+                .await
+                .iter()
+                .any(|subscription| subscription["type"] == "allDexsClearinghouseState")
+        },
+        Duration::from_secs(2),
+    )
+    .await;
 }
 
 #[rstest]
@@ -14654,6 +14933,7 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
     #[case] saturate_historical_orders: bool,
+    #[values(false, true)] default_only: bool,
 ) {
     let state = TestServerState::default();
     *state.all_perp_metas_response.lock().await = Some(perp_metas([
@@ -14700,7 +14980,12 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
 
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
-    config.perp_dexes = Some(vec!["xyz".to_string()]);
+    config.perp_dexes = Some(if default_only {
+        Vec::new()
+    } else {
+        vec!["xyz".to_string()]
+    });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
@@ -14730,11 +15015,12 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
             .iter()
             .filter(|request| request.get("dex") == Some(&json!("xyz")))
             .count(),
-        2
+        if default_only { 0 } else { 2 }
     );
-    assert!(
+    assert_eq!(
         mass.order_reports()
-            .contains_key(&VenueOrderId::from("8888"))
+            .contains_key(&VenueOrderId::from("8888")),
+        !default_only
     );
     assert!(
         !mass
@@ -14755,15 +15041,18 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
         mass.fill_reports().len(),
         if saturate_historical_orders { 0 } else { 1_999 }
     );
-    assert!(
+    assert_eq!(
         mass.position_reports()
-            .contains_key(&InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID"))
+            .contains_key(&InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID")),
+        !default_only
     );
     assert!(
         !mass
             .position_reports()
             .contains_key(&InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID"))
     );
+    assert!(!mass.reports_complete());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.unwrap();
 }
