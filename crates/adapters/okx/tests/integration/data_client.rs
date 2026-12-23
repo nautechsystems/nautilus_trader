@@ -116,6 +116,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = instruments_state.clone();
                 async move {
                     state.instrument_queries.lock().await.push(params);
+
                     if state.fail_instruments {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -149,6 +150,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = rpi_book_state.clone();
                 async move {
                     state.rpi_book_queries.lock().await.push(params);
+
                     if state.fail_rpi_book {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -201,6 +203,7 @@ fn candles_route() -> axum::routing::MethodRouter {
         let limit = params
             .get("limit")
             .map_or(100, |v| v.parse::<usize>().unwrap());
+
         let data: Vec<Value> = (0..1_440)
             .rev()
             .map(|index| first_ms + index * 60_000)
@@ -213,6 +216,7 @@ fn candles_route() -> axum::routing::MethodRouter {
                 candle
             })
             .collect();
+
         Json(json!({"code": "0", "msg": "", "data": data}))
     })
 }
@@ -290,6 +294,7 @@ fn create_test_data_client_with_config(
     replace_data_event_sender(tx);
 
     let base_url = format!("http://{addr}");
+
     let config = OKXDataClientConfig {
         base_url_http: Some(base_url),
         base_url_ws_public: Some(format!("ws://{addr}/ws/public")),
@@ -310,7 +315,6 @@ fn create_test_data_client_with_config(
 async fn test_failed_connect_tears_down_public_websocket_before_retry() {
     let (addr, ws_state) = start_data_session_failure_server().await;
     let (mut client, _rx) = create_test_data_client(addr, true);
-
     for attempt in 1..=2 {
         let error = client.connect().await.unwrap_err();
         assert!(
@@ -465,10 +469,13 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
         .iter()
         .find(|instrument| instrument.id() == InstrumentId::from("BTC-USD.OKX"))
         .expect("BTC-USD instrument");
+
     let InstrumentAny::CurrencyPair(rpi_pair) = rpi_instrument else {
         panic!("expected BTC-USD currency pair");
     };
+
     let rpi_info = rpi_pair.info.as_ref().expect("RPI spacing info");
+
     let spread_ids = response
         .data
         .iter()
@@ -477,6 +484,7 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
             _ => None,
         })
         .collect::<Vec<_>>();
+
     let instrument_queries = state.instrument_queries.lock().await;
     let spread_queries = state.spread_queries.lock().await;
 
@@ -512,6 +520,7 @@ async fn test_request_instruments_fails_with_the_rows_when_spread_endpoint_fails
         fail_spreads: true,
         ..TestServerState::default()
     };
+
     let addr = start_test_server(state.clone()).await;
     let (client, mut rx) = create_test_data_client(addr, true);
 
@@ -799,6 +808,7 @@ async fn test_option_chain_reference_price_response(
         UnixNanos::from(42),
         Some(params.clone()),
     );
+
     let request_id = request.request_id;
     let clock = get_atomic_clock_realtime();
     let before_ns = clock.get_time_ns();
@@ -855,6 +865,7 @@ async fn test_rpi_request_book_snapshot_routes_to_rpi_endpoint() {
         UnixNanos::default(),
         Some(params),
     );
+
     let request_id = request.request_id;
     client
         .request_book_snapshot(request)

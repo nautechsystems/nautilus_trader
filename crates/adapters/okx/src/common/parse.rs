@@ -214,7 +214,6 @@ where
     D: Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-
     if s.is_empty() {
         return Ok(OKXVipLevel::Vip0);
     }
@@ -276,7 +275,6 @@ pub fn is_okx_spread_symbol(symbol: &str) -> bool {
 pub fn okx_instrument_type_from_symbol(symbol: &str) -> OKXInstrumentType {
     // Count dashes to determine part count
     let dash_count = symbol.bytes().filter(|&b| b == b'-').count();
-
     match dash_count {
         1 => OKXInstrumentType::Spot, // 2 parts: BASE-QUOTE
         2 => {
@@ -293,6 +291,7 @@ pub fn okx_instrument_type_from_symbol(symbol: &str) -> OKXInstrumentType {
         }
         4 => {
             let suffix = symbol.rsplit('-').next().unwrap_or("");
+
             if matches!(suffix, "C" | "P") {
                 OKXInstrumentType::Option
             } else {
@@ -313,12 +312,15 @@ pub fn okx_instrument_type_from_symbol(symbol: &str) -> OKXInstrumentType {
 /// Returns an error if the symbol doesn't contain at least two parts separated by '-'.
 pub fn parse_base_quote_from_symbol(symbol: &str) -> anyhow::Result<(&str, &str)> {
     let mut parts = symbol.split('-');
+
     let base = parts.next().ok_or_else(|| {
         anyhow::anyhow!("Invalid symbol format: missing base currency in '{symbol}'")
     })?;
+
     let quote = parts.next().ok_or_else(|| {
         anyhow::anyhow!("Invalid symbol format: missing quote currency in '{symbol}'")
     })?;
+
     Ok((base, quote))
 }
 
@@ -424,6 +426,7 @@ pub fn parse_rfc3339_timestamp(timestamp: &str) -> anyhow::Result<UnixNanos> {
     if nanos < 0 {
         anyhow::bail!("Negative nanosecond timestamp from: {timestamp}");
     }
+
     let nanos = u64::try_from(nanos)
         .with_context(|| format!("Timestamp is outside the UnixNanos range: {timestamp}"))?;
     Ok(UnixNanos::from(nanos))
@@ -491,6 +494,7 @@ pub fn parse_fee_currency(
                 "Empty fee_ccy in {ctx} with non-zero fee={fee_amount}, using USDT as fallback"
             );
         }
+
         return Currency::USDT();
     }
 
@@ -837,6 +841,7 @@ pub fn parse_order_status_report(
                 order.sz
             )
         })?;
+
         let filled_qty_dec = parse_quantity(&order.acc_fill_sz, size_precision).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to parse filled quantity for ord_id={}, acc_fill_sz='{}': {e}",
@@ -860,6 +865,7 @@ pub fn parse_order_status_report(
         .state
         .try_into()
         .map_err(|e| anyhow::anyhow!("Unsupported OKX order status: {e}"))?;
+
     let time_in_force = match okx_ord_type {
         OKXOrderType::Fok | OKXOrderType::OpFok => TimeInForce::Fok,
         OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => TimeInForce::Ioc,
@@ -1069,7 +1075,6 @@ pub fn parse_position_status_report(
         let (base_ccy, quote_ccy) = parse_base_quote_from_symbol(instrument_id.symbol.as_str())?;
 
         let pos_ccy = position.pos_ccy.as_str();
-
         if pos_ccy.is_empty() || pos_dec.is_zero() {
             // Flat position: no position or zero quantity
             (PositionSide::Flat, Decimal::ZERO)
@@ -1085,8 +1090,8 @@ pub fn parse_position_status_report(
             } else {
                 &position.avg_px
             };
-            let avg_px_dec = Decimal::from_str(avg_px_str)?;
 
+            let avg_px_dec = Decimal::from_str(avg_px_str)?;
             if avg_px_dec.is_zero() {
                 anyhow::bail!(
                     "Cannot convert SHORT position from quote to base: avg_px is zero for {instrument_id}"
@@ -1125,6 +1130,7 @@ pub fn parse_position_status_report(
                 PositionSide::Short
             }
         };
+
         (side, pos_dec.abs())
     };
 
@@ -1138,6 +1144,7 @@ pub fn parse_position_status_report(
     } else {
         Some(Decimal::from_str(&position.avg_px)?)
     };
+
     let ts_last = parse_millisecond_timestamp(position.u_time);
 
     Ok(PositionStatusReport::new(
@@ -1171,17 +1178,21 @@ pub fn parse_fill_report(
     } else {
         Some(ClientOrderId::new(detail.cl_ord_id))
     };
+
     let venue_order_id = VenueOrderId::new(detail.ord_id);
     let trade_id = TradeId::new(detail.trade_id);
     let order_side = OrderSide::from(detail.side);
     let last_px = parse_price(&detail.fill_px, price_precision)?;
     let last_qty = parse_quantity(&detail.fill_sz, size_precision)?;
+
     let fee_dec = required_fee_amount(detail.fee.as_deref()).with_context(|| {
         format!("missing or invalid fee for fill report instrument_id={instrument_id}")
     })?;
+
     let fee_currency = parse_fee_currency(&detail.fee_ccy, fee_dec, || {
         format!("fill report for instrument_id={instrument_id}")
     });
+
     let commission = Money::from_decimal(-fee_dec, fee_currency)?;
     let liquidity_side: LiquiditySide = detail.exec_type.into();
     let ts_event = parse_millisecond_timestamp(detail.ts);
@@ -1248,21 +1259,25 @@ pub fn parse_spread_order_status_report(
         .state
         .try_into()
         .map_err(|e| anyhow::anyhow!("Unsupported OKX order status: {e}"))?;
+
     let time_in_force = match order.ord_type {
         OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => TimeInForce::Ioc,
         OKXOrderType::Fok | OKXOrderType::OpFok => TimeInForce::Fok,
         _ => TimeInForce::Gtc,
     };
+
     let client_order_id = if order.cl_ord_id.is_empty() {
         None
     } else {
         Some(ClientOrderId::new(order.cl_ord_id))
     };
+
     let venue_order_id = if order.ord_id.is_empty() {
         VenueOrderId::new(order.cl_ord_id)
     } else {
         VenueOrderId::new(order.ord_id)
     };
+
     let ts_accepted = order.c_time.map_or(ts_init, parse_millisecond_timestamp);
     let ts_last = order
         .u_time
@@ -1324,17 +1339,21 @@ pub fn parse_spread_fill_report(
     } else {
         Some(ClientOrderId::new(detail.cl_ord_id))
     };
+
     let venue_order_id = VenueOrderId::new(detail.ord_id);
     let trade_id = TradeId::new(detail.trade_id);
     let order_side = OrderSide::from(detail.side);
     let last_px = parse_price(&detail.fill_px, price_precision)?;
     let last_qty = parse_quantity(&detail.fill_sz, size_precision)?;
+
     let fee_dec = required_fee_amount(detail.fee.as_deref()).with_context(|| {
         format!("missing or invalid fee for spread fill report instrument_id={instrument_id}")
     })?;
+
     let fee_currency = parse_fee_currency(&detail.fee_ccy, fee_dec, || {
         format!("spread fill report for instrument_id={instrument_id}")
     });
+
     let commission = Money::from_decimal(-fee_dec, fee_currency)?;
     let liquidity_side: LiquiditySide = detail.exec_type.into();
     let ts_event = parse_millisecond_timestamp(detail.ts);
@@ -1392,6 +1411,7 @@ pub(crate) fn parse_decoded_messages<T, R>(
     wrapper: impl Fn(R) -> Data,
 ) -> anyhow::Result<Vec<Data>> {
     let mut results = Vec::with_capacity(messages.len());
+
     for message in messages {
         let parsed = parser(message)?;
         results.push(wrapper(parsed));
@@ -1430,6 +1450,7 @@ pub fn bar_spec_as_okx_channel(bar_spec: BarSpecification) -> anyhow::Result<OKX
         BAR_SPEC_12_MONTH_LAST => OKXWsChannel::Candle1Year,
         _ => anyhow::bail!("Invalid `BarSpecification` for channel, was {bar_spec}"),
     };
+
     Ok(channel)
 }
 
@@ -1463,6 +1484,7 @@ pub fn bar_spec_as_okx_mark_price_channel(
         BAR_SPEC_3_MONTH_LAST => OKXWsChannel::MarkPriceCandle3Month,
         _ => anyhow::bail!("Invalid `BarSpecification` for mark price channel, was {bar_spec}"),
     };
+
     Ok(channel)
 }
 
@@ -1496,6 +1518,7 @@ pub fn bar_spec_as_okx_timeframe(bar_spec: BarSpecification) -> anyhow::Result<&
         BAR_SPEC_12_MONTH_LAST => "1Y",
         _ => anyhow::bail!("Invalid `BarSpecification` for timeframe, was {bar_spec}"),
     };
+
     Ok(timeframe)
 }
 
@@ -1528,6 +1551,7 @@ pub fn okx_timeframe_as_bar_spec(timeframe: &str) -> anyhow::Result<BarSpecifica
         "1Y" => BAR_SPEC_12_MONTH_LAST,
         _ => anyhow::bail!("Invalid timeframe for `BarSpecification`, was {timeframe}"),
     };
+
     Ok(bar_spec)
 }
 
@@ -1668,6 +1692,7 @@ pub fn parse_spread_instrument(
             definition.sprd_id
         )
     })?;
+
     let size_increment = Quantity::from_str(&definition.lot_sz).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse `lot_sz` '{}' for {}: {e}",
@@ -1675,6 +1700,7 @@ pub fn parse_spread_instrument(
             definition.sprd_id
         )
     })?;
+
     let min_quantity = if definition.min_sz.is_empty() {
         None
     } else {
@@ -1814,6 +1840,7 @@ fn build_spread_info(definition: &OKXSpread) -> Params {
             })
         })
         .collect::<Vec<_>>();
+
     info.insert("okx_spread_legs".to_string(), serde_json::json!(legs));
 
     Params::new(info)
@@ -1952,6 +1979,7 @@ fn parse_common_instrument_data(
             definition.inst_id,
         )
     })?;
+
     let lot_size = Some(size_increment);
 
     let max_quantity = if matches!(
@@ -1970,6 +1998,7 @@ fn parse_common_instrument_data(
             )
         })?)
     };
+
     let min_quantity = if definition.min_sz.is_empty() {
         None
     } else {
@@ -1981,6 +2010,7 @@ fn parse_common_instrument_data(
             )
         })?)
     };
+
     let max_notional: Option<Money> = None;
     let min_notional: Option<Money> = None;
     let max_price = None; // TBD
@@ -2130,6 +2160,7 @@ fn validate_underlying(inst_id: Ustr, uly: Ustr) -> anyhow::Result<()> {
             "Empty underlying for {inst_id}: instrument may be pre-open or misconfigured"
         );
     }
+
     Ok(())
 }
 
@@ -2151,6 +2182,7 @@ pub fn parse_swap_instrument(
     validate_underlying(definition.inst_id, definition.uly)?;
 
     let context = format!("SWAP instrument {}", definition.inst_id);
+
     let (base_currency, quote_currency) = definition.uly.split_once('-').ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
@@ -2166,6 +2198,7 @@ pub fn parse_swap_instrument(
         Currency::get_or_create_crypto_with_context(quote_currency, Some(&context));
     let settlement_currency =
         Currency::get_or_create_crypto_with_context(definition.settle_ccy, Some(&context));
+
     let is_inverse = match definition.ct_type {
         OKXContractType::Linear => false,
         OKXContractType::Inverse => true,
@@ -2193,6 +2226,7 @@ pub fn parse_swap_instrument(
     if definition.lot_sz.is_empty() {
         anyhow::bail!("`lot_sz` is empty for {}", definition.inst_id);
     }
+
     let size_increment = Quantity::from_str(&definition.lot_sz).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse `lot_sz` '{}' for {}: {e}",
@@ -2200,8 +2234,10 @@ pub fn parse_swap_instrument(
             definition.inst_id
         )
     })?;
+
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = Some(size_increment);
+
     let max_quantity = if definition.max_mkt_sz.is_empty() {
         None
     } else {
@@ -2213,6 +2249,7 @@ pub fn parse_swap_instrument(
             )
         })?)
     };
+
     let min_quantity = if definition.min_sz.is_empty() {
         None
     } else {
@@ -2224,6 +2261,7 @@ pub fn parse_swap_instrument(
             )
         })?)
     };
+
     let max_notional: Option<Money> = None;
     let min_notional: Option<Money> = None;
     let max_price = None; // TBD
@@ -2279,6 +2317,7 @@ pub fn parse_futures_instrument(
     validate_underlying(definition.inst_id, definition.uly)?;
 
     let context = format!("FUTURES instrument {}", definition.inst_id);
+
     let (_, quote_currency) = definition.uly.split_once('-').ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
@@ -2294,6 +2333,7 @@ pub fn parse_futures_instrument(
         Currency::get_or_create_crypto_with_context(quote_currency, Some(&context));
     let settlement_currency =
         Currency::get_or_create_crypto_with_context(definition.settle_ccy, Some(&context));
+
     let is_inverse = match definition.ct_type {
         OKXContractType::Linear => false,
         OKXContractType::Inverse => true,
@@ -2305,6 +2345,7 @@ pub fn parse_futures_instrument(
             )
         }
     };
+
     let listing_time = definition
         .list_time
         .ok_or_else(|| anyhow::anyhow!("`list_time` is required for {}", definition.inst_id))?;
@@ -2329,6 +2370,7 @@ pub fn parse_futures_instrument(
     if definition.lot_sz.is_empty() {
         anyhow::bail!("`lot_sz` is empty for {}", definition.inst_id);
     }
+
     let size_increment = Quantity::from_str(&definition.lot_sz).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse `lot_sz` '{}' for {}: {e}",
@@ -2336,8 +2378,10 @@ pub fn parse_futures_instrument(
             definition.inst_id
         )
     })?;
+
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = Some(size_increment);
+
     let max_quantity = if definition.max_mkt_sz.is_empty() {
         None
     } else {
@@ -2349,6 +2393,7 @@ pub fn parse_futures_instrument(
             )
         })?)
     };
+
     let min_quantity = if definition.min_sz.is_empty() {
         None
     } else {
@@ -2360,6 +2405,7 @@ pub fn parse_futures_instrument(
             )
         })?)
     };
+
     let max_notional: Option<Money> = None;
     let min_notional: Option<Money> = None;
     let max_price = None; // TBD
@@ -2513,12 +2559,14 @@ pub fn parse_option_instrument(
     let instrument_id = parse_instrument_id(definition.inst_id);
     let raw_symbol = Symbol::from_ustr_unchecked(definition.inst_id);
     let underlying = Currency::get_or_create_crypto_with_context(underlying_str, Some(&context));
+
     let option_kind: OptionKind = OptionKind::try_from(definition.opt_type).map_err(|kind| {
         anyhow::anyhow!(
             "Unsupported `optType` '{kind:?}' for {}: cannot map to Nautilus OptionKind",
             definition.inst_id
         )
     })?;
+
     let strike_price = Price::from_str(&definition.stk).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse `stk` '{}' for {}: {e}",
@@ -2562,6 +2610,7 @@ pub fn parse_option_instrument(
     if definition.lot_sz.is_empty() {
         anyhow::bail!("`lot_sz` is empty for {}", definition.inst_id);
     }
+
     let size_increment = Quantity::from_str(&definition.lot_sz).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse `lot_sz` '{}' for {}: {e}",
@@ -2569,13 +2618,16 @@ pub fn parse_option_instrument(
             definition.inst_id
         )
     })?;
+
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = size_increment;
+
     let (field, raw) = if definition.max_lmt_sz.is_empty() {
         ("max_mkt_sz", definition.max_mkt_sz.as_str())
     } else {
         ("max_lmt_sz", definition.max_lmt_sz.as_str())
     };
+
     let max_quantity = if raw.is_empty() {
         None
     } else {
@@ -2586,6 +2638,7 @@ pub fn parse_option_instrument(
             )
         })?)
     };
+
     let min_quantity = if definition.min_sz.is_empty() {
         None
     } else {
@@ -2597,6 +2650,7 @@ pub fn parse_option_instrument(
             )
         })?)
     };
+
     let max_notional = None;
     let min_notional = None;
     let max_price = None;
@@ -2656,6 +2710,7 @@ fn okx_inst_category_to_asset_class(category: Option<OKXInstrumentCategory>) -> 
 
 fn parse_event_contract_currency(definition: &OKXInstrument) -> anyhow::Result<Currency> {
     let context = format!("EVENTS instrument {}", definition.inst_id);
+
     let currency = if !definition.settle_ccy.is_empty() {
         definition.settle_ccy
     } else if !definition.quote_ccy.is_empty() {
@@ -2675,7 +2730,6 @@ fn parse_event_contract_currency(definition: &OKXInstrument) -> anyhow::Result<C
 
 fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Params> {
     let mut map = serde_json::Map::new();
-
     if let Some(series_id) = definition.series_id {
         map.insert(
             "series_id".to_string(),
@@ -2859,6 +2913,7 @@ pub(crate) fn parse_account_state_with_completeness(
                             log::error!("Failed to create initial margin: {e}");
                             Money::zero(margin_currency)
                         });
+
                     let maintenance_margin = Money::from_decimal(mmr_dec, margin_currency)
                         .unwrap_or_else(|e| {
                             log::error!("Failed to create maintenance margin: {e}");
@@ -3390,6 +3445,7 @@ mod tests {
         let InstrumentAny::CurrencyPair(pair) = instrument else {
             panic!("expected CurrencyPair");
         };
+
         let info = pair.info.expect("price-limit info must be set");
 
         assert_eq!(info.get_str("okx_init_px_lmt_pct"), Some("0.05"));
@@ -3579,6 +3635,7 @@ mod tests {
         let InstrumentAny::CryptoPerpetual(perpetual) = instrument else {
             panic!("expected CryptoPerpetual");
         };
+
         let info = perpetual.info.expect("price-limit info must be set");
 
         assert_eq!(info.get_str("okx_init_px_lmt_pct"), Some("0.05"));
@@ -3611,6 +3668,7 @@ mod tests {
         let InstrumentAny::CryptoFuturesSpread(spread) = instrument else {
             panic!("Expected CryptoFuturesSpread");
         };
+
         let info = spread.info.as_ref().expect("spread info must be set");
         let legs = info
             .get("okx_spread_legs")
@@ -3713,6 +3771,7 @@ mod tests {
         let InstrumentAny::CryptoOptionSpread(spread) = instrument else {
             panic!("Expected CryptoOptionSpread");
         };
+
         let info = spread.info.as_ref().expect("spread info must be set");
         let legs = info
             .get("okx_spread_legs")
@@ -3965,6 +4024,7 @@ mod tests {
         let InstrumentAny::CryptoFuture(crypto_future) = instrument else {
             panic!("expected CryptoFuture, was {instrument:?}");
         };
+
         let info = crypto_future.info.expect("info populated for FUTURES");
         assert_eq!(info.get_str("rule_type"), Some("normal"));
     }
@@ -3987,6 +4047,7 @@ mod tests {
         let InstrumentAny::CryptoFuture(crypto_future) = instrument else {
             panic!("expected CryptoFuture");
         };
+
         let info = crypto_future.info.expect("price-limit info must be set");
 
         assert_eq!(info.get_str("rule_type"), Some("normal"));
@@ -4051,6 +4112,7 @@ mod tests {
         let InstrumentAny::CryptoFuture(crypto_future) = parsed else {
             panic!("expected CryptoFuture for X-Perp");
         };
+
         let info = crypto_future.info.expect("info populated for X-Perp");
         assert_eq!(info.get_str("rule_type"), Some("xperp"));
         assert!(is_xperp_rule_type("xperp"));
@@ -4504,11 +4566,13 @@ mod tests {
             .expect("Test data must have a candlestick");
 
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
         let bar_type = BarType::new(
             instrument_id,
             BAR_SPEC_1_DAY_LAST,
             AggregationSource::External,
         );
+
         let bar = parse_candlestick(okx_candlestick, bar_type, 2, 8, UnixNanos::default()).unwrap();
 
         assert_eq!(bar.bar_type, bar_type);
@@ -4735,6 +4799,7 @@ mod tests {
             fee: None,
             ts: 1_700_000_001_000,
         };
+
         let error = parse_spread_fill_report(
             &detail,
             AccountId::new("OKX-001"),
@@ -5994,6 +6059,7 @@ mod tests {
         if let Some(value) = group_id {
             item["groupId"] = serde_json::json!(value);
         }
+
         item["instCategory"] = serde_json::json!("3");
 
         let instrument: OKXInstrument = serde_json::from_value(item.clone()).unwrap();
@@ -6062,9 +6128,11 @@ mod tests {
         assert_eq!(okx_inst.rpi_min_px_band, Some(Decimal::from(20)));
 
         let instrument = parse_spot_instrument(okx_inst, None, None, UnixNanos::default()).unwrap();
+
         let InstrumentAny::CurrencyPair(pair) = instrument else {
             panic!("expected CurrencyPair");
         };
+
         let info = pair.info.expect("RPI spacing info must be set");
 
         assert_eq!(info.get_u64("okx_rpi_min_level"), Some(5));

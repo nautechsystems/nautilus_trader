@@ -150,7 +150,6 @@ fn book_frame(snapshot: bool, generation: usize, channel: &str) -> Value {
     if channel == "sprd-books5" {
         frame["arg"] = json!({"channel": channel, "sprdId": "BTC-USDT_BTC-USDT-SWAP"});
         frame.as_object_mut().unwrap().remove("action");
-
         for side in ["asks", "bids"] {
             let levels = frame["data"][0][side].as_array_mut().unwrap();
             levels.truncate(5);
@@ -294,7 +293,6 @@ impl BookClient {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });

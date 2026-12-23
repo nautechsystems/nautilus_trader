@@ -49,9 +49,11 @@ fn bench_book_deltas(c: &mut Criterion) {
     group.bench_function("book_deltas", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::BOOK_UPDATE)).unwrap();
+
             let OKXWsFrame::BookData { arg, action, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let deltas = parse_book_msg_vec(
@@ -66,6 +68,7 @@ fn bench_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -79,9 +82,11 @@ fn bench_book_depth(c: &mut Criterion) {
         b.iter(|| {
             let frame: OKXWsFrame =
                 serde_json::from_str(black_box(fixtures::BOOK_SNAPSHOT)).unwrap();
+
             let OKXWsFrame::BookData { arg, data, .. } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let depth = parse_book_depth_msg_vec(
@@ -95,6 +100,7 @@ fn bench_book_depth(c: &mut Criterion) {
             black_box(depth);
         });
     });
+
     group.finish();
 }
 
@@ -107,9 +113,11 @@ fn bench_quotes(c: &mut Criterion) {
     group.bench_function("quotes", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::BBO_TBT)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let quotes = parse_quote_msg_vec(
@@ -123,6 +131,7 @@ fn bench_quotes(c: &mut Criterion) {
             black_box(quotes);
         });
     });
+
     group.finish();
 }
 
@@ -135,9 +144,11 @@ fn bench_trades(c: &mut Criterion) {
     group.bench_function("trades", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::TRADE)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let trades = parse_trade_msg_vec(
@@ -151,6 +162,7 @@ fn bench_trades(c: &mut Criterion) {
             black_box(trades);
         });
     });
+
     group.finish();
 }
 
@@ -163,9 +175,11 @@ fn bench_mark_price(c: &mut Criterion) {
     group.bench_function("mark_price", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::MARK_PRICE)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let updates = parse_mark_price_msg_vec(
@@ -178,6 +192,7 @@ fn bench_mark_price(c: &mut Criterion) {
             black_box(updates);
         });
     });
+
     group.finish();
 }
 
@@ -190,9 +205,11 @@ fn bench_index_price(c: &mut Criterion) {
     group.bench_function("index_price", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::INDEX_PRICE)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let updates = parse_index_price_msg_vec(
@@ -205,6 +222,7 @@ fn bench_index_price(c: &mut Criterion) {
             black_box(updates);
         });
     });
+
     group.finish();
 }
 
@@ -220,9 +238,11 @@ fn bench_funding_rate(c: &mut Criterion) {
             let mut funding_cache: AHashMap<Ustr, (Ustr, u64)> = AHashMap::new();
             let frame: OKXWsFrame =
                 serde_json::from_str(black_box(fixtures::FUNDING_RATE)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let updates =
@@ -231,6 +251,7 @@ fn bench_funding_rate(c: &mut Criterion) {
             black_box(updates);
         });
     });
+
     group.finish();
 }
 
@@ -243,9 +264,11 @@ fn bench_bars(c: &mut Criterion) {
     group.bench_function("bars", |b| {
         b.iter(|| {
             let frame: OKXWsFrame = serde_json::from_str(black_box(fixtures::CANDLE)).unwrap();
+
             let OKXWsFrame::Data { arg, data } = frame else {
                 unreachable!()
             };
+
             let inst_id = arg.inst_id.unwrap();
             let instrument = instruments.get(&inst_id).unwrap();
             let bars = parse_candle_msg_vec(
@@ -261,13 +284,16 @@ fn bench_bars(c: &mut Criterion) {
             // workload matches the documented baseline rather than silently
             // collapsing if the fixture's `confirm` flag changes.
             debug_assert!(matches!(bars.first(), Some(Data::Bar(_))));
+
             let _bar: &Bar = match &bars[0] {
                 Data::Bar(b) => b,
                 _ => unreachable!(),
             };
+
             black_box(bars);
         });
     });
+
     group.finish();
 }
 
@@ -287,6 +313,7 @@ fn bench_order_event(c: &mut Criterion) {
             let OKXWsFrame::Data { data, .. } = frame else {
                 unreachable!()
             };
+
             let msgs: Vec<OKXOrderMsg> = serde_json::from_value(data).unwrap();
             let reports = parse_order_msg_vec(
                 &msgs,
@@ -300,6 +327,7 @@ fn bench_order_event(c: &mut Criterion) {
             black_box(reports);
         });
     });
+
     group.finish();
 }
 
@@ -319,6 +347,7 @@ fn bench_order_fill(c: &mut Criterion) {
             let OKXWsFrame::Data { data, .. } = frame else {
                 unreachable!()
             };
+
             let msgs: Vec<OKXOrderMsg> = serde_json::from_value(data).unwrap();
             let reports = parse_order_msg_vec(
                 &msgs,
@@ -332,6 +361,7 @@ fn bench_order_fill(c: &mut Criterion) {
             black_box(reports);
         });
     });
+
     group.finish();
 }
 

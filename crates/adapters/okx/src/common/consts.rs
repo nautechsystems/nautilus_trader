@@ -470,6 +470,7 @@ pub fn spot_trade_quote_ccy_wire_value(
     let Some(ccy) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
+
     let ccy = Ustr::from(ccy);
 
     if available.is_empty() {

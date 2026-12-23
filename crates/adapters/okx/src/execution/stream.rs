@@ -155,6 +155,7 @@ impl StreamState {
         let cached = self.cache_latest_definition(instrument);
         let id = cached.id();
         registration.ready.insert(id);
+
         if registration
             .pending
             .get(&id)
@@ -1142,6 +1143,7 @@ mod tests {
         assert!(state.ready(id));
         recovery.await.unwrap();
         state.recover(id, None).await.unwrap();
+
         for ws in [&state.private, &state.business] {
             assert_eq!(ws.get_inst_id_code(&id.symbol.inner()), Some(10459));
             assert_eq!(
@@ -1464,6 +1466,7 @@ mod tests {
             business,
             std::iter::empty(),
         ));
+
         let clock = get_atomic_clock_realtime();
 
         let mut emitter = ExecutionEventEmitter::new(
@@ -1473,6 +1476,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
 
@@ -1484,6 +1488,7 @@ mod tests {
             clock,
             None,
         );
+
         (worker, state, events)
     }
 }

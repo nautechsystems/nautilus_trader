@@ -710,6 +710,7 @@ impl WsDispatchState {
                 .then_some(entry.identity.client_order_id)
             })
             .collect::<Vec<_>>();
+
         let bindings = self.lifecycle_bindings.lock();
         if let Some(client_order_id) = bindings.client_order_id(&parent_venue_order_id) {
             return LinkedChildResolution::Bound(client_order_id);
@@ -956,6 +957,7 @@ impl WsDispatchState {
             let is_bound = bindings
                 .client_order_id(&child.parent_venue_order_id)
                 .is_some();
+
             let is_pending = child
                 .candidate_client_order_ids
                 .iter()
@@ -1108,6 +1110,7 @@ pub fn dispatch_ws_message(
                     false,
                 );
             }
+
             dispatch_order_messages(
                 &order_msgs,
                 emitter,
@@ -1170,6 +1173,7 @@ pub fn dispatch_ws_message(
                             log::warn!("No cached instrument for position: {}", position.inst_id);
                             continue;
                         };
+
                         let instrument_id = instrument.id();
                         let size_precision = instrument.size_precision();
 
@@ -1261,6 +1265,7 @@ pub fn dispatch_ws_message(
                         }
                         _ => {}
                     }
+
                     continue;
                 }
 
@@ -1427,7 +1432,6 @@ fn dispatch_send_failure(
 ) {
     let failure = classify_okx_ws_failure(error);
     let is_ambiguous = matches!(failure, CommandFailure::Ambiguous(_));
-
     let command_ids = if is_ambiguous {
         state
             .pending_command_ids
@@ -1555,6 +1559,7 @@ fn route_algo_order_message(
     }
 
     let parent_venue_order_id = VenueOrderId::new(msg.algo_id.as_str());
+
     let client_order_id = {
         let bindings = state.lifecycle_bindings.lock();
         bindings.client_order_id(&parent_venue_order_id)
@@ -1586,7 +1591,6 @@ fn dispatch_algo_order_message(
     ts_init: UnixNanos,
 ) {
     let route = route_algo_order_message(msg, state);
-
     match route {
         ExecutionUpdateRoute::External => {
             match parse_algo_order_msg(msg, account_id, instruments, ts_init) {
@@ -1735,6 +1739,7 @@ fn dispatch_tracked_algo_order_message(
                     ts_event,
                     ts_init,
                 );
+
                 let canceled = OrderCanceled::new(
                     emitter.trader_id(),
                     context.identity.strategy_id,
@@ -1748,6 +1753,7 @@ fn dispatch_tracked_algo_order_message(
                     Some(account_id),
                     None,
                 );
+
                 state.insert_terminal(client_order_id);
                 state.remove_accepted(&client_order_id);
                 state.remove_order_tracking(client_order_id);
@@ -1766,6 +1772,7 @@ fn dispatch_tracked_algo_order_message(
                 } else {
                     format_order_response_reason(&msg.fail_code, "", "")
                 };
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     context.identity.strategy_id,
@@ -1779,6 +1786,7 @@ fn dispatch_tracked_algo_order_message(
                     false,
                     false,
                 );
+
                 state.insert_terminal(client_order_id);
                 state.remove_accepted(&client_order_id);
                 state.remove_order_tracking(client_order_id);
@@ -2127,6 +2135,7 @@ fn refresh_regular_child_context(
             }
         }
     };
+
     context
 }
 
@@ -2149,6 +2158,7 @@ fn bind_algo_child_and_emit_transition(
                 "Suppressing conflicting algo child binding for {client_order_id}: expected={bound_child} received={child_venue_order_id}"
             );
         }
+
         return;
     }
 
@@ -2219,6 +2229,7 @@ fn emit_algo_child_transition(
                 Some(child_venue_order_id),
                 Some(account_id),
             );
+
             emitter.send_order_event(OrderEventAny::Triggered(triggered));
         }
     }
@@ -2244,6 +2255,7 @@ fn refresh_bound_child_and_emit_update(
                 || previous.price != context.price
                 || previous.trigger_price != context.trigger_price
         });
+
     state.track_order_context(context);
 
     if !terms_changed || !emit_update {
@@ -2288,6 +2300,7 @@ fn emit_order_update(
         None,
         context.is_quote_quantity,
     );
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
@@ -2387,6 +2400,7 @@ fn dispatch_order_messages(
                 } else {
                     "Post-only order would have taken liquidity"
                 };
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     ident.strategy_id,
@@ -2400,6 +2414,7 @@ fn dispatch_order_messages(
                     false,
                     true, // due_post_only
                 );
+
                 state.remove_order_tracking(client_order_id);
                 if let Some(bindings) = lifecycle_bindings.as_mut() {
                     state.insert_terminal(client_order_id);
@@ -2837,13 +2852,13 @@ fn dispatch_spread_order_messages(
         };
 
         let identity = state.order_identity(client_order_id);
-
         if let Some(ident) = identity {
             if is_spread_post_only_auto_cancel(msg) {
                 let ts_event = msg
                     .u_time
                     .or(msg.c_time)
                     .map_or(ts_init, parse_millisecond_timestamp);
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     ident.strategy_id,
@@ -2857,6 +2872,7 @@ fn dispatch_spread_order_messages(
                     false,
                     true,
                 );
+
                 state.remove_order_tracking(client_order_id);
                 order_state_cache.remove(&client_order_id);
                 filled_qty_cache.remove(&msg.ord_id);
@@ -3153,6 +3169,7 @@ fn ensure_accepted_emitted(
     }
 
     state.insert_accepted(client_order_id, venue_order_id);
+
     let accepted = OrderAccepted::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -3165,6 +3182,7 @@ fn ensure_accepted_emitted(
         ts_init,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
@@ -3193,6 +3211,7 @@ fn emit_venue_order_id_update_if_changed(
     };
 
     state.insert_accepted(client_order_id, venue_order_id);
+
     let updated = OrderUpdated::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -3210,6 +3229,7 @@ fn emit_venue_order_id_update_if_changed(
         None,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
@@ -3464,6 +3484,7 @@ fn update_order_state_cache(
 ) {
     let venue_order_id = VenueOrderId::new(msg.ord_id);
     let quantity = parse_quantity(&msg.sz, instrument.size_precision()).unwrap_or_default();
+
     let price = if is_market_price(&msg.px) {
         None
     } else {
@@ -3488,6 +3509,7 @@ fn update_spread_order_state_cache(
 ) {
     let venue_order_id = VenueOrderId::new(msg.ord_id.as_str());
     let quantity = parse_quantity(&msg.sz, instrument.size_precision()).unwrap_or_default();
+
     let price = if is_market_price(&msg.px) {
         None
     } else {
@@ -3639,6 +3661,7 @@ fn emit_send_failed_submit(
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
     };
+
     let Some(ident) = state.order_identity(client_order_id) else {
         return;
     };
@@ -3665,6 +3688,7 @@ fn emit_send_failed_modify(
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
     };
+
     let Some(ident) = state.order_identity(client_order_id) else {
         return;
     };
@@ -3780,6 +3804,7 @@ pub fn emit_algo_cancel_rejections(
                     item.algo_id
                 );
             }
+
             continue;
         }
 
@@ -3865,9 +3890,11 @@ mod tests {
             .join(fixture);
         let content = std::fs::read_to_string(path).unwrap();
         let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
         let OKXWsFrame::Data { data, .. } = frame else {
             panic!("Expected algo order data frame");
         };
+
         serde_json::from_value(data).unwrap()
     }
 
@@ -3877,9 +3904,11 @@ mod tests {
             .join(fixture);
         let content = std::fs::read_to_string(path).unwrap();
         let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
         let OKXWsFrame::Data { data, .. } = frame else {
             panic!("Expected regular order data frame");
         };
+
         serde_json::from_value(data).unwrap()
     }
 
@@ -3918,6 +3947,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) {
         let clock = get_atomic_clock_realtime();
+
         let mut emitter = ExecutionEventEmitter::new(
             clock,
             TraderId::from("TRADER-001"),
@@ -3925,6 +3955,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         (emitter, receiver)
@@ -3957,6 +3988,7 @@ mod tests {
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
+
         events
     }
 
@@ -4283,7 +4315,6 @@ mod tests {
         let instruments = AtomicMap::new();
         instruments.insert(msg.inst_id, InstrumentAny::CurrencyPair(instrument));
         let state = WsDispatchState::default();
-
         if tracked {
             state.order_identities.insert(
                 client_order_id,
@@ -4306,7 +4337,6 @@ mod tests {
         if partial_first {
             let mut partial = msg.clone();
             partial.state = OKXOrderStatus::PartiallyFilled;
-
             if status_only {
                 partial.fill_sz = "0.00296475".to_string();
                 msg.fill_sz = "0".to_string();
@@ -4461,6 +4491,7 @@ mod tests {
 
         let events = drain_execution_events(&mut receiver);
         assert_eq!(events.len(), 1);
+
         match &events[0] {
             ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -4813,6 +4844,7 @@ mod tests {
     #[tokio::test]
     async fn pre_binding_child_is_held_until_parent_binding() {
         let child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+
         let parent_venue_order_id = VenueOrderId::new(
             child
                 .linked_algo_ord
@@ -4821,6 +4853,7 @@ mod tests {
                 .algo_id
                 .as_str(),
         );
+
         let client_order_id = ClientOrderId::new("STOP003BTCUSDT20250120");
         let child_venue_order_id = VenueOrderId::new(child.ord_id);
         let state = WsDispatchState::default();
@@ -5238,6 +5271,7 @@ mod tests {
 
         for index in 0..=DEDUP_CAPACITY {
             let client_order_id = ClientOrderId::new(format!("STOP-ACTIVE-{index:05}").as_str());
+
             let venue_order_id = VenueOrderId::new(
                 format!("{}", 700_000_000_000_000_000_u64 + index as u64).as_str(),
             );
@@ -5309,11 +5343,13 @@ mod tests {
         } else {
             load_algo_order_messages("ws_orders_algo_states.json")
         };
+
         let mut message = if index == 2 {
             messages.remove(2)
         } else {
             messages.remove(index)
         };
+
         let client_order_id = ClientOrderId::new(message.algo_cl_ord_id.as_str());
         let child_venue_order_id = VenueOrderId::new(message.ord_id.as_str());
         if use_order_id_list {
@@ -5418,6 +5454,7 @@ mod tests {
         child.linked_algo_ord = Some(crate::websocket::messages::OKXLinkedAlgoOrd {
             algo_id: parent_venue_order_id,
         });
+
         child.ord_id = Ustr::from(child_venue_order_id.as_str());
         child.ord_type = OKXOrderType::Limit;
         child.state = OKXOrderStatus::Live;
@@ -5562,6 +5599,7 @@ mod tests {
         child.linked_algo_ord = Some(crate::websocket::messages::OKXLinkedAlgoOrd {
             algo_id: parent_venue_order_id,
         });
+
         child.ord_id = Ustr::from(child_venue_order_id.as_str());
         let mut canceled = child.clone();
         canceled.state = OKXOrderStatus::Canceled;
@@ -5797,7 +5835,9 @@ mod tests {
         if reverse {
             response["data"].as_array_mut().unwrap().reverse();
         }
+
         let frame: OKXWsFrame = serde_json::from_value(response.clone()).unwrap();
+
         let OKXWsFrame::OrderResponse {
             id,
             op,
@@ -5808,14 +5848,17 @@ mod tests {
         else {
             panic!("Expected order response");
         };
+
         let state = WsDispatchState::default();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
         let strategy_id = StrategyId::from("RPI-003");
+
         let pending = if amend {
             &state.pending_amends
         } else {
             &state.pending_orders
         };
+
         let unrelated = "ORPI003";
         pending.insert(
             unrelated.to_string(),
@@ -5825,9 +5868,12 @@ mod tests {
                 instrument_id,
             },
         );
+
         let mut originals = Vec::new();
+
         for item in &data {
             let client_order_id = ClientOrderId::new(item["clOrdId"].as_str().unwrap());
+
             let context = OrderContext {
                 identity: OrderIdentity {
                     client_order_id,
@@ -5845,6 +5891,7 @@ mod tests {
                 is_reduce_only: false,
                 is_quote_quantity: false,
             };
+
             state.track_order_context(context);
             state
                 .order_identities
@@ -5857,8 +5904,10 @@ mod tests {
                     instrument_id,
                 },
             );
+
             originals.push(context);
         }
+
         let (emitter, mut receiver) = test_execution_emitter();
 
         dispatch_test_message(
@@ -5914,6 +5963,7 @@ mod tests {
             }
             event => panic!("Unexpected event: {event:?}"),
         }
+
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(unrelated));
 
@@ -5992,10 +6042,12 @@ mod tests {
         #[case] ambiguous: bool,
     ) {
         let state = WsDispatchState::default();
+
         let client_order_ids = [
             ClientOrderId::from("O-cancel-first"),
             ClientOrderId::from("O-cancel-second"),
         ];
+
         let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
         let strategy_id = StrategyId::from("S-CANCEL-FAILURE");
         let reason = error.to_string();
@@ -6040,6 +6092,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         dispatch_ws_message(
@@ -6180,6 +6233,7 @@ mod tests {
             ClientOrderId::from("O-batch-pending-1"),
             ClientOrderId::from("O-batch-pending-2"),
         ];
+
         let state = WsDispatchState::default();
         let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
         let strategy_id = StrategyId::from("STRATEGY-001");
@@ -6193,6 +6247,7 @@ mod tests {
                     instrument_id,
                 },
             );
+
             state.order_identities.insert(
                 client_order_id,
                 OrderIdentity {
@@ -6206,6 +6261,7 @@ mod tests {
         }
 
         let clock = get_atomic_clock_realtime();
+
         let mut emitter = ExecutionEventEmitter::new(
             clock,
             TraderId::from("TRADER-001"),
@@ -6213,6 +6269,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         let instruments = AtomicMap::new();

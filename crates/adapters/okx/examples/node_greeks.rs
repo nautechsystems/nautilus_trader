@@ -123,7 +123,6 @@ impl DataActor for GreeksTester {
         }
 
         let nearest_expiry = options.iter().map(|(_, _, exp)| *exp).min().unwrap();
-
         options.retain(|(_, _, exp)| *exp == nearest_expiry);
         options.sort_by(|(_, a, _), (_, b, _)| a.partial_cmp(b).unwrap());
 
@@ -206,6 +205,7 @@ impl DataActor for GreeksTester {
         for instrument_id in ids {
             self.unsubscribe_option_greeks(instrument_id, Some(client_id), None);
         }
+
         log::info!("Unsubscribed from all option greeks");
         Ok(())
     }

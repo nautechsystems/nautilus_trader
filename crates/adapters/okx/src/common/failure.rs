@@ -31,7 +31,6 @@ use crate::{
 #[must_use]
 pub fn classify_okx_venue_code(error_code: &str, reason: impl Into<String>) -> CommandFailure {
     let reason = reason.into();
-
     if error_code.is_empty()
         || should_retry_error_code(error_code)
         || error_code == OKX_ORDER_REQUEST_TIMEOUT_CODE
@@ -46,6 +45,7 @@ pub fn classify_okx_venue_code(error_code: &str, reason: impl Into<String>) -> C
 #[must_use]
 pub fn classify_okx_http_failure(error: &OKXHttpError) -> CommandFailure {
     let reason = error.to_string();
+
     match error {
         OKXHttpError::MissingCredentials
         | OKXHttpError::ValidationError(_)
@@ -73,6 +73,7 @@ pub fn classify_okx_http_failure(error: &OKXHttpError) -> CommandFailure {
 #[must_use]
 pub fn classify_okx_ws_failure(error: &OKXWsError) -> CommandFailure {
     let reason = error.to_string();
+
     match error {
         OKXWsError::ClientError(_)
         | OKXWsError::JsonError(_)

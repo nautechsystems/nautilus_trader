@@ -197,6 +197,7 @@ fn spread_order_response(count: usize) -> Value {
             })
         })
         .collect();
+
     okx_response(&data)
 }
 
@@ -218,6 +219,7 @@ fn spread_trade_response(count: usize) -> Value {
             })
         })
         .collect();
+
     okx_response(&data)
 }
 
@@ -457,6 +459,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = spread_order_query_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -477,6 +480,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             )
             .post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = spread_order_place_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -512,6 +516,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             "/api/v5/sprd/cancel-order",
             post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = spread_cancel_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -547,6 +552,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             "/api/v5/sprd/mass-cancel",
             post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = spread_mass_cancel_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -575,6 +581,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = spread_pending_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -594,6 +601,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                             .lock()
                             .await
                             .push(params);
+
                         let response = if is_paged {
                             okx_response(&[])
                         } else {
@@ -604,6 +612,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                                 .clone()
                                 .unwrap_or_else(|| load_test_data("http_get_spread_orders.json"))
                         };
+
                         Json(response).into_response()
                     }
                 },
@@ -614,6 +623,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = spread_history_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -633,6 +643,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                             .lock()
                             .await
                             .push(params);
+
                         let response = if is_paged {
                             okx_response(&[])
                         } else {
@@ -643,6 +654,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                                 .clone()
                                 .unwrap_or_else(|| load_test_data("http_get_spread_orders.json"))
                         };
+
                         Json(response).into_response()
                     }
                 },
@@ -653,6 +665,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = spread_trades_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -668,6 +681,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
 
                         let is_paged = params.contains_key("endId");
                         state.spread_trade_queries.lock().await.push(params);
+
                         let response = if is_paged {
                             okx_response(&[])
                         } else {
@@ -678,6 +692,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                                 .clone()
                                 .unwrap_or_else(|| load_test_data("http_get_spread_trades.json"))
                         };
+
                         Json(response).into_response()
                     }
                 },
@@ -689,7 +704,6 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                 let state = event_series_state.clone();
                 async move {
                     state.event_series_queries.lock().await.push(params.clone());
-
                     if params.contains_key("seriesId") {
                         return Json(event_contract_series_fixture_response(&params))
                             .into_response();
@@ -715,6 +729,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                 let state = mark_price_state.clone();
                 async move {
                     state.mark_price_queries.lock().await.push(params.clone());
+
                     if params.get("instType").map(String::as_str) != Some("SWAP") {
                         return Json(json!({
                             "code": "51000",
@@ -804,6 +819,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = pending_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -835,6 +851,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = order_history_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -865,6 +882,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = order_detail_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -900,6 +918,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             )
             .post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = order_place_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -943,6 +962,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             "/api/v5/trade/cancel-batch-orders",
             post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = order_cancel_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -957,6 +977,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                     }
 
                     *state.last_cancel_order_body.lock().await = Some(payload);
+
                     let response = state
                         .cancel_order_response
                         .lock()
@@ -977,6 +998,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                                 ],
                             })
                         });
+
                     Json(response).into_response()
                 }
             }),
@@ -986,6 +1008,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = algo_pending_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -1051,6 +1074,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = algo_history_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -1065,7 +1089,6 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                         }
 
                         state.algo_history_queries.lock().await.push(params.clone());
-
                         if params.get("algoClOrdId").map(String::as_str) == Some("O-attached-oco") {
                             if params.get("ordType").map(String::as_str) != Some("oco") {
                                 return (
@@ -1124,6 +1147,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             get(
                 move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
                     let state = algo_details_state.clone();
+
                     async move {
                         if !has_auth_headers(&headers) {
                             return (
@@ -1163,6 +1187,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             )
             .post(move |headers: HeaderMap, Json(payload): Json<Value>| {
                 let state = algo_order_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -1221,6 +1246,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             "/api/v5/account/trade-fee",
             get(move |headers: HeaderMap, uri: Uri, body: Bytes| {
                 let state = trade_fee_state.clone();
+
                 async move {
                     let authenticated = has_auth_headers(&headers);
                     *state.trade_fee_request.lock().await = Some((headers, uri, body));
@@ -1253,6 +1279,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
             "/api/v5/account/positions",
             get(move |headers: HeaderMap| {
                 let state = positions_state.clone();
+
                 async move {
                     if !has_auth_headers(&headers) {
                         return (
@@ -1309,7 +1336,6 @@ async fn start_test_server(state: Arc<TestServerState>) -> SocketAddr {
     let router = create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -1618,6 +1644,7 @@ async fn test_usd_margined_futures_use_regular_http_endpoints(#[case] symbol: &s
         move |uri: Uri, Query(params): Query<HashMap<String, String>>, body: Bytes| {
             let requests = captured.clone();
             let instruments = instruments.clone();
+
             async move {
                 let body = if body.is_empty() {
                     Value::Null
@@ -2000,6 +2027,7 @@ async fn test_http_place_order_with_domain_types_rejects_invalid_spread_inputs(
         }
         other => panic!("Expected validation error, was {other:?}"),
     }
+
     assert!(captured_body.is_none());
 }
 
@@ -2791,11 +2819,13 @@ async fn test_http_account_configuration_authenticated_request(
         timestamp,
         format!("{:.3}", timestamp.parse::<Timestamp>().unwrap())
     );
+
     let credential = Credential::new(
         "test_key".to_string(),
         "test_secret".to_string(),
         "passphrase".to_string(),
     );
+
     assert_eq!(
         headers["ok-access-sign"],
         credential.sign_bytes(timestamp, "GET", "/api/v5/account/config", None)
@@ -2861,6 +2891,7 @@ async fn test_http_account_configuration_documented_values(
     assert_eq!(accounts[0].auto_loan, auto_loan);
     assert_eq!(accounts[0].fee_type, fee.1);
     let serialized = serde_json::to_value(&accounts[0]).unwrap();
+
     for field in ["acctLv", "posMode", "autoLoan", "feeType", "perm"] {
         assert_eq!(serialized[field], response["data"][0][field]);
     }
@@ -3027,7 +3058,6 @@ async fn test_http_account_configuration_structured_error(
     let response = json!({"code":"50113", "msg":"Invalid signature", "data":[]});
     *state.account_configuration_response.lock().await = Some((status, response.to_string()));
     let client = account_configuration_client(state, OKXEnvironment::Demo).await;
-
     match client.get_account_configuration().await {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -3058,7 +3088,6 @@ async fn test_http_get_balance_requires_credentials() {
     .unwrap();
 
     let result = client.get_balance().await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -3449,7 +3478,6 @@ async fn test_request_trades_latest_mode() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -3559,7 +3587,6 @@ async fn test_request_trades_chronological_order() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -3642,7 +3669,6 @@ async fn test_request_trades_range_mode_pagination() {
                     let now_ms = Timestamp::now().as_millisecond();
                     // OKX backwards semantics: 'after' is used for backward pagination (get older trades)
                     let after_trade_id = params.get("after").and_then(|s| s.parse::<i64>().ok());
-
                     let data = if let Some(after_id) = after_trade_id {
                         let mut trades = Vec::new();
 
@@ -3672,6 +3698,7 @@ async fn test_request_trades_range_mode_pagination() {
                                 "ts": ts_ms.to_string(),
                             }));
                         }
+
                         trades
                     } else {
                         // First request with no 'after' - return latest trades
@@ -3706,7 +3733,6 @@ async fn test_request_trades_range_mode_pagination() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -4001,6 +4027,7 @@ async fn start_candlestick_server(mut candles: Vec<Value>) -> SocketAddr {
 
     let route = get(move |Query(params): Query<HashMap<String, String>>| {
         let candles = candles.clone();
+
         async move {
             let after = params
                 .get("after")
@@ -4115,7 +4142,6 @@ async fn test_request_trades_overlapping_pages_chronological_order() {
                     let count = call_count_clone.clone();
                     async move {
                         let call_num = count.fetch_add(1, Ordering::SeqCst);
-
                         let data = match call_num {
                             0 => {
                                 // Page 1: Latest trades (newest first as OKX returns)
@@ -4148,7 +4174,6 @@ async fn test_request_trades_overlapping_pages_chronological_order() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -4247,7 +4272,6 @@ async fn test_request_trades_default_limit_with_end_only() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -4320,7 +4344,6 @@ async fn test_request_trades_historical_with_filtered_pages() {
                     let now_ms = Timestamp::now().as_millisecond();
                     // OKX backwards semantics: 'after' is used for backward pagination
                     let after_trade_id = params.get("after").and_then(|s| s.parse::<i64>().ok());
-
                     let data = if let Some(after_id) = after_trade_id {
                         match after_id {
                             3102 => {
@@ -4400,7 +4423,6 @@ async fn test_request_trades_historical_with_filtered_pages() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -4450,6 +4472,7 @@ async fn test_request_trades_historical_with_filtered_pages() {
         assert!(trades[i].ts_event >= trades[i - 1].ts_event);
     }
 }
+
 #[tokio::test]
 async fn test_request_trades_multiple_trades_same_id() {
     // Regression test: When multiple trades share the same trade ID (e.g., block trades
@@ -4506,7 +4529,6 @@ async fn test_request_trades_multiple_trades_same_id() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -4590,7 +4612,6 @@ async fn test_http_get_order_algo_pending_requires_credentials() {
         .unwrap();
 
     let result = client.get_order_algo_pending(params).await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -5163,6 +5184,7 @@ async fn test_http_request_algo_order_status_reports_queries_all_states_without_
         .unwrap();
     let pending_queries = state.algo_pending_queries.lock().await.clone();
     let history_queries = state.algo_history_queries.lock().await.clone();
+
     let mut actual_history: Vec<_> = history_queries
         .iter()
         .map(|query| {
@@ -5172,6 +5194,7 @@ async fn test_http_request_algo_order_status_reports_queries_all_states_without_
             )
         })
         .collect();
+
     actual_history.sort();
 
     let mut expected_history = Vec::new();
@@ -5181,6 +5204,7 @@ async fn test_http_request_algo_order_status_reports_queries_all_states_without_
             expected_history.push((ord_type.to_string(), state.to_string()));
         }
     }
+
     expected_history.sort();
 
     assert_eq!(reports.len(), 2);
@@ -6123,6 +6147,7 @@ async fn test_http_place_event_order_requires_outcome(#[case] post_only: bool) {
         }
         other => panic!("Expected outcome validation error, was {other:?}"),
     }
+
     assert_eq!(*state.last_order_body.lock().await, None);
 }
 
@@ -6317,7 +6342,6 @@ async fn test_http_set_position_mode_requires_credentials() {
         .unwrap();
 
     let result = client.set_position_mode(params).await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -6528,11 +6552,13 @@ async fn test_http_trade_fee_authenticated_scoped_request(
         timestamp,
         format!("{:.3}", timestamp.parse::<Timestamp>().unwrap())
     );
+
     let credential = Credential::new(
         "test_key".to_string(),
         "test_secret".to_string(),
         "passphrase".to_string(),
     );
+
     assert_eq!(
         headers["ok-access-sign"],
         credential.sign_bytes(
@@ -6657,7 +6683,6 @@ async fn test_http_trade_fee_grouped_response_without_legacy_scalars(
     first_group.insert("maker".to_string(), json!("0.0002"));
     first_group.remove("rpiMaker");
     first_group.remove("elpMaker");
-
     if let Some(value) = rpi {
         first_group.insert("rpiMaker".to_string(), json!(value));
     }
@@ -6736,7 +6761,6 @@ async fn test_http_get_trade_fee_requires_credentials() {
         .unwrap();
 
     let result = client.get_trade_fee(params).await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -6795,7 +6819,6 @@ async fn test_http_get_positions_requires_credentials() {
     let params = GetPositionsParamsBuilder::default().build().unwrap();
 
     let result = client.get_positions(params).await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -7004,7 +7027,6 @@ async fn test_http_get_fills_requires_credentials() {
         .unwrap();
 
     let result = client.get_fills(params).await;
-
     match result {
         Err(OKXHttpError::MissingCredentials) => {}
         other => panic!("expected MissingCredentials error: {other:?}"),
@@ -7052,6 +7074,7 @@ async fn test_http_network_error_connection_closed() {
         let (stream, _) = listener.accept().await.expect("accept test connection");
         drop(stream);
     });
+
     let base_url = format!("http://{addr}");
 
     let client = OKXRawHttpClient::new(
@@ -7075,6 +7098,7 @@ async fn test_http_network_error_connection_closed() {
     server.await.expect("test server task");
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::HttpClientError(HttpClientError::TransportError(_))) => {}
         other => panic!("expected transport error: {other:?}"),
@@ -7100,7 +7124,6 @@ async fn test_http_okx_error_response() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7129,6 +7152,7 @@ async fn test_http_okx_error_response() {
     let result = client.get_instruments(params).await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -7154,14 +7178,17 @@ async fn test_place_order_venue_error_preserves_submit_retry_gate(
     let counter = Arc::clone(&attempt_count);
     let route_response_code = response_code.to_string();
     let route_response_message = response_message.to_string();
+
     let router = Router::new().route(
         "/api/v5/trade/order",
         post(move || {
             let counter = Arc::clone(&counter);
             let response_code = route_response_code.clone();
             let response_message = route_response_message.clone();
+
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
+
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({
@@ -7176,7 +7203,6 @@ async fn test_place_order_venue_error_preserves_submit_retry_gate(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7238,11 +7264,13 @@ async fn test_place_order_venue_error_preserves_submit_retry_gate(
         }
         _ => panic!("unexpected OKX error classification: {error:?}"),
     }
+
     let expected = if retryable {
         CommandFailure::Ambiguous(error.to_string())
     } else {
         CommandFailure::VenueRejected(error.to_string())
     };
+
     assert_eq!(classify_okx_http_failure(&error), expected);
 }
 
@@ -7479,6 +7507,7 @@ async fn test_place_order_truncated_response_is_ambiguous_transport_failure() {
         None,
     )
     .unwrap();
+
     let request = OKXPlaceOrderRequest {
         inst_id: "BTC-USDT-SWAP".to_string(),
         td_mode: OKXTradeMode::Cross,
@@ -7578,7 +7607,6 @@ async fn test_http_okx_error_falls_back_to_s_msg_on_http_200() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7607,7 +7635,6 @@ async fn test_http_okx_error_falls_back_to_s_msg_on_http_200() {
         .build()
         .unwrap();
     let result = client.set_position_mode(params).await;
-
     match result {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -7655,7 +7682,6 @@ async fn test_http_okx_error_falls_back_to_s_msg_on_http_400() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7684,7 +7710,6 @@ async fn test_http_okx_error_falls_back_to_s_msg_on_http_400() {
         .build()
         .unwrap();
     let result = client.set_position_mode(params).await;
-
     match result {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -7729,7 +7754,6 @@ async fn test_http_okx_error_falls_back_to_s_code_when_s_msg_empty() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7758,7 +7782,6 @@ async fn test_http_okx_error_falls_back_to_s_code_when_s_msg_empty() {
         .build()
         .unwrap();
     let result = client.set_position_mode(params).await;
-
     match result {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -7802,7 +7825,6 @@ async fn test_http_okx_error_without_data_on_non_2xx(
 ) {
     let attempt_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempt_count);
-
     let router = Router::new().route(
         "/api/v5/account/balance",
         get(move || {
@@ -7816,7 +7838,6 @@ async fn test_http_okx_error_without_data_on_non_2xx(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7838,7 +7859,6 @@ async fn test_http_okx_error_without_data_on_non_2xx(
     .unwrap();
 
     let error = client.get_balance().await.unwrap_err();
-
     match (&error, retryable) {
         (
             OKXHttpError::RetryableOkxError {
@@ -7889,7 +7909,6 @@ async fn test_http_not_found_json_body_is_unexpected_status() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7916,7 +7935,6 @@ async fn test_http_not_found_json_body_is_unexpected_status() {
         .unwrap();
 
     let error = client.get_order_algo_pending(params).await.unwrap_err();
-
     match error {
         OKXHttpError::UnexpectedStatus { status, body } => {
             assert_eq!(status, StatusCode::NOT_FOUND);
@@ -7939,7 +7957,6 @@ async fn test_http_malformed_json_response() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7968,6 +7985,7 @@ async fn test_http_malformed_json_response() {
     let result = client.get_instruments(params).await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::MalformedResponse(_)) => {}
         other => panic!("expected MalformedResponse: {other:?}"),
@@ -7979,10 +7997,12 @@ async fn test_http_malformed_json_response() {
 async fn test_http_500_with_permanent_okx_code_is_not_retryable() {
     let attempt_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempt_count);
+
     let router = Router::new().route(
         "/api/v5/public/instruments",
         get(move || async move {
             counter.fetch_add(1, Ordering::SeqCst);
+
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
@@ -7996,7 +8016,6 @@ async fn test_http_500_with_permanent_okx_code_is_not_retryable() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8026,12 +8045,14 @@ async fn test_http_500_with_permanent_okx_code_is_not_retryable() {
     let result = client.get_instruments(params).await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::OkxError { error_code, .. }) => {
             assert_eq!(error_code, "51000");
         }
         other => panic!("expected OkxError: {other:?}"),
     }
+
     assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
 }
 
@@ -8050,7 +8071,6 @@ async fn test_http_503_service_unavailable() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8079,6 +8099,7 @@ async fn test_http_503_service_unavailable() {
     let result = client.get_instruments(params).await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::RetryableStatus { status, .. }) => {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -8108,7 +8129,6 @@ async fn test_http_invalid_response_structure() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8137,6 +8157,7 @@ async fn test_http_invalid_response_structure() {
     let result = client.get_instruments(params).await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::ResponseDecoding(msg)) => {
             assert!(msg.contains("missing field") || msg.contains("UninitializedField"));
@@ -8164,7 +8185,6 @@ async fn test_http_rate_limit_error_different_code() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8191,6 +8211,7 @@ async fn test_http_rate_limit_error_different_code() {
     let result = client.get_balance().await;
 
     assert!(result.is_err());
+
     match result {
         Err(OKXHttpError::RetryableOkxError {
             error_code,
@@ -8211,6 +8232,7 @@ async fn test_retry_after_delays_retry_and_preserves_query_bytes() {
     let attempts = Arc::clone(&attempt_count);
     let queries = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
     let captured_queries = Arc::clone(&queries);
+
     let router = Router::new().route(
         "/api/v5/public/instruments",
         get(move |uri: Uri| {
@@ -8294,7 +8316,6 @@ async fn test_http_empty_response_data() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8341,7 +8362,6 @@ async fn test_request_book_snapshot() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -8380,6 +8400,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
     let queries = Arc::new(tokio::sync::Mutex::new(
         Vec::<HashMap<String, String>>::new(),
     ));
+
     let captured_queries = queries.clone();
     let router = Router::new().route(
         "/api/v5/market/books-rpi",
@@ -8391,6 +8412,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
             }
         }),
     );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -8398,6 +8420,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
             .await
             .unwrap();
     });
+
     wait_for_server(addr, "/api/v5/market/books-rpi?instId=BTC-USD&sz=2").await;
 
     let base_url = format!("http://{addr}");
@@ -8411,6 +8434,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
         None,
     )
     .unwrap();
+
     let snapshots = raw
         .get_rpi_order_book(GetRpiOrderBookParams {
             inst_id: "BTC-USD".to_string(),
@@ -8418,6 +8442,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
         })
         .await
         .unwrap();
+
     let snapshot = &snapshots[0];
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshot.asks.len(), 2);
@@ -8470,6 +8495,7 @@ async fn test_rpi_rest_book_fixture_and_reachable_client_paths() {
 #[tokio::test]
 async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
     let bodies = Arc::new(tokio::sync::Mutex::new(HashMap::<String, Value>::new()));
+
     let response = || {
         Json(json!({
             "code": "0",
@@ -8483,10 +8509,12 @@ async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
             }]
         }))
     };
+
     let place_bodies = bodies.clone();
     let batch_place_bodies = bodies.clone();
     let amend_bodies = bodies.clone();
     let batch_amend_bodies = bodies.clone();
+
     let router = Router::new()
         .route(
             "/api/v5/trade/order",
@@ -8528,6 +8556,7 @@ async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
                 }
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -8606,6 +8635,7 @@ async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
         rpi_taker_access: Some(true),
         rpi_px_round: Some(false),
     };
+
     let amend = OKXAmendOrderRequest {
         inst_id: "OMI-USD".to_string(),
         ord_id: Some("2500000000000000001".to_string()),
@@ -8687,6 +8717,7 @@ async fn test_rpi_rest_batch_preserves_partial_success_items() {
                 }))
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -8708,6 +8739,7 @@ async fn test_rpi_rest_batch_preserves_partial_success_items() {
         None,
     )
     .unwrap();
+
     let place = |client_order_id: &str| OKXPlaceOrderRequest {
         inst_id: "OMI-USD".to_string(),
         td_mode: OKXTradeMode::Cash,
@@ -8730,6 +8762,7 @@ async fn test_rpi_rest_batch_preserves_partial_success_items() {
         rpi_taker_access: Some(false),
         rpi_px_round: Some(true),
     };
+
     let amend = |client_order_id: &str, request_id: &str| OKXAmendOrderRequest {
         inst_id: "OMI-USD".to_string(),
         ord_id: None,
@@ -8871,6 +8904,7 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
             .unwrap()
             .reverse();
     }
+
     let response = fixture["response"].clone();
     let mut expected_request = fixture["request"].clone();
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -8888,18 +8922,22 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
         "batch-amend-orders" => "/api/v5/trade/amend-batch-orders".to_string(),
         _ => format!("/api/v5/trade/{op}"),
     };
+
     let reply = response.clone();
+
     let router = Router::new().route(
         &path,
         post(move |Json(body): Json<Value>| {
             let captured = captured.clone();
             let reply = reply.clone();
+
             async move {
                 captured.lock().await.push(body);
                 Json(reply)
             }
         }),
     );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -8907,6 +8945,7 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
             .await
             .unwrap();
     });
+
     let client = OKXHttpClient::with_credentials(
         Some("test_key".to_string()),
         Some("test_secret".to_string()),
@@ -8921,6 +8960,7 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
     )
     .unwrap();
     let request = fixture["request"].clone();
+
     let result = match op {
         "order" => client
             .place_order(serde_json::from_value(request).unwrap())
@@ -8942,6 +8982,7 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
         }
         _ => panic!("Unexpected fixture operation: {op}"),
     };
+
     server.abort();
 
     let requests = requests.lock().await;
@@ -8974,6 +9015,7 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
             classify_okx_http_failure(&error),
             CommandFailure::VenueRejected(_)
         ));
+
         let OKXHttpError::OkxError {
             error_code,
             message,
@@ -8981,12 +9023,15 @@ async fn assert_rpi_order_response(mut fixture: Value, reverse: bool) {
         else {
             panic!("Expected explicit venue rejection");
         };
+
         assert_eq!(error_code, "54051");
+
         let expected = if response["data"].as_array().unwrap().is_empty() {
             &response["msg"]
         } else {
             &response["data"][0]["sMsg"]
         };
+
         assert_eq!(message, expected.as_str().unwrap());
     }
 }
@@ -8997,11 +9042,13 @@ async fn test_rpi_account_instrument_permission_reachable() {
     response["data"][0]["instId"] = json!("ADA-USDT");
     response["data"][0]["rpi"] = json!("2");
     response["data"][0]["elp"] = json!("1");
+
     let router = Router::new().route(
         "/api/v5/account/instruments",
         get(
             move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
                 let response = response.clone();
+
                 async move {
                     assert!(has_auth_headers(&headers));
                     assert_eq!(query.get("instType").map(String::as_str), Some("SPOT"));
@@ -9011,6 +9058,7 @@ async fn test_rpi_account_instrument_permission_reachable() {
             },
         ),
     );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -9018,6 +9066,7 @@ async fn test_rpi_account_instrument_permission_reachable() {
             .await
             .unwrap();
     });
+
     let client = OKXRawHttpClient::with_credentials(
         "test_key".to_string(),
         "test_secret".to_string(),
@@ -9065,7 +9114,6 @@ async fn test_request_funding_rates() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -9367,6 +9415,7 @@ async fn test_http_place_algo_order_returns_error_on_nonzero_scode(
             .await
             .unwrap();
     });
+
     wait_for_server(addr, "/api/v5/public/instruments").await;
 
     let base_url = format!("http://{addr}");
@@ -9423,6 +9472,7 @@ async fn create_spot_position_report_client(balance: Value) -> OKXHttpClient {
         "/api/v5/account/balance",
         get(move |headers: HeaderMap| {
             let body = balance.clone();
+
             async move {
                 if !has_auth_headers(&headers) {
                     return (
@@ -9431,6 +9481,7 @@ async fn create_spot_position_report_client(balance: Value) -> OKXHttpClient {
                     )
                         .into_response();
                 }
+
                 Json(body).into_response()
             }
         }),
@@ -9743,6 +9794,7 @@ async fn test_http_request_fill_reports_fails_closed_on_missing_fee() {
     fill["instType"] = json!("SWAP");
     fill["instId"] = json!("ETH-USDT-SWAP");
     fill["fillSz"] = json!("0.01");
+
     let router = Router::new().route(
         "/api/v5/trade/fills",
         get(move || {
@@ -9750,6 +9802,7 @@ async fn test_http_request_fill_reports_fails_closed_on_missing_fee() {
             async move { Json(okx_response(&[fill])) }
         }),
     );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -9803,6 +9856,7 @@ async fn test_http_request_fill_reports_skips_out_of_window_missing_fee() {
     fill["instId"] = json!("ETH-USDT-SWAP");
     fill["fillSz"] = json!("0.01");
     fill["ts"] = json!("1");
+
     let router = Router::new().route(
         "/api/v5/trade/fills",
         get(move || {
@@ -9810,6 +9864,7 @@ async fn test_http_request_fill_reports_skips_out_of_window_missing_fee() {
             async move { Json(okx_response(&[fill])) }
         }),
     );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -9868,7 +9923,6 @@ fn load_usdc_spot_instrument() -> (InstrumentAny, OKXInstrument) {
 async fn test_http_activate_feature_sends_usdc_order_book_feature() {
     let captured = Arc::new(tokio::sync::Mutex::new(None));
     let captured_for_server = captured.clone();
-
     let router = Router::new().route(
         "/api/v5/account/activate-feature",
         post(move |Json(payload): Json<Value>| {
@@ -9925,7 +9979,6 @@ async fn test_http_activate_feature_sends_usdc_order_book_feature() {
 async fn test_http_activate_feature_raw_client_serializes_feature() {
     let captured = Arc::new(tokio::sync::Mutex::new(None));
     let captured_for_server = captured.clone();
-
     let router = Router::new().route(
         "/api/v5/account/activate-feature",
         post(move |Json(payload): Json<Value>| {
@@ -10418,6 +10471,7 @@ fn history_trades_router_with_bad_trade(
                     .get("limit")
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(100);
+
                 let data: Vec<Value> = (1..=limit)
                     .map(|i| below - i)
                     .filter(|id| *id > oldest_id)
@@ -10432,6 +10486,7 @@ fn history_trades_router_with_bad_trade(
                         })
                     })
                     .collect();
+
                 Json(json!({"code": "0", "msg": "", "data": data}))
             }),
         )
@@ -10445,6 +10500,7 @@ async fn history_trades_client(router: Router) -> OKXHttpClient {
             .await
             .unwrap();
     });
+
     wait_for_server(addr, "/api/v5/public/instruments").await;
     let client = OKXHttpClient::new(
         Some(format!("http://{addr}")),
@@ -10460,6 +10516,7 @@ async fn history_trades_client(router: Router) -> OKXHttpClient {
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     client
 }
 
@@ -10508,6 +10565,7 @@ async fn test_request_trades_without_bounds_keep_their_own_time_as_ts_init() {
 
     assert_eq!(trades.len(), 50);
     assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+
     for trade in &trades {
         assert_eq!(trade.ts_init, trade.ts_event);
     }
@@ -10534,6 +10592,7 @@ async fn test_request_trades_in_a_past_window_keep_their_own_time_as_ts_init() {
     let start_ns = UnixNanos::from(u64::try_from(start.as_nanosecond()).unwrap());
     let end_ns = UnixNanos::from(u64::try_from(end.as_nanosecond()).unwrap());
     assert!(!trades.is_empty());
+
     for trade in &trades {
         assert_eq!(trade.ts_init, trade.ts_event);
         assert!(trade.ts_init >= start_ns && trade.ts_init <= end_ns);
@@ -10596,6 +10655,7 @@ async fn test_request_bars_coverage(
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
     let start = first + SignedDuration::from_mins(start_minutes);
     let end = first + SignedDuration::from_hours(2);
@@ -10636,6 +10696,7 @@ async fn test_request_bars_window_follows_the_bar_close_time(
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
     let start = first + SignedDuration::from_secs(start_secs);
     let end = first + SignedDuration::from_hours(2);
@@ -10659,6 +10720,7 @@ async fn test_request_bars_day_window_keeps_the_bar_that_opened_the_day_before()
     // OKX day candles open at 16:00 UTC (midnight UTC+8) and close a day later
     let template = load_test_data("http_get_candlesticks.json")["data"][0].clone();
     let first: Timestamp = "2026-09-01T16:00:00Z".parse().unwrap();
+
     let candles: Vec<Value> = (0..30)
         .map(|index| {
             let mut candle = template.clone();
@@ -10667,6 +10729,7 @@ async fn test_request_bars_day_window_keeps_the_bar_that_opened_the_day_before()
             candle
         })
         .collect();
+
     let addr = start_candlestick_server(candles).await;
     let client = OKXHttpClient::new(
         Some(format!("http://{addr}")),
@@ -10682,6 +10745,7 @@ async fn test_request_bars_day_window_keeps_the_bar_that_opened_the_day_before()
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-DAY-LAST-EXTERNAL");
     let start: Timestamp = "2026-09-10T00:00:00Z".parse().unwrap();
     let end: Timestamp = "2026-09-20T00:00:00Z".parse().unwrap();
@@ -10720,6 +10784,7 @@ async fn test_request_bars_window_with_an_unconfirmed_candle_is_not_covered() {
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
     let start = first + SignedDuration::from_mins(30);
     let end = first + SignedDuration::from_hours(2);
@@ -10739,6 +10804,7 @@ async fn test_request_bars_month_window_keeps_the_bar_that_closes_after_a_31_day
     // OKX month candles open at midnight UTC+8 on the 1st; August 2021 has 31 days
     let template = load_test_data("http_get_candlesticks.json")["data"][0].clone();
     let utc8 = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+
     let candles: Vec<Value> = (0..18)
         .map(|index| {
             let open = jiff::civil::date(2021, 1, 1)
@@ -10754,6 +10820,7 @@ async fn test_request_bars_month_window_keeps_the_bar_that_closes_after_a_31_day
             candle
         })
         .collect();
+
     let addr = start_candlestick_server(candles).await;
     let client = OKXHttpClient::new(
         Some(format!("http://{addr}")),
@@ -10769,6 +10836,7 @@ async fn test_request_bars_month_window_keeps_the_bar_that_closes_after_a_31_day
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-MONTH-LAST-EXTERNAL");
     let start: Timestamp = "2021-08-31T00:00:00Z".parse().unwrap();
     let end: Timestamp = "2022-03-01T00:00:00Z".parse().unwrap();
@@ -10792,6 +10860,7 @@ async fn test_request_bars_month_window_does_not_stop_on_a_short_february() {
     // A full history page ends with February 2018, whose bar closes 28 days after January's
     let template = load_test_data("http_get_candlesticks.json")["data"][0].clone();
     let utc8 = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+
     let candles: Vec<Value> = (0..103)
         .map(|index| {
             let open = jiff::civil::date(2017, 11, 1)
@@ -10807,6 +10876,7 @@ async fn test_request_bars_month_window_does_not_stop_on_a_short_february() {
             candle
         })
         .collect();
+
     let addr = start_candlestick_server(candles).await;
     let client = OKXHttpClient::new(
         Some(format!("http://{addr}")),
@@ -10822,6 +10892,7 @@ async fn test_request_bars_month_window_does_not_stop_on_a_short_february() {
     for instrument in load_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let bar_type = BarType::from("BTC-USD.OKX-1-MONTH-LAST-EXTERNAL");
     let start: Timestamp = "2018-01-31T12:00:00Z".parse().unwrap();
     let end: Timestamp = "2026-05-31T16:00:00Z".parse().unwrap();
@@ -10844,6 +10915,7 @@ async fn start_funding_rate_server(days: i64) -> SocketAddr {
     let interval_ms = 8 * 3_600_000;
     let newest_ms = now_ms - now_ms % interval_ms;
     let records: Vec<i64> = (0..days * 3).map(|i| newest_ms - i * interval_ms).collect();
+
     let router = Router::new()
         .route(
             "/api/v5/public/instruments",
@@ -10855,12 +10927,14 @@ async fn start_funding_rate_server(days: i64) -> SocketAddr {
             "/api/v5/public/funding-rate-history",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let records = records.clone();
+
                 async move {
                     let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
                     let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
                     let limit = params
                         .get("limit")
                         .map_or(400, |v| v.parse::<usize>().unwrap());
+
                     let data: Vec<Value> = records
                         .into_iter()
                         .filter(|ts| {
@@ -10877,15 +10951,18 @@ async fn start_funding_rate_server(days: i64) -> SocketAddr {
                             })
                         })
                         .collect();
+
                     Json(okx_response(&data))
                 }
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
+
     wait_for_server(addr, "/api/v5/public/instruments").await;
     addr
 }
@@ -10916,6 +10993,7 @@ async fn test_request_funding_rates_coverage(
     for instrument in load_swap_instruments_any() {
         client.cache_instrument(instrument);
     }
+
     let start = Timestamp::now() - SignedDuration::from_hours(window_days * 24);
 
     let (rates, coverage) = client
@@ -11054,6 +11132,7 @@ async fn test_request_funding_rates_judges_coverage_on_the_page_before_the_trim(
     let settlement_ms = newest_ms - settlements_after_start * interval_ms;
     let settlement = Timestamp::from_millisecond(settlement_ms).unwrap();
     let start = Timestamp::from_nanosecond(settlement.as_nanosecond() + 1).unwrap();
+
     let end = (settlements_after_start == 1).then(|| {
         Timestamp::from_millisecond(settlement_ms + interval_ms + interval_ms / 2).unwrap()
     });
@@ -11156,6 +11235,7 @@ async fn test_configured_http_timeout_exceeds_sixty_seconds(#[case] authenticate
         get(move || {
             let arrived = Arc::clone(&arrived_handler);
             let release = Arc::clone(&release_handler);
+
             async move {
                 arrived.notify_one();
                 release.notified().await;
@@ -11273,6 +11353,7 @@ async fn test_targeted_fill_recovers_missing_instrument(
             "/api/v5/public/instruments",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 lookup_count.fetch_add(1, Ordering::Relaxed);
+
                 async move {
                     assert_eq!(
                         params.get("instId").map(String::as_str),
