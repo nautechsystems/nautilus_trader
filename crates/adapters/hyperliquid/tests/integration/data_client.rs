@@ -5715,10 +5715,36 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
     client
         .subscribe_book_deltas(book_deltas_subscription(live_id))
         .unwrap();
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            live_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
     wait_for_book_deltas(&mut rx).await;
 
+    // Subscribe expired HIP-4 outcome to deltas, depth, and quotes
     client
         .subscribe_book_deltas(book_deltas_subscription(expired_id))
+        .unwrap();
+    client
+        .subscribe_book_depth(SubscribeBookDepth::new(
+            expired_id,
+            nautilus_model::enums::BookType::L2_MBP,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
         .unwrap();
     client
         .subscribe_quotes(SubscribeQuotes::new(
@@ -5771,17 +5797,62 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
     // Allow both stale_stream_receive_timeout (1s) and book_snapshot_timeout (1s) to expire
     tokio::time::sleep(Duration::from_millis(2500)).await;
 
+    // Subsequent strategy unsubscribes for the expired outcome must all stay local-only
+    client
+        .unsubscribe_book_deltas(
+            &nautilus_common::messages::data::UnsubscribeBookDeltas::new(
+                expired_id,
+                Some(*HYPERLIQUID_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )
+        .expect("unsubscribe_book_deltas for expired outcome should succeed");
+    client
+        .unsubscribe_book_depth(&nautilus_common::messages::data::UnsubscribeBookDepth::new(
+            expired_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe_book_depth for expired outcome should succeed");
+    client
+        .unsubscribe_quotes(&nautilus_common::messages::data::UnsubscribeQuotes::new(
+            expired_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe_quotes for expired outcome should succeed");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
     let post_subs = state.subscriptions.lock().await.clone();
     let post_unsubs = state.unsubscriptions.lock().await.clone();
 
     assert!(
+        post_subs
+            .iter()
+            .any(|s| s.to_string().contains("BTC") && s.to_string().contains("bbo")),
+        "live quote subscription should be replayed after reconnect: {post_subs:?}",
+    );
+    assert!(
         !post_subs.iter().any(|s| s.to_string().contains("#999990")),
-        "expired HIP-4 outcome should not be resubscribed after reconnect, got: {post_subs:?}",
+        "expired HIP-4 outcome should not be resubscribed after reconnect: {post_subs:?}",
     );
     assert!(
         !post_unsubs
             .iter()
             .any(|u| u.to_string().contains("#999990")),
-        "expired HIP-4 outcome should not receive unsubscribe frames on replacement socket, got: {post_unsubs:?}",
+        "expired HIP-4 outcome should not receive unsubscribe frames on replacement socket: {post_unsubs:?}",
     );
 }

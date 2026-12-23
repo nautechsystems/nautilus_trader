@@ -455,6 +455,7 @@ impl HyperliquidWebSocketClient {
                 post_router,
                 Arc::clone(&rate_limits),
                 client_id,
+                Arc::clone(&skipped_expired_topics),
             );
 
             let resubscribe_all = async |handler: &mut FeedHandler| {
@@ -463,6 +464,11 @@ impl HyperliquidWebSocketClient {
                     log::debug!("No active subscriptions to restore after reconnection");
                     return;
                 }
+
+                log::info!(
+                    "Resubscribing to {} active subscriptions after reconnection",
+                    topics.len()
+                );
 
                 let now_ns = get_atomic_clock_realtime().get_time_ns();
                 let instruments_guard = instruments.load();
@@ -528,6 +534,32 @@ impl HyperliquidWebSocketClient {
                         );
                         subscriptions.reset_after_reconnect();
                         log::info!("WebSocket reconnected");
+
+                        // Retire expired HIP-4 outcomes before notifying the data client of Reconnected
+                        {
+                            let now_ns = get_atomic_clock_realtime().get_time_ns();
+                            let instruments_guard = instruments.load();
+                            for topic in subscriptions.all_topics() {
+                                let Ok(subscription) = subscription_from_topic(&topic) else {
+                                    continue;
+                                };
+                                if is_expired_outcome_subscription(&subscription, &instruments_guard, now_ns) {
+                                    log::warn!(
+                                        "Skipping resubscription to expired HIP-4 outcome: topic={topic}"
+                                    );
+                                    skipped_expired_topics.insert(topic.clone(), ());
+                                    subscriptions.mark_unsubscribe(&topic);
+                                    subscriptions.confirm_unsubscribe(&topic);
+                                    rate_limits.release_subscription(client_id, &topic);
+
+                                    if let Some(coin) = subscription_coin(&subscription) {
+                                        let coin = Ustr::from(coin);
+                                        book_streams.remove(&coin);
+                                        quote_streams.remove(&coin);
+                                    }
+                                }
+                            }
+                        }
 
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -1746,26 +1778,25 @@ impl HyperliquidWebSocketClient {
         self.subscriptions.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_quote_stream(&self, instrument_id: &InstrumentId) -> bool {
-        self.get_instrument(instrument_id)
-            .is_some_and(|instrument| {
-                self.quote_streams
-                    .contains_key(&instrument.raw_symbol().inner())
-            })
-    }
-
     pub(crate) fn is_skipped_expired_book(&self, instrument_id: &InstrumentId) -> bool {
         self.get_instrument(instrument_id)
             .is_some_and(|instrument| {
                 let coin = instrument.raw_symbol().inner();
-                let sub = SubscriptionRequest::L2Book {
+                let l2_book = SubscriptionRequest::L2Book {
                     coin,
                     n_sig_figs: None,
                     mantissa: None,
                 };
-                let topic = super::handler::subscription_to_key(&sub);
-                self.skipped_expired_topics.contains_key(&topic)
+                let l2 = SubscriptionRequest::L2 {
+                    coin,
+                    n_sig_figs: None,
+                    mantissa: None,
+                };
+                self.skipped_expired_topics
+                    .contains_key(&super::handler::subscription_to_key(&l2_book))
+                    || self
+                        .skipped_expired_topics
+                        .contains_key(&super::handler::subscription_to_key(&l2))
             })
     }
 
@@ -1974,6 +2005,11 @@ impl HyperliquidWebSocketClient {
         let cmd_tx = self.cmd_tx.write().await;
 
         if self.book_streams.options(&coin).is_none() {
+            book_sync.release_compact(
+                instrument_id,
+                stream_use,
+                BookStreamRelease::Unsubscribe(BookStreamOptions::default()),
+            );
             return Ok(());
         }
 
@@ -1988,7 +2024,12 @@ impl HyperliquidWebSocketClient {
         }
 
         if let BookStreamRelease::Unsubscribe(options) = release {
-            self.send_unsubscription(&cmd_tx, self.book_subscription(coin, options))?;
+            let subscription = self.book_subscription(coin, options);
+            let topic = super::handler::subscription_to_key(&subscription);
+            if self.skipped_expired_topics.contains_key(&topic) {
+                return Ok(());
+            }
+            self.send_unsubscription(&cmd_tx, subscription)?;
         }
 
         Ok(())
@@ -2556,7 +2597,7 @@ impl HyperliquidWebSocketClient {
             BookStreamRelease::Unsubscribe(options) => {
                 let subscription = self.book_subscription(coin, options);
                 let topic = super::handler::subscription_to_key(&subscription);
-                if self.skipped_expired_topics.remove(&topic).is_some() {
+                if self.skipped_expired_topics.contains_key(&topic) {
                     return Ok(());
                 }
 
@@ -2586,7 +2627,7 @@ impl HyperliquidWebSocketClient {
 
         self.quote_streams.remove(&coin);
 
-        if self.skipped_expired_topics.remove(&topic).is_some() {
+        if self.skipped_expired_topics.contains_key(&topic) {
             return Ok(());
         }
 
@@ -3327,7 +3368,9 @@ pub(crate) mod tests {
     use nautilus_core::nanos::UnixNanos;
     use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
     use nautilus_model::{
-        enums::OrderStatus, identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt,
+        enums::{AssetClass, OrderStatus},
+        identifiers::ClientId,
+        instruments::stubs::crypto_perpetual_ethusdt,
     };
     use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
@@ -5254,7 +5297,7 @@ pub(crate) mod tests {
                 BinaryOption::builder()
                     .instrument_id(InstrumentId::from(format!("{symbol}.HYPERLIQUID").as_str()))
                     .raw_symbol(Symbol::from(raw_coin))
-                    .asset_class(nautilus_model::enums::AssetClass::Alternative)
+                    .asset_class(AssetClass::Alternative)
                     .currency(Currency::USDC())
                     .activation_ns(UnixNanos::from(1_000_000_000))
                     .expiration_ns(UnixNanos::from(expiration_ns))
@@ -5337,7 +5380,7 @@ pub(crate) mod tests {
                 BinaryOption::builder()
                     .instrument_id(InstrumentId::from(format!("{symbol}.HYPERLIQUID").as_str()))
                     .raw_symbol(Symbol::from(raw_coin))
-                    .asset_class(nautilus_model::enums::AssetClass::Alternative)
+                    .asset_class(AssetClass::Alternative)
                     .currency(Currency::USDC())
                     .activation_ns(UnixNanos::from(1_000_000_000))
                     .expiration_ns(UnixNanos::from(expiration_ns))
@@ -5487,7 +5530,7 @@ pub(crate) mod tests {
             BinaryOption::builder()
                 .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
                 .raw_symbol(Symbol::from("BTC"))
-                .asset_class(nautilus_model::enums::AssetClass::Alternative)
+                .asset_class(AssetClass::Alternative)
                 .currency(Currency::USDC())
                 .activation_ns(UnixNanos::from(1_000_000_000))
                 .expiration_ns(UnixNanos::from(4_102_444_800_000_000_000))
@@ -5519,21 +5562,30 @@ pub(crate) mod tests {
             crate::websocket::handler::subscription_to_key(&SubscriptionRequest::Bbo { coin });
         ws_client.quote_streams.insert(coin, ());
         ws_client.skipped_expired_topics.insert(topic.clone(), ());
-        assert!(ws_client.has_quote_stream(&instrument.id()));
+        assert!(
+            ws_client
+                .quote_streams
+                .contains_key(&instrument.raw_symbol().inner())
+        );
 
         ws_client
             .unsubscribe_quotes(instrument.id())
             .await
             .expect("unsubscribe_quotes should succeed cleanly for skipped topic");
 
-        assert!(!ws_client.has_quote_stream(&instrument.id()));
-        assert!(!ws_client.skipped_expired_topics.contains_key(&topic));
+        assert!(
+            !ws_client
+                .quote_streams
+                .contains_key(&instrument.raw_symbol().inner())
+        );
+        assert!(ws_client.skipped_expired_topics.contains_key(&topic));
         assert!(
             cmd_rx.try_recv().is_err(),
             "should not send Unsubscribe command for a skipped expired topic"
         );
 
         // A live quote not marked skipped must still emit Unsubscribe even if not yet in SubscriptionState
+        ws_client.skipped_expired_topics.remove(&topic);
         ws_client.quote_streams.insert(coin, ());
         assert!(ws_client.subscriptions.all_topics().is_empty());
 
@@ -5542,7 +5594,11 @@ pub(crate) mod tests {
             .await
             .expect("unsubscribe_quotes should succeed for live queued quote");
 
-        assert!(!ws_client.has_quote_stream(&instrument.id()));
+        assert!(
+            !ws_client
+                .quote_streams
+                .contains_key(&instrument.raw_symbol().inner())
+        );
         assert!(
             cmd_rx.try_recv().is_ok(),
             "should send Unsubscribe command for a live quote not marked skipped"

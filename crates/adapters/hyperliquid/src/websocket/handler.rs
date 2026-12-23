@@ -15,6 +15,7 @@
 
 //! WebSocket message handler for Hyperliquid.
 
+use dashmap::DashMap;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     future::Future,
@@ -266,6 +267,7 @@ pub(super) struct FeedHandler {
     all_mids_data_types: AllMidsDataTypeCache,
     post_router: Arc<PostRouter>,
     rate_limits: Arc<WebSocketRateLimits>,
+    skipped_expired_topics: Arc<DashMap<String, ()>>,
     client_id: u64,
     heartbeat: tokio::time::Interval,
     retry_manager_post: RetryManager<PostSendError>,
@@ -301,6 +303,7 @@ impl FeedHandler {
         post_router: Arc<PostRouter>,
         rate_limits: Arc<WebSocketRateLimits>,
         client_id: u64,
+        skipped_expired_topics: Arc<DashMap<String, ()>>,
     ) -> Self {
         let heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -326,6 +329,7 @@ impl FeedHandler {
             post_router,
             rate_limits,
             client_id,
+            skipped_expired_topics,
             heartbeat,
             retry_manager_post: create_websocket_retry_manager(),
             message_buffer: VecDeque::new(),
@@ -455,6 +459,13 @@ impl FeedHandler {
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
+                            let key = subscription_to_key(&subscription);
+                            if self.skipped_expired_topics.contains_key(&key) {
+                                log::debug!(
+                                    "Skipping queued resubscribe for expired HIP-4 outcome: topic={key}"
+                                );
+                                continue;
+                            }
                             self.unsubscribe(vec![subscription.clone()]).await;
                             self.subscribe(vec![subscription]).await;
                         }
@@ -465,6 +476,16 @@ impl FeedHandler {
                             gate,
                             completion,
                         } => {
+                            let key = subscription_to_key(&subscription);
+                            if self.skipped_expired_topics.contains_key(&key) {
+                                log::debug!(
+                                    "Skipping queued WriteBook for expired HIP-4 outcome: topic={key}"
+                                );
+                                let _ = completion.send(Err(HyperliquidWsError::ClientError(format!(
+                                    "Skipped expired HIP-4 outcome: {key}"
+                                ))));
+                                continue;
+                            }
                             // The registry already counts the stream, so skipping or interrupting
                             // the write could leave a stream that depth shares unsubscribed; a
                             // later queued unsubscribe settles the final state instead.
@@ -2699,6 +2720,7 @@ pub(crate) mod tests {
             PostRouter::new(),
             Arc::new(WebSocketRateLimits::new()),
             1,
+            Arc::new(dashmap::DashMap::new()),
         );
         handler.instruments.insert(Ustr::from("BTC"), btc_perp());
         handler
@@ -3725,6 +3747,7 @@ pub(crate) mod tests {
             Arc::clone(&post_router),
             Arc::new(WebSocketRateLimits::new()),
             1,
+            Arc::new(dashmap::DashMap::new()),
         );
 
         let id = 99;
@@ -3780,6 +3803,7 @@ pub(crate) mod tests {
             PostRouter::new(),
             Arc::new(WebSocketRateLimits::new()),
             1,
+            Arc::new(dashmap::DashMap::new()),
         );
 
         let subscription = || SubscriptionRequest::L2Book {
@@ -4407,6 +4431,7 @@ pub(crate) mod tests {
             PostRouter::new(),
             Arc::new(WebSocketRateLimits::new()),
             937,
+            Arc::new(dashmap::DashMap::new()),
         );
         let instrument = btc_perp();
         handler.instruments.insert(Ustr::from("BTC"), instrument);
@@ -4493,6 +4518,7 @@ pub(crate) mod tests {
             post_router,
             Arc::new(WebSocketRateLimits::new()),
             1,
+            Arc::new(dashmap::DashMap::new()),
         );
         let subscription = SubscriptionRequest::Notification {
             user: SECRET_MARKER.to_string(),
@@ -4620,6 +4646,7 @@ pub(crate) mod tests {
             PostRouter::new(),
             Arc::clone(&limits),
             1,
+            Arc::new(dashmap::DashMap::new()),
         );
         raw_tx
             .send((
