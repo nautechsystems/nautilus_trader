@@ -227,6 +227,9 @@ struct TestServerState {
     /// When set, every executions subscribe asking for `snap_orders` gets this message on its
     /// socket before any later message, as Kraken answers with its open-orders snapshot first.
     ws_executions_snapshot: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Each order the server received over the WebSocket: the params of an `add_order`, without the
+    /// token, and every order of a `batch_add`.
+    ws_submit_requests: Arc<std::sync::Mutex<Vec<Value>>>,
     /// The params of each `amend_order` the server received, without the token.
     ws_amend_requests: Arc<std::sync::Mutex<Vec<Value>>>,
     /// Pushes a message to each connected WebSocket; `WS_DROP` drops the connection instead.
@@ -299,6 +302,7 @@ impl Default for TestServerState {
             ws_fills_subscription_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
+            ws_submit_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_amend_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             submit_request_count: Arc::new(AtomicUsize::new(0)),
             modify_request_count: Arc::new(AtomicUsize::new(0)),
@@ -460,6 +464,10 @@ fn ws_reply(payload: &Value, state: &TestServerState) -> Option<Value> {
     }
 
     if payload.get("method").and_then(Value::as_str) == Some("add_order") {
+        let mut params = payload["params"].clone();
+        params.as_object_mut().unwrap().remove("token");
+        state.ws_submit_requests.lock().unwrap().push(params);
+
         return Some(json!({
             "method": "add_order",
             "req_id": payload["req_id"],
@@ -475,10 +483,15 @@ fn ws_reply(payload: &Value, state: &TestServerState) -> Option<Value> {
 
     // Kraken's documented shape: one result per order, in request order, without `success`
     if payload.get("method").and_then(Value::as_str) == Some("batch_add") {
-        let orders = payload["params"]["orders"].as_array().map_or(0, Vec::len);
-        let result: Vec<Value> = (0..orders)
+        let orders = payload["params"]["orders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let result: Vec<Value> = (0..orders.len())
             .map(|index| json!({"order_id": spot_ws_batch_venue_order_id(index)}))
             .collect();
+        state.ws_submit_requests.lock().unwrap().extend(orders);
+
         return Some(json!({
             "method": "batch_add",
             "req_id": payload["req_id"],
@@ -12212,6 +12225,84 @@ async fn test_spot_ws_batch_add_response_reaches_engine() {
     }
 
     assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 0);
+}
+
+/// Kraken takes a GTD expiry to the second and rejects a `+00:00` offset, so each order sent over
+/// the WebSocket, alone or in a batch, states its own expiry in whole seconds with a `Z` suffix.
+#[rstest]
+#[case::add_order(1)]
+#[case::batch_add(2)]
+#[tokio::test]
+async fn test_spot_ws_submit_sends_gtd_expiry_in_whole_seconds(#[case] order_count: usize) {
+    let expiries = [
+        (1_767_323_045_123_456_789, "2026-01-02T03:04:05Z"),
+        (1_767_413_106_987_654_321, "2026-01-03T04:05:06Z"),
+    ];
+    let expiries = &expiries[..order_count];
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = true);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    let orders: Vec<OrderAny> = expiries
+        .iter()
+        .enumerate()
+        .map(|(index, (expire_time, _))| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(test_trader_id())
+                .strategy_id(test_strategy_id())
+                .instrument_id(test_spot_instrument_id())
+                .client_order_id(ClientOrderId::new(format!("spot-ws-gtd-{index:03}")))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("0.1"))
+                .price(Price::from("50000"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(UnixNanos::from(*expire_time))
+                .build()
+        })
+        .collect();
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*KRAKEN_CLIENT_ID), false)
+            .unwrap();
+    }
+
+    if let [order] = orders.as_slice() {
+        client.submit_order(submit_order_command(order)).unwrap();
+    } else {
+        client
+            .submit_order_list(submit_order_list_command(
+                "SPOT-WS-GTD",
+                test_spot_instrument_id(),
+                &orders,
+            ))
+            .unwrap();
+    }
+
+    wait_until_async(
+        || async { state.ws_submit_requests.lock().unwrap().len() >= order_count },
+        Duration::from_secs(5),
+    )
+    .await;
+    let sent: Vec<_> = state
+        .ws_submit_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|order| (order["time_in_force"].clone(), order["expire_time"].clone()))
+        .collect();
+    let expected: Vec<_> = expiries
+        .iter()
+        .map(|(_, sent)| (json!("GTD"), json!(sent)))
+        .collect();
+    assert_eq!(sent, expected);
+    assert_eq!(
+        state.ws_batch_submit_request_count.load(Ordering::Relaxed),
+        usize::from(order_count > 1)
+    );
 }
 
 #[rstest]

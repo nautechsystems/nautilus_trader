@@ -435,6 +435,9 @@ stores L3 data with the same schema as L2. L3 produces more events per instrumen
 | `IOC`         | ✓    | ✓       | Immediate or Cancel.                                |
 | `FOK`         | ✓    | -       | Spot limit orders only.                             |
 
+Kraken takes a `GTD` expiry in whole seconds, so the adapter drops any fraction of a second from
+`expire_time`.
+
 :::note
 **Market orders** are inherently immediate and do not support time-in-force.
 `IOC` only applies to limit-type orders.

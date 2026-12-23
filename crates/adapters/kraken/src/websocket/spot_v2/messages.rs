@@ -147,8 +147,8 @@ pub struct KrakenWsAddOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<KrakenTimeInForce>,
     /// Expiration timestamp for `GoodTilDate` orders. Required by Kraken whenever
-    /// `time_in_force = GTD`. Accepts an RFC3339 timestamp (`"2026-12-31T23:59:59Z"`)
-    /// or a relative duration (`"+30s"`, `"+1h"`, `"+2D"`).
+    /// `time_in_force = GTD`. An RFC3339 timestamp in whole seconds with a `Z` suffix
+    /// (`"2026-12-31T23:59:59Z"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
     /// Client-assigned order ID.
@@ -257,7 +257,8 @@ pub struct KrakenWsBatchAddOrder {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<KrakenTimeInForce>,
     /// Expiration timestamp for `GoodTilDate` legs. Required by Kraken whenever
-    /// `time_in_force = GTD`. RFC3339 timestamp or relative duration string.
+    /// `time_in_force = GTD`. An RFC3339 timestamp in whole seconds with a `Z` suffix
+    /// (`"2026-12-31T23:59:59Z"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
     /// Whether the order must be a passive post-only order.
@@ -1123,7 +1124,7 @@ mod tests {
             token: SecretString::from("TKN"),
             limit_price: Some(dec!(30000.0)),
             time_in_force: Some(KrakenTimeInForce::GoodTilDate),
-            expire_time: Some("2026-12-31T23:59:59+00:00".to_string()),
+            expire_time: Some("2026-12-31T23:59:59Z".to_string()),
             cl_ord_id: None,
             post_only: None,
             reduce_only: None,
@@ -1136,7 +1137,7 @@ mod tests {
                 .expect("json");
 
         assert_eq!(value["time_in_force"], "GTD");
-        assert_eq!(value["expire_time"], "2026-12-31T23:59:59+00:00");
+        assert_eq!(value["expire_time"], "2026-12-31T23:59:59Z");
     }
 
     #[rstest]
