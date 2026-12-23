@@ -1475,9 +1475,10 @@ async fn test_expired_non_advancing_submission_releases_reservation(
     assert!(reads.iter().any(|r| {
         r["method"] == "eth_getBlockByNumber" && r["params"] == json!(["finalized", false])
     }));
-    assert!(reads.iter().any(|r| {
-        r["method"] == "eth_call"
-            && r["params"][1] == json!({"blockHash": HASH, "requireCanonical": true})
+    assert!(reads.windows(2).any(|w| {
+        w[0]["method"] == "eth_call"
+            && w[0]["params"][1] == json!({"blockHash": HASH, "requireCanonical": true})
+            && w[1]["params"] == json!([w[0]["params"][0], "latest"])
     }));
 }
 

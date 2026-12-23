@@ -808,18 +808,19 @@ signed deadline or cancel the batch.
 
 First verify that the deployed wallet contract enforces the signed deadline and consumes its nonce
 when a batch executes. Then read the wallet's `nonce()` with `eth_call` at a finalized Polygon block
-and obtain that same block's timestamp. Require both:
+and obtain that same block's timestamp. Finally, read `nonce()` again at the `latest` block. Require all three:
 
-- The nonce is unchanged from the reserved nonce.
-- The block timestamp is strictly after the signed deadline.
+- The nonce at the finalized block equals the reserved nonce.
+- The finalized block timestamp is strictly after the signed deadline.
+- The nonce at the `latest` block still equals the reserved nonce, so no later transaction has consumed it.
 
 Elapsed local time is insufficient. An advanced nonce requires inspection of the transaction that consumed it.
 It does not establish failure.
 
 When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_INVALID` submission whose
 nonce has not advanced, the client automatically runs this check on the next operation using
-`eth_getBlockByNumber("finalized", false)` and a canonical `eth_call` pinned to that finalized block hash.
-It releases the expired reservation only when both conditions hold and fails closed on RPC errors or a
+`eth_getBlockByNumber("finalized", false)`, a canonical `eth_call` pinned to that block's hash, and one at `latest`.
+It releases the expired reservation only when all three conditions hold and fails closed on RPC errors or a
 changed nonce, including one that changes during the check. Manual verification remains necessary across
 process restarts or for unverified contracts.
 Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
