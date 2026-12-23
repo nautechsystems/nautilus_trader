@@ -35,9 +35,10 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed, InstrumentResponse,
-            InstrumentsResponse, OptionChainReferencePriceResponse, RequestBars,
-            RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
+            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed,
+            FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
+            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
+            RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
             SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
             SubscribeInstrument, SubscribeInstrumentStatus, SubscribeInstruments,
@@ -247,8 +248,35 @@ impl DeribitDataClient {
     where
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     {
+        self.spawn_request_task(
+            description,
+            request_id,
+            move |cancelled| async move {
+                tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit {description} cancelled")),
+                    result = request => result,
+                }
+            },
+            publication_lock,
+            respond,
+        )
+    }
+
+    fn spawn_request_task<T, F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl FnOnce(CancellationToken) -> F,
+        publication_lock: Option<Arc<Mutex<()>>>,
+        respond: impl FnOnce(T) -> anyhow::Result<DataResponse> + Send + 'static,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
         let tasks = self.command_tasks.spawner()?;
         let cancelled = tasks.cancellation_token();
+        let request = request(cancelled.clone());
 
         // Retain ownership until submission decides whether a dropped task owes a completion
         let completion = Arc::new(RequestCompletion {
@@ -262,11 +290,7 @@ impl DeribitDataClient {
         let task_completion = Arc::clone(&completion);
 
         tasks.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit {description} cancelled")),
-                result = request => result,
-            };
+            let result = request.await;
 
             // Serialize instrument responses with refresh updates on the same event channel
             let publication = publication_lock.as_ref().filter(|_| result.is_ok());
@@ -2173,9 +2197,10 @@ impl DataClient for DeribitDataClient {
                     params,
                 );
 
+                let response = DataResponse::Instruments(response);
                 match failure {
-                    Some(reason) => Err(PartialInstruments { reason, response }.into()),
-                    None => Ok(DataResponse::Instruments(response)),
+                    Some(reason) => Err(PartialResponse { reason, response }.into()),
+                    None => Ok(response),
                 }
             };
 
@@ -2298,6 +2323,56 @@ impl DataClient for DeribitDataClient {
 
             Ok(DataResponse::Trades(response))
         })
+    }
+
+    fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
+        let instrument_id = request.single_instrument_id()?;
+        let http_client = self.http_client.clone();
+        let start = request.start;
+        let end = request.end;
+        let limit = request.limit;
+        let request_id = request.request_id;
+        let client_id = request.client_id.unwrap_or(self.client_id);
+        let params = request.params;
+        let clock = self.clock;
+
+        self.spawn_request_task(
+            "funding rates request",
+            request_id,
+            move |cancelled| async move {
+                let (rates, result) = http_client
+                    .request_funding_rates(instrument_id, start, end, limit, &cancelled)
+                    .await;
+
+                let result = result.with_context(|| {
+                    format!("failed to request Deribit funding rates for {instrument_id}")
+                });
+
+                let has_rates = !rates.is_empty();
+                let response = DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    rates,
+                    datetime_to_unix_nanos(start),
+                    datetime_to_unix_nanos(end),
+                    clock.get_time_ns(),
+                    params,
+                ));
+
+                match result {
+                    Ok(()) => Ok(response),
+                    Err(e) if has_rates => Err(PartialResponse {
+                        reason: format!("{e:#}"),
+                        response,
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }
+            },
+            None,
+            Ok,
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -2494,9 +2569,9 @@ impl DataClient for DeribitDataClient {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
-struct PartialInstruments {
+struct PartialResponse {
     reason: String,
-    response: InstrumentsResponse,
+    response: DataResponse,
 }
 
 struct RequestCompletion {
@@ -2516,9 +2591,9 @@ impl RequestCompletion {
             Err(e) => {
                 let reason = format!("{e:#}");
                 let response = e
-                    .downcast::<PartialInstruments>()
+                    .downcast::<PartialResponse>()
                     .ok()
-                    .map(|partial| DataResponse::Instruments(partial.response));
+                    .map(|partial| partial.response);
                 DataEvent::RequestFailed(DataRequestFailed {
                     request_id: self.request_id,
                     reason,

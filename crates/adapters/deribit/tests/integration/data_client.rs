@@ -19,6 +19,8 @@
 //! parsing to event emission via the data event channel.
 
 use std::{
+    borrow::Cow,
+    collections::VecDeque,
     future::Future,
     net::SocketAddr,
     num::NonZeroUsize,
@@ -57,10 +59,11 @@ use nautilus_common::{
         DataEvent, DataResponse, SystemEvent,
         data::{
             InstrumentResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
-            RequestInstrument, RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates,
-            SubscribeIndexPrices, SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes,
-            SubscribeTrades, SubscriptionError, UnsubscribeTrades,
+            RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -76,9 +79,9 @@ use nautilus_live::{
     node::{LiveNode, LiveNodeHandle},
 };
 use nautilus_model::{
-    data::{Bar, BarType, CustomData, Data, DataType, TradeTick},
+    data::{Bar, BarType, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
     enums::BookType,
-    identifiers::{InstrumentId, OptionSeriesId, TraderId},
+    identifiers::{ClientId, InstrumentId, OptionSeriesId, TraderId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -231,6 +234,8 @@ struct TestServerState {
     get_instrument_request_count: Arc<AtomicUsize>,
     chart_request: Arc<Mutex<Option<GetTradingViewChartDataParams>>>,
     chart_ticks: Arc<Mutex<Option<Vec<u64>>>>,
+    funding_history_requests: Arc<Mutex<Vec<Value>>>,
+    funding_history_responses: Arc<Mutex<VecDeque<FundingHistoryResponse>>>,
     response_overrides: Arc<Mutex<AHashMap<&'static str, Value>>>,
     ticker_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -249,6 +254,15 @@ struct TestServerState {
     hold_ws_upgrades: Arc<AtomicBool>,
     ws_upgrade_attempts: Arc<AtomicUsize>,
     fail_auth: Arc<AtomicBool>,
+}
+
+enum FundingHistoryResponse {
+    Ready(Cow<'static, str>),
+    Held {
+        body: &'static str,
+        started: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
 }
 
 #[derive(Default)]
@@ -309,6 +323,12 @@ async fn handle_jsonrpc_request(
     let id = request.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
     let params = request.get("params").cloned();
 
+    if method == "public/get_instrument" {
+        state
+            .get_instrument_request_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     if let Some(mut response) = state.response_overrides.lock().get(method).cloned() {
         response["id"] = json!(id);
         return Json(response).into_response();
@@ -321,6 +341,29 @@ async fn handle_jsonrpc_request(
             let mut data = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
             data["id"] = json!(id);
             Json(data).into_response()
+        }
+        "public/get_funding_rate_history" => {
+            state.funding_history_requests.lock().push(params.unwrap());
+            let response = state
+                .funding_history_responses
+                .lock()
+                .pop_front()
+                .expect("funding history response must be configured");
+
+            let body = match response {
+                FundingHistoryResponse::Ready(body) => body,
+                FundingHistoryResponse::Held {
+                    body,
+                    started,
+                    release,
+                } => {
+                    let _ = started.send(());
+                    let _ = release.await;
+                    body.into()
+                }
+            };
+
+            ([("content-type", "application/json")], body).into_response()
         }
         "public/get_tradingview_chart_data" => handle_chart_data(&state, id, params),
         "public/get_order_book" => {
@@ -351,10 +394,6 @@ async fn handle_jsonrpc_request(
             Json(response).into_response()
         }
         "public/get_instrument" => {
-            state
-                .get_instrument_request_count
-                .fetch_add(1, Ordering::Relaxed);
-
             if state.fail_get_instrument.load(Ordering::Relaxed) {
                 return Json(json!({
                     "jsonrpc": "2.0",
@@ -3532,6 +3571,10 @@ async fn test_data_client_request_data_rejects_unsupported_custom_type() {
     "public/get_tradingview_chart_data",
     "failed to request Deribit bars for BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL"
 )]
+#[case::funding(
+    "public/get_funding_rate_history",
+    "failed to request Deribit funding rates for BTC-PERPETUAL.DERIBIT"
+)]
 #[case::summaries(
     "public/get_book_summary_by_currency",
     "failed to request Deribit book summaries for BTC/option"
@@ -3578,6 +3621,7 @@ async fn test_data_client_request_market_data_completion(
                 "volume": [],
                 "cost": [],
             }),
+            "public/get_funding_rate_history" => json!([]),
             "public/get_book_summary_by_currency" => json!([]),
             _ => unreachable!("unexpected market data method {method}"),
         };
@@ -3624,6 +3668,18 @@ async fn test_data_client_request_market_data_completion(
             ts,
             Some(params.clone()),
         )),
+        "public/get_funding_rate_history" => {
+            client.request_funding_rates(RequestFundingRates::new(
+                instrument_id,
+                Some(start),
+                Some(end),
+                Some(NonZeroUsize::MIN),
+                Some(client_id),
+                request_id,
+                ts,
+                Some(params.clone()),
+            ))
+        }
         "public/get_book_summary_by_currency" => client.request_data(RequestCustomData::new(
             client_id,
             book_summary_data_type("btc", "option"),
@@ -3703,6 +3759,10 @@ async fn test_data_client_request_market_data_completion(
             assert_eq!(response.bar_type, bar_type);
             assert_eq!(response.data.len(), 0);
         }
+        ("public/get_funding_rate_history", DataResponse::FundingRates(response)) => {
+            assert_eq!(response.instrument_id, instrument_id);
+            assert!(response.data.is_empty());
+        }
         ("public/get_book_summary_by_currency", DataResponse::Data(response)) => {
             assert_eq!(response.venue, Some(*DERIBIT_VENUE));
             assert_eq!(response.data_type.identifier(), Some("BTC:option"));
@@ -3711,6 +3771,420 @@ async fn test_data_client_request_market_data_completion(
         }
         _ => panic!("unexpected {method} payload: {response:?}"),
     }
+}
+
+const FUNDING_HISTORY: &str = include_str!("../../test_data/http_get_funding_rate_history.json");
+const FUNDING_TIMESTAMPS_MS: [u64; 5] = [
+    1_797_429_600_000,
+    1_797_433_200_000,
+    1_797_436_800_000,
+    1_797_440_400_000,
+    1_797_444_000_000,
+];
+
+fn funding_time(index: usize) -> jiff::Timestamp {
+    UnixNanos::from_millis(FUNDING_TIMESTAMPS_MS[index]).to_datetime_utc()
+}
+
+async fn start_funding_history_client(
+    instrument_id: InstrumentId,
+) -> (
+    DeribitDataClient,
+    TestServerState,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let instrument = client
+        .http_client
+        .request_instrument(instrument_id)
+        .await
+        .unwrap();
+    client.http_client.cache_instruments(&[instrument]);
+
+    (client, state, rx)
+}
+
+#[track_caller]
+fn assert_funding_history_rows(
+    rates: &[FundingRateUpdate],
+    instrument_id: InstrumentId,
+    indices: &[usize],
+) {
+    let expected_rates = [
+        dec!(0.0000024511259515276417),
+        dec!(0.000000044472219031781626),
+        dec!(-0.000007445000009408704),
+        dec!(-0.000007398648460473693),
+        dec!(-0.0000004938694999806444),
+    ];
+
+    assert_eq!(rates.len(), indices.len());
+
+    for (rate, &index) in rates.iter().zip(indices) {
+        let expected_time = UnixNanos::from_millis(FUNDING_TIMESTAMPS_MS[index]);
+        assert_eq!(rate.instrument_id, instrument_id);
+        assert_eq!(rate.rate, expected_rates[index]);
+        assert_eq!(rate.interval, None);
+        assert_eq!(rate.next_funding_ns, None);
+        assert_eq!(rate.ts_event, expected_time);
+        assert_eq!(rate.ts_init, expected_time);
+    }
+}
+
+#[rstest]
+#[case::inclusive(Some(funding_time(0)), funding_time(4), None, Some(FUNDING_TIMESTAMPS_MS[0] - 1), &[0, 1, 2, 3, 4])]
+#[case::fractional(
+    Some(funding_time(0) + jiff::SignedDuration::from_nanos(1)),
+    funding_time(4) - jiff::SignedDuration::from_nanos(1),
+    None,
+    Some(FUNDING_TIMESTAMPS_MS[0]),
+    &[1, 2, 3],
+)]
+#[case::capped(
+    Some(funding_time(0) + jiff::SignedDuration::from_nanos(1)),
+    funding_time(4) - jiff::SignedDuration::from_nanos(1),
+    Some(2),
+    Some(FUNDING_TIMESTAMPS_MS[0]),
+    &[2, 3],
+)]
+#[case::exact(Some(funding_time(1)), funding_time(1), None, Some(FUNDING_TIMESTAMPS_MS[1] - 1), &[1])]
+#[case::default_start(None, funding_time(4), Some(40), Some(FUNDING_TIMESTAMPS_MS[3] - 1), &[3, 4])]
+#[case::no_whole_millisecond(
+    Some(funding_time(1) + jiff::SignedDuration::from_nanos(1)),
+    funding_time(1) + jiff::SignedDuration::from_nanos(2),
+    None,
+    None,
+    &[],
+)]
+#[tokio::test]
+async fn test_data_client_request_funding_rates_bounds(
+    #[case] start: Option<jiff::Timestamp>,
+    #[case] end: jiff::Timestamp,
+    #[case] limit: Option<usize>,
+    #[case] wire_start: Option<u64>,
+    #[case] expected: &[usize],
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_funding_history_client(instrument_id).await;
+    state
+        .funding_history_responses
+        .lock()
+        .push_back(FundingHistoryResponse::Ready(FUNDING_HISTORY.into()));
+
+    let request_id = UUID4::new();
+    let client_id = ClientId::from("HISTORICAL");
+    let params = Params::new([("request_tag".to_string(), json!("funding"))].into());
+    let before = client.clock.get_time_ns();
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            start,
+            Some(end),
+            limit.and_then(NonZeroUsize::new),
+            Some(client_id),
+            request_id,
+            UnixNanos::from(42),
+            Some(params.clone()),
+        ))
+        .unwrap();
+
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::Response(DataResponse::FundingRates(response))] = events.as_slice() else {
+        panic!("expected one funding history response, was {events:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, start.map(UnixNanos::from));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.params, Some(params));
+    assert!((before..=client.clock.get_time_ns()).contains(&response.ts_init));
+    assert_funding_history_rows(&response.data, instrument_id, expected);
+
+    let expected_requests = wire_start.map(|start| {
+        json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "start_timestamp": start,
+            "end_timestamp": end.as_millisecond(),
+        })
+    });
+
+    assert_eq!(
+        state.funding_history_requests.lock().as_slice(),
+        expected_requests.as_slice()
+    );
+}
+
+#[derive(Clone, Copy)]
+enum FundingListing {
+    Created(u64),
+    Unavailable,
+}
+
+#[rstest]
+#[case::full_range(funding_time(0), None, None, false, Some(FUNDING_TIMESTAMPS_MS[0] - 1), &[0, 1, 2, 3, 4])]
+#[case::limit_across_windows(jiff::Timestamp::UNIX_EPOCH, Some(4), None, false, Some(1_794_758_400_000), &[1, 2, 3, 4])]
+#[case::limit_in_first_window(funding_time(0), Some(1), None, false, None, &[4])]
+#[case::partial_on_earlier_failure(funding_time(0), None, None, true, Some(FUNDING_TIMESTAMPS_MS[0] - 1), &[3, 4])]
+#[case::stop_at_creation(jiff::Timestamp::UNIX_EPOCH, None, Some(FundingListing::Created(FUNDING_TIMESTAMPS_MS[1])), false, Some(FUNDING_TIMESTAMPS_MS[1] - 1), &[1, 2])]
+#[case::definition_unavailable(funding_time(0), None, Some(FundingListing::Unavailable), false, Some(FUNDING_TIMESTAMPS_MS[0] - 1), &[0, 1, 2])]
+#[tokio::test]
+async fn test_data_client_request_funding_rates_windows(
+    #[case] start: jiff::Timestamp,
+    #[case] limit: Option<usize>,
+    #[case] listing: Option<FundingListing>,
+    #[case] fail_earlier: bool,
+    #[case] earlier_start_ms: Option<u64>,
+    #[case] expected: &[usize],
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_funding_history_client(instrument_id).await;
+
+    if let Some(FundingListing::Created(creation_ms)) = listing {
+        let mut definition = load_json("http_get_instrument.json");
+        definition["result"]["creation_timestamp"] = json!(creation_ms);
+        state
+            .response_overrides
+            .lock()
+            .insert("public/get_instrument", definition);
+    }
+
+    let definition_unavailable = matches!(listing, Some(FundingListing::Unavailable));
+    state
+        .fail_get_instrument
+        .store(definition_unavailable, Ordering::Relaxed);
+
+    // Give populated windows the same observations to exercise their shared boundary
+    let latest_response = if listing.is_some() {
+        json!({ "jsonrpc": "2.0", "result": [] }).to_string().into()
+    } else {
+        FUNDING_HISTORY.into()
+    };
+
+    let venue_error = json!({
+        "jsonrpc": "2.0",
+        "error": { "code": 13020, "message": "Instrument is not available" },
+    })
+    .to_string();
+
+    let earlier_response = if fail_earlier {
+        venue_error.clone().into()
+    } else {
+        FUNDING_HISTORY.into()
+    };
+
+    state.funding_history_responses.lock().extend(
+        [latest_response, earlier_response, venue_error.into()].map(FundingHistoryResponse::Ready),
+    );
+
+    let cutoff = funding_time(2);
+    let end = cutoff + jiff::SignedDuration::from_hours(31 * 24);
+    let request_id = UUID4::new();
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            Some(start),
+            Some(end),
+            limit.and_then(NonZeroUsize::new),
+            None,
+            request_id,
+            UnixNanos::from(42),
+            None,
+        ))
+        .unwrap();
+
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let response = match (fail_earlier, events.as_slice()) {
+        (false, [DataEvent::Response(DataResponse::FundingRates(response))]) => response,
+        (true, [DataEvent::RequestFailed(failure)]) => {
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(
+                failure.reason,
+                "failed to request Deribit funding rates for BTC-PERPETUAL.DERIBIT: Deribit error 13020: Instrument is not available"
+            );
+
+            let Some(DataResponse::FundingRates(response)) = &failure.response else {
+                panic!("expected a partial funding history response");
+            };
+
+            response
+        }
+        _ => panic!("expected one funding history completion, was {events:?}"),
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *DERIBIT_CLIENT_ID);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.params, None);
+    assert_funding_history_rows(&response.data, instrument_id, expected);
+
+    let mut requests = vec![json!({
+        "instrument_name": "BTC-PERPETUAL",
+        "start_timestamp": cutoff.as_millisecond(),
+        "end_timestamp": end.as_millisecond(),
+    })];
+
+    if let Some(earlier_start_ms) = earlier_start_ms {
+        requests.push(json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "start_timestamp": earlier_start_ms,
+            "end_timestamp": cutoff.as_millisecond(),
+        }));
+    }
+
+    assert_eq!(*state.funding_history_requests.lock(), requests);
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        1 + usize::from(listing.is_some())
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_funding_rates_preserves_partial_on_stop() {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (mut client, state, mut rx) = start_funding_history_client(instrument_id).await;
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    state.funding_history_responses.lock().extend([
+        FundingHistoryResponse::Ready(FUNDING_HISTORY.into()),
+        FundingHistoryResponse::Held {
+            body: FUNDING_HISTORY,
+            started,
+            release: gate,
+        },
+    ]);
+
+    let start = funding_time(0);
+    let end = funding_time(2) + jiff::SignedDuration::from_hours(31 * 24);
+    let request_id = UUID4::new();
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            Some(start),
+            Some(end),
+            None,
+            None,
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    client.stop().unwrap();
+    client.disconnect().await.unwrap();
+    let _ = release.send(());
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one cancelled funding history request, was {events:?}");
+    };
+
+    let Some(DataResponse::FundingRates(response)) = &failure.response else {
+        panic!("cancelled funding request lost its prior page");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        "failed to request Deribit funding rates for BTC-PERPETUAL.DERIBIT: funding rates request cancelled"
+    );
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *DERIBIT_CLIENT_ID);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.params, None);
+    assert_funding_history_rows(&response.data, instrument_id, &[3, 4]);
+}
+
+#[rstest]
+#[case::non_perpetual(
+    "BTC-27DEC24-100000-C.DERIBIT",
+    "BTC-27DEC24-100000-C.DERIBIT",
+    None,
+    "Funding rates are only available for perpetual instruments: BTC-27DEC24-100000-C.DERIBIT"
+)]
+#[case::inverted(
+    "BTC-PERPETUAL.DERIBIT",
+    "BTC-PERPETUAL.DERIBIT",
+    Some((funding_time(1), funding_time(0))),
+    "Invalid time range: start=2026-12-16T15:00:00Z end=2026-12-16T14:00:00Z",
+)]
+#[case::wrong_venue(
+    "BTC-PERPETUAL.DERIBIT",
+    "BTC-PERPETUAL.OTHER",
+    None,
+    "instrument not found in cache: BTC-PERPETUAL.OTHER"
+)]
+#[tokio::test]
+async fn test_data_client_request_funding_rates_rejects_invalid_input(
+    #[case] cached_id: &str,
+    #[case] requested_id: &str,
+    #[case] bounds: Option<(jiff::Timestamp, jiff::Timestamp)>,
+    #[case] reason: &str,
+) {
+    let instrument_id = InstrumentId::from(requested_id);
+    let (client, state, mut rx) = start_funding_history_client(InstrumentId::from(cached_id)).await;
+    state
+        .funding_history_responses
+        .lock()
+        .push_back(FundingHistoryResponse::Ready(FUNDING_HISTORY.into()));
+
+    let request_id = UUID4::new();
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            bounds.map(|(start, _)| start),
+            bounds.map(|(_, end)| end),
+            None,
+            None,
+            request_id,
+            UnixNanos::from(42),
+            None,
+        ))
+        .unwrap();
+
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one funding history failure, was {events:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        format!("failed to request Deribit funding rates for {instrument_id}: {reason}")
+    );
+    assert!(failure.response.is_none());
+    assert!(state.funding_history_requests.lock().is_empty());
 }
 
 #[rstest]

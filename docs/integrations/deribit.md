@@ -354,14 +354,16 @@ Order book data remains available.
 | Instruments                  | `public/get_instruments`                        | Scoped to the configured `product_types`.           |
 | Trades                       | `public/get_last_trades_by_instrument_and_time` | Accepts combo instrument names.                     |
 | Bars                         | `public/get_tradingview_chart_data`             | See [Bars](#bars).                                  |
+| Funding rates                | `public/get_funding_rate_history`               | See [Funding rates](#funding-rates).                |
 | Book snapshot                | `public/get_order_book`                         | Requires the instrument in the client cache.        |
 | Option-chain reference price | `public/ticker`                                 | Used internally to bootstrap dynamic strike ranges. |
 | `DeribitBookSummary`         | `public/get_book_summary_by_currency`           | Custom data; see [Book summaries](#book-summaries). |
 
-The adapter completes each accepted instrument lookup, bulk instrument request, trade request, bar
-request, book snapshot, and book summary request once with its original request ID. If a lookup for a
+The adapter completes each accepted request for instruments (single or bulk), trades, bars, funding
+rates, book snapshots, and book summaries once with its original request ID. If a lookup for a
 configured product type fails, the bulk instrument response carries any usable instruments in `data`
-along with `failure_reason`. See [Historical completion](../concepts/actors.md#historical-completion).
+along with `failure_reason`.
+See [Historical completion](../concepts/actors.md#historical-completion).
 
 ### Notification coalescing
 
@@ -559,9 +561,27 @@ credentials and continuous flow, so the live harness does not cover them.
 
 ## Funding rates
 
-Deribit exchanges funding continuously (every few seconds) rather than at fixed intervals
-like most other exchanges. The `interval` field on `FundingRateUpdate` is `None` for
-Deribit because this continuous model does not map to a discrete period.
+Deribit exchanges funding continuously, so live and historical `FundingRateUpdate` values leave
+`interval` and `next_funding_ns` unset.
+See [Deribit funding specifications](https://support.deribit.com/hc/en-us/articles/31424939178397-Funding-Specifications).
+
+Call `request_funding_rates()` for a loaded perpetual. Historical rows use Deribit's hourly
+`interest_1h` for `rate`. The adapter converts the venue observation time from milliseconds to
+nanoseconds for both `ts_event` and `ts_init`. Deribit reports the rolling eight-hour value
+separately in `interest_8h`.
+See [Deribit funding history API](https://docs.deribit.com/api-reference/market-data/public-get_funding_rate_history).
+
+- Both time bounds are inclusive. If you omit `end`, it defaults to the time the adapter starts
+  the request. If you omit `start`, it defaults to one hour before the effective end.
+- `limit` keeps the newest eligible rows. The callback returns rows in chronological order.
+- The adapter reads windows of up to 31 days, newest first, and stops once it can satisfy the limit.
+
+Use `on_funding_rate()` for current `interest` updates and `on_historical_funding_rates()` for hourly
+history. `cache.funding_rate(instrument_id)` returns the last inserted value, which can be an older
+hourly observation after a history request.
+
+If a history request fails or is canceled after collecting rows, `on_historical_funding_rates()`
+receives those rows before `on_data_response()` reports `failure_reason`.
 
 ## Deribit specific data
 
