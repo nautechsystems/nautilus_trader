@@ -1183,9 +1183,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         log::info!("Stopping Hyperliquid execution client");
 
+        self.ws_client.begin_shutdown();
         self.session_tasks.abort();
         self.abort_pending_tasks();
-        self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
         self.core.clear_session_established();
@@ -2429,6 +2429,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
             self.session_tasks.start_generation().map_err(|e| {
                 anyhow::anyhow!("Failed to start Hyperliquid execution session generation: {e}")
             })?;
+
+            self.ws_client.clear_shutdown_signal();
         }
         let ws_client = self.ws_client.clone();
         let setup_guard =
@@ -6067,6 +6069,10 @@ mod tests {
                 HyperliquidExchangeTif, HyperliquidFill, HyperliquidOrderStatusEntry, PerpMeta,
             },
             parse::{create_instrument_from_def, parse_perp_instruments},
+        },
+        websocket::{
+            client::tests::end_transport,
+            handler::tests::{capture_logs, captured_logs},
         },
     };
 
@@ -10331,6 +10337,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unexpected_stream_end(true)]
+    #[case::requested_shutdown(false)]
+    #[tokio::test]
+    async fn test_execution_stream_end_after_restart(#[case] unexpected: bool) {
+        let _capture = capture_logs().await;
+        let clock: &'static AtomicTime =
+            Box::leak(Box::new(AtomicTime::new(false, UnixNanos::default())));
+        let app = Router::new()
+            .route("/info", post(bootstrap_info))
+            .route("/ws", get(|upgrade| bootstrap_ws(upgrade, false)))
+            .with_state(clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let timeout = Duration::from_secs(5);
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            *HYPERLIQUID_CLIENT_ID,
+            *HYPERLIQUID_VENUE,
+            OmsType::Netting,
+            AccountId::from("HYPERLIQUID-001"),
+            AccountType::Margin,
+            None,
+            cache.clone(),
+        );
+
+        let wallet = PrivateKeySigner::random();
+        let key = Zeroizing::new(format!("{:#x}", wallet.to_bytes()));
+
+        let config = HyperliquidExecutionClientConfig {
+            private_key: Some(SecretString::from(key.to_string())),
+            vault_address: Some(wallet.address().to_string()),
+            environment: HyperliquidEnvironment::Testnet,
+            base_url_http: Some(format!("http://{addr}/info")),
+            base_url_ws: Some(format!("ws://{addr}/ws")),
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(sender);
+        let mut client = HyperliquidExecutionClient::new(core, config).unwrap();
+        client.instruments_pending.take();
+        client.start().unwrap();
+
+        let register_account = async {
+            let ExecutionEvent::Account(state) = events.recv().await.unwrap() else {
+                panic!("expected initial account state");
+            };
+
+            let account = AccountAny::Margin(MarginAccount::new(state, true));
+            cache.borrow_mut().add_account(account).unwrap();
+        };
+
+        let (connected, ()) = tokio::time::timeout(timeout, async {
+            tokio::join!(client.connect(), register_account)
+        })
+        .await
+        .unwrap();
+
+        connected.unwrap();
+        wait_until_async(
+            || async { client.ws_client.subscription_count() == 4 },
+            timeout,
+        )
+        .await;
+        client.disconnect().await.unwrap();
+        assert!(!client.is_connected());
+
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        assert!(client.ws_client.is_active());
+
+        if unexpected {
+            end_transport(&client.ws_client, timeout).await;
+        }
+
+        client.disconnect().await.unwrap();
+        server.abort();
+
+        assert!(!client.is_connected());
+        assert_eq!(
+            captured_logs()
+                .iter()
+                .filter(|message| *message == "WebSocket stream ended unexpectedly")
+                .count(),
+            usize::from(unexpected),
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_reconnect_recovers_fills_during_account_bootstrap() {
         let frames: Value = load_test_data("ws_account_states.json");
@@ -10341,7 +10441,7 @@ mod tests {
         let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ts_start)));
         let app = Router::new()
             .route("/info", post(bootstrap_info))
-            .route("/ws", get(bootstrap_ws))
+            .route("/ws", get(|upgrade| bootstrap_ws(upgrade, true)))
             .with_state(clock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -10433,10 +10533,11 @@ mod tests {
         Json(response)
     }
 
-    async fn bootstrap_ws(upgrade: WebSocketUpgrade) -> Response {
-        upgrade.on_upgrade(|mut socket| async move {
-            let mut reconnected = false;
-
+    async fn bootstrap_ws(
+        upgrade: WebSocketUpgrade,
+        mut reconnect_on_user_events: bool,
+    ) -> Response {
+        upgrade.on_upgrade(move |mut socket| async move {
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap();
                 if request["method"] != "subscribe" {
@@ -10453,8 +10554,8 @@ mod tests {
                     .await
                     .unwrap();
 
-                if !reconnected && subscription["type"] == "userEvents" {
-                    reconnected = true;
+                if reconnect_on_user_events && subscription["type"] == "userEvents" {
+                    reconnect_on_user_events = false;
                     socket
                         .send(Message::Text(RECONNECTED.into()))
                         .await
@@ -10491,7 +10592,7 @@ mod tests {
     async fn test_overdue_cancel_waits_for_reconnect_notification() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = Router::new().route("/ws", get(bootstrap_ws));
+        let app = Router::new().route("/ws", get(|upgrade| bootstrap_ws(upgrade, true)));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let connected = Arc::new(tokio::sync::Notify::new());
         let (publish, publication) = std::sync::mpsc::sync_channel(1);

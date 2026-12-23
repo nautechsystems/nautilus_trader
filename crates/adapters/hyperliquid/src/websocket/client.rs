@@ -718,6 +718,10 @@ impl HyperliquidWebSocketClient {
         self.signal.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn clear_shutdown_signal(&self) {
+        self.signal.store(false, Ordering::Relaxed);
+    }
+
     /// Replaces state owned by a terminated WebSocket generation.
     ///
     /// This must run only after the handler task has stopped. Replacing the
@@ -744,7 +748,7 @@ impl HyperliquidWebSocketClient {
         }
         self.connection_mode
             .store(Arc::new(AtomicU8::new(ConnectionMode::Closed as u8)));
-        self.signal.store(false, Ordering::Relaxed);
+        self.clear_shutdown_signal();
     }
 
     /// Disconnects the WebSocket connection.
@@ -3215,6 +3219,18 @@ pub(crate) mod tests {
         },
         websocket::handler::subscription_to_key,
     };
+
+    pub(crate) async fn end_transport(client: &HyperliquidWebSocketClient, timeout: Duration) {
+        client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Closed.as_u8(), Ordering::Release);
+        nautilus_common::testing::wait_until_async(
+            || async { client.task_handle.is_finished() },
+            timeout,
+        )
+        .await;
+    }
 
     #[rstest]
     #[case::zero("0.0", None)]

@@ -2333,7 +2333,7 @@ fn serialize_request(request: &HyperliquidWsRequest) -> Result<String, Hyperliqu
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::{
         collections::VecDeque,
         sync::{
@@ -4552,7 +4552,7 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::websocket) async fn capture_logs() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(crate) async fn capture_logs() -> tokio::sync::MutexGuard<'static, ()> {
         let guard = LOG_LOCK.lock().await;
         LOG_INSTALL.call_once(|| {
             log::set_logger(&LOG_CAPTURE).expect("test logger already installed");
@@ -4563,7 +4563,7 @@ pub(super) mod tests {
         guard
     }
 
-    pub(in crate::websocket) fn captured_logs() -> Vec<String> {
+    pub(crate) fn captured_logs() -> Vec<String> {
         LOG_CAPTURE.messages()
     }
 
