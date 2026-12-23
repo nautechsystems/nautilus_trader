@@ -1313,11 +1313,24 @@ impl OKXHttpClient {
         })
     }
 
-    /// Cancels all open orders for an instrument via HTTP.
+    /// Submits HTTP cancellation requests for pending regular or spread orders on an instrument.
+    ///
+    /// Routes spread instruments to `Self.cancel_all_spread_orders`. For other
+    /// instruments, looks up the cached instrument and reads its pending regular orders
+    /// in one paginated pass before sending sequential batches of up to 20.
+    /// After each full group of 300 orders, waits two seconds from the last acknowledgment
+    /// before sending the next batch.
+    ///
+    /// Returns per-order responses in batch response order, including rejected items
+    /// from partially successful batches. Check each `s_code` for its request outcome
+    /// and query order state to confirm cancellation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if instrument validation or a request fails.
+    ///
+    /// Stops at the first request error and discards accumulated responses. Any batch
+    /// already attempted, including the batch that returned the error, may have reached OKX.
     #[pyo3(name = "cancel_all_orders")]
     fn py_cancel_all_orders<'py>(
         &self,

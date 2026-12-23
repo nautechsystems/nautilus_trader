@@ -18,6 +18,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicI64, AtomicUsize, Ordering},
@@ -29,7 +30,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::Query,
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header::RETRY_AFTER},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header::RETRY_AFTER},
     response::{IntoResponse, Json},
     routing::{get, post},
 };
@@ -4678,6 +4679,387 @@ async fn test_http_get_order_algo_history_returns_data() {
     assert!(!orders.is_empty());
     assert_eq!(orders[0].algo_id, "987654321");
     assert_eq!(orders[0].state, OKXAlgoOrderStatus::Effective);
+}
+
+#[rstest]
+#[case::empty(0, &[], false)]
+#[case::one(1, &[1], false)]
+#[case::split(21, &[20, 1], false)]
+#[case::later_failure(101, &[20, 20], true)]
+#[case::full_window(300, &[20; 15], false)]
+#[case::next_window(320, &[20; 16], false)]
+#[case::last_batch_before_wait_fails(320, &[20; 15], true)]
+#[tokio::test]
+async fn test_http_cancel_all_orders_batches_pending_snapshot(
+    #[case] order_count: usize,
+    #[case] batch_sizes: &[usize],
+    #[case] later_failure: bool,
+) {
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let symbol = instrument_id.symbol.as_str();
+    let CancelAllWireFixture {
+        expected_wire,
+        replies,
+        expected_results,
+    } = cancel_all_wire_fixture(symbol, order_count, batch_sizes, later_failure);
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let requests = Arc::clone(&captured);
+    let replies = Arc::new(replies);
+
+    let router = Router::new().fallback(
+        move |method: Method,
+              uri: Uri,
+              Query(params): Query<HashMap<String, String>>,
+              body: Bytes| {
+            let requests = Arc::clone(&requests);
+            let replies = Arc::clone(&replies);
+
+            async move {
+                let body = if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                };
+
+                let mut requests = requests.lock().await;
+
+                let index = requests.len();
+                let reply = replies.get(index).cloned().unwrap_or((
+                    StatusCode::BAD_REQUEST,
+                    r#"{"code":"51000","msg":"Unexpected request","data":[]}"#.to_string(),
+                ));
+                requests.push((method, uri.path().to_string(), params, body));
+                reply
+            }
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = OKXHttpClient::with_credentials(
+        Some("test_key".into()),
+        Some("test_secret".into()),
+        Some("test_passphrase".into()),
+        Some(format!("http://{addr}")),
+        2,
+        3,
+        1,
+        1,
+        OKXEnvironment::Live,
+        None,
+    )
+    .unwrap();
+    client.cache_instruments(&load_swap_instruments_any());
+
+    let result = client.cancel_all_orders(instrument_id).await;
+    server.abort();
+
+    assert_eq!(*captured.lock().await, expected_wire);
+
+    if later_failure {
+        let error = result.unwrap_err();
+        assert!(matches!(
+            &error,
+            OKXHttpError::RetryableStatus { status, body, retry_after }
+                if status.as_u16() == 503 && body == CANCEL_ALL_TEST_FAILURE && retry_after.is_none()
+        ));
+        assert_eq!(
+            classify_okx_http_failure(&error),
+            CommandFailure::Ambiguous(error.to_string())
+        );
+    } else {
+        assert_eq!(
+            serde_json::to_value(result.unwrap()).unwrap(),
+            json!(expected_results)
+        );
+    }
+}
+
+const CANCEL_ALL_TEST_FAILURE: &str = "later cancellation unavailable";
+
+struct CancelAllWireFixture {
+    expected_wire: Vec<(Method, String, HashMap<String, String>, Value)>,
+    replies: Vec<(StatusCode, String)>,
+    expected_results: Vec<Value>,
+}
+
+fn cancel_all_wire_fixture(
+    symbol: &str,
+    order_count: usize,
+    batch_sizes: &[usize],
+    later_failure: bool,
+) -> CancelAllWireFixture {
+    let (orders, cancel_requests) = cancel_all_orders_fixtures(symbol, order_count);
+
+    let pending_path = "/api/v5/trade/orders-pending";
+    let cancel_path = "/api/v5/trade/cancel-batch-orders";
+    let mut expected_wire = Vec::new();
+    let mut replies = Vec::new();
+    let mut pending_params = HashMap::from([
+        ("instType".to_string(), "SWAP".to_string()),
+        ("instId".to_string(), symbol.to_string()),
+    ]);
+
+    for start in (0..=order_count).step_by(100) {
+        if start > 0 {
+            pending_params.insert("after".to_string(), (10_001 - start).to_string());
+        }
+
+        expected_wire.push((
+            Method::GET,
+            pending_path.to_string(),
+            pending_params.clone(),
+            Value::Null,
+        ));
+        replies.push((
+            StatusCode::OK,
+            okx_response(&orders[start..(start + 100).min(order_count)]).to_string(),
+        ));
+    }
+
+    let mut expected_results = Vec::new();
+    let mut start = 0;
+    for (batch, &size) in batch_sizes.iter().enumerate() {
+        let end = start + size;
+        expected_wire.push((
+            Method::POST,
+            cancel_path.to_string(),
+            HashMap::new(),
+            json!(cancel_requests[start..end]),
+        ));
+
+        if later_failure && batch + 1 == batch_sizes.len() {
+            replies.push((
+                StatusCode::SERVICE_UNAVAILABLE,
+                CANCEL_ALL_TEST_FAILURE.to_string(),
+            ));
+        } else {
+            let results = cancel_all_response_items(&orders, start..end);
+
+            let code = if (start..end).contains(&1) { "2" } else { "0" };
+            replies.push((
+                StatusCode::OK,
+                json!({"code": code, "msg": "", "data": results}).to_string(),
+            ));
+            expected_results.extend(results);
+        }
+
+        start = end;
+    }
+
+    CancelAllWireFixture {
+        expected_wire,
+        replies,
+        expected_results,
+    }
+}
+
+fn cancel_all_orders_fixtures(symbol: &str, count: usize) -> (Vec<Value>, Vec<Value>) {
+    let fixture = &load_test_data("http_get_orders_pending.json")["data"][0];
+    (0..count)
+        .map(|index| {
+            let mut order = fixture.clone();
+            let client_id = format!("O-cancel-all-{index}");
+            order["clOrdId"] = json!(client_id);
+            let request = if index == 20 {
+                order["ordId"] = json!("");
+                json!({"instId": symbol, "clOrdId": client_id})
+            } else {
+                let venue_id = (10_000 - index).to_string();
+                order["ordId"] = json!(venue_id);
+                json!({"instId": symbol, "ordId": venue_id})
+            };
+
+            (order, request)
+        })
+        .unzip()
+}
+
+fn cancel_all_response_items(orders: &[Value], indices: Range<usize>) -> Vec<Value> {
+    indices
+        .rev()
+        .map(|index| {
+            let (code, message) = if index == 1 {
+                ("51400", "Order does not exist")
+            } else {
+                ("0", "")
+            };
+
+            json!({
+                "ordId": (10_000 - index).to_string(),
+                "clOrdId": orders[index]["clOrdId"],
+                "sCode": code,
+                "sMsg": message,
+                "ts": (1_700_000_000_000_u64 + index as u64).to_string(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "simulation", madsim))]
+mod cancel_all_dst {
+    use nautilus_common::live::dst::time;
+    use nautilus_network::dst::net::{TcpListener, TcpStream};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    use super::*;
+
+    const ACK_DELAY: Duration = Duration::from_millis(250);
+
+    #[rstest]
+    #[case::full_window(300, &[20; 15], false)]
+    #[case::next_window(320, &[20; 16], false)]
+    #[case::last_batch_before_wait_fails(320, &[20; 15], true)]
+    #[madsim::test]
+    async fn test_cancel_all_window_pacing(
+        #[case] order_count: usize,
+        #[case] batch_sizes: &[usize],
+        #[case] later_failure: bool,
+    ) {
+        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+        let fixture = cancel_all_wire_fixture(
+            instrument_id.symbol.as_str(),
+            order_count,
+            batch_sizes,
+            later_failure,
+        );
+
+        let address = "127.0.0.1:18070";
+        let listener = TcpListener::bind(address).await.unwrap();
+
+        let server = madsim::task::spawn(serve_cancel_all_fixture(
+            listener,
+            fixture.expected_wire,
+            fixture.replies,
+        ));
+
+        let client = OKXHttpClient::with_credentials(
+            Some("test_key".into()),
+            Some("test_secret".into()),
+            Some("test_passphrase".into()),
+            Some(format!("http://{address}")),
+            2,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        client.cache_instruments(&load_swap_instruments_any());
+
+        let result = client.cancel_all_orders(instrument_id).await;
+        let finished = time::Instant::now();
+        let send_times = time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let wait = Duration::from_secs(2);
+
+        assert_eq!(send_times.len(), batch_sizes.len());
+        let ack_delay = send_times[14].1 - send_times[14].0;
+        assert!((ACK_DELAY..ACK_DELAY + Duration::from_millis(1)).contains(&ack_delay));
+        assert!(finished - send_times.last().unwrap().1 < wait);
+
+        if send_times.len() > 15 {
+            let timer_gap = send_times[15].0 - send_times[14].1;
+            assert!(
+                (wait..wait + Duration::from_millis(100)).contains(&timer_gap),
+                "next batch arrived {timer_gap:?} after the previous acknowledgment"
+            );
+        }
+
+        if later_failure {
+            assert!(
+                matches!(result, Err(OKXHttpError::RetryableStatus { body, .. })
+                if body == CANCEL_ALL_TEST_FAILURE)
+            );
+        } else {
+            assert_eq!(
+                serde_json::to_value(result.unwrap()).unwrap(),
+                json!(fixture.expected_results)
+            );
+        }
+    }
+
+    async fn serve_cancel_all_fixture(
+        listener: TcpListener,
+        expected_wire: Vec<(Method, String, HashMap<String, String>, Value)>,
+        replies: Vec<(StatusCode, String)>,
+    ) -> Vec<(time::Instant, time::Instant)> {
+        let mut send_times = Vec::new();
+
+        for ((method, path, _, expected_body), (status, response)) in
+            expected_wire.into_iter().zip(replies)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_fixture_request(&mut stream, &method, &path, &expected_body).await;
+            let received = time::Instant::now();
+
+            if method == Method::POST && send_times.len() == 14 {
+                time::sleep(ACK_DELAY).await;
+            }
+
+            let acknowledged = time::Instant::now();
+            if method == Method::POST {
+                send_times.push((received, acknowledged));
+            }
+
+            let headers = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or(""),
+                response.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        send_times
+    }
+
+    async fn read_fixture_request(
+        stream: &mut TcpStream,
+        method: &Method,
+        path: &str,
+        expected_body: &Value,
+    ) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        let mut parts = line.split_whitespace();
+        assert_eq!(parts.next(), Some(method.as_str()));
+        assert_eq!(parts.next().unwrap().split('?').next(), Some(path));
+        let mut length = 0;
+
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+
+            if line == "\r\n" {
+                break;
+            }
+
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+
+        let actual = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+
+        assert_eq!(&actual, expected_body);
+    }
 }
 
 #[rstest]

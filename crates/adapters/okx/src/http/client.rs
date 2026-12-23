@@ -123,11 +123,12 @@ use super::{
 use crate::{
     common::{
         consts::{
-            OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_URL, OKX_NAUTILUS_BROKER_ID,
-            OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE, OKX_SUPPORTED_ORDER_TYPES,
-            okx_algo_target_currency, okx_market_target_currency, okx_reduce_only_wire_value,
-            spot_trade_quote_ccy_wire_value, validate_algo_trigger_type,
-            validate_order_time_in_force, validate_regular_order_params,
+            OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_CANCEL_BATCH_SIZE, OKX_HTTP_URL,
+            OKX_NAUTILUS_BROKER_ID, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
+            OKX_SUPPORTED_ORDER_TYPES, okx_algo_target_currency, okx_market_target_currency,
+            okx_reduce_only_wire_value, spot_trade_quote_ccy_wire_value,
+            validate_algo_trigger_type, validate_order_time_in_force,
+            validate_regular_order_params,
         },
         credential::Credential,
         enums::{
@@ -1055,6 +1056,9 @@ pub static OKX_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
 });
 
 const OKX_GLOBAL_RATE_KEY: &str = "okx:global";
+
+const OKX_HTTP_CANCEL_BATCHES_PER_WINDOW: usize = 300 / OKX_HTTP_CANCEL_BATCH_SIZE;
+const OKX_HTTP_CANCEL_WINDOW: Duration = Duration::from_secs(2);
 
 // OKX returns at most 100 records per page for order, fill, and algo endpoints
 const OKX_PAGE_SIZE: usize = 100;
@@ -6905,11 +6909,24 @@ impl OKXHttpClient {
         Ok(item)
     }
 
-    /// Cancels all open orders for an instrument via HTTP.
+    /// Submits HTTP cancellation requests for pending regular or spread orders on an instrument.
+    ///
+    /// Routes spread instruments to [`Self::cancel_all_spread_orders`]. For other
+    /// instruments, looks up the cached instrument and reads its pending regular orders
+    /// in one paginated pass before sending sequential batches of up to 20.
+    /// After each full group of 300 orders, waits two seconds from the last acknowledgment
+    /// before sending the next batch.
+    ///
+    /// Returns per-order responses in batch response order, including rejected items
+    /// from partially successful batches. Check each `s_code` for its request outcome
+    /// and query order state to confirm cancellation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if instrument validation or a request fails.
+    ///
+    /// Stops at the first request error and discards accumulated responses. Any batch
+    /// already attempted, including the batch that returned the error, may have reached OKX.
     pub async fn cancel_all_orders(
         &self,
         instrument_id: InstrumentId,
@@ -6936,26 +6953,36 @@ impl OKXHttpClient {
             .await
             .map_err(|e| OKXHttpError::ValidationError(e.to_string()))?;
 
-        let requests = pending
-            .items
-            .into_iter()
-            .map(|order| OKXCancelOrderRequest {
-                inst_id: order.inst_id.to_string(),
-                inst_id_code: None,
-                ord_id: if order.ord_id.is_empty() {
-                    None
-                } else {
-                    Some(order.ord_id.to_string())
-                },
-                cl_ord_id: if order.ord_id.is_empty() && !order.cl_ord_id.is_empty() {
-                    Some(order.cl_ord_id.to_string())
-                } else {
-                    None
-                },
-            })
-            .collect();
+        let mut responses = Vec::with_capacity(pending.items.len());
 
-        self.cancel_orders(requests).await
+        for (index, chunk) in pending.items.chunks(OKX_HTTP_CANCEL_BATCH_SIZE).enumerate() {
+            if index > 0 && index.is_multiple_of(OKX_HTTP_CANCEL_BATCHES_PER_WINDOW) {
+                tokio::select! {
+                    biased;
+                    () = self.cancellation_token().cancelled() => {}
+                    () = time::sleep(OKX_HTTP_CANCEL_WINDOW) => {}
+                }
+            }
+
+            let requests = chunk
+                .iter()
+                .map(|order| {
+                    let has_venue_order_id = !order.ord_id.is_empty();
+
+                    OKXCancelOrderRequest {
+                        inst_id: order.inst_id.to_string(),
+                        inst_id_code: None,
+                        ord_id: has_venue_order_id.then(|| order.ord_id.to_string()),
+                        cl_ord_id: (!has_venue_order_id && !order.cl_ord_id.is_empty())
+                            .then(|| order.cl_ord_id.to_string()),
+                    }
+                })
+                .collect();
+
+            responses.extend(self.cancel_orders(requests).await?);
+        }
+
+        Ok(responses)
     }
 
     /// Cancels multiple regular orders via HTTP in a single request.

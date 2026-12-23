@@ -34,7 +34,10 @@ use anyhow::Context;
 use nautilus_core::UUID4;
 use nautilus_okx::{
     common::{
-        consts::{OKX_NAUTILUS_BROKER_ID, OKX_SUCCESS_CODE, validate_okx_client_order_id},
+        consts::{
+            OKX_HTTP_CANCEL_BATCH_SIZE, OKX_NAUTILUS_BROKER_ID, OKX_SUCCESS_CODE,
+            validate_okx_client_order_id,
+        },
         enums::{
             OKXAlgoOrderType, OKXEnvironment, OKXInstrumentType, OKXMarginMode, OKXOrderType,
             OKXPositionSide, OKXSide, OKXTradeMode,
@@ -61,7 +64,6 @@ const ALGO_ORDER_TYPES: &[OKXAlgoOrderType] = &[
     OKXAlgoOrderType::Iceberg,
     OKXAlgoOrderType::Twap,
 ];
-const REGULAR_CANCEL_BATCH_SIZE: usize = 20;
 const ALGO_CANCEL_BATCH_SIZE: usize = 10;
 
 #[derive(Debug)]
@@ -170,7 +172,7 @@ async fn cancel_regular_orders(
         pending.len()
     );
 
-    for chunk in pending.chunks(REGULAR_CANCEL_BATCH_SIZE) {
+    for chunk in pending.chunks(OKX_HTTP_CANCEL_BATCH_SIZE) {
         let requests = chunk.iter().map(cancel_order_request).collect();
         client.cancel_orders(requests).await?;
     }
