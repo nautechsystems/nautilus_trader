@@ -254,6 +254,16 @@ The control-flow and spawn rules do not apply when the expression starts a block
 previous operation, or has an attached comment or attribute. Wrapped calls and method chains alone
 do not need a separator.
 
+An expression continues the previous operation in either of these cases:
+
+- Its first line or first body line uses a variable that the previous statement initializes with `let`
+  or assigns with `=`.
+- The previous statement is a method call on a variable, and the first body line calls the same method
+  on it, such as `buf.push(header);` before `for item in items { buf.push(item); }`.
+
+Otherwise, a shared variable does not make two statements one operation. The formatting hook can accept
+any shared identifier, so check this distinction in review.
+
 Construction spacing also applies to assignments, explicit returns, and calls followed by `?` or `.await`.
 Construction must span multiple lines after rustfmt layout. One-line initializers stay together.
 

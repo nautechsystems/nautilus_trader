@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
     let catalog = ParquetDataCatalog::new(&root, None, None, None, None);
     let id = InstrumentId::from("AUD/USD.SIM");
     let ts = 1_700_000_000_000_000_123_u64;
+
     let quotes = [
         QuoteTick::new(
             id,
@@ -51,6 +52,7 @@ fn main() -> anyhow::Result<()> {
             (ts + 3).into(),
         ),
     ];
+
     catalog.write_to_parquet(
         &quotes,
         Some(UnixNanos::from(ts - 100)),
