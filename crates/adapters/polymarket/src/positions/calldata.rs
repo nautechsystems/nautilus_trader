@@ -273,7 +273,7 @@ pub(super) fn parse_condition_id_v2(condition_id: &str) -> Result<FixedBytes<31>
         ));
     }
 
-    // 4 is the directional module (thresholds, buckets): the Router resolves it from the condition ID
+    // 4 is the directional module (thresholds): the Router resolves it from the condition ID
     if !matches!(bytes[0], 1 | 2 | 4) {
         return Err(Error::bad_request(
             "V2 position operations require BinaryModule, NegRiskModule or DirectionalModule",
