@@ -234,6 +234,33 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case::default(None, 30)]
+    #[case::configured(Some(2), 2)]
+    fn test_python_websocket_timeout(#[case] timeout_secs: Option<u64>, #[case] expected: u64) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            if let Some(timeout_secs) = timeout_secs {
+                kwargs.set_item("ws_timeout_secs", timeout_secs).unwrap();
+            }
+
+            let config = py
+                .get_type::<HyperliquidDataClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let getter = config
+                .getattr("ws_timeout_secs")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap();
+            let native_config = config.extract::<HyperliquidDataClientConfig>().unwrap();
+
+            assert_eq!(getter, expected);
+            assert_eq!(native_config.ws_timeout_secs, expected);
+        });
+    }
+
+    #[rstest]
     #[case::default(None)]
     #[case::enabled(Some(60))]
     fn test_python_scheduled_cancel(#[case] timeout_secs: Option<u64>) {

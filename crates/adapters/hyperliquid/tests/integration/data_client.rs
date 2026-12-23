@@ -77,7 +77,11 @@ use nautilus_model::{
     instruments::Instrument,
     types::Price,
 };
-use nautilus_network::http::{HttpClient, Method};
+use nautilus_network::{
+    TransportError,
+    http::{HttpClient, Method},
+};
+use nautilus_testkit::clock::with_clock_hold;
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -1336,6 +1340,124 @@ async fn test_data_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_none());
+}
+
+#[rstest]
+#[case::configured_timeout(Some(2), Some(2))]
+#[case::default_timeout(None, Some(30))]
+#[case::released(Some(2), None)]
+#[tokio::test(start_paused = true)]
+async fn test_data_client_websocket_handshake(
+    #[case] timeout_secs: Option<u64>,
+    #[case] expected_timeout_secs: Option<u64>,
+) {
+    let handshake_seen = Arc::new(tokio::sync::Notify::new());
+    let handshake_release = Arc::new(tokio::sync::Notify::new());
+
+    let router = create_test_router(TestServerState::default()).route(
+        "/held-ws",
+        axum::routing::get({
+            let handshake_seen = handshake_seen.clone();
+            let handshake_release = handshake_release.clone();
+            move |ws: WebSocketUpgrade| async move {
+                handshake_seen.notify_one();
+                handshake_release.notified().await;
+                ws.on_upgrade(|socket| handle_ws_socket(socket, TestServerState::default()))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.base_url_ws = Some(format!("ws://{addr}/held-ws"));
+    if let Some(timeout_secs) = timeout_secs {
+        config.ws_timeout_secs = timeout_secs;
+    }
+
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config))
+        .unwrap();
+
+    {
+        let mut connect = std::pin::pin!(client.connect());
+        with_clock_hold("Hyperliquid WebSocket upgrade request", async {
+            tokio::select! {
+                () = handshake_seen.notified() => {}
+                result = &mut connect => panic!("connection finished before the upgrade: {result:?}"),
+            }
+        })
+        .await;
+
+        if let Some(seconds) = expected_timeout_secs {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            let error = tokio::time::timeout(Duration::from_secs(1), connect)
+                .await
+                .expect("transport handshake deadline did not fire")
+                .unwrap_err();
+
+            let Some(TransportError::Io(cause)) = error.downcast_ref::<TransportError>() else {
+                panic!("expected a transport I/O timeout: {error:#}");
+            };
+
+            assert_eq!(cause.kind(), std::io::ErrorKind::TimedOut);
+            assert_eq!(
+                cause.to_string(),
+                format!("connection timed out after {seconds}s")
+            );
+        } else {
+            handshake_release.notify_one();
+            with_clock_hold("Hyperliquid data startup after upgrade", connect)
+                .await
+                .unwrap();
+        }
+    }
+
+    tokio::time::resume();
+
+    let connected = expected_timeout_secs.is_none();
+    let endpoint = Ustr::from("hyperliquid-data-streams");
+    assert_eq!(client.is_connected(), connected);
+    assert_eq!(
+        registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_some(),
+        connected
+    );
+
+    if !connected {
+        assert!(client.session_tasks.is_empty());
+        assert!(client.pending_tasks.is_empty());
+    }
+
+    client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
+    assert!(registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_data_client_rejects_zero_websocket_handshake_timeout() {
+    let addr = start_mock_server(TestServerState::default()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.ws_timeout_secs = 0;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    let error = client.connect().await.unwrap_err();
+
+    let Some(TransportError::Io(cause)) = error.downcast_ref::<TransportError>() else {
+        panic!("expected the transport to reject the timeout: {error:#}");
+    };
+
+    assert_eq!(cause.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(cause.to_string().contains("connect_timeout_ms"));
+    assert!(!client.is_connected());
 }
 
 #[rstest]

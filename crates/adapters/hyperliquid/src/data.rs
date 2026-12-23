@@ -175,8 +175,9 @@ impl HyperliquidDataClient {
             config.transport_backend,
             proxy_url,
             config.book_feed,
-        );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
+        )
+        .with_connect_timeout(config.ws_timeout_secs)
+        .with_socket_control(SocketControl::new(
             client_id,
             Some(*HYPERLIQUID_VENUE),
             DATA_STREAMS_ENDPOINT,

@@ -2312,7 +2312,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `proxy_url`                              | `None`    | Optional HTTP and WebSocket proxy.                                                                   |
 | `environment`                            | `None`    | `MAINNET` or `TESTNET`; `None` resolves to `MAINNET`.                                                |
 | `http_timeout_secs`                      | `60`      | REST timeout in seconds.                                                                             |
-| `ws_timeout_secs`                        | `30`      | WebSocket connection timeout in seconds.                                                             |
+| `ws_timeout_secs`                        | `30`      | Data WebSocket connection timeout in seconds. Must be positive.                                      |
 | `stale_stream_receive_timeout_secs`      | `120`     | Stale receive threshold in seconds; `0` disables stream health monitoring.                           |
 | `stream_health_check_interval_secs`      | `15`      | Interval (seconds) between stream health checks. `0` disables monitoring.                            |
 | `stale_stream_warning_cooldown_secs`     | `60`      | Interval (seconds) between stale warnings for the same stream.                                       |
@@ -2324,6 +2324,11 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
+
+`ws_timeout_secs` covers transport setup through the WebSocket upgrade on each connection or reconnect
+attempt. At startup, the data client then allows up to 10 seconds for handler initialization.
+A `LiveNode` sets a separate [connection deadline](../how_to/configure_live_trading.md#core-configuration-parameters)
+before connecting its clients. That deadline defaults to 60 seconds and can end either startup wait early.
 
 For `request_instrument` and `request_instruments`, `http_timeout_secs` also bounds the entire
 request, including time waiting for another instrument refresh. Failed refreshes, missing requested

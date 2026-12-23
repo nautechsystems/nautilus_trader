@@ -34,7 +34,7 @@ use nautilus_common::{
 };
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::{AtomicMap, string::secret::SecretString};
+use nautilus_core::{AtomicMap, datetime::MILLISECONDS_IN_SECOND, string::secret::SecretString};
 use nautilus_live::{
     SocketControl,
     book::snapshot::SnapshotGate,
@@ -174,6 +174,7 @@ pub struct HyperliquidWebSocketClient {
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     account_id: Option<AccountId>,
     transport_backend: TransportBackend,
+    connect_timeout_ms: u64,
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
@@ -211,6 +212,7 @@ impl Clone for HyperliquidWebSocketClient {
             connect_lock: Arc::clone(&self.connect_lock),
             account_id: self.account_id,
             transport_backend: self.transport_backend,
+            connect_timeout_ms: self.connect_timeout_ms,
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
@@ -289,6 +291,7 @@ impl HyperliquidWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             account_id,
             transport_backend,
+            connect_timeout_ms: 15_000,
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
@@ -299,6 +302,11 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub fn with_state_sink(mut self, state_sink: SocketStateSink) -> Self {
         self.socket_sink = Some(state_sink);
+        self
+    }
+
+    pub(crate) fn with_connect_timeout(mut self, timeout_secs: u64) -> Self {
+        self.connect_timeout_ms = timeout_secs.saturating_mul(MILLISECONDS_IN_SECOND);
         self
     }
 
@@ -644,7 +652,7 @@ impl HyperliquidWebSocketClient {
             headers: create_standard_nautilus_headers(),
             heartbeat_interval_secs: None,
             heartbeat_payload: None,
-            connect_timeout_ms: Some(15_000),
+            connect_timeout_ms: Some(self.connect_timeout_ms),
             reconnect_delay_initial_ms: Some(250),
             reconnect_delay_max_ms: Some(5_000),
             reconnect_backoff_factor: Some(2.0),
@@ -3894,6 +3902,21 @@ pub(crate) mod tests {
                 .all(|trade| trade.instrument_id == instrument_id)
         );
         assert!(!ws_client.is_active());
+    }
+
+    #[rstest]
+    #[case::public(None)]
+    #[case::execution(Some(AccountId::from("HYPERLIQUID-001")))]
+    fn test_default_connection_timeout(#[case] account_id: Option<AccountId>) {
+        let client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            account_id,
+            TransportBackend::default(),
+            None,
+        );
+
+        assert_eq!(client.connection_config().connect_timeout_ms, Some(15_000));
     }
 
     #[rstest]
