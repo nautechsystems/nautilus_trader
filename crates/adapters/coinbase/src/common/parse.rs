@@ -114,11 +114,15 @@ pub fn format_rfc3339_from_nanos(timestamp: UnixNanos) -> anyhow::Result<String>
         .to_string())
 }
 
-/// Converts a Nautilus [`BarType`] to a [`CoinbaseGranularity`].
+/// Converts a Nautilus [`BarType`] to a [`CoinbaseGranularity`] for historical candles.
 ///
 /// # Errors
 ///
-/// Returns an error if the bar type uses an unsupported specification.
+/// Returns an error if:
+/// - The aggregation source differs from `EXTERNAL`.
+/// - The price type differs from `LAST`.
+/// - The aggregation or step has no matching [`CoinbaseGranularity`].
+/// - A four-hour bar type is composite.
 pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGranularity> {
     let spec = bar_type.spec();
 
@@ -127,7 +131,7 @@ pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGra
         "Only EXTERNAL aggregation is supported"
     );
     anyhow::ensure!(
-        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        spec.price_type == PriceType::Last,
         "Coinbase candles do not support {} bars",
         spec.price_type
     );
@@ -147,7 +151,7 @@ pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGra
             2 => Ok(CoinbaseGranularity::TwoHour),
             4 => {
                 anyhow::ensure!(
-                    bar_type.is_standard() && spec.price_type == PriceType::Last,
+                    bar_type.is_standard(),
                     "Coinbase four-hour candles require a standard 4-HOUR-LAST-EXTERNAL bar type, received {bar_type}",
                 );
                 Ok(CoinbaseGranularity::FourHour)

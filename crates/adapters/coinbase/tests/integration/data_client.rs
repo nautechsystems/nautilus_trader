@@ -1259,6 +1259,57 @@ async fn test_data_client_request_bars(
     client.disconnect().await.unwrap();
 }
 
+#[rstest]
+#[case::bid("BID")]
+#[case::ask("ASK")]
+#[case::mid("MID")]
+#[case::mark("MARK")]
+#[case::index("INDEX")]
+#[tokio::test]
+async fn test_data_client_request_bars_rejects_unsupported_price_type(#[case] price_type: &str) {
+    let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        candle_requests: Some(candle_tx),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let bar_type =
+        BarType::from(format!("BTC-USD.COINBASE-5-MINUTE-{price_type}-EXTERNAL").as_str());
+
+    let request = RequestBars::new(
+        bar_type,
+        None,
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let result = client.request_bars(request);
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("Coinbase candles do not support {price_type} bars"),
+    );
+    assert_eq!(
+        candle_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 #[derive(Debug)]
 struct BarRequestActor {
     core: DataActorCore,

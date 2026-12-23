@@ -434,8 +434,9 @@ to that range, so filtering can leave fewer trades within the original bounds. S
   [Coinbase WebSocket candles](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/candles).
 - **Historical requests (REST).** The adapter uses
   [Coinbase's public product candles endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles).
-  - **Bar types.** Request `EXTERNAL` bars at 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, or 1d. For 4h,
-    use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects other steps or aggregations.
+  - **Bar types.** Request `LAST` bars with `EXTERNAL` aggregation at 1m, 5m, 15m, 30m, 1h, 2h,
+    4h, 6h, or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects
+    unsupported bar types before sending a REST request.
   - **Timestamps.** Each bar uses the candle open time for `ts_event` and the exact close time for
     `ts_init`.
   - **Bounds and ordering.** Inclusive `start` and `end` bounds apply to `ts_init`. The adapter
