@@ -93,8 +93,9 @@ use crate::{
     config::{BybitDataClientConfig, diagnostic_credential},
     data_types::register_bybit_custom_data,
     http::{
-        client::{BybitHttpClient, BybitRecentTradeParseError},
+        client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
         models::BybitTickerOption,
+        query::BybitTickersParams,
     },
     websocket::{
         client::BybitWebSocketClient,
@@ -138,6 +139,14 @@ pub struct BybitDataClient {
     instrument_subs: Arc<AtomicSet<InstrumentId>>,
     subscribe_all_instruments: Arc<AtomicBool>,
     clock: &'static AtomicTime,
+}
+
+impl Drop for BybitDataClient {
+    fn drop(&mut self) {
+        let _publish_guard = self.instrument_publish_lock.lock();
+        self.session_tasks.abort();
+        self.command_tasks.abort();
+    }
 }
 
 impl BybitDataClient {
@@ -273,13 +282,86 @@ impl BybitDataClient {
             .unwrap_or(BybitProductType::Linear)
     }
 
-    fn spawn_command<F>(&self, future: F)
+    fn spawn_request<F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        publish: bool,
+        request: impl FnOnce(CancellationToken, Arc<RequestCompletion>) -> F + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Future<Output = Result<DataResponse, RequestFailure>> + Send + 'static,
     {
-        if let Err(e) = self.command_tasks.spawn(future) {
-            log::warn!("Skipping Bybit data command after shutdown began: {e}");
-        }
+        let tasks = self.command_tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
+
+        // Retain ownership until submission decides whether a dropped task owes a completion
+        let completion = Arc::new(RequestCompletion {
+            request_id,
+            description,
+            sender: self.data_sender.clone(),
+            admitted: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            partial: parking_lot::Mutex::new(None),
+        });
+
+        let task_completion = Arc::clone(&completion);
+
+        let publication = publish.then(|| {
+            (
+                self.http_client.clone(),
+                self.instruments.clone(),
+                self.instrument_publish_lock.clone(),
+                self.clock,
+            )
+        });
+
+        tasks.spawn(async move {
+            let result = request(cancel.clone(), Arc::clone(&task_completion)).await;
+            let mut guard = publication.as_ref().map(|(_, _, lock, _)| lock.lock());
+
+            let result = if cancel.is_cancelled() {
+                match result {
+                    Ok(response) => Err(RequestFailure {
+                        error: anyhow::anyhow!("Bybit {description} cancelled"),
+                        response: partial_collection(response),
+                    }),
+                    failed => failed,
+                }
+            } else {
+                if let (Some((http, cache, _, clock)), Some(guard)) = (&publication, guard.as_mut())
+                {
+                    let response = match &result {
+                        Ok(response) => Some(response),
+                        Err(e) => e.response.as_deref(),
+                    };
+                    let instruments = match response {
+                        Some(DataResponse::Instruments(response)) => response.data.as_slice(),
+                        Some(DataResponse::Instrument(response)) => {
+                            std::slice::from_ref(&response.data)
+                        }
+                        _ => &[],
+                    };
+
+                    apply_instrument_definitions(
+                        http,
+                        cache,
+                        &task_completion.sender,
+                        instruments,
+                        guard,
+                        false,
+                        clock,
+                    );
+                }
+
+                result
+            };
+
+            task_completion.complete(result);
+        })?;
+
+        completion.admitted.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn finish_tasks(&self) -> anyhow::Result<()> {
@@ -453,8 +535,12 @@ impl BybitDataClient {
     }
 
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _publish_guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1326,8 +1412,12 @@ impl DataClient for BybitDataClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _publish_guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1979,10 +2069,6 @@ impl DataClient for BybitDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instruments_cache = self.instruments.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = self.venue();
@@ -2000,80 +2086,55 @@ impl DataClient for BybitDataClient {
             self.config.product_types.clone()
         };
 
-        self.spawn_command(async move {
-            let mut all_instruments = Vec::new();
+        self.spawn_request(
+            "instrument collection request",
+            request_id,
+            publish,
+            move |cancel, completion| async move {
+                let mut collection =
+                    RequestCollection::new(completion, move |result, instruments| {
+                        collection_response(result, instruments, |instruments| {
+                            DataResponse::Instruments(InstrumentsResponse::new(
+                                request_id,
+                                client_id,
+                                venue,
+                                instruments,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    });
 
-            for product_type in product_types {
-                let Some(result) = cancel
-                    .run_until_cancelled(Box::pin(http.fetch_instruments(product_type, None, None)))
-                    .await
-                else {
-                    return;
-                };
-
-                match result {
-                    Ok(instruments) => all_instruments.extend(instruments),
-                    Err(e) => {
-                        send_request_failed(
-                            &sender,
-                            request_id,
-                            format!(
-                                "failed to fetch Bybit instruments for {product_type:?}: {e:#}"
-                            ),
-                            &instrument_publish_lock,
-                            &cancel,
-                        );
-
-                        return;
+                let result = async {
+                    for product_type in product_types {
+                        http.collect_instruments(
+                            product_type,
+                            None,
+                            None,
+                            CollectionMode::DataRequest(&cancel),
+                            &mut collection.data,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("failed to fetch Bybit instruments for {product_type:?}")
+                        })?;
                     }
+
+                    Ok(())
                 }
-            }
+                .await;
 
-            let mut publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            if publish {
-                apply_instrument_definitions(
-                    &http,
-                    &instruments_cache,
-                    &sender,
-                    &all_instruments,
-                    &mut publish_guard,
-                    false,
-                    clock,
-                );
-            }
-
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
-                request_id,
-                client_id,
-                venue,
-                all_instruments,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instruments = self.instruments.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start = request.start;
@@ -2088,71 +2149,45 @@ impl DataClient for BybitDataClient {
             .unwrap_or(BybitProductType::Linear);
         let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
 
-        self.spawn_command(async move {
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.fetch_instruments(
+        self.spawn_request(
+            "instrument request",
+            request_id,
+            publish,
+            move |cancel, _| async move {
+                let mut instruments = Vec::new();
+                http.collect_instruments(
                     product_type,
                     Some(raw_symbol),
                     None,
-                )))
+                    CollectionMode::DataRequest(&cancel),
+                    &mut instruments,
+                )
                 .await
-            else {
-                return;
-            };
+                .with_context(|| format!("failed to fetch Bybit instrument {instrument_id}"))?;
 
-            match result.context("fetch instrument from API") {
-                Ok(fetched) => {
-                    if let Some(instrument) = fetched.into_iter().find(|i| i.id() == instrument_id)
-                    {
-                        let mut publish_guard = instrument_publish_lock.lock();
+                let instrument = instruments
+                    .into_iter()
+                    .find(|instrument| instrument.id() == instrument_id)
+                    .with_context(|| format!("Bybit instrument not found: {instrument_id}"))?;
 
-                        if cancel.is_cancelled() {
-                            return;
-                        }
-
-                        if publish {
-                            let definitions = std::slice::from_ref(&instrument);
-                            apply_instrument_definitions(
-                                &http,
-                                &instruments,
-                                &sender,
-                                definitions,
-                                &mut publish_guard,
-                                false,
-                                clock,
-                            );
-                        }
-
-                        let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                            request_id,
-                            client_id,
-                            instrument.id(),
-                            instrument,
-                            start_nanos,
-                            end_nanos,
-                            clock.get_time_ns(),
-                            params,
-                        )));
-
-                        if let Err(e) = sender.send(DataEvent::Response(response)) {
-                            log::error!("Failed to send instrument response: {e}");
-                        }
-                    } else {
-                        log::error!("Instrument not found: {instrument_id}");
-                    }
-                }
-                Err(e) => log::error!("Instrument request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    instrument,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))))
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let depth = request
             .depth
             .map(|depth| u32::try_from(depth.get()).unwrap_or(u32::MAX));
@@ -2164,48 +2199,46 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_orderbook_snapshot(product_type, instrument_id, depth)
-                .await
-                .context("failed to request book snapshot from Bybit")
-            {
-                Ok(deltas) => {
-                    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
-                    if let Err(e) = book.apply_deltas(&deltas) {
-                        log::error!("Failed to apply book deltas for {instrument_id}: {e}");
-                        return;
-                    }
-
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "book snapshot request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let deltas = cancel
+                    .run_until_cancelled(http.request_orderbook_snapshot(
+                        product_type,
                         instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        depth,
+                    ))
+                    .await
+                    .context("Bybit book snapshot request cancelled")?
+                    .with_context(|| {
+                        format!("failed to request Bybit book snapshot for {instrument_id}")
+                    })?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Book snapshot request failed for {instrument_id}: {e:?}"),
-            }
-        });
+                let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+                book.apply_deltas(&deltas).with_context(|| {
+                    format!("failed to apply Bybit book snapshot for {instrument_id}")
+                })?;
 
-        Ok(())
+                Ok(DataResponse::Book(BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2219,14 +2252,25 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_trades(product_type, instrument_id, limit)
-                .await
-                .context("failed to request trades from Bybit")
-            {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
+        self.spawn_request(
+            "trade request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let mut trades = Vec::new();
+                let result = http
+                    .collect_trades(
+                        product_type,
+                        instrument_id,
+                        limit,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut trades,
+                    )
+                    .await
+                    .with_context(|| format!("failed to request Bybit trades for {instrument_id}"));
+
+                collection_response(result, trades, |trades| {
+                    DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,
                         instrument_id,
@@ -2235,26 +2279,10 @@ impl DataClient for BybitDataClient {
                         end_nanos,
                         clock.get_time_ns(),
                         params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) if e.is::<BybitRecentTradeParseError>() => {
-                    send_request_failed(
-                        &sender,
-                        request_id,
-                        format!("{e:#}"),
-                        &instrument_publish_lock,
-                        &cancel,
-                    );
-                }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                    ))
+                })
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -2263,7 +2291,6 @@ impl DataClient for BybitDataClient {
 
         let http = self.http_client.clone();
         let bars_timestamp_on_close = self.config.bars_timestamp_on_close;
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2278,47 +2305,48 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_bars(
-                    product_type,
-                    bar_type,
-                    start,
-                    end,
-                    limit,
-                    bars_timestamp_on_close,
-                )
-                .await
-                .context("failed to request bars from Bybit")
-            {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "bar request",
+            request_id,
+            false,
+            move |cancel, completion| async move {
+                let mut collection = RequestCollection::new(completion, move |result, bars| {
+                    collection_response(result, finish_bars(bars, limit), |bars| {
+                        DataResponse::Bars(BarsResponse::new(
+                            request_id,
+                            client_id,
+                            bar_type,
+                            bars,
+                            start_nanos,
+                            end_nanos,
+                            clock.get_time_ns(),
+                            params,
+                        ))
+                    })
+                });
+
+                let result = http
+                    .collect_bars(
+                        product_type,
                         bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        (start, end),
+                        limit,
+                        bars_timestamp_on_close,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut collection.data,
+                    )
+                    .await
+                    .with_context(|| format!("failed to request Bybit bars for {bar_type}"));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2336,33 +2364,45 @@ impl DataClient for BybitDataClient {
             anyhow::bail!("Funding rates not available for {product_type} instruments");
         }
 
-        self.spawn_command(async move {
-            match http
-                .request_funding_rates(product_type, instrument_id, start, end, limit)
-                .await
-                .context("failed to request funding rates from Bybit")
-            {
-                Ok(funding_rates) => {
-                    let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "funding rate request",
+            request_id,
+            false,
+            move |cancel, completion| async move {
+                let mut collection =
+                    RequestCollection::new(completion, move |result, history: FundingHistory| {
+                        let (rates, result) = history.finish(result, limit);
+                        collection_response(result, rates, |rates| {
+                            DataResponse::FundingRates(FundingRatesResponse::new(
+                                request_id,
+                                client_id,
+                                instrument_id,
+                                rates,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    });
+
+                let result = http
+                    .collect_funding_rates(
+                        product_type,
                         instrument_id,
-                        funding_rates,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        (start, end),
+                        limit,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut collection.data,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("failed to request Bybit funding rates for {instrument_id}")
+                    });
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send funding rates response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Funding rates request failed for {instrument_id}: {e:?}"),
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_option_chain_reference_price(
@@ -2372,83 +2412,183 @@ impl DataClient for BybitDataClient {
         let series_id = request.series_id;
         let instrument_id = request.instrument_id;
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id());
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
-            let query = crate::http::query::BybitTickersParams {
-                category: BybitProductType::Option,
-                symbol: Some(raw_symbol),
-                base_coin: None,
-                exp_date: None,
-            };
+        self.spawn_request(
+            "option-chain reference price request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
 
-            let price = match http_client
-                .request_option_tickers_raw_with_params(&query)
-                .await
-                .and_then(|tickers| option_chain_reference_price(&tickers))
-            {
-                Ok(price) => price,
-                Err(e) => {
-                    send_request_failed(
-                        &sender,
+                let query = BybitTickersParams {
+                    category: BybitProductType::Option,
+                    symbol: Some(raw_symbol),
+                    base_coin: None,
+                    exp_date: None,
+                };
+
+                let price = cancel
+                    .run_until_cancelled(http_client.request_option_tickers_raw_with_params(&query))
+                    .await
+                    .context("Bybit option-chain reference price request cancelled")?
+                    .and_then(|tickers| option_chain_reference_price(&tickers))
+                    .with_context(|| {
+                        format!("Bybit option-chain reference price request failed for {series_id}")
+                    })?;
+
+                Ok(DataResponse::OptionChainReferencePrice(
+                    OptionChainReferencePriceResponse::new(
                         request_id,
-                        format!(
-                            "option-chain reference price request failed for {series_id}: {e:#}"
-                        ),
-                        &instrument_publish_lock,
-                        &cancel,
-                    );
-                    return;
-                }
-            };
-
-            let response =
-                DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
-                    request_id,
-                    client_id,
-                    series_id,
-                    price,
-                    clock.get_time_ns(),
-                    params,
-                ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send option-chain reference price response: {e}");
-            }
-        });
-
-        Ok(())
+                        client_id,
+                        series_id,
+                        price,
+                        clock.get_time_ns(),
+                        params,
+                    ),
+                ))
+            },
+        )
     }
 }
 
-fn send_request_failed(
-    sender: &EventSender<DataEvent>,
-    request_id: UUID4,
-    reason: String,
-    publish_lock: &parking_lot::Mutex<AHashMap<InstrumentId, UnixNanos>>,
-    cancel: &CancellationToken,
-) {
-    let _publish_guard = publish_lock.lock();
+struct RequestFailure {
+    error: anyhow::Error,
+    response: Option<Box<DataResponse>>,
+}
 
-    if cancel.is_cancelled() {
-        return;
+impl From<anyhow::Error> for RequestFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            response: None,
+        }
+    }
+}
+
+struct RequestCompletion {
+    request_id: UUID4,
+    description: &'static str,
+    sender: EventSender<DataEvent>,
+    admitted: AtomicBool,
+    completed: AtomicBool,
+    partial: parking_lot::Mutex<Option<Box<DataResponse>>>,
+}
+
+impl RequestCompletion {
+    fn cancellation_error(&self) -> anyhow::Error {
+        anyhow::anyhow!("Bybit {} cancelled before completion", self.description)
     }
 
-    let failure = DataEvent::RequestFailed(DataRequestFailed {
-        request_id,
-        reason,
-        response: None,
-    });
+    fn complete(&self, result: Result<DataResponse, RequestFailure>) {
+        self.completed.store(true, Ordering::Relaxed);
 
-    if let Err(e) = sender.send(failure) {
-        log::error!("Failed to send data request failure for {request_id}: {e}");
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(failure) => DataEvent::RequestFailed(DataRequestFailed {
+                request_id: self.request_id,
+                reason: format!("{:#}", failure.error),
+                response: failure.response.map(|response| *response),
+            }),
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete Bybit {} {}: {e}",
+                self.description,
+                self.request_id
+            );
+        }
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if *self.admitted.get_mut() && !*self.completed.get_mut() {
+            let response = self.partial.get_mut().take();
+            self.complete(Err(RequestFailure {
+                error: self.cancellation_error(),
+                response,
+            }));
+        }
+    }
+}
+
+struct RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    data: T,
+    completion: Arc<RequestCompletion>,
+    respond: Option<F>,
+}
+
+impl<T, F> RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    fn new(completion: Arc<RequestCompletion>, respond: F) -> Self {
+        Self {
+            data: T::default(),
+            completion,
+            respond: Some(respond),
+        }
+    }
+
+    fn finish(mut self, result: anyhow::Result<()>) -> Result<DataResponse, RequestFailure> {
+        let respond = self
+            .respond
+            .take()
+            .expect("request collection responds once");
+        respond(result, std::mem::take(&mut self.data))
+    }
+}
+
+impl<T, F> Drop for RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    fn drop(&mut self) {
+        if let Some(respond) = self.respond.take()
+            && let Err(failure) = respond(
+                Err(self.completion.cancellation_error()),
+                std::mem::take(&mut self.data),
+            )
+        {
+            *self.completion.partial.lock() = failure.response;
+        }
+    }
+}
+
+fn partial_collection(response: DataResponse) -> Option<Box<DataResponse>> {
+    let nonempty = match &response {
+        DataResponse::Instruments(response) => !response.data.is_empty(),
+        DataResponse::Trades(response) => !response.data.is_empty(),
+        DataResponse::Bars(response) => !response.data.is_empty(),
+        DataResponse::FundingRates(response) => !response.data.is_empty(),
+        _ => false,
+    };
+
+    nonempty.then(|| Box::new(response))
+}
+
+fn collection_response<T>(
+    result: anyhow::Result<()>,
+    rows: Vec<T>,
+    response: impl FnOnce(Vec<T>) -> DataResponse,
+) -> Result<DataResponse, RequestFailure> {
+    match result {
+        Ok(()) => Ok(response(rows)),
+        Err(e) => Err(RequestFailure {
+            error: e,
+            response: (!rows.is_empty()).then(|| Box::new(response(rows))),
+        }),
     }
 }
 
@@ -2613,10 +2753,10 @@ pub(crate) mod tests {
         messages::{
             DataEvent,
             data::{
-                SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates,
-                SubscribeQuotes, SubscribeTrades, SubscriptionError, UnsubscribeBars,
-                UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeFundingRates,
-                UnsubscribeQuotes, UnsubscribeTrades,
+                DataResponse, InstrumentsResponse, SubscribeBars, SubscribeBookDeltas,
+                SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes, SubscribeTrades,
+                SubscriptionError, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeCustomData,
+                UnsubscribeFundingRates, UnsubscribeQuotes, UnsubscribeTrades,
             },
         },
         testing::wait_until_async,
@@ -2649,7 +2789,7 @@ pub(crate) mod tests {
     use crate::{
         book::{BookSequenceOutcome, sync::BookSyncTracker},
         common::{
-            consts::BYBIT_CLIENT_ID,
+            consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             credential::Credential,
             enums::{BybitEnvironment, BybitProductType, BybitSymbolType},
             parse::{parse_linear_instrument, parse_option_instrument},
@@ -2674,6 +2814,159 @@ pub(crate) mod tests {
         let instrument = &response.result.list[0];
         let ts = UnixNanos::new(1_700_000_000_000_000_000);
         parse_linear_instrument(instrument, ts, ts).unwrap()
+    }
+
+    #[rstest]
+    #[case::empty(false)]
+    #[case::partial(true)]
+    #[tokio::test]
+    async fn test_forced_request_drop_completes_admitted_work(#[case] retain: bool) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let request_id = UUID4::new();
+        let instrument = linear_instrument();
+        let expected_id = instrument.id();
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        client
+            .spawn_request(
+                "instrument collection request",
+                request_id,
+                true,
+                move |_, completion| async move {
+                    let mut collection =
+                        super::RequestCollection::new(completion, move |result, instruments| {
+                            super::collection_response(result, instruments, |instruments| {
+                                DataResponse::Instruments(InstrumentsResponse::new(
+                                    request_id,
+                                    *BYBIT_CLIENT_ID,
+                                    *BYBIT_VENUE,
+                                    instruments,
+                                    None,
+                                    None,
+                                    ts,
+                                    None,
+                                ))
+                            })
+                        });
+
+                    if retain {
+                        collection.data.push(instrument);
+                    }
+
+                    entered.send(()).unwrap();
+                    collection.finish(std::future::pending().await)
+                },
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected a failed request, received {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            "Bybit instrument collection request cancelled before completion"
+        );
+
+        if retain {
+            let Some(DataResponse::Instruments(response)) = failure.response else {
+                panic!("expected the completed portion of the instrument collection");
+            };
+
+            assert_eq!(response.correlation_id, request_id);
+            assert_eq!(
+                response.data.iter().map(Instrument::id).collect::<Vec<_>>(),
+                [expected_id]
+            );
+        } else {
+            assert!(failure.response.is_none());
+        }
+
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::success(None, "Bybit instruments request cancelled")]
+    #[case::partial(Some("later page failed"), "later page failed")]
+    #[tokio::test]
+    async fn test_cancelled_instrument_publication_retains_completed_collection(
+        #[case] collection_error: Option<&'static str>,
+        #[case] failure_message: &str,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let instrument = linear_instrument();
+        let request_id = UUID4::new();
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+
+        let response = InstrumentsResponse::new(
+            request_id,
+            *BYBIT_CLIENT_ID,
+            *BYBIT_VENUE,
+            vec![instrument.clone()],
+            None,
+            None,
+            ts,
+            None,
+        );
+
+        client
+            .spawn_request(
+                "instruments request",
+                request_id,
+                true,
+                move |cancel, _| async move {
+                    cancel.cancel();
+                    let response = DataResponse::Instruments(response);
+
+                    match collection_error {
+                        Some(error) => Err(super::RequestFailure {
+                            error: anyhow::anyhow!(error),
+                            response: Some(Box::new(response)),
+                        }),
+                        None => Ok(response),
+                    }
+                },
+            )
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.disconnect().await.unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected a failed request, received {event:?}");
+        };
+
+        let Some(DataResponse::Instruments(response)) = failure.response else {
+            panic!("expected the validated definitions in the failure response");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, failure_message);
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.data, [instrument]);
+        assert!(client.instruments.load().is_empty());
+        assert!(events.try_recv().is_err());
     }
 
     #[rstest]

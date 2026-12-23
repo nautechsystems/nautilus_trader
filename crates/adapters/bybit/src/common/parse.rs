@@ -199,6 +199,7 @@ pub mod masked_secret {
 }
 use nautilus_core::{
     Params, UUID4,
+    correctness::check_valid_string_utf8,
     datetime::{NANOSECONDS_IN_MILLISECOND, nanos_to_millis as nanos_to_millis_u64},
     nanos::UnixNanos,
     serialization::decimal,
@@ -394,20 +395,20 @@ fn default_margin() -> Decimal {
 /// Parses a spot instrument definition returned by Bybit into a Nautilus currency pair, or a
 /// tokenized asset for tokenized real-world assets (such as xStocks).
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if the instrument definition is invalid.
 pub fn parse_spot_instrument(
     definition: &BybitInstrumentSpot,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    let base_currency = get_currency(definition.base_coin.as_str());
-    let quote_currency = get_currency(definition.quote_coin.as_str());
+    let base_currency = parse_instrument_currency(definition.base_coin.as_str(), "baseCoin")?;
+    let quote_currency = parse_instrument_currency(definition.quote_coin.as_str(), "quoteCoin")?;
 
     let symbol = BybitSymbol::new(format!("{}-SPOT", definition.symbol))?;
     let instrument_id = symbol.to_instrument_id();
-    let raw_symbol = Symbol::new(symbol.raw_symbol());
+    let raw_symbol = Symbol::new_checked(symbol.raw_symbol())?;
 
     let price_increment = parse_price(&definition.price_filter.tick_size, "priceFilter.tickSize")?;
     let size_increment = parse_quantity(
@@ -498,36 +499,23 @@ pub fn parse_spot_instrument(
         .info(info)
         .ts_event(ts_event)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CurrencyPair(instrument))
 }
 
 /// Parses a linear contract definition (perpetual or dated future) into a Nautilus instrument.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if the instrument definition is invalid.
 pub fn parse_linear_instrument(
     definition: &BybitInstrumentLinear,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    // Validate required fields
-    anyhow::ensure!(
-        !definition.base_coin.is_empty(),
-        "base_coin is empty for symbol '{}'",
-        definition.symbol
-    );
-    anyhow::ensure!(
-        !definition.quote_coin.is_empty(),
-        "quote_coin is empty for symbol '{}'",
-        definition.symbol
-    );
-
-    let base_currency = get_currency(definition.base_coin.as_str());
-    let quote_currency = get_currency(definition.quote_coin.as_str());
+    let base_currency = parse_instrument_currency(definition.base_coin.as_str(), "baseCoin")?;
+    let quote_currency = parse_instrument_currency(definition.quote_coin.as_str(), "quoteCoin")?;
     let settlement_currency = resolve_settlement_currency(
         definition.settle_coin.as_str(),
         base_currency,
@@ -536,7 +524,7 @@ pub fn parse_linear_instrument(
 
     let symbol = BybitSymbol::new(format!("{}-LINEAR", definition.symbol))?;
     let instrument_id = symbol.to_instrument_id();
-    let raw_symbol = Symbol::new(symbol.raw_symbol());
+    let raw_symbol = Symbol::new_checked(symbol.raw_symbol())?;
 
     let price_increment = parse_price(&definition.price_filter.tick_size, "priceFilter.tickSize")?;
     let size_increment = parse_quantity(
@@ -636,8 +624,7 @@ pub fn parse_linear_instrument(
                 .maybe_info(info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoPerpetual(instrument))
         }
         BybitContractType::LinearFutures => {
@@ -667,8 +654,7 @@ pub fn parse_linear_instrument(
                 .maybe_info(info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoFuture(instrument))
         }
         other => Err(anyhow::anyhow!(
@@ -698,28 +684,16 @@ fn parse_optional_notional(
 
 /// Parses an inverse contract definition into a Nautilus instrument.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if the instrument definition is invalid.
 pub fn parse_inverse_instrument(
     definition: &BybitInstrumentInverse,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    // Validate required fields
-    anyhow::ensure!(
-        !definition.base_coin.is_empty(),
-        "base_coin is empty for symbol '{}'",
-        definition.symbol
-    );
-    anyhow::ensure!(
-        !definition.quote_coin.is_empty(),
-        "quote_coin is empty for symbol '{}'",
-        definition.symbol
-    );
-
-    let base_currency = get_currency(definition.base_coin.as_str());
-    let quote_currency = get_currency(definition.quote_coin.as_str());
+    let base_currency = parse_instrument_currency(definition.base_coin.as_str(), "baseCoin")?;
+    let quote_currency = parse_instrument_currency(definition.quote_coin.as_str(), "quoteCoin")?;
     let settlement_currency = resolve_settlement_currency(
         definition.settle_coin.as_str(),
         base_currency,
@@ -728,7 +702,7 @@ pub fn parse_inverse_instrument(
 
     let symbol = BybitSymbol::new(format!("{}-INVERSE", definition.symbol))?;
     let instrument_id = symbol.to_instrument_id();
-    let raw_symbol = Symbol::new(symbol.raw_symbol());
+    let raw_symbol = Symbol::new_checked(symbol.raw_symbol())?;
 
     let price_increment = parse_price(&definition.price_filter.tick_size, "priceFilter.tickSize")?;
     let size_increment = parse_quantity(
@@ -791,8 +765,7 @@ pub fn parse_inverse_instrument(
                 .maybe_info(info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoPerpetual(instrument))
         }
         BybitContractType::InverseFutures => {
@@ -822,8 +795,7 @@ pub fn parse_inverse_instrument(
                 .maybe_info(info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoFuture(instrument))
         }
         other => Err(anyhow::anyhow!(
@@ -887,10 +859,11 @@ pub fn parse_option_instrument(
 ) -> anyhow::Result<InstrumentAny> {
     let symbol = BybitSymbol::new(format!("{}-OPTION", definition.symbol))?;
     let instrument_id = symbol.to_instrument_id();
-    let raw_symbol = Symbol::new(symbol.raw_symbol());
-    let underlying = get_currency(definition.base_coin.as_str());
-    let strike_currency = get_currency(definition.quote_coin.as_str());
-    let settlement_currency = get_currency(definition.settle_coin.as_str());
+    let raw_symbol = Symbol::new_checked(symbol.raw_symbol())?;
+    let underlying = parse_instrument_currency(definition.base_coin.as_str(), "baseCoin")?;
+    let strike_currency = parse_instrument_currency(definition.quote_coin.as_str(), "quoteCoin")?;
+    let settlement_currency =
+        parse_instrument_currency(definition.settle_coin.as_str(), "settleCoin")?;
     // Bybit Options are linear contracts - they are margined and settled in stablecoins
     let is_inverse = false;
 
@@ -1680,6 +1653,11 @@ fn resolve_settlement_currency(
             "unrecognized settlement currency '{settle_coin}'"
         ))
     }
+}
+
+fn parse_instrument_currency(code: &str, field: &str) -> anyhow::Result<Currency> {
+    check_valid_string_utf8(code, field)?;
+    Ok(get_currency(code))
 }
 
 /// Returns a currency from the internal map or creates a new crypto currency.

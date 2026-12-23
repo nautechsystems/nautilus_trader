@@ -924,14 +924,11 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request recent trade tick history for a given symbol.
+    /// Requests a sample of recent public trades for a symbol.
     ///
-    /// Returns the most recent public trades from Bybit's `/v5/market/recent-trade` endpoint.
-    /// This endpoint only provides recent trades (up to 1000 most recent), typically covering
-    /// only the last few minutes for active markets.
-    ///
-    /// **Note**: For historical trade data with time ranges, use the klines endpoint instead.
-    /// The Bybit public API does not support fetching historical trades by time range.
+    /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
+    /// for other products. The kline endpoint accepts time ranges and returns aggregated
+    /// candles for Spot, Linear, and Inverse.
     ///
     /// # Errors
     ///
