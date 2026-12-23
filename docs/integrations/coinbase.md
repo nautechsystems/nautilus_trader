@@ -870,11 +870,14 @@ command lost a race with the shutdown signal.
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket transports.                           |
 | `environment`                      | `Live`    | `Live` or `Sandbox`.                                                            |
 | `http_timeout_secs`                | `10`      | HTTP request timeout (seconds).                                                 |
-| `ws_timeout_secs`                  | `30`      | WebSocket timeout (seconds).                                                    |
+| `ws_timeout_secs`                  | `30`      | Market-data WebSocket connection timeout (positive seconds).                    |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh. |
 | `derivatives_poll_interval_secs`   | `15`      | Interval (seconds) to poll REST for `IndexPriceUpdate` and `FundingRateUpdate`. |
 | `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait; `0` disables the deadlines.     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                                    |
+
+`ws_timeout_secs` limits the initial WebSocket dial and each reconnect dial, including the handshake.
+It also limits how long a subscription command waits for an active connection during a reconnect.
 
 ### Execution client configuration options
 

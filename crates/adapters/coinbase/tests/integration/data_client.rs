@@ -17,6 +17,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    io::ErrorKind,
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
@@ -47,6 +48,7 @@ use nautilus_coinbase::{
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    config::ConfigError,
     enums::Environment,
     live::runner::{replace_data_event_sender, replace_system_event_sender},
     messages::{
@@ -75,6 +77,7 @@ use nautilus_model::{
     instruments::Instrument,
     types::{Price, Quantity},
 };
+use nautilus_network::TransportError;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -521,6 +524,91 @@ async fn test_data_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*COINBASE_CLIENT_ID, endpoint).is_none());
+}
+
+#[rstest]
+#[case::default(None, 30)]
+#[case::configured(Some(7), 7)]
+#[tokio::test]
+async fn test_data_client_websocket_connect_timeout(
+    #[case] timeout_secs: Option<u64>,
+    #[case] expected_secs: u64,
+) {
+    let handshake_started = Arc::new(tokio::sync::Notify::new());
+
+    let router = create_test_router(TestServerState::default()).route(
+        "/stalled-ws",
+        get({
+            let handshake_started = Arc::clone(&handshake_started);
+            move |_: WebSocketUpgrade| async move {
+                handshake_started.notify_one();
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.base_url_ws = Some(format!("ws://{addr}/stalled-ws"));
+    if let Some(timeout_secs) = timeout_secs {
+        config.ws_timeout_secs = timeout_secs;
+    }
+
+    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+
+    let error = {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        tokio::select! {
+            result = &mut connect => panic!("connection finished before the handshake stalled: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), handshake_started.notified()) => {
+                result.expect("WebSocket upgrade request did not reach the server");
+            }
+        }
+
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(expected_secs + 1), connect)
+            .await
+            .expect("connection did not enforce its configured timeout")
+            .unwrap_err()
+    };
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let Some(TransportError::Io(error)) = error.downcast_ref::<TransportError>() else {
+        panic!("expected a WebSocket transport I/O error, found {error:#}");
+    };
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(
+        error.to_string(),
+        format!("connection timed out after {expected_secs}s")
+    );
+    assert!(client.is_disconnected());
+}
+
+#[rstest]
+fn test_data_client_rejects_zero_websocket_connect_timeout() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let config = CoinbaseDataClientConfig {
+        ws_timeout_secs: 0,
+        ..CoinbaseDataClientConfig::default()
+    };
+
+    let error = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ConfigError>(),
+        Some(&ConfigError::range("ws_timeout_secs", "must be positive"))
+    );
 }
 
 #[rstest]

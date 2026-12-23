@@ -31,7 +31,7 @@ use std::{
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::{AtomicMap, string::secret::SecretString};
+use nautilus_core::{AtomicMap, datetime::MILLISECONDS_IN_SECOND, string::secret::SecretString};
 use nautilus_live::{
     SocketControl,
     book::snapshot::SnapshotGate,
@@ -112,6 +112,7 @@ pub struct CoinbaseWebSocketClient {
     task_handle: TaskSlot<()>,
     shutdown_errors: Vec<String>,
     transport_backend: TransportBackend,
+    connect_timeout_ms: u64,
     proxy_url: Option<SecretString>,
     socket_control: Option<SocketControl>,
 }
@@ -133,6 +134,7 @@ impl Clone for CoinbaseWebSocketClient {
             task_handle: TaskSlot::new(),
             shutdown_errors: Vec::new(),
             transport_backend: self.transport_backend,
+            connect_timeout_ms: self.connect_timeout_ms,
             proxy_url: self.proxy_url.clone(),
             socket_control: self.socket_control.clone(),
         }
@@ -161,9 +163,15 @@ impl CoinbaseWebSocketClient {
             task_handle: TaskSlot::new(),
             shutdown_errors: Vec::new(),
             transport_backend,
+            connect_timeout_ms: RECONNECT_TIMEOUT.as_millis() as u64,
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
         }
+    }
+
+    pub(crate) fn with_connect_timeout(mut self, timeout_secs: u64) -> Self {
+        self.connect_timeout_ms = timeout_secs.saturating_mul(MILLISECONDS_IN_SECOND);
+        self
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -253,7 +261,7 @@ impl CoinbaseWebSocketClient {
             // application-layer liveness comes from the heartbeats channel.
             heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
             heartbeat_payload: None,
-            connect_timeout_ms: Some(RECONNECT_TIMEOUT.as_millis() as u64),
+            connect_timeout_ms: Some(self.connect_timeout_ms),
             reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
             reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
             reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),

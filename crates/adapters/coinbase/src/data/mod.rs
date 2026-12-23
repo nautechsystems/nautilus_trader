@@ -31,6 +31,7 @@ use anyhow::Context;
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
+    config::check_range,
     live::{dst::time::Instant, runner::get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
@@ -130,8 +131,14 @@ impl CoinbaseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP client fails to initialize.
+    /// Returns an error if the WebSocket timeout is zero or the HTTP client fails to initialize.
     pub fn new(client_id: ClientId, config: CoinbaseDataClientConfig) -> anyhow::Result<Self> {
+        check_range(
+            "ws_timeout_secs",
+            config.ws_timeout_secs > 0,
+            "must be positive",
+        )?;
+
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
 
@@ -171,6 +178,7 @@ impl CoinbaseDataClient {
 
         let ws_url = config.ws_url();
         let ws_client = CoinbaseWebSocketClient::new(&ws_url, config.transport_backend, proxy_url)
+            .with_connect_timeout(config.ws_timeout_secs)
             .with_socket_control(SocketControl::new(
                 client_id,
                 Some(*COINBASE_VENUE),
