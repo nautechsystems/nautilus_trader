@@ -52,6 +52,7 @@ pub(crate) fn test_emitter() -> (
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
 ) {
     let clock = get_atomic_clock_realtime();
+
     let mut emitter = ExecutionEventEmitter::new(
         clock,
         TraderId::from("TESTER-001"),
@@ -59,6 +60,7 @@ pub(crate) fn test_emitter() -> (
         AccountType::Margin,
         None,
     );
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     emitter.set_sender(tx);
     (emitter, rx)
@@ -71,6 +73,7 @@ pub(crate) fn drain_events(
     while let Ok(e) = rx.try_recv() {
         events.push(e);
     }
+
     events
 }
 

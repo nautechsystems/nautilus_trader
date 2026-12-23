@@ -147,6 +147,7 @@ pub fn parse_futures_ws_book_snapshot_deltas(
         if level.qty <= Decimal::ZERO {
             continue;
         }
+
         let price = Price::from_decimal_dp(level.price, price_precision)?;
         let size = Quantity::from_decimal_dp(level.qty, size_precision)?;
         let order_id = price.raw() as u64;
@@ -167,6 +168,7 @@ pub fn parse_futures_ws_book_snapshot_deltas(
         if level.qty <= Decimal::ZERO {
             continue;
         }
+
         let price = Price::from_decimal_dp(level.price, price_precision)?;
         let size = Quantity::from_decimal_dp(level.qty, size_precision)?;
         let order_id = price.raw() as u64;
@@ -201,7 +203,6 @@ pub fn parse_futures_ws_book_delta(
 
     let price = Price::from_decimal_dp(delta.price, price_precision)?;
     let size = Quantity::from_decimal_dp(delta.qty, size_precision)?;
-
     let action = if size.is_zero() {
         BookAction::Delete
     } else {
@@ -265,6 +266,7 @@ pub fn parse_futures_ws_order_status_report(
     } else {
         order_type
     };
+
     let order_status = infer_order_status(order, is_cancel);
     let (time_in_force, post_only) = parse_futures_order_type_time_in_force(order.order_type);
 
@@ -373,6 +375,7 @@ pub fn parse_futures_ws_fill_report(
     )?;
     let trade_id = TradeId::new_checked(&fill.fill_id)
         .with_context(|| format!("Invalid fill_id '{}' in Kraken futures fill", fill.fill_id))?;
+
     let order_side = if fill.buy {
         OrderSide::Buy
     } else {
@@ -631,6 +634,7 @@ mod tests {
         for level in snapshot.bids.iter_mut().chain(snapshot.asks.iter_mut()) {
             level.qty = Decimal::ZERO;
         }
+
         let instrument = create_mock_perp();
 
         let deltas = parse_futures_ws_book_snapshot_deltas(&snapshot, &instrument, 0, TS).unwrap();
@@ -677,6 +681,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -861,6 +866,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -939,6 +945,7 @@ mod tests {
             reduce_only: true,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -969,6 +976,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -999,6 +1007,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: Some("spot".to_string()),
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -1026,6 +1035,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 
@@ -1055,6 +1065,7 @@ mod tests {
             reduce_only: false,
             trigger_signal: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::from("KRAKEN-001");
 

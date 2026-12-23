@@ -63,7 +63,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     let product_type = PRODUCT_TYPE;
-
     let (symbol, order_qty) = match product_type {
         KrakenProductType::Spot => (SPOT_SYMBOL, Quantity::from(SPOT_ORDER_QTY)),
         KrakenProductType::Futures => (FUTURES_SYMBOL, Quantity::from(FUTURES_ORDER_QTY)),
@@ -105,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_factory = KrakenDataClientFactory::new();
     let exec_factory = KrakenExecutionClientFactory::new();
+
     let exec_engine_config = LiveExecutionEngineConfig {
         open_check_interval_secs: Some(10.0),
         position_check_interval_secs: Some(30.0),

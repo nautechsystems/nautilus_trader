@@ -112,6 +112,7 @@ pub(crate) fn open_orders_delta_with_fills_ready(
 
     let product_id = delta.order.instrument.as_str();
     let instruments = instruments.load();
+
     let Some(instrument) = lookup_instrument_in_snapshot(&instruments, product_id) else {
         log::warn!("No instrument for product_id: {product_id}");
         return;
@@ -229,6 +230,7 @@ pub(crate) fn open_orders_delta_with_fills_ready(
             if let Some(cid) = echoed_id {
                 report = report.with_client_order_id(cid);
             }
+
             emitter.send_order_status_report(report);
         }
         Err(e) => log::error!("Failed to parse futures order status report: {e}"),
@@ -277,6 +279,7 @@ fn delta_tracked(
     fills_ready: bool,
 ) {
     let ts_event = millis_to_nanos(delta.order.last_update_time);
+
     let Ok(new_filled) = Quantity::from_decimal_dp(delta.order.filled, instrument.size_precision())
     else {
         log::error!("Failed to parse filled quantity: {}", delta.order.filled);
@@ -334,6 +337,7 @@ fn delta_tracked(
     // Modify ack: refresh tracked quantity (size may have changed) and emit
     // OrderUpdated so the engine clears PendingUpdate.
     state.update_identity_quantity(&client_order_id, qty);
+
     let price = match delta
         .order
         .limit_price
@@ -346,6 +350,7 @@ fn delta_tracked(
             return;
         }
     };
+
     let trigger_price = match delta
         .order
         .stop_price
@@ -376,6 +381,7 @@ fn delta_tracked(
         None,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
@@ -445,6 +451,7 @@ fn cancel_tracked(
         Some(account_id),
         delta.reason.as_deref().map(Ustr::from),
     );
+
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
     state.cleanup_terminal(&client_order_id);
 }
@@ -483,6 +490,7 @@ pub fn open_orders_cancel(
     .inspect_err(|e| log::error!("{e}")) else {
         return;
     };
+
     let resolved_id = cancel
         .cli_ord_id
         .as_ref()
@@ -503,6 +511,7 @@ pub fn open_orders_cancel(
             ts_event,
             ts_init,
         );
+
         let canceled = OrderCanceled::new(
             emitter.trader_id(),
             identity.strategy_id,
@@ -516,6 +525,7 @@ pub fn open_orders_cancel(
             Some(account_id),
             cancel.reason.as_deref().map(Ustr::from),
         );
+
         emitter.send_order_event(OrderEventAny::Canceled(canceled));
         state.cleanup_terminal(&client_order_id);
         return;
@@ -555,6 +565,7 @@ pub fn open_orders_cancel(
         ts_init,
         None,
     );
+
     let report = if let Some(ref reason) = cancel.reason
         && !reason.is_empty()
     {
@@ -562,6 +573,7 @@ pub fn open_orders_cancel(
     } else {
         report
     };
+
     emitter.send_order_status_report(report);
 }
 
@@ -650,7 +662,6 @@ fn single_fill(
 
     if let Some(client_order_id) = resolved_id {
         report.client_order_id = Some(client_order_id);
-
         if let Some(identity) = state.lookup_identity(&client_order_id) {
             if state.check_and_insert_trade(report.trade_id) {
                 log::debug!(
@@ -659,6 +670,7 @@ fn single_fill(
                 );
                 return;
             }
+
             ensure_accepted_emitted(
                 client_order_id,
                 report.venue_order_id,
@@ -684,7 +696,6 @@ fn single_fill(
                 .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
             let cumulative = previous + report.last_qty;
             state.record_filled_qty(client_order_id, cumulative);
-
             if cumulative >= identity.quantity {
                 state.insert_filled(client_order_id);
                 state.cleanup_terminal(&client_order_id);
@@ -709,9 +720,11 @@ fn single_fill(
                     Some(account_id),
                     pending.reason.as_deref().map(Ustr::from),
                 );
+
                 emitter.send_order_event(OrderEventAny::Canceled(canceled));
                 state.cleanup_terminal(&client_order_id);
             }
+
             return;
         }
     }
@@ -724,6 +737,7 @@ fn single_fill(
         );
         return;
     }
+
     emitter.send_fill_report(report);
 }
 

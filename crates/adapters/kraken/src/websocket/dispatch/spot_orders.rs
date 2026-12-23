@@ -452,6 +452,7 @@ impl OrderRequestState {
             );
             return;
         }
+
         drop(pending);
 
         let Some((_, pending)) = self.pending.remove(&req_id) else {
@@ -561,11 +562,13 @@ impl OrderRequestState {
         };
 
         let req_id = self.next_req_id();
+
         let params = KrakenWsCancelOrderParams {
             token,
             order_id: None,
             cl_ord_id: Some(cl_ord_ids.iter().map(truncate_cl_ord_id).collect()),
         };
+
         let envelope = KrakenWsRequest {
             method: KrakenWsMethod::CancelOrder,
             params: Some(KrakenWsParams::CancelOrder(params)),
@@ -655,6 +658,7 @@ impl OrderRequestState {
         else {
             return;
         };
+
         let Some(venue_order_id) = venue_order_id else {
             log::error!(
                 "Kraken WS add_order success without order_id client_order_id={client_order_id}",
@@ -741,6 +745,7 @@ impl OrderRequestState {
             log::error!("Kraken WS amend_order response without client_order_id");
             return;
         };
+
         let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
             log::warn!(
                 "Kraken WS amend_order response for untracked order client_order_id={client_order_id}",
@@ -766,14 +771,17 @@ impl OrderRequestState {
         else {
             return;
         };
+
         let venue_order_id =
             venue_order_id.or_else(|| pending.venue_order_ids.first().copied().flatten());
 
         let quantity = pending.new_quantity.unwrap_or(identity.quantity);
+
         if pending.new_quantity.is_some() {
             self.dispatch_state
                 .update_identity_quantity(&client_order_id, quantity);
         }
+
         self.dispatch_state.record_sent_prices(
             client_order_id,
             pending.new_price,
@@ -811,12 +819,14 @@ impl OrderRequestState {
             log::error!("Kraken WS amend_order rejection without client_order_id");
             return;
         };
+
         let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
             log::debug!(
                 "Kraken WS amend_order rejection for untracked order client_order_id={client_order_id}",
             );
             return;
         };
+
         let venue_order_id = pending.venue_order_ids.first().copied().flatten();
         let reason = response
             .error
@@ -852,12 +862,14 @@ impl OrderRequestState {
             log::error!("Kraken WS cancel_order rejection without client_order_id");
             return;
         };
+
         let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
             log::debug!(
                 "Kraken WS cancel_order rejection for untracked order client_order_id={client_order_id}",
             );
             return;
         };
+
         let venue_order_id = pending.venue_order_ids.first().copied().flatten();
         let reason = response
             .error
@@ -1163,6 +1175,7 @@ mod tests {
             pending_spawner,
             clock,
         ));
+
         Harness {
             state,
             cmd_rx,
@@ -1298,6 +1311,7 @@ mod tests {
     #[rstest]
     fn test_submit_rejects_an_iceberg_order() {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsAddOrderParams {
             order_type: KrakenOrderType::Iceberg,
             ..make_add_order_params("TKN")
@@ -1326,6 +1340,7 @@ mod tests {
         #[case] limit_price: Option<Decimal>,
     ) {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsAddOrderParams {
             conditional: Some(KrakenWsConditionalParams {
                 order_type,
@@ -1401,6 +1416,7 @@ mod tests {
         #[case] expected_conditional: &str,
     ) {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsAddOrderParams {
             conditional: Some(KrakenWsConditionalParams {
                 order_type,
@@ -1455,6 +1471,7 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let identity = make_identity(PendingOperation::Submit);
 
         harness
@@ -1477,6 +1494,7 @@ mod tests {
     #[rstest]
     fn test_amend_sends_amend_order_envelope() {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsAmendOrderParams {
             order_id: Some("O-VENUE".to_string()),
             cl_ord_id: None,
@@ -1485,6 +1503,7 @@ mod tests {
             trigger_price: None,
             token: SecretString::from("TKN"),
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![ClientOrderId::from("O-1")],
@@ -1494,6 +1513,7 @@ mod tests {
             new_price: None,
             new_trigger_price: None,
         };
+
         let _ = state.amend(params, identity, 1).expect("amend ok");
         let cmd = rx.try_recv().unwrap();
         if let SpotHandlerCommand::SendOrderRequest { payload, .. } = cmd {
@@ -1506,11 +1526,13 @@ mod tests {
     #[rstest]
     fn test_cancel_sends_cancel_order_envelope() {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsCancelOrderParams {
             order_id: Some(vec!["O-VENUE".to_string()]),
             cl_ord_id: None,
             token: SecretString::from("TKN"),
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![ClientOrderId::from("O-1")],
@@ -1520,6 +1542,7 @@ mod tests {
             new_price: None,
             new_trigger_price: None,
         };
+
         let _ = state.cancel(params, identity, 1).expect("cancel ok");
         let cmd = rx.try_recv().unwrap();
         if let SpotHandlerCommand::SendOrderRequest { payload, .. } = cmd {
@@ -1534,6 +1557,7 @@ mod tests {
     #[rstest]
     fn test_batch_add_rejects_a_batch_holding_an_iceberg_order() {
         let (state, mut rx) = make_state(60_000);
+
         let order = |order_type, cl_ord_id: &str| KrakenWsBatchAddOrder {
             order_type,
             side: KrakenOrderSide::Buy,
@@ -1547,6 +1571,7 @@ mod tests {
             leverage: None,
             trigger: None,
         };
+
         let params = KrakenWsBatchAddParams {
             symbol: "BTC/USD".to_string(),
             orders: vec![
@@ -1555,6 +1580,7 @@ mod tests {
             ],
             token: SecretString::from("TKN"),
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![ClientOrderId::from("O-A"), ClientOrderId::from("O-B")],
@@ -1580,11 +1606,13 @@ mod tests {
     #[rstest]
     fn test_batch_add_sends_batch_add_envelope() {
         let (state, mut rx) = make_state(60_000);
+
         let params = KrakenWsBatchAddParams {
             symbol: "BTC/USD".to_string(),
             orders: vec![],
             token: SecretString::from("TKN"),
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![ClientOrderId::from("O-A"), ClientOrderId::from("O-B")],
@@ -1594,6 +1622,7 @@ mod tests {
             new_price: None,
             new_trigger_price: None,
         };
+
         let _ = state.batch_add(params, identity, 1).expect("batch ok");
         let cmd = rx.try_recv().unwrap();
         if let SpotHandlerCommand::SendOrderRequest { payload, .. } = cmd {
@@ -2036,6 +2065,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_ord_id);
 
         let req_id = 11;
+
         let pending = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
@@ -2079,6 +2109,7 @@ mod tests {
 
         let req_id = 11;
         let new_qty = Quantity::from("0.005");
+
         let pending = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
@@ -2127,6 +2158,7 @@ mod tests {
         let req_id = 13;
         let new_price = Price::from("31000.00");
         let new_trigger = Price::from("30500.00");
+
         let pending = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
@@ -2173,6 +2205,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_ord_id);
 
         let req_id = 12;
+
         let pending = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
@@ -2211,6 +2244,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_ord_id);
 
         let req_id = 21;
+
         let pending = PendingRequest {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![cl_ord_id],
@@ -2249,6 +2283,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_ord_id);
 
         let req_id = 22;
+
         let pending = PendingRequest {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![cl_ord_id],
@@ -2333,6 +2368,7 @@ mod tests {
             }
             other => panic!("expected Accepted, was {other:?}"),
         }
+
         assert_eq!(harness.state.pending_len(), 0);
     }
 
@@ -2370,6 +2406,7 @@ mod tests {
             }
             other => panic!("expected Rejected, was {other:?}"),
         }
+
         assert_eq!(harness.state.pending_len(), 0);
     }
 
@@ -2407,6 +2444,7 @@ mod tests {
             }
             other => panic!("expected Accepted, was {other:?}"),
         }
+
         assert_eq!(harness.state.pending_len(), 0);
     }
 
@@ -2428,6 +2466,7 @@ mod tests {
                 new_trigger_price: None,
             },
         );
+
         (cl_a, cl_b)
     }
 
@@ -2719,6 +2758,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_b);
 
         let req_id = 50;
+
         let pending = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
@@ -2791,6 +2831,7 @@ mod tests {
         register_default_identity(&harness.dispatch_state, cl_b);
 
         let req_id = 60;
+
         let pending = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
@@ -2849,6 +2890,7 @@ mod tests {
                 other => panic!("expected Accepted, was {other:?}"),
             }
         }
+
         assert_eq!(
             by_cl_ord.get(&cl_a).map(|v| v.as_str()),
             Some("V-A"),
@@ -2885,6 +2927,7 @@ mod tests {
         let active_identity = harness.dispatch_state.lookup_identity(&cl_b).unwrap();
         let pending_identity = harness.dispatch_state.lookup_identity(&cl_c).unwrap();
         let req_id = 51;
+
         let pending = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_b, cl_a, cl_c],
@@ -3203,6 +3246,7 @@ mod tests {
                 out.push(payload);
             }
         }
+
         out
     }
 
@@ -3223,9 +3267,9 @@ mod tests {
             let SpotHandlerCommand::SendOrderRequest { payload, .. } = cmd else {
                 continue;
             };
+
             let is_cancel = payload.expose_secret().contains("\"cancel_order\"");
             out.push(payload);
-
             if is_cancel {
                 return out;
             }
@@ -3348,6 +3392,7 @@ mod tests {
             orders: vec![],
             token: SecretString::from("TEST-TOKEN"),
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
@@ -3357,6 +3402,7 @@ mod tests {
             new_price: None,
             new_trigger_price: None,
         };
+
         harness
             .state
             .batch_add(params, identity, 1)
@@ -3377,6 +3423,7 @@ mod tests {
             .and_then(|p| serde_json::from_str::<serde_json::Value>(p.expose_secret()).ok())
             .and_then(|v| v["req_id"].as_u64())
             .expect("batch req_id missing");
+
         let response = KrakenWsOrderResponse {
             method: KrakenWsMethod::BatchAdd,
             req_id: Some(batch_req_id),
@@ -3424,6 +3471,7 @@ mod tests {
                 other => panic!("expected Accepted or Rejected, was {other:?}"),
             }
         }
+
         assert_eq!(
             accepted.map(|(cl, venue)| (cl, venue.to_string())),
             Some((cl_a, "V-A".to_string()))
@@ -3515,6 +3563,7 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let identity = make_identity(PendingOperation::Submit);
         harness
             .state

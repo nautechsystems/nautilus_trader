@@ -750,9 +750,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::Ticker(ticker) = msg else {
             panic!("Expected Ticker message, was {msg:?}");
         };
+
         assert_eq!(ticker.product_id, Ustr::from("PI_XBTUSD"));
         assert_eq!(ticker.bid, Some(dec!(21978.5)));
         assert_eq!(ticker.ask, Some(dec!(21987)));
@@ -770,9 +772,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::Trade(trade) = msg else {
             panic!("Expected Trade message, was {msg:?}");
         };
+
         assert_eq!(trade.product_id, Ustr::from("PI_XBTUSD"));
         assert_eq!(trade.price, dec!(34969.5));
         assert_eq!(trade.qty, dec!(15000));
@@ -839,9 +843,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::BookSnapshot(snapshot) = msg else {
             panic!("Expected BookSnapshot message, was {msg:?}");
         };
+
         assert_eq!(snapshot.product_id, Ustr::from("PI_XBTUSD"));
         assert_eq!(snapshot.bids.len(), 2);
         assert_eq!(snapshot.asks.len(), 2);
@@ -872,9 +878,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::BookDelta(delta) = msg else {
             panic!("Expected BookDelta message, was {msg:?}");
         };
+
         assert_eq!(delta.product_id, Ustr::from("PI_XBTUSD"));
         assert_eq!(delta.price, dec!(34981));
     }
@@ -889,9 +897,11 @@ mod tests {
         handler.parse_message(json, true);
 
         let message = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::BookDelta(delta) = message else {
             panic!("Expected BookDelta message, was {message:?}");
         };
+
         assert_eq!(delta.price, dec!(123456789.123456789));
         assert_eq!(delta.qty, dec!(0.1234567890123456789012345678));
     }
@@ -918,9 +928,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::OpenOrdersCancel(cancel) = msg else {
             panic!("Expected OpenOrdersCancel message, was {msg:?}");
         };
+
         assert_eq!(cancel.order_id, "660c6b23-8007-48c1-a7c9-4893f4572e8c");
         assert!(cancel.is_cancel);
     }
@@ -934,9 +946,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::OpenOrdersDelta(delta) = msg else {
             panic!("Expected OpenOrdersDelta message, was {msg:?}");
         };
+
         assert_eq!(delta.order.instrument, Ustr::from("PI_XBTUSD"));
         assert!(!delta.is_cancel);
     }
@@ -950,9 +964,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::FillsDelta(fills) = msg else {
             panic!("Expected FillsDelta message, was {msg:?}");
         };
+
         assert_eq!(fills.fills.len(), 1);
         assert_eq!(
             fills.fills[0].fill_id,
@@ -969,9 +985,11 @@ mod tests {
 
         assert_eq!(handler.pending_messages.len(), 1);
         let msg = handler.pending_messages.pop_front().unwrap();
+
         let KrakenFuturesWsMessage::Challenge(challenge) = msg else {
             panic!("Expected Challenge message, was {msg:?}");
         };
+
         assert_eq!(challenge, "server-challenge-abc");
     }
 

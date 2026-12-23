@@ -94,6 +94,7 @@ impl BookHistory {
             let (oldest, _) = self.arrivals.pop_front().expect("retained timestamp");
             let books = self.books.get_mut(&oldest).expect("retained books");
             books.pop_front();
+
             if books.is_empty() {
                 self.books.remove(&oldest);
             }
@@ -125,6 +126,7 @@ fn main() {
         let ids = symbols.map(|symbol| InstrumentId::from(format!("{symbol}.KRAKEN").as_str()));
         let mut session = Session::<Kraken>::connect(&args).await;
         subscribe_initial(&mut session, &ids, product, args.scenario()).await;
+
         match args.scenario() {
             "boundaries" => {
                 boundaries(
@@ -223,6 +225,7 @@ async fn churn_round(
     round: usize,
 ) {
     let id = ids[round % ids.len()];
+
     match round % 6 {
         0 => {
             session.expect_snapshot(id);
@@ -636,6 +639,7 @@ impl StressVenue for Kraken {
 
             if let Some(pending) = self.independent_pending.get_mut(&id) {
                 self.independent_verified += usize::from(pending.current.take().is_some());
+
                 if pending.previous.is_empty() {
                     self.independent_pending.remove(&id);
                 }
@@ -919,6 +923,7 @@ impl KrakenConnection {
             .filter_map(|data| parse_spot_frame(data, kind));
         let first = frames.next()?;
         let identity = (first.key.clone(), first.kind);
+
         for frame in std::iter::once(first).chain(frames) {
             self.record(frame);
         }
@@ -1001,6 +1006,7 @@ fn parse_futures_frame(value: &Value) -> Option<Frame> {
         }),
         "book" => {
             let level = (decimal(&value["price"])?, decimal(&value["qty"])?);
+
             let (bids, asks) = match value["side"].as_str()? {
                 "buy" => (vec![level], Vec::new()),
                 "sell" => (Vec::new(), vec![level]),
@@ -1048,6 +1054,7 @@ async fn independent_feed(product: KrakenProductType, views: Views) {
         .await
         .expect("independent venue socket");
     let symbols = symbols(product);
+
     let request = match product {
         KrakenProductType::Spot => json!({
             "method": "subscribe", "params": { "channel": "book", "symbol": symbols, "depth": DEPTH },

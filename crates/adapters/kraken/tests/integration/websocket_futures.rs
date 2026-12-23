@@ -70,7 +70,6 @@ impl TestServerState {
         sender: &mut SplitSink<WebSocket, Message>,
     ) -> Option<()> {
         let value: Value = serde_json::from_str(msg).ok()?;
-
         if let Some(event) = value.get("event").and_then(|v| v.as_str()) {
             match event {
                 "subscribe" => {
@@ -196,7 +195,6 @@ async fn start_test_server(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });

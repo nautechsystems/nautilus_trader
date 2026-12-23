@@ -75,7 +75,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<MockServerState>) {
     *state.connection_count.lock().await += 1;
 
     let (_sender, mut receiver) = socket.split();
-
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
             Message::Text(text) => {
@@ -93,7 +92,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<MockServerState>) {
 async fn start_mock_server() -> (SocketAddr, Arc<MockServerState>) {
     let state = Arc::new(MockServerState::default());
     let state_clone = Arc::clone(&state);
-
     let app = Router::new().route(
         "/v2",
         get(move |ws| ws_handler(ws, Arc::clone(&state_clone))),
@@ -101,7 +99,6 @@ async fn start_mock_server() -> (SocketAddr, Arc<MockServerState>) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -259,6 +256,7 @@ async fn test_submit_order_via_ws_sends_add_order_message() {
 async fn test_closed_timeout_scope_does_not_reclassify_sent_order_as_unsent() {
     let (addr, server_state) = start_mock_server().await;
     let ws_url = format!("ws://{addr}/v2");
+
     let config = KrakenDataClientConfig {
         ws_private_url: Some(ws_url),
         ..Default::default()
@@ -278,6 +276,7 @@ async fn test_closed_timeout_scope_does_not_reclassify_sent_order_as_unsent() {
         Duration::from_secs(5),
     )
     .await;
+
     pending_tasks.begin_shutdown();
 
     let result = order_state.submit(make_add_order_params("BTC/USD"), make_pending_request(), 0);
@@ -291,6 +290,7 @@ async fn test_closed_timeout_scope_does_not_reclassify_sent_order_as_unsent() {
         Duration::from_secs(5),
     )
     .await;
+
     let messages = server_state.messages().await;
     assert_eq!(
         messages[0].get("method").and_then(|value| value.as_str()),

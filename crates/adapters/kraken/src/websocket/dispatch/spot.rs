@@ -627,6 +627,7 @@ fn shaped_execution(
     };
 
     shape.retained.merge(exec);
+
     let status = match parse_ws_retained_order_status_report(
         exec,
         Some(&shape.retained),
@@ -710,6 +711,7 @@ fn seed_order_shape(
     ) {
         return None;
     }
+
     let mut shape = SpotOrderShape::default();
     shape.retained.merge(exec);
     let report = parse_ws_retained_order_status_report(
@@ -762,6 +764,7 @@ fn can_create_order(report: &OrderStatusReport) -> bool {
     }
 
     let has_trigger = report.trigger_price.is_some() && report.trigger_type.is_some();
+
     match report.order_type {
         OrderType::Market => true,
         OrderType::Limit => report.price.is_some(),
@@ -840,7 +843,9 @@ fn status_tracked(
         if states_order_qty {
             state.update_identity_quantity(&client_order_id, report.quantity);
         }
+
         state.record_sent_prices(client_order_id, report.price, report.trigger_price);
+
         let updated = OrderUpdated::new(
             trader_id,
             identity.strategy_id,
@@ -858,6 +863,7 @@ fn status_tracked(
             None,
             false,
         );
+
         emitter.send_order_event(OrderEventAny::Updated(updated));
         return false;
     }
@@ -869,6 +875,7 @@ fn status_tracked(
                 // exec. The strategy already saw OrderAccepted; nothing to emit.
                 return false;
             }
+
             let accepted = OrderAccepted::new(
                 trader_id,
                 identity.strategy_id,
@@ -881,6 +888,7 @@ fn status_tracked(
                 ts_init,
                 false,
             );
+
             emitter.send_order_event(OrderEventAny::Accepted(accepted));
         }
         OrderStatus::Triggered => {
@@ -911,6 +919,7 @@ fn status_tracked(
                 ts_event,
                 ts_init,
             );
+
             let triggered = OrderTriggered::new(
                 trader_id,
                 identity.strategy_id,
@@ -923,6 +932,7 @@ fn status_tracked(
                 Some(venue_order_id),
                 Some(account_id),
             );
+
             emitter.send_order_event(OrderEventAny::Triggered(triggered));
         }
         OrderStatus::PartiallyFilled => {
@@ -1083,6 +1093,7 @@ fn restate_tracked_as_report(
     {
         restated.order_status = OrderStatus::Triggered;
     }
+
     let (price, trigger_price) =
         restatable_prices(identity.order_type, report.price, report.trigger_price);
     restated.price = price;
@@ -1096,7 +1107,6 @@ fn restate_tracked_as_report(
 
             // The engine accepts, and triggers, the order from the report
             state.insert_accepted(client_order_id);
-
             if report.order_status == OrderStatus::Triggered {
                 state.insert_triggered(client_order_id);
             }
@@ -1119,6 +1129,7 @@ fn restate_tracked_as_update(
 ) {
     let (price, trigger_price) =
         restatable_prices(identity.order_type, report.price, report.trigger_price);
+
     let changed = report.quantity != identity.quantity
         || state.sent_prices(&client_order_id).is_none_or(|sent| {
             price.is_some_and(|price| sent.price != Some(price))
@@ -1259,6 +1270,7 @@ fn route_tracked_fill(
                     report: report.clone(),
                     cum_qty,
                 });
+
             let sent = fill_tracked_as_report(
                 report,
                 client_order_id,
@@ -1479,6 +1491,7 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         report.price = price.map(Price::from);
         report.trigger_price = trigger.map(Price::from);
         report.trigger_type = trigger.map(|_| TriggerType::LastPrice);
@@ -1602,12 +1615,14 @@ mod tests {
             AccountType::Cash,
             None,
         );
+
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(tx);
 
         if !open {
             rx.close();
         }
+
         (emitter, rx)
     }
 
@@ -1630,11 +1645,13 @@ mod tests {
                 quantity: Quantity::from("1.0"),
             },
         );
+
         state.insert_accepted(cid);
         state.bind_pending_submission(VENUE_ORDER_ID, cid);
         if let Some((price, trigger_price)) = sent {
             state.record_sent_prices(cid, price.map(Price::from), trigger_price.map(Price::from));
         }
+
         (state, cid)
     }
 
@@ -1718,6 +1735,7 @@ mod tests {
                 "price_type": price_type,
             });
         }
+
         serde_json::from_value(entry).unwrap()
     }
 
@@ -1747,6 +1765,7 @@ mod tests {
             );
             assert!(rx.try_recv().is_err());
         }
+
         assert_eq!(
             state.previous_filled_qty(&cid),
             channel_open.then(|| Quantity::from("0.4")),
@@ -1784,6 +1803,7 @@ mod tests {
                 ))
                 .unwrap();
         }
+
         let state = WsDispatchState::new();
         state.restore_order(&order);
         (state, order.client_order_id())
@@ -1853,12 +1873,15 @@ mod tests {
         } else {
             tracked_state(OrderType::Limit, None)
         };
+
         state.begin_startup_read();
         let (emitter, mut rx) = emitter(channel_open);
+
         let trade = KrakenWsExecutionData {
             cum_qty: states_cum_qty.then_some(dec!(0.4)),
             ..trade_execution()
         };
+
         let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
 
         dispatch(&trade, &state, &emitter);
@@ -1871,11 +1894,13 @@ mod tests {
                 vec![]
             },
         );
+
         let expected = if restored && channel_open && states_cum_qty {
             vec![(trade_id, Quantity::from("0.4"))]
         } else {
             vec![]
         };
+
         assert_eq!(
             recorded(&state.take_startup_read(AHashMap::new())),
             expected
@@ -1923,6 +1948,7 @@ mod tests {
             state.end_startup_read();
             Vec::new()
         };
+
         dispatch(&second_trade_execution(), &state, &emitter);
 
         assert_eq!(
@@ -1983,6 +2009,7 @@ mod tests {
         } else {
             tracked_state(OrderType::Limit, None)
         };
+
         let trade = trade_execution();
         let cutoffs: AHashMap<InstrumentId, UnixNanos> = wallet_read
             .map(|(instrument_id, offset)| {
@@ -1994,6 +2021,7 @@ mod tests {
             })
             .into_iter()
             .collect();
+
         state.begin_startup_read();
 
         match read_end {
@@ -2010,6 +2038,7 @@ mod tests {
                 state.end_startup_read();
             }
         }
+
         let (emitter, mut rx) = emitter(true);
         let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
 
@@ -2043,6 +2072,7 @@ mod tests {
         dispatch(&trade_execution(), &state, &emitter);
 
         let events = drain(&mut rx);
+
         let [
             ExecutionEvent::Report(ExecutionReport::OrderWithFills(restated, restated_fills)),
             ExecutionEvent::Report(ExecutionReport::Fill(fill)),
@@ -2050,6 +2080,7 @@ mod tests {
         else {
             panic!("expected the restatement, then the fill report, received {events:?}");
         };
+
         assert_eq!(
             (
                 restated.client_order_id,
@@ -2084,11 +2115,12 @@ mod tests {
         #[case] startup_read: bool,
     ) {
         let (state, cid) = restored_state_from_cache(false);
-
         if startup_read {
             state.begin_startup_read();
         }
+
         let (emitter, mut rx) = emitter(true);
+
         let entry = KrakenWsExecutionData {
             cl_ord_id: Some(cid.to_string()),
             ..snapshot_entry("limit", "new", 1.0, Some(26599.9), None)
@@ -2109,6 +2141,7 @@ mod tests {
             else {
                 panic!("expected the acceptance report, then the fill report, received {events:?}");
             };
+
             assert_eq!(
                 (
                     accepted.client_order_id,
@@ -2134,12 +2167,14 @@ mod tests {
             else {
                 panic!("expected OrderAccepted, then OrderFilled, received {events:?}");
             };
+
             assert_eq!(
                 (accepted.client_order_id, accepted.venue_order_id),
                 (cid, venue_order_id),
             );
             assert_eq!(filled.trade_id, trade_id);
         }
+
         assert!(state.emitted_accepted.contains(&cid));
     }
 
@@ -2217,6 +2252,7 @@ mod tests {
         if startup_read {
             state.begin_startup_read();
         }
+
         let (emitter, mut rx) = emitter(true);
         let mut frame = json!({
             "order_id": VENUE_ORDER_ID,
@@ -2243,6 +2279,7 @@ mod tests {
 
         let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
         let unfilled = Quantity::from("0.0");
+
         let change = match (change, startup_read) {
             (StatusChange::Resize, true) => {
                 Emitted::Report(OrderStatus::Accepted, Quantity::from("2.0"), None, unfilled)
@@ -2265,11 +2302,13 @@ mod tests {
             }
             (StatusChange::Trigger, false) => Emitted::Triggered,
         };
+
         let fill = if startup_read {
             Emitted::FillReport(trade_id)
         } else {
             Emitted::Filled(trade_id)
         };
+
         assert_eq!(
             drain(&mut rx).iter().map(emitted).collect::<Vec<_>>(),
             [change, fill],
@@ -2397,6 +2436,7 @@ mod tests {
 
         let events = drain(&mut rx);
         assert_eq!(events.iter().map(sent).collect::<Vec<_>>(), expected);
+
         let (quantity, sent_prices) = match expected.first() {
             Some(Sent::Updated(quantity, price, trigger_price)) => (
                 *quantity,
@@ -2407,6 +2447,7 @@ mod tests {
             ),
             _ => (Quantity::from("1.0"), recorded),
         };
+
         assert_eq!(state.lookup_identity(&cid).unwrap().quantity, quantity);
         assert_eq!(
             state
@@ -2516,12 +2557,14 @@ mod tests {
             ExecutionEvent::Order(event) => {
                 assert_eq!(event.client_order_id(), cid);
                 assert_eq!(event.venue_order_id(), Some(VenueOrderId::new(order_id)));
+
                 let status = match event {
                     OrderEventAny::Accepted(_) => OrderStatus::Accepted,
                     OrderEventAny::Canceled(_) => OrderStatus::Canceled,
                     OrderEventAny::Expired(_) => OrderStatus::Expired,
                     _ => panic!("unexpected event: {event:?}"),
                 };
+
                 (status, None)
             }
             ExecutionEvent::Report(ExecutionReport::Order(report)) => {
@@ -2590,6 +2633,7 @@ mod tests {
     fn test_rest_reply_takes_only_the_sparse_close_of_its_order() {
         let (emitter, mut rx) = emitter(true);
         let state = WsDispatchState::new();
+
         let orders = [("V-1", "O-1"), ("V-2", "O-2")].map(|(vid, cid)| {
             let cid = ClientOrderId::new(cid);
             register_submitted(&state, cid);
@@ -2683,6 +2727,7 @@ mod tests {
         std::thread::scope(|scope| {
             for task in 0..TASKS {
                 let (turn, orders, state, emitter) = (&turn, &orders, &state, &emitter);
+
                 scope.spawn(move || {
                     turn.wait();
 

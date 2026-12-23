@@ -183,6 +183,7 @@ impl StartupRead {
         if self.fills.len() >= DEDUP_CAPACITY {
             self.fills.pop_front();
         }
+
         self.fills.push_back(fill);
     }
 }
@@ -450,7 +451,6 @@ impl WsDispatchState {
     /// skips an order this dispatch has already filled.
     pub(crate) fn restore_order(&self, order: &OrderAny) {
         let client_order_id = order.client_order_id();
-
         if self.filled_orders.contains(&client_order_id) {
             return;
         }
@@ -467,9 +467,9 @@ impl WsDispatchState {
         if order.is_triggered() == Some(true) {
             self.insert_triggered(client_order_id);
         }
+
         self.record_filled_qty(client_order_id, order.filled_qty());
         self.record_sent_prices(client_order_id, order.price(), order.trigger_price());
-
         if let Some(venue_order_id) = order.venue_order_id() {
             self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
             self.cache_order_symbol(
@@ -515,6 +515,7 @@ impl WsDispatchState {
             else {
                 continue;
             };
+
             self.cleanup_terminal(&cid);
             self.forget_order_symbol(report.venue_order_id.as_str());
             self.record_closed_order(report.venue_order_id.as_str());
@@ -680,6 +681,7 @@ impl WsDispatchState {
         if self.order_symbol_cache.contains_key(order_id) {
             return;
         }
+
         self.evict_map_if_full(&self.order_symbol_cache);
         self.order_symbol_cache
             .entry(order_id.to_string())
@@ -801,7 +803,6 @@ impl WsDispatchState {
     /// most recently seen trade IDs.
     pub fn check_and_insert_trade(&self, trade_id: TradeId) -> bool {
         let mut set = self.emitted_trades.lock();
-
         if set.contains(&trade_id) {
             return true;
         }
@@ -955,9 +956,11 @@ impl WsDispatchState {
         wallet_cutoffs: AHashMap<InstrumentId, UnixNanos>,
     ) -> Vec<StartupReadFill> {
         let mut startup = self.startup_read.lock();
+
         let Some(read) = startup.read.take() else {
             return Vec::new();
         };
+
         startup.wallet_cutoffs = wallet_cutoffs;
         read.fills.into()
     }
@@ -1093,6 +1096,7 @@ pub(crate) fn ensure_accepted_emitted(
     if !state.insert_accepted(client_order_id) {
         return;
     }
+
     let accepted = OrderAccepted::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -1105,6 +1109,7 @@ pub(crate) fn ensure_accepted_emitted(
         ts_init,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
@@ -1272,6 +1277,7 @@ mod tests {
         for i in 0..DEDUP_CAPACITY {
             state.cache_order_symbol(format!("v-order-{i}").as_str(), "BTC/USD");
         }
+
         // At capacity; the next insert triggers a `clear()` before insertion.
         state.cache_order_symbol("v-order-overflow", "BTC/USD");
 
@@ -1302,10 +1308,12 @@ mod tests {
         // the capacity threshold. Overshooting by one entry must evict only
         // the oldest (`trade-0`), leaving every other ID still deduped.
         let state = WsDispatchState::new();
+
         for i in 0..DEDUP_CAPACITY {
             let trade = TradeId::new(format!("trade-{i}").as_str());
             assert!(!state.check_and_insert_trade(trade));
         }
+
         // At capacity; the next insert evicts `trade-0`.
         let overflow = TradeId::new(format!("trade-{DEDUP_CAPACITY}").as_str());
         assert!(!state.check_and_insert_trade(overflow));
@@ -1397,6 +1405,7 @@ mod tests {
     #[rstest]
     fn test_startup_read_keeps_the_latest_fills_within_capacity() {
         let state = WsDispatchState::new();
+
         let fill = FillReport::new(
             AccountId::from("KRAKEN-001"),
             InstrumentId::from("BTC/USDT.KRAKEN"),
@@ -1413,11 +1422,11 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         state.begin_startup_read();
 
         state.with_startup_read(|startup| {
             let read = startup.open_read().unwrap();
-
             for i in 0..=DEDUP_CAPACITY {
                 read.record(StartupReadFill {
                     report: FillReport {
@@ -1518,6 +1527,7 @@ mod tests {
                 .build();
             order.apply(fill).unwrap();
         }
+
         order
     }
 
@@ -1592,6 +1602,7 @@ mod tests {
                 quantity: order.quantity(),
             },
         );
+
         state.update_identity_quantity(&cid, Quantity::from("0.5"));
         state.record_filled_qty(cid, Quantity::from("0.2"));
 
@@ -1661,7 +1672,6 @@ mod tests {
         let state = WsDispatchState::new();
         let order = cached_order(true, None);
         let cid = order.client_order_id();
-
         if restored {
             state.restore_order(&order);
         } else {
@@ -1675,6 +1685,7 @@ mod tests {
                     quantity: order.quantity(),
                 },
             );
+
             state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
         }
 
@@ -1743,6 +1754,7 @@ mod tests {
                     quantity: order.quantity(),
                 },
             );
+
             state.insert_accepted(cid);
             state.record_filled_qty(cid, order.filled_qty());
             state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
@@ -1758,11 +1770,12 @@ mod tests {
             state.forget_restored_orders();
             state.restore_order(&order);
         }
-        let mut reports = Vec::new();
 
+        let mut reports = Vec::new();
         if open_row_first {
             reports.push(venue_report(OrderStatus::Accepted, "1.0"));
         }
+
         reports.push(venue_report(status, "1.0"));
 
         state.align_restored_orders(&reports);

@@ -54,6 +54,7 @@ pub(crate) fn push_scaled(out: &mut String, scratch: &mut String, value: Decimal
         if c == '.' || (leading && c == '0') {
             continue;
         }
+
         leading = false;
         out.push(c);
     }
@@ -76,6 +77,7 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
             }
         }
     }
+
     !crc
 }
 

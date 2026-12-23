@@ -60,6 +60,7 @@ pub fn parse_decimal(value: &str) -> anyhow::Result<Decimal> {
     if value.is_empty() || value == "0" {
         return Ok(dec!(0));
     }
+
     value
         .parse::<Decimal>()
         .map_err(|e| anyhow::anyhow!("Failed to parse decimal '{value}': {e}"))
@@ -148,6 +149,7 @@ pub fn normalize_spot_symbol(symbol: &str) -> String {
     let Some((base, quote)) = symbol.split_once('/') else {
         return symbol.to_string();
     };
+
     let base = normalize_currency_code(base);
     let quote = normalize_currency_code(quote);
     format!("{base}/{quote}")
@@ -491,7 +493,6 @@ fn parse_quantity(value: &str, field: &str) -> anyhow::Result<Quantity> {
 /// on an inverse contract, resolves normally.
 pub fn fee_currency(reported: &str, instrument: &InstrumentAny) -> Currency {
     let code = normalize_currency_code(reported);
-
     for candidate in [
         Some(instrument.quote_currency()),
         instrument.base_currency(),
@@ -553,6 +554,7 @@ pub fn parse_trade_tick_from_array(
         .get(3)
         .and_then(|v| v.as_str())
         .context("Missing or invalid side")?;
+
     let aggressor = match side_str {
         "b" => AggressorSide::Buy,
         "s" => AggressorSide::Sell,
@@ -690,7 +692,6 @@ pub fn parse_millis_timestamp(value: f64, field: &str) -> anyhow::Result<UnixNan
 /// sees the `AssetPairs` response, so the alias has to travel with the instrument.
 fn pair_info(pair_name: &str, definition: &AssetPairInfo, price_precision: u8) -> Params {
     let mut map = IndexMap::new();
-
     if definition.altname.as_str() != pair_name {
         map.insert(
             KRAKEN_ALTNAME_KEY.to_string(),
@@ -804,6 +805,7 @@ pub fn parse_order_status_report(
     let price_precision = instrument.price_precision();
     let row_price =
         |value: &str, field: &str| parse_spot_order_price(order_id, value, price_precision, field);
+
     let price = match order.descr.ordertype {
         KrakenOrderType::Limit | KrakenOrderType::Iceberg => {
             row_price(&order.descr.price, "descr.price")?
@@ -959,6 +961,7 @@ fn compute_avg_px(order: &SpotOrder) -> Option<Decimal> {
             {
                 log::warn!("Cannot compute avg_px: cost={cost:?}, vol_exec={vol_exec:?}");
             }
+
             None
         }
     }
@@ -991,6 +994,7 @@ pub fn parse_fill_report(
         parse_price_with_precision(&trade.price, instrument.price_precision(), "trade.price")?;
 
     let fee_decimal = parse_decimal(&trade.fee)?;
+
     let quote_currency = match instrument {
         InstrumentAny::CurrencyPair(pair) => pair.quote_currency,
         InstrumentAny::CryptoPerpetual(perp) => perp.quote_currency,
@@ -1070,6 +1074,7 @@ pub fn parse_futures_order_status_report(
     } else {
         order_type
     };
+
     let order_status = order.status.into();
     let (time_in_force, post_only) = parse_futures_order_type_time_in_force(order.order_type);
 
@@ -1402,6 +1407,7 @@ pub fn parse_futures_fill_report(
         .map_or(quote_currency, |reported| {
             fee_currency(reported, instrument)
         });
+
     let commission =
         Money::from_decimal(fill.fee_paid.unwrap_or(Decimal::ZERO), commission_currency)?;
 
@@ -1493,6 +1499,7 @@ pub fn bar_type_to_spot_interval(bar_type: BarType) -> anyhow::Result<u32> {
     ensure_supported_bar_price_type(bar_type)?;
 
     let step = bar_type.spec().step.get() as u32;
+
     let base_interval = match bar_type.spec().aggregation {
         BarAggregation::Minute => 1,
         BarAggregation::Hour => 60,
@@ -1501,6 +1508,7 @@ pub fn bar_type_to_spot_interval(bar_type: BarType) -> anyhow::Result<u32> {
             anyhow::bail!("Unsupported bar aggregation for Kraken Spot: {other:?}");
         }
     };
+
     Ok(base_interval * step)
 }
 
@@ -1562,7 +1570,6 @@ pub fn bar_type_to_futures_resolution(bar_type: BarType) -> anyhow::Result<&'sta
 /// preserving the counter portion for maximum entropy.
 pub fn truncate_cl_ord_id(client_order_id: &ClientOrderId) -> String {
     let id = client_order_id.as_str();
-
     if id.len() <= 18 {
         return id.to_string();
     }
@@ -1652,7 +1659,6 @@ mod tests {
         let (pair_name, definition) = pairs.iter().next().unwrap();
 
         let instrument = parse_spot_instrument(pair_name, definition, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CurrencyPair(pair) => {
                 assert_eq!(pair.id.venue.as_str(), "KRAKEN");
@@ -1677,7 +1683,6 @@ mod tests {
         let fut_instrument = &response.instruments[0];
 
         let instrument = parse_futures_instrument(fut_instrument, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.venue.as_str(), "KRAKEN");
@@ -1706,7 +1711,6 @@ mod tests {
         let fut_instrument = &response.instruments[1];
 
         let instrument = parse_futures_instrument(fut_instrument, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.venue.as_str(), "KRAKEN");
@@ -1736,7 +1740,6 @@ mod tests {
         fut_instrument.tick_size = tick_size;
 
         let instrument = parse_futures_instrument(&fut_instrument, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.price_precision(), FIXED_PRECISION);
@@ -1757,7 +1760,6 @@ mod tests {
         let fut_instrument = &response.instruments[2];
 
         let instrument = parse_futures_instrument(fut_instrument, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.symbol.as_str(), "PF_PEPEUSD");
@@ -1836,7 +1838,6 @@ mod tests {
         let fut_instrument = &response.instruments[3];
 
         let instrument = parse_futures_instrument(fut_instrument, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.symbol.as_str(), "PF_AAPLxUSD");
@@ -1923,6 +1924,7 @@ mod tests {
 
         // Parse first OHLC array into OhlcData
         let ohlc_array = ohlcs[0].as_array().unwrap();
+
         let ohlc = OhlcData {
             time: ohlc_array[0].as_i64().unwrap(),
             open: ohlc_array[1].as_str().unwrap().to_string(),
@@ -1988,6 +1990,7 @@ mod tests {
         #[case] expected: u32,
     ) {
         let instrument_id = InstrumentId::new(Symbol::new("BTC/USD"), *KRAKEN_VENUE);
+
         let bar_type = BarType::new(
             instrument_id,
             BarSpecification::new(step, aggregation, PriceType::Last),
@@ -2001,6 +2004,7 @@ mod tests {
     #[rstest]
     fn test_bar_type_to_spot_interval_unsupported() {
         let instrument_id = InstrumentId::new(Symbol::new("BTC/USD"), *KRAKEN_VENUE);
+
         let bar_type = BarType::new(
             instrument_id,
             BarSpecification::new(1, BarAggregation::Second, PriceType::Last),
@@ -2048,6 +2052,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let instrument_id = InstrumentId::new(Symbol::new("PI_XBTUSD"), *KRAKEN_VENUE);
+
         let bar_type = BarType::new(
             instrument_id,
             BarSpecification::new(step, aggregation, PriceType::Last),
@@ -2068,6 +2073,7 @@ mod tests {
         #[case] aggregation: BarAggregation,
     ) {
         let instrument_id = InstrumentId::new(Symbol::new("PI_XBTUSD"), *KRAKEN_VENUE);
+
         let bar_type = BarType::new(
             instrument_id,
             BarSpecification::new(step, aggregation, PriceType::Last),
@@ -2492,6 +2498,7 @@ mod tests {
     /// The rows of a spot `OpenOrders`, `ClosedOrders` or `QueryOrders` response in `test_data`.
     fn spot_order_rows(filename: &str) -> IndexMap<String, SpotOrder> {
         let json = load_test_json(filename);
+
         if filename.starts_with("http_open_orders") {
             let response: KrakenResponse<SpotOpenOrdersResult> =
                 serde_json::from_str(&json).unwrap();
@@ -2858,6 +2865,7 @@ mod tests {
             cli_ord_id: Some("my-tp-1".to_string()),
             cli_ord_id_snake_case: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -2940,6 +2948,7 @@ mod tests {
             cli_ord_id: Some("my-tpl-1".to_string()),
             cli_ord_id_snake_case: None,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -2971,6 +2980,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3007,6 +3017,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3045,6 +3056,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3079,6 +3091,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3112,6 +3125,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3145,6 +3159,7 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
         };
+
         let instrument = create_mock_perp();
         let account_id = AccountId::new("KRAKEN-001");
 
@@ -3367,7 +3382,6 @@ mod tests {
         let (pair_name, definition) = pairs.iter().next().unwrap();
 
         let instrument = parse_tokenized_instrument(pair_name, definition, TS, TS).unwrap();
-
         match instrument {
             InstrumentAny::TokenizedAsset(ta) => {
                 assert_eq!(ta.id.symbol.as_str(), "AAPLx/USD");

@@ -308,6 +308,7 @@ impl KrakenFuturesDataClient {
                 "kraken-futures-data-streams",
             ));
         }
+
         Ok(())
     }
 
@@ -529,6 +530,7 @@ impl KrakenFuturesDataClient {
         match msg {
             KrakenFuturesWsMessage::Ticker(ticker) => {
                 let instruments = instruments.load();
+
                 let Some(instrument) =
                     lookup_instrument_in_snapshot(&instruments, ticker.product_id.as_str())
                 else {
@@ -556,6 +558,7 @@ impl KrakenFuturesDataClient {
             }
             KrakenFuturesWsMessage::Trade(trade) => {
                 let instruments = instruments.load();
+
                 let Some(instrument) =
                     lookup_instrument_in_snapshot(&instruments, trade.product_id.as_str())
                 else {
@@ -574,12 +577,14 @@ impl KrakenFuturesDataClient {
             }
             KrakenFuturesWsMessage::BookSnapshot(snapshot) => {
                 let instruments = instruments.load();
+
                 let Some(instrument) =
                     lookup_instrument_in_snapshot(&instruments, snapshot.product_id.as_str())
                 else {
                     log::warn!("No instrument for product_id: {}", snapshot.product_id);
                     return None;
                 };
+
                 let instrument_id = instrument.id();
                 let sync = book_sync.get_mut(instrument_id)?;
                 if sync
@@ -736,6 +741,7 @@ impl KrakenFuturesDataClient {
         else {
             return;
         };
+
         let (Some(bid_size), Some(ask_size)) = (book.best_bid_size(), book.best_ask_size()) else {
             return;
         };
@@ -882,6 +888,7 @@ impl DataClient for KrakenFuturesDataClient {
                     "Kraken Futures data startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -959,6 +966,7 @@ impl DataClient for KrakenFuturesDataClient {
             let held = self.quote_instruments.contains(&instrument_id);
             self.last_quotes.remove(&instrument_id);
             self.quote_instruments.insert(instrument_id);
+
             if let Err(e) = self.start_book(instrument_id, false) {
                 if !held {
                     self.quote_instruments.remove(&instrument_id);
@@ -1306,7 +1314,6 @@ impl DataClient for KrakenFuturesDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
-
         self.spawn_command(async move {
             match http.request_trades(instrument_id, start, end, limit).await {
                 Ok(trades) => {
@@ -1347,7 +1354,6 @@ impl DataClient for KrakenFuturesDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
-
         self.spawn_command(async move {
             match http.request_bars(bar_type, start, end, limit).await {
                 Ok(bars) => {
@@ -1496,10 +1502,12 @@ pub(crate) mod tests {
     #[rstest]
     fn test_futures_data_client_new() {
         setup_test_env();
+
         let config = KrakenDataClientConfig {
             product_type: KrakenProductType::Futures,
             ..Default::default()
         };
+
         let client = KrakenFuturesDataClient::new(*KRAKEN_CLIENT_ID, config);
         assert!(client.is_ok());
 
@@ -1594,10 +1602,12 @@ pub(crate) mod tests {
     #[rstest]
     fn test_futures_data_client_start_stop() {
         setup_test_env();
+
         let config = KrakenDataClientConfig {
             product_type: KrakenProductType::Futures,
             ..Default::default()
         };
+
         let mut client = KrakenFuturesDataClient::new(*KRAKEN_CLIENT_ID, config).unwrap();
 
         assert!(client.start().is_ok());
@@ -1934,6 +1944,7 @@ pub(crate) mod tests {
             (ts3, delta(side, price, qty, 326_072_251, 1_612_269_826_000)),
             (ts4, delta(side, price, qty, 326_072_252, 1_612_269_826_100)),
         ];
+
         let mut expected_deltas = Vec::new();
 
         for (ts_init, msg) in &messages {
@@ -2107,6 +2118,7 @@ pub(crate) mod tests {
             UnixNanos::new(10),
             UnixNanos::new(10),
         );
+
         let mut expected_quotes = vec![initial];
         if accepted {
             expected_quotes.push(QuoteTick {

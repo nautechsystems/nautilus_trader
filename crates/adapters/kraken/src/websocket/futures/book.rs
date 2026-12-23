@@ -167,6 +167,7 @@ impl BookSubscriptions {
                 book.retire();
                 book.recovery = None;
                 book.finish_replacement(Err(inactive()));
+
                 if let Some(pending) = &book.pending
                     && matches!(pending.operation, Operation::Subscribe(_))
                 {
@@ -217,6 +218,7 @@ impl BookSubscriptions {
         }
 
         book.recovery = Some(recovery);
+
         if book
             .pending
             .as_ref()
@@ -283,6 +285,7 @@ impl BookSubscriptions {
             book.uncertain = !subscribed;
             let error = KrakenWsError::SubscriptionError("Futures book transition rejected".into());
             book.finish_replacement(Err(error.clone()));
+
             if book.retires(pending.operation) {
                 self.drive(symbol, client);
             } else if let Operation::Subscribe(generation) = pending.operation
@@ -380,6 +383,7 @@ impl BookSubscriptions {
 
         let TransitionOutcome::Write(result) = event.outcome else {
             let operation = pending.operation;
+
             if !pending.invalid_product_alert
                 && book.retires(operation)
                 && self.owns_connection(client)
@@ -405,6 +409,7 @@ impl BookSubscriptions {
                 let operation = pending.operation;
                 let retire = matches!(result, Ok(false)) && book.retires(operation);
                 book.pending = None;
+
                 if cancelled && book.replacement_active() {
                     self.drive(event.symbol, client);
                     return;
@@ -500,6 +505,7 @@ impl BookSubscriptions {
         cancel: CancellationToken,
     ) {
         let book = self.books.get_mut(&symbol).expect("queued book is held");
+
         let payload = match Self::payload(symbol, operation) {
             Ok(payload) => payload,
             Err(e) => {
@@ -600,6 +606,7 @@ impl Subscription {
         };
 
         let gate = recovery.gate.lock();
+
         if !recovery.is_running() {
             return false;
         }

@@ -106,6 +106,7 @@ impl KrakenFuturesSendOrderParamsBuilder {
                 _ => {}
             }
         }
+
         Ok(())
     }
 }

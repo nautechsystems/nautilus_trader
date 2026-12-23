@@ -429,6 +429,7 @@ fn test_spot_execution_reports_an_invalid_client_order_id_as_absent(
             _ => None,
         })
         .collect();
+
     let expected_fills: Vec<Option<ClientOrderId>> = exec_id.map(|_| None).into_iter().collect();
     assert_eq!(fills, expected_fills, "{events:?}");
 }
@@ -465,11 +466,13 @@ fn test_spot_execution_with_an_invalid_client_order_id_uses_the_cached_one(
     run_spot_execution(&exec, &state, &emitter, &empty_decimal_map());
 
     let events = drain_events(&mut rx);
+
     let tracked = events.iter().any(|event| match event {
         ExecutionEvent::Order(OrderEventAny::Canceled(e)) => e.client_order_id == cid,
         ExecutionEvent::Order(OrderEventAny::Filled(e)) => e.client_order_id == cid,
         _ => false,
     });
+
     assert!(tracked, "{events:?}");
 }
 
@@ -519,6 +522,7 @@ fn test_spot_execution_caches_quantity_under_its_venue_order_id() {
     run_spot_execution(&trade, &state, &emitter, &order_qty_cache);
 
     let events = drain_events(&mut rx);
+
     let quantities: Vec<Quantity> = events
         .iter()
         .filter_map(|event| match event {
@@ -528,6 +532,7 @@ fn test_spot_execution_caches_quantity_under_its_venue_order_id() {
             _ => None,
         })
         .collect();
+
     assert_eq!(
         quantities.last(),
         Some(&Quantity::from("0.0003")),
@@ -658,9 +663,11 @@ fn test_spot_execution_triggered_again_emits_no_second_trigger() {
             ExecutionEvent::Order(OrderEventAny::Triggered(_)),
         ]
     ));
+
     let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events[1].as_slice() else {
         panic!("expected the restatement alone, received {:?}", events[1]);
     };
+
     assert_eq!(
         (updated.client_order_id, updated.quantity, updated.price),
         (cid, Quantity::from("0.0001"), Some(Price::from("70000.0"))),
@@ -886,10 +893,12 @@ fn test_spot_filled_frame_in_line_with_the_stream_reports_nothing(
             ..make_identity(SPOT_INSTRUMENT_ID, OrderSide::Buy, OrderType::Limit)
         },
     );
+
     let mut amended = make_spot_execution(KrakenExecType::Amended, None, "v-in-line", None);
     amended.order_qty = Some(dec!(0.0001));
     let mut filled = make_spot_execution(KrakenExecType::Filled, None, "v-in-line", None);
     filled.cum_qty = cum_qty;
+
     let frames = [
         make_spot_execution(
             KrakenExecType::New,
@@ -1339,6 +1348,7 @@ fn external_stop_pending_new(venue_order_id: &str) -> KrakenWsExecutionData {
         price: Some(dec!(69000)),
         price_type: Some("static".to_string()),
     });
+
     exec
 }
 
@@ -1349,6 +1359,7 @@ fn patched(exec: &KrakenWsExecutionData, patch: &str) -> KrakenWsExecutionData {
     for (key, field) in fields {
         value[key] = field;
     }
+
     serde_json::from_value(value).unwrap()
 }
 
@@ -1431,6 +1442,7 @@ fn test_spot_external_captured_orders_report_each_frame(
             ),
         );
     }
+
     let reported: Vec<_> = reports.iter().map(|(r, _)| r.order_status).collect();
     assert_eq!(reported, statuses);
 
@@ -1475,6 +1487,7 @@ fn test_spot_external_partial_trade_reports_status_with_its_fill(
     let state = WsDispatchState::new();
     let mut pending = external_pending_new("v-ext-partial");
     pending.cl_ord_id = cl_ord_id.map(str::to_string);
+
     let frames = [
         pending,
         external_trade("v-ext-partial", "T-ext-partial", dec!(0.0001)),
@@ -1533,6 +1546,7 @@ fn test_spot_external_terminal_after_partial_fill_keeps_order_quantity(
     let (exec_type, order_status, expected_status) = terminal;
     let mut terminal = make_spot_execution_delta(exec_type, "v-ext-terminal", order_status);
     terminal.cum_qty = terminal_cum_qty;
+
     let frames = [
         external_pending_new("v-ext-terminal"),
         external_trade("v-ext-terminal", "T-ext-terminal", dec!(0.0001)),
@@ -1568,10 +1582,10 @@ fn test_spot_external_amend_carries_new_terms_forward(
     amend.order_qty = Some(dec!(0.0003));
     amend.limit_price = Some(dec!(71000));
     let mut frames = vec![external_pending_new("v-ext-amend")];
-
     if partially_filled {
         frames.push(external_trade("v-ext-amend", "T-ext-amend", dec!(0.0001)));
     }
+
     frames.push(amend);
     frames.push(make_spot_execution_delta(
         KrakenExecType::New,
@@ -1638,6 +1652,7 @@ fn test_spot_external_new_frame_after_trigger_reports_triggered_until_filled(
         trade.order_type = Some(KrakenOrderType::StopLossLimit);
         frames.push(trade);
     }
+
     let mut new =
         make_spot_execution_delta(KrakenExecType::New, "v-ext-stop", KrakenWsOrderStatus::New);
     new.order_status = new_status;
@@ -1874,5 +1889,6 @@ fn test_spot_tracked_amended_carries_static_trigger(
     let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events[1].as_slice() else {
         panic!("expected one OrderUpdated, received {:?}", events[1]);
     };
+
     assert_eq!(updated.trigger_price, Some(Price::from("69000.0")));
 }

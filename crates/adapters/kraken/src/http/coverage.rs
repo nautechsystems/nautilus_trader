@@ -157,6 +157,7 @@ mod tests {
             Cut::Unplaced => coverage.truncate(None),
             Cut::Since(since) => coverage.truncate(Some(UnixNanos::from(since))),
         }
+
         coverage
     }
 

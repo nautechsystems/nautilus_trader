@@ -84,6 +84,7 @@ fn absent_unless_unread(
     if coverage.rules_out(venue_order_id, placed_from) {
         return Ok(None);
     }
+
     anyhow::bail!(
         "No report for order {order} in an order read that does not rule it out; deferring rather \
          than reporting it missing"
@@ -342,6 +343,7 @@ mod tests {
         let submit = anyhow::Error::new(KrakenSubmitOrderError::InvalidOrderId {
             detail: "Invalid order_id '' in Kraken spot submit response".to_string(),
         });
+
         let modify = anyhow::Error::new(KrakenModifyOrderError::InvalidOrderId {
             detail: "Invalid order_id '' in Kraken futures edit response".to_string(),
         });
@@ -473,6 +475,7 @@ mod tests {
                 "{outcome:?}"
             );
         }
+
         assert_eq!(executed(KrakenApiResult::Success, "placed"), Ok(()));
     }
 

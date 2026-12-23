@@ -374,6 +374,7 @@ impl SpotFeedHandler {
                 Ok(None) => {}
                 Err(e) => log::warn!("Failed to parse order response: {e:#}"),
             }
+
             return self.handle_control_message(value);
         }
 
@@ -434,6 +435,7 @@ impl SpotFeedHandler {
                             unsub.symbol
                         );
                     }
+
                     None
                 }
                 KrakenWsResponse::Pong(pong) => {
@@ -482,6 +484,7 @@ impl SpotFeedHandler {
                     if !self.is_subscribed(&format!("book:{}", bd.symbol)) {
                         continue;
                     }
+
                     book_data.push(bd);
                 }
                 Err(e) => log::error!("Failed to deserialize book data: {e}"),
@@ -510,6 +513,7 @@ impl SpotFeedHandler {
                     if !self.is_subscribed(&quotes_key) && !self.is_subscribed(&ticker_key) {
                         continue;
                     }
+
                     tickers.push(td);
                 }
                 Err(e) => log::error!("Failed to deserialize ticker data: {e}"),
@@ -631,8 +635,8 @@ fn parse_level3_text(text: &str) -> Option<KrakenSpotWsMessage> {
     if msg.channel != "level3" {
         return None;
     }
-    let first = msg.data.first()?.get();
 
+    let first = msg.data.first()?.get();
     match msg.msg_type {
         "snapshot" => match serde_json::from_str::<KrakenL3Snapshot>(first) {
             Ok(snap) => Some(KrakenSpotWsMessage::L3Snapshot(snap)),
@@ -663,6 +667,7 @@ impl SpotFeedHandler {
         if !self.is_subscribed(&format!("level3:{symbol}")) {
             return None;
         }
+
         Some(msg)
     }
 }
@@ -810,6 +815,7 @@ mod tests {
         let KrakenSpotWsMessage::Ticker(data) = message else {
             panic!("Expected Ticker message, was {message:?}");
         };
+
         let ticker = &data[0];
         assert_eq!(ticker.symbol, "BTC/USD");
         assert_eq!(ticker.bid, dec!(123456789.123456789));
@@ -1130,6 +1136,7 @@ mod tests {
         else {
             panic!("expected a SubscriptionAck, was {result:?}");
         };
+
         assert_eq!(req_id, Some(7));
         assert_eq!(symbol, Some(ustr::Ustr::from("BOGUS/NOPE")));
         assert!(!success);
@@ -1156,6 +1163,7 @@ mod tests {
         else {
             panic!("expected a SubscriptionAck, was {result:?}");
         };
+
         assert_eq!(req_id, Some(3));
         assert_eq!(symbol, None, "a confirmation names the pair in result only");
         assert!(success);
@@ -1319,19 +1327,23 @@ mod tests {
         else {
             panic!("expected the confirmation first");
         };
+
         let Some(KrakenSpotWsMessage::Book {
             is_snapshot: true, ..
         }) = handler.next().await
         else {
             panic!("expected the snapshot second");
         };
+
         let Some(KrakenSpotWsMessage::Book {
             is_snapshot: false, ..
         }) = handler.next().await
         else {
             panic!("expected the update third");
         };
+
         let failed_unsubscribe = handler.next().await;
+
         let Some(KrakenSpotWsMessage::SubscriptionAck {
             req_id: Some(502),
             symbol: Some(symbol),
@@ -1343,6 +1355,7 @@ mod tests {
                 "expected the failed unsubscribe as a subscribe answer, was {failed_unsubscribe:?}"
             );
         };
+
         assert_eq!(symbol, ustr::Ustr::from("BTC/USD"));
     }
 
@@ -1440,6 +1453,7 @@ mod tests {
         let Some(KrakenSpotWsMessage::L3Snapshot(snap)) = handler.parse_message(json) else {
             panic!("expected L3 snapshot");
         };
+
         assert_eq!(snap.bids[0].limit_price.raw, "42000.50000");
         assert_eq!(snap.bids[0].order_qty.raw, "0.01000000");
     }

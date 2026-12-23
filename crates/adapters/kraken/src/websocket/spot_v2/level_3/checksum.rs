@@ -74,15 +74,16 @@ pub(crate) fn compute_checksum(open_orders: &AHashMap<u64, CachedL3Order>) -> u3
 fn append_top_10_levels(sorted: &[CheckedOrder], s: &mut String) {
     let mut level_count = 0_u32;
     let mut last_price: Option<Decimal> = None;
-
     for &(price, _, price_raw, size_raw) in sorted {
         if Some(price) != last_price {
             if level_count == 10 {
                 break;
             }
+
             level_count += 1;
             last_price = Some(price);
         }
+
         s.push_str(&format_raw(price_raw));
         s.push_str(&format_raw(size_raw));
     }
@@ -166,8 +167,10 @@ mod tests {
                     seq: *seq,
                 },
             );
+
             let _ = key;
         }
+
         // Level 2: 44937.1 × 1
         orders.insert(
             9,
@@ -181,6 +184,7 @@ mod tests {
                 seq: 9,
             },
         );
+
         // Level 3: 44934.7 × 1
         orders.insert(
             10,
@@ -216,6 +220,7 @@ mod tests {
                 },
             );
         }
+
         // Level 5: 44928.0 × 1
         orders.insert(
             16,
@@ -229,6 +234,7 @@ mod tests {
                 seq: 16,
             },
         );
+
         // Level 6: 44919.6 × 1
         orders.insert(
             17,
@@ -242,6 +248,7 @@ mod tests {
                 seq: 17,
             },
         );
+
         // Level 7: 44919.5 × 1
         orders.insert(
             18,
@@ -255,6 +262,7 @@ mod tests {
                 seq: 18,
             },
         );
+
         // Level 8: 44912.0 × 1
         orders.insert(
             19,
@@ -268,6 +276,7 @@ mod tests {
                 seq: 19,
             },
         );
+
         // Level 9: 44909.7 × 1
         orders.insert(
             20,
@@ -281,6 +290,7 @@ mod tests {
                 seq: 20,
             },
         );
+
         // Level 10: 44901.9 × 1
         orders.insert(
             21,
@@ -316,6 +326,7 @@ mod tests {
                 },
             );
         }
+
         // Level 2: 44950.0 × 1
         orders.insert(
             26,
@@ -329,6 +340,7 @@ mod tests {
                 seq: 26,
             },
         );
+
         // Level 3: 44953.0 × 1
         orders.insert(
             27,
@@ -342,6 +354,7 @@ mod tests {
                 seq: 27,
             },
         );
+
         // Level 4: 44955.0 × 1
         orders.insert(
             28,
@@ -355,6 +368,7 @@ mod tests {
                 seq: 28,
             },
         );
+
         // Level 5: 44959.6 × 2
         orders.insert(
             29,
@@ -368,6 +382,7 @@ mod tests {
                 seq: 29,
             },
         );
+
         orders.insert(
             30,
             CachedL3Order {
@@ -380,6 +395,7 @@ mod tests {
                 seq: 30,
             },
         );
+
         // Level 6: 44960.1 × 1
         orders.insert(
             31,
@@ -393,6 +409,7 @@ mod tests {
                 seq: 31,
             },
         );
+
         // Level 7: 44960.2 × 1
         orders.insert(
             32,
@@ -406,6 +423,7 @@ mod tests {
                 seq: 32,
             },
         );
+
         // Level 8: 44967.0 × 1
         orders.insert(
             33,
@@ -419,6 +437,7 @@ mod tests {
                 seq: 33,
             },
         );
+
         // Level 9: 44978.5 × 1
         orders.insert(
             34,
@@ -432,6 +451,7 @@ mod tests {
                 seq: 34,
             },
         );
+
         // Level 10: 44979.2 × 1
         orders.insert(
             35,
@@ -473,6 +493,7 @@ mod tests {
                 seq: 0,
             },
         );
+
         // bid: "41999.0" → "419990", "0.30000000" → "30000000"
         orders.insert(
             2_u64,
@@ -486,6 +507,7 @@ mod tests {
                 seq: 1,
             },
         );
+
         // full string: "42001050000000" + "41999030000000"
         let checksum = compute_checksum(&orders);
         assert_eq!(checksum, crc32_ieee(b"4200105000000041999030000000"));

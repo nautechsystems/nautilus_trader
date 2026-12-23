@@ -174,6 +174,7 @@ impl KrakenSpotRawHttpClient {
         };
 
         let retry_manager = RetryManager::new(retry_config);
+
         let base_url = base_url_override.unwrap_or_else(|| {
             get_kraken_http_base_url(KrakenProductType::Spot, environment).to_string()
         });
@@ -222,6 +223,7 @@ impl KrakenSpotRawHttpClient {
         };
 
         let retry_manager = RetryManager::new(retry_config);
+
         let base_url = base_url_override.unwrap_or_else(|| {
             get_kraken_http_base_url(KrakenProductType::Spot, environment).to_string()
         });
@@ -351,6 +353,7 @@ impl KrakenSpotRawHttpClient {
         let body = serde_json::to_value(params).map_err(|e| {
             KrakenHttpError::RequestNotStarted(format!("Failed to encode request params: {e}"))
         })?;
+
         self.send_request_with_body(method, endpoint, RequestBody::Json(body), authenticate)
             .await
     }
@@ -379,7 +382,6 @@ impl KrakenSpotRawHttpClient {
             let method = method_clone.clone();
             let body = body_clone.clone();
             let endpoint = endpoint.clone();
-
             async move {
                 self.send_request_attempt(method, &endpoint, body, authenticate, None)
                     .await
@@ -450,6 +452,7 @@ impl KrakenSpotRawHttpClient {
         cancellation_token: Option<&CancellationToken>,
     ) -> anyhow::Result<KrakenResponse<T>, KrakenHttpError> {
         let mut headers = Self::default_headers();
+
         let (final_body, content_type) = match (authenticate, body) {
             (true, RequestBody::Form(body)) => {
                 let nonce = self.generate_nonce();
@@ -461,6 +464,7 @@ impl KrakenSpotRawHttpClient {
                             "Invalid UTF-8 in request body: {e}"
                         ))
                     })?;
+
                     serde_urlencoded::from_str(body_str).map_err(|e| {
                         KrakenHttpError::RequestNotStarted(format!(
                             "Failed to parse request params: {e}"
@@ -474,7 +478,9 @@ impl KrakenSpotRawHttpClient {
                     self.sign_spot(endpoint, nonce, &params).map_err(|e| {
                         KrakenHttpError::RequestNotStarted(format!("Failed to sign request: {e}"))
                     })?;
+
                 headers.extend(auth_headers);
+
                 (
                     Some(post_data.into_bytes()),
                     "application/x-www-form-urlencoded",
@@ -489,20 +495,25 @@ impl KrakenSpotRawHttpClient {
                         "Authenticated JSON request body must be an object".to_string(),
                     )
                 })?;
+
                 body.insert("nonce".to_string(), serde_json::json!(nonce.to_string()));
+
                 let body = serde_json::to_string(body).map_err(|e| {
                     KrakenHttpError::RequestNotStarted(format!(
                         "Failed to serialize request body: {e}"
                     ))
                 })?;
+
                 let credential = self.credential.as_ref().ok_or_else(|| {
                     KrakenHttpError::RequestNotStarted("Missing credentials".to_string())
                 })?;
+
                 let signature = credential
                     .sign_spot_json(endpoint, nonce, &body)
                     .map_err(|e| {
                         KrakenHttpError::RequestNotStarted(format!("Failed to sign request: {e}"))
                     })?;
+
                 headers.insert("API-Key".to_string(), credential.api_key().to_string());
                 headers.insert("API-Sign".to_string(), signature);
                 (Some(body.into_bytes()), "application/json")
@@ -514,6 +525,7 @@ impl KrakenSpotRawHttpClient {
                         "Failed to serialize request body: {e}"
                     ))
                 })?;
+
                 (Some(body), "application/json")
             }
         };
@@ -550,17 +562,20 @@ impl KrakenSpotRawHttpClient {
         let status = response.status.as_u16();
         if status >= 400 {
             let body = String::from_utf8_lossy(&response.body).to_string();
+
             let http_error = if status == 401 || status == 403 {
                 KrakenHttpError::AuthenticationError(format!("HTTP error {status}: {body}"))
             } else {
                 KrakenHttpError::NetworkError(format!("HTTP error {status}: {body}"))
             };
+
             return Err(http_error);
         }
 
         let response_text = String::from_utf8(response.body.to_vec()).map_err(|e| {
             KrakenHttpError::ParseError(format!("Failed to parse response as UTF-8: {e}"))
         })?;
+
         let kraken_response: KrakenResponse<T> =
             serde_json::from_str(&response_text).map_err(|e| {
                 KrakenHttpError::ParseError(format!("Failed to deserialize response: {e}"))
@@ -590,6 +605,7 @@ impl KrakenSpotRawHttpClient {
         let request_started = AtomicBool::new(false);
         let url = format!("{}{endpoint}", self.base_url.expose());
         let rate_limit_keys = Self::rate_limit_keys(endpoint);
+
         let request = async {
             request_started.store(true, Ordering::Relaxed);
             self.client
@@ -604,6 +620,7 @@ impl KrakenSpotRawHttpClient {
                 )
                 .await
         };
+
         tokio::pin!(request);
 
         tokio::select! {
@@ -656,7 +673,6 @@ impl KrakenSpotRawHttpClient {
         aclass_base: Option<&str>,
     ) -> anyhow::Result<AssetPairsResponse, KrakenHttpError> {
         let mut params = Vec::new();
-
         if let Some(pairs) = pairs {
             params.push(format!("pair={}", pairs.join(",")));
         }
@@ -687,7 +703,6 @@ impl KrakenSpotRawHttpClient {
         asset_class: Option<KrakenAssetClass>,
     ) -> anyhow::Result<TickerResponse, KrakenHttpError> {
         let mut endpoint = format!("/0/public/Ticker?pair={}", pairs.join(","));
-
         if let Some(aclass) = asset_class {
             endpoint.push_str(&format!("&asset_class={aclass}"));
         }
@@ -710,7 +725,6 @@ impl KrakenSpotRawHttpClient {
         asset_class: Option<KrakenAssetClass>,
     ) -> anyhow::Result<OhlcResponse, KrakenHttpError> {
         let mut endpoint = format!("/0/public/OHLC?pair={pair}");
-
         if let Some(aclass) = asset_class {
             endpoint.push_str(&format!("&asset_class={aclass}"));
         }
@@ -740,7 +754,6 @@ impl KrakenSpotRawHttpClient {
         asset_class: Option<KrakenAssetClass>,
     ) -> anyhow::Result<OrderBookResponse, KrakenHttpError> {
         let mut endpoint = format!("/0/public/Depth?pair={pair}");
-
         if let Some(aclass) = asset_class {
             endpoint.push_str(&format!("&asset_class={aclass}"));
         }
@@ -766,7 +779,6 @@ impl KrakenSpotRawHttpClient {
         asset_class: Option<KrakenAssetClass>,
     ) -> anyhow::Result<TradesResponse, KrakenHttpError> {
         let mut endpoint = format!("/0/public/Trades?pair={pair}");
-
         if let Some(aclass) = asset_class {
             endpoint.push_str(&format!("&asset_class={aclass}"));
         }
@@ -814,7 +826,6 @@ impl KrakenSpotRawHttpClient {
         }
 
         let mut params = vec![];
-
         if let Some(trades_flag) = trades {
             params.push(format!("trades={trades_flag}"));
         }
@@ -857,7 +868,6 @@ impl KrakenSpotRawHttpClient {
         }
 
         let mut params = vec![];
-
         if let Some(trades_flag) = trades {
             params.push(format!("trades={trades_flag}"));
         }
@@ -915,7 +925,6 @@ impl KrakenSpotRawHttpClient {
         }
 
         let mut params = vec![];
-
         if let Some(type_val) = trade_type {
             params.push(format!("type={type_val}"));
         }
@@ -965,6 +974,7 @@ impl KrakenSpotRawHttpClient {
         let param_string = serde_urlencoded::to_string(params).map_err(|e| {
             KrakenHttpError::RequestNotStarted(format!("Failed to encode params: {e}"))
         })?;
+
         let body = Some(param_string.into_bytes());
 
         let response: KrakenResponse<SpotAddOrderResponse> = self
@@ -1001,6 +1011,7 @@ impl KrakenSpotRawHttpClient {
         if let Some(aclass) = &params.asset_class {
             json_body["asset_class"] = serde_json::json!(aclass);
         }
+
         let json_str = serde_json::to_string(&json_body)
             .map_err(|e| KrakenHttpError::RequestNotStarted(format!("Failed to serialize: {e}")))?;
 
@@ -1094,6 +1105,7 @@ impl KrakenSpotRawHttpClient {
         if !params.cl_ord_ids.is_empty() {
             json_body["cl_ord_ids"] = serde_json::json!(params.cl_ord_ids);
         }
+
         let json_str = serde_json::to_string(&json_body)
             .map_err(|e| KrakenHttpError::ParseError(format!("Failed to serialize: {e}")))?;
 
@@ -1137,6 +1149,7 @@ impl KrakenSpotRawHttpClient {
                     "HTTP error {status}: {body}"
                 )));
             }
+
             return Err(KrakenHttpError::NetworkError(format!(
                 "HTTP error {status}: {body}"
             )));
@@ -1620,6 +1633,7 @@ impl KrakenSpotHttpClient {
     /// Caches an instrument for symbol lookup.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
         let symbol = instrument.symbol().inner();
+
         if let InstrumentAny::TokenizedAsset(current) = &instrument
             && let Some(InstrumentAny::TokenizedAsset(previous)) =
                 self.instruments_cache.get_cloned(&symbol)
@@ -1633,6 +1647,7 @@ impl KrakenSpotHttpClient {
         }
 
         self.record_instrument_aliases(std::slice::from_ref(&instrument));
+
         if let Some(tiers) = instrument
             .info()
             .and_then(|info| info.get(KRAKEN_LEVERAGE_TIERS_KEY))
@@ -1654,6 +1669,7 @@ impl KrakenSpotHttpClient {
                 m.insert(instrument.symbol().inner(), instrument.clone());
             }
         });
+
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -1738,7 +1754,6 @@ impl KrakenSpotHttpClient {
     /// recorded by [`Self::record_pair_aliases`].
     fn get_instrument_by_raw_symbol(&self, raw_symbol: &str) -> Option<InstrumentAny> {
         let instruments = self.instruments_cache.load();
-
         if let Some(instrument) = instruments
             .values()
             .find(|inst| inst.raw_symbol().as_str() == raw_symbol)
@@ -1747,7 +1762,6 @@ impl KrakenSpotHttpClient {
         }
 
         let pair_name = self.pair_aliases.get_cloned(&Ustr::from(raw_symbol))?;
-
         instruments
             .values()
             .find(|inst| inst.raw_symbol().inner() == pair_name)
@@ -1985,6 +1999,7 @@ impl KrakenSpotHttpClient {
                         {
                             continue;
                         }
+
                         trades.push(trade_tick);
                     }
                     Err(e) => {
@@ -2009,6 +2024,7 @@ impl KrakenSpotHttpClient {
         limit: Option<u64>,
     ) -> anyhow::Result<Vec<Bar>, KrakenHttpError> {
         let instrument_id = bar_type.instrument_id();
+
         let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| {
@@ -2062,6 +2078,7 @@ impl KrakenSpotHttpClient {
                         {
                             continue;
                         }
+
                         bars.push(bar);
                     }
                     Err(e) => {
@@ -2238,7 +2255,6 @@ impl KrakenSpotHttpClient {
                 let total = balance + credit - credit_used;
 
                 let normalized_code = normalize_currency_code(currency_code);
-
                 if skip_margin_wallet && normalized_code == target_code {
                     return None;
                 }
@@ -2316,6 +2332,7 @@ impl KrakenSpotHttpClient {
         if let Some(ml) = tb.ml {
             metrics.insert("margin_level".to_string(), ml);
         }
+
         metrics.insert(
             "asset".to_string(),
             normalize_currency_code(asset.unwrap_or("ZUSD")).to_string(),
@@ -2411,7 +2428,6 @@ impl KrakenSpotHttpClient {
         }
 
         let open_orders = self.inner.get_open_orders(Some(true), None).await?;
-
         for (order_id, order) in &open_orders {
             // Kraken spells a pair two ways, so resolve the row and compare instrument ids rather
             // than the row's spelling against the cached `raw_symbol`.
@@ -2461,7 +2477,6 @@ impl KrakenSpotHttpClient {
 
         let mut offset = 0;
         let mut pages = 0;
-
         loop {
             if pages >= MAX_REPORT_PAGES {
                 log::warn!(
@@ -2571,7 +2586,6 @@ impl KrakenSpotHttpClient {
 
         let mut offset = 0;
         let mut pages = 0;
-
         loop {
             if pages >= MAX_REPORT_PAGES {
                 log::warn!(
@@ -2713,6 +2727,7 @@ impl KrakenSpotHttpClient {
             let Some(base) = covered_balance_base(key, &candidate_bases) else {
                 continue;
             };
+
             let amount = Decimal::from_str_exact(amount)
                 .with_context(|| format!("Balance: failed to parse '{amount}' for {key}"))?;
             anyhow::ensure!(
@@ -2737,7 +2752,6 @@ impl KrakenSpotHttpClient {
             let rows = rows_by_base.get(&base).map_or_default(Vec::as_slice);
             let total: Decimal = rows.iter().map(|(_, amount)| *amount).sum();
             let held = Quantity::from_decimal_dp(total, size_precision)?;
-
             if !held.is_zero() {
                 if !reports
                     .iter()
@@ -2753,6 +2767,7 @@ impl KrakenSpotHttpClient {
                         keys.join(", "),
                     );
                 }
+
                 continue;
             }
 
@@ -2855,6 +2870,7 @@ impl KrakenSpotHttpClient {
 
             let vol = Decimal::from_str_exact(&pos.vol)
                 .with_context(|| format!("OpenPositions: failed to parse vol for {}", pos.pair))?;
+
             let vol_closed = Decimal::from_str_exact(&pos.vol_closed).with_context(|| {
                 format!("OpenPositions: failed to parse vol_closed for {}", pos.pair)
             })?;
@@ -2908,10 +2924,12 @@ impl KrakenSpotHttpClient {
             } else {
                 PositionSide::Flat
             };
+
             let quantity = Quantity::from_decimal_dp(signed_qty.abs(), instrument.size_precision())
                 .map_err(|e| {
                     anyhow::anyhow!("OpenPositions: failed to build Quantity for {inst_id}: {e:?}")
                 })?;
+
             let avg_px_open = aggregate.avg_px_open(side);
             let report = PositionStatusReport::new(
                 account_id,
@@ -2939,7 +2957,6 @@ impl KrakenSpotHttpClient {
         // a spurious FLAT from the spot reconciliation path.
         if let Some(target_id) = instrument_id {
             let already_reported = reports.iter().any(|r| r.instrument_id == target_id);
-
             if !already_reported
                 && let Some(instrument) = self.get_cached_instrument(&target_id.symbol.inner())
             {
@@ -3018,7 +3035,6 @@ impl KrakenSpotHttpClient {
 
                 let coin = Ustr::from(base_currency.code.as_str());
                 let wallet_balance = wallet_by_coin.get(&coin).copied().unwrap_or(Decimal::ZERO);
-
                 let side = if wallet_balance > Decimal::ZERO {
                     PositionSide::Long
                 } else {
@@ -3052,7 +3068,6 @@ impl KrakenSpotHttpClient {
 
                 let coin = Ustr::from(base_currency.code.as_str());
                 let wallet_balance = wallet_by_coin.get(&coin).copied().unwrap_or(Decimal::ZERO);
-
                 if wallet_balance.is_zero() {
                     continue;
                 }
@@ -3293,6 +3308,7 @@ impl KrakenSpotHttpClient {
         let mut batches = Vec::new();
         let mut grouped_orders: Vec<_> = grouped.into_values().collect();
         grouped_orders.sort_by_key(|group| group.first().map_or(usize::MAX, |(idx, _)| *idx));
+
         for group in grouped_orders {
             batches.extend(group.chunks(BATCH_SUBMIT_LIMIT).map(|chunk| chunk.to_vec()));
         }
@@ -3318,6 +3334,7 @@ impl KrakenSpotHttpClient {
                         .collect(),
                     asset_class: batch[0].1.asset_class,
                 };
+
                 self.inner.add_order_batch(&params).await
             };
 
@@ -3351,6 +3368,7 @@ impl KrakenSpotHttpClient {
                             settle(*idx, Err(KrakenBatchOrderError::NotAttempted.into()));
                         }
                     }
+
                     break;
                 }
             }
@@ -3386,7 +3404,6 @@ impl KrakenSpotHttpClient {
 
         let txid = venue_order_id.as_ref().map(|id| id.to_string());
         let cl_ord_id = client_order_id.as_ref().map(truncate_cl_ord_id);
-
         if txid.is_none() && cl_ord_id.is_none() {
             anyhow::bail!("Either client_order_id or venue_order_id must be provided");
         }
@@ -3442,7 +3459,6 @@ impl KrakenSpotHttpClient {
 
         let txid = venue_order_id.as_ref().map(|id| id.to_string());
         let cl_ord_id = client_order_id.as_ref().map(truncate_cl_ord_id);
-
         if txid.is_none() && cl_ord_id.is_none() {
             anyhow::bail!("Either client_order_id or venue_order_id must be provided");
         }
@@ -3450,12 +3466,12 @@ impl KrakenSpotHttpClient {
         // Prefer txid (venue identifier) since Kraken always knows it.
         // cl_ord_id may not be known to Kraken for reconciled orders.
         let mut builder = KrakenSpotCancelOrderParamsBuilder::default();
-
         if let Some(ref id) = txid {
             builder.txid(id.clone());
         } else if let Some(ref id) = cl_ord_id {
             builder.cl_ord_id(id.clone());
         }
+
         let params = builder
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build cancel params: {e}"))?;
@@ -3478,6 +3494,7 @@ impl KrakenSpotHttpClient {
 
         for chunk in venue_order_ids.chunks(BATCH_CANCEL_LIMIT) {
             let orders: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
+
             let params = KrakenSpotCancelOrderBatchParams {
                 orders,
                 cl_ord_ids: Vec::new(),
@@ -3650,15 +3667,18 @@ impl KrakenSpotHttpClient {
 
         if let Some(n) = leverage {
             let tiers = self.leverage_tiers_cache.get_cloned(&raw_symbol);
+
             let (buy_tiers, sell_tiers) = tiers.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Leverage tiers not loaded for {raw_symbol}; cannot validate leverage {n}:1 (instruments must be initialized before submitting margin orders)"
                 )
             })?;
+
             let valid_tiers = match order_side {
                 OrderSide::Buy => buy_tiers,
                 _ => sell_tiers,
             };
+
             let side_label = match order_side {
                 OrderSide::Buy => "buy",
                 _ => "sell",
@@ -3673,6 +3693,7 @@ impl KrakenSpotHttpClient {
                     "Leverage {n}:1 not supported for {raw_symbol} on {side_label} side (valid: {valid_tiers:?})"
                 );
             }
+
             builder.leverage(format!("{n}:1"));
         }
 
@@ -3680,6 +3701,7 @@ impl KrakenSpotHttpClient {
             if account_type != AccountType::Margin {
                 anyhow::bail!("reduce_only requires spot_account_type=Margin (current: Cash)");
             }
+
             builder.reduce_only(true);
         }
 
@@ -3840,6 +3862,7 @@ fn compute_time_in_force(
             let expire = expire_time.ok_or_else(|| {
                 anyhow::anyhow!("GTD time in force requires expire_time parameter")
             })?;
+
             let expire_secs = expire.as_u64() / NANOSECONDS_IN_SECOND;
             Ok((Some("GTD".to_string()), Some(expire_secs.to_string())))
         }
@@ -4011,9 +4034,11 @@ mod tests {
             KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND,
         )
         .unwrap();
+
         let params = SpotTradeVolumeParams {
             pair: SpotTradeVolumePairs::Names("XBTUSDT".to_string()),
         };
+
         client.cancel_all_requests();
 
         let result = client.get_trade_volume(&params).await;
@@ -4351,6 +4376,7 @@ mod tests {
 
         let body = include_str!("../../../test_data/http_add_order_spot.json")
             .replace("OUF4EM-FRGI2-MQMWZD", "");
+
         let app = Router::new().route(
             "/0/private/AddOrder",
             any(move || {
@@ -4358,11 +4384,13 @@ mod tests {
                 async move { ([(header::CONTENT_TYPE, "application/json")], body) }
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+
         let client = KrakenSpotHttpClient::with_credentials(
             "test".to_string(),
             "c2VjcmV0".to_string(),
@@ -4660,6 +4688,7 @@ mod tests {
             any(move || {
                 let handler_count = handler_count.clone();
                 let body = body.clone();
+
                 async move {
                     use axum::response::IntoResponse;
 

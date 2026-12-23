@@ -62,6 +62,7 @@ pub fn parse_quote_tick(
     let bid_price = Price::from_decimal_dp(ticker.bid, price_precision).with_context(|| {
         format!("Failed to construct bid Price with precision {price_precision}")
     })?;
+
     let bid_size =
         Quantity::from_decimal_dp(ticker.bid_qty, size_precision).with_context(|| {
             format!("Failed to construct bid Quantity with precision {size_precision}")
@@ -70,6 +71,7 @@ pub fn parse_quote_tick(
     let ask_price = Price::from_decimal_dp(ticker.ask, price_precision).with_context(|| {
         format!("Failed to construct ask Price with precision {price_precision}")
     })?;
+
     let ask_size =
         Quantity::from_decimal_dp(ticker.ask_qty, size_precision).with_context(|| {
             format!("Failed to construct ask Quantity with precision {size_precision}")
@@ -153,7 +155,6 @@ pub fn parse_book_deltas(
 
     let mut current_sequence = sequence;
     let mut deltas = Vec::new();
-
     if is_snapshot {
         deltas.push(OrderBookDelta::clear(
             instrument_id,
@@ -229,6 +230,7 @@ fn parse_book_side_levels(
         else {
             continue;
         };
+
         deltas.push(delta);
         *current_sequence += 1;
     }
@@ -257,6 +259,7 @@ fn parse_book_level(
         if size.is_zero() {
             return Ok(None);
         }
+
         BookAction::Add
     } else if size.is_zero() {
         BookAction::Delete
@@ -514,6 +517,7 @@ pub(crate) fn parse_ws_retained_order_status_report(
         format_args!("execution, cl_ord_id={:?}", exec.cl_ord_id),
     )?;
     let order_side = side.map(Into::into);
+
     let order_type = match (kraken_order_type, submitted_order_type) {
         (None, Some(order_type)) => order_type,
         (kraken_order_type, _) => parse_order_type(kraken_order_type),
@@ -704,7 +708,6 @@ pub fn parse_ws_fill_report(
 
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
-
     let last_qty = exec
         .last_qty
         .map(|qty| Quantity::from_decimal_dp(qty, size_precision))
@@ -780,6 +783,7 @@ pub fn parse_order_response(text: &str) -> anyhow::Result<Option<KrakenSpotWsMes
     let response: KrakenWsOrderResponse = serde_json::from_value(value).with_context(|| {
         format!("Failed to deserialize order response for method '{method_str}'")
     })?;
+
     Ok(Some(KrakenSpotWsMessage::OrderResponse(response)))
 }
 
@@ -1256,6 +1260,7 @@ mod tests {
     ) {
         let messages: Vec<KrakenWsRawMessage> =
             serde_json::from_str(&load_test_json("ws_executions_external_orders.json")).unwrap();
+
         let execution = |index: usize| -> KrakenWsExecutionData {
             serde_json::from_str(messages[index].data[0].get()).unwrap()
         };
@@ -1282,6 +1287,7 @@ mod tests {
             let fill = parse_ws_fill_report(&exec, &instrument, account_id, TS).unwrap();
             retained.record_fill(&fill);
         }
+
         retained.merge(&exec);
 
         let report = parse_ws_retained_order_status_report(

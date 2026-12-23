@@ -129,6 +129,7 @@ pub struct SpotOpenPositionsResponse(IndexMap<String, SpotOpenPosition>);
 
 impl std::ops::Deref for SpotOpenPositionsResponse {
     type Target = IndexMap<String, SpotOpenPosition>;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -137,24 +138,30 @@ impl std::ops::Deref for SpotOpenPositionsResponse {
 impl<'de> Deserialize<'de> for SpotOpenPositionsResponse {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
+
         impl<'de> Visitor<'de> for V {
             type Value = SpotOpenPositionsResponse;
+
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 write!(f, "a map of open positions or an empty array")
             }
+
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = IndexMap::new();
                 while let Some((k, v)) = map.next_entry::<String, SpotOpenPosition>()? {
                     out.insert(k, v);
                 }
+
                 Ok(SpotOpenPositionsResponse(out))
             }
+
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
                     return Err(serde::de::Error::custom(
                         "OpenPositions: expected empty array or object map, received non-empty array",
                     ));
                 }
+
                 Ok(SpotOpenPositionsResponse(IndexMap::new()))
             }
         }
@@ -538,6 +545,7 @@ mod tests {
             token: SecretString::from("websocket-token-value"),
             expires: 900,
         };
+
         let formatted = format!("{token:?}");
 
         assert_eq!(

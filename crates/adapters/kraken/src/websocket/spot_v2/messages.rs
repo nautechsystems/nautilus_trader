@@ -730,6 +730,7 @@ mod tests {
             snap_orders: Some(true),
             snap_trades: Some(true),
         };
+
         let cancel = KrakenWsCancelOrderParams {
             token: SecretString::from("cancel-token-value"),
             order_id: Some(vec!["ORDER-1".to_string()]),
@@ -781,6 +782,7 @@ mod tests {
         let KrakenWsResponse::Subscribe(sub) = response else {
             panic!("Expected Subscribe response");
         };
+
         assert!(!sub.success);
         assert_eq!(sub.req_id, Some(7));
         assert_eq!(sub.symbol, Some(Ustr::from("BOGUS/NOPE")));
@@ -795,7 +797,6 @@ mod tests {
     fn test_parse_pong() {
         let data = load_test_data("ws_pong.json");
         let response: KrakenWsResponse = serde_json::from_str(&data).expect("Failed to parse pong");
-
         match response {
             KrakenWsResponse::Pong(pong) => {
                 assert_eq!(pong.req_id, Some(42));
@@ -860,9 +861,11 @@ mod tests {
     fn test_execution_frame_decodes_partial_triggers() {
         let messages: Vec<KrakenWsRawMessage> =
             serde_json::from_str(&load_test_data("ws_executions_external_orders.json")).unwrap();
+
         let execution = |index: usize| -> KrakenWsExecutionData {
             serde_json::from_str(messages[index].data[0].get()).unwrap()
         };
+
         let fields = |triggers: KrakenWsExecutionTriggers| {
             (triggers.reference, triggers.price, triggers.price_type)
         };
@@ -1132,6 +1135,7 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");
@@ -1158,6 +1162,7 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");
@@ -1184,6 +1189,7 @@ mod tests {
                 price_type: None,
             }),
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&order).expect("serialize")).expect("json");
 
@@ -1218,6 +1224,7 @@ mod tests {
             leverage: None,
             trigger: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&order).expect("serialize")).expect("json");
 
@@ -1257,6 +1264,7 @@ mod tests {
             leverage: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");

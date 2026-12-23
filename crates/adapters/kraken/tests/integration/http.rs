@@ -277,6 +277,7 @@ async fn mock_asset_pairs(aclass_base: Option<&str>, state: Arc<TestServerState>
         Some("tokenized_asset") => "http_asset_pairs_tokenized.json",
         _ => "http_asset_pairs.json",
     };
+
     let mut data = load_test_data(filename);
 
     if aclass_base != Some("tokenized_asset")
@@ -299,6 +300,7 @@ async fn mock_asset_pairs(aclass_base: Option<&str>, state: Arc<TestServerState>
         let duplicate = data["result"]["AAPLxUSD"].clone();
         data["result"]["AAPLSPVUSD"] = duplicate;
     }
+
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -398,7 +400,6 @@ async fn mock_futures_instruments(state: Arc<TestServerState>) -> Response {
     }
 
     let mut data = load_test_data("http_futures_instruments.json");
-
     if state
         .futures_instruments_over_precision
         .load(Ordering::Relaxed)
@@ -437,7 +438,6 @@ async fn mock_futures_tickers() -> Response {
 async fn mock_futures_candles(req: Request) -> Response {
     let path = req.uri().path();
     let parts: Vec<&str> = path.split('/').collect();
-
     if parts.len() >= 6 {
         let tick_type = parts[4];
         let filename = match tick_type {
@@ -464,7 +464,6 @@ async fn mock_futures_candles(req: Request) -> Response {
 async fn mock_open_orders(state: Arc<TestServerState>) -> Response {
     let count = state.open_orders_count.fetch_add(1, Ordering::SeqCst) + 1;
     let limit = state.rate_limit_after.load(Ordering::SeqCst);
-
     if count > limit {
         return mock_rate_limit_error().await;
     }
@@ -632,7 +631,6 @@ async fn mock_futures_historical_funding_rates() -> Response {
 
 async fn mock_handler(req: Request, state: Arc<TestServerState>) -> Response {
     let path = req.uri().path();
-
     if path.starts_with("/derivatives/api/v3/") || path.starts_with("/derivatives/api/v4/") {
         // Strip query string for matching (some endpoints embed params in the path)
         let match_path = path.split('?').next().unwrap_or(path);
@@ -814,6 +812,7 @@ async fn mock_spot_balance() -> Response {
     let data = std::fs::read_to_string("test_data/http_spot_balance.json").unwrap_or_else(|_| {
         r#"{"error":[],"result":{"ZUSD":"10000.00","XXBT":"0.5","ETH":"2.0"}}"#.to_string()
     });
+
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -897,11 +896,13 @@ async fn mock_spot_trade_volume(req: Request, state: Arc<TestServerState>) -> Re
             if omitted_fee.as_deref() == Some(fee_key) {
                 continue;
             }
+
             fees.insert(fee_key.to_string(), serde_json::json!({"fee": "0.1900"}));
             if omitted_maker_fee.as_deref() != Some(fee_key) {
                 fees_maker.insert(fee_key.to_string(), serde_json::json!({"fee": "0.0300"}));
             }
         }
+
         serde_json::json!({
             "error": [],
             "result": {"fees": fees, "fees_maker": fees_maker}
@@ -910,10 +911,12 @@ async fn mock_spot_trade_volume(req: Request, state: Arc<TestServerState>) -> Re
         // Mirror the array form: one fee entry per requested pair, same rates as before.
         let mut fees = serde_json::Map::new();
         let mut fees_maker = serde_json::Map::new();
+
         for pair in body["pair"].as_str().unwrap_or("XBTUSDT").split(',') {
             fees.insert(pair.to_string(), serde_json::json!({"fee": "0.2900"}));
             fees_maker.insert(pair.to_string(), serde_json::json!({"fee": "0.1700"}));
         }
+
         serde_json::json!({
             "error": [],
             "result": {"fees": fees, "fees_maker": fees_maker}
@@ -949,7 +952,6 @@ async fn start_test_server() -> (SocketAddr, Arc<TestServerState>) {
     let app = create_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1013,6 +1015,7 @@ async fn test_spot_data_client_request_instrument_refetches_when_cached() {
         Duration::from_secs(5),
     )
     .await;
+
     let events = drain_data_events(&mut rx, Duration::from_millis(200)).await;
     let response = instrument_response(&events).expect("instrument response");
     assert_eq!(response.correlation_id, first_request_id);
@@ -1183,6 +1186,7 @@ async fn test_futures_data_client_request_instrument_refetches_when_cached() {
         Duration::from_secs(5),
     )
     .await;
+
     let events = drain_data_events(&mut rx, Duration::from_millis(200)).await;
     let response = instrument_response(&events).expect("instrument response");
     assert_eq!(response.correlation_id, first_request_id);
@@ -1259,6 +1263,7 @@ async fn test_futures_data_client_does_not_cache_partial_catalog() {
         Duration::from_secs(5),
     )
     .await;
+
     let events = drain_data_events(&mut rx, Duration::from_millis(200)).await;
     assert!(instrument_response(&events).is_some());
     let cached_count = client.instruments().len();
@@ -1849,7 +1854,6 @@ async fn test_spot_domain_request_trades_missing_cached_instrument_returns_parse
 
     let instrument_id = InstrumentId::from("UNKNOWN.KRAKEN");
     let result = client.request_trades(instrument_id, None, None, None).await;
-
     match result {
         Err(KrakenHttpError::ParseError(message)) => {
             assert_eq!(message, format!("{INSTRUMENT_NOT_FOUND}: {instrument_id}"));
@@ -2921,6 +2925,7 @@ async fn test_spot_raw_rate_limit_error() {
     .unwrap();
 
     let mut last_error = None;
+
     for _ in 0..10 {
         match client.get_open_orders(None, None).await {
             Ok(_) => {}
@@ -2987,7 +2992,6 @@ async fn test_futures_domain_request_trades_missing_cached_instrument_returns_pa
 
     let instrument_id = InstrumentId::from("UNKNOWN.KRAKEN");
     let result = client.request_trades(instrument_id, None, None, None).await;
-
     match result {
         Err(KrakenHttpError::ParseError(message)) => {
             assert_eq!(message, format!("{INSTRUMENT_NOT_FOUND}: {instrument_id}"));
@@ -3035,11 +3039,13 @@ async fn test_futures_domain_request_trades() {
         .request_trades(instrument_id, None, None, None)
         .await
         .expect("Failed to request futures trades");
+
     {
         let query = state.last_executions_query.lock().await;
         let sort = query.as_ref().and_then(|params| params.get("sort"));
         assert_eq!(sort.map(String::as_str), Some("desc"));
     }
+
     // The `sort=desc` page is reversed back to ascending chronological order
     assert!(
         trades.len() >= 2,
@@ -3068,6 +3074,7 @@ async fn test_futures_domain_request_trades() {
         result.is_ok(),
         "Failed to request anchored futures trades: {result:?}"
     );
+
     {
         let query = state.last_executions_query.lock().await;
         let sort = query.as_ref().and_then(|params| params.get("sort"));
@@ -3168,7 +3175,6 @@ async fn test_futures_domain_request_instruments_rejects_partial_catalog() {
     .unwrap();
 
     let error = client.request_instruments().await.unwrap_err();
-
     match error {
         KrakenHttpError::ParseError(message) => assert_eq!(
             message,
@@ -4416,6 +4422,7 @@ fn spot_trades_history_json(pairs: &[&str]) -> String {
             )
         })
         .collect();
+
     format!(
         r#"{{"error":[],"result":{{"trades":{{{}}},"count":{}}}}}"#,
         entries.join(","),
@@ -4433,6 +4440,7 @@ fn spot_closed_orders_json(pairs: &[&str]) -> String {
             )
         })
         .collect();
+
     format!(
         r#"{{"error":[],"result":{{"closed":{{{}}},"count":{}}}}}"#,
         entries.join(","),
@@ -5006,6 +5014,7 @@ fn make_open_positions_json(lots: &[(&str, &str, Decimal, Decimal)]) -> String {
             )
         })
         .collect();
+
     format!(r#"{{"error":[],"result":{{{}}}}}"#, entries.join(","))
 }
 
@@ -5018,6 +5027,7 @@ fn make_open_positions_json_with_costs(lots: &[(&str, &str, &str, Decimal, Decim
             )
         })
         .collect();
+
     format!(r#"{{"error":[],"result":{{{}}}}}"#, entries.join(","))
 }
 

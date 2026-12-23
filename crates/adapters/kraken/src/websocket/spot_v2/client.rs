@@ -180,6 +180,7 @@ impl KrakenSpotWebSocketClient {
         } else {
             config.ws_public_url()
         };
+
         Self::new_with_url(url, config, cancellation_token, proxy_url)
     }
 
@@ -324,6 +325,7 @@ impl KrakenSpotWebSocketClient {
                 ))
             })?;
         }
+
         let handler_spawner = self.handler_tasks.spawner().map_err(|e| {
             KrakenWsError::ConnectionError(format!(
                 "Failed to acquire WebSocket handler task spawner: {e}"
@@ -433,6 +435,7 @@ impl KrakenSpotWebSocketClient {
             if let Some(control) = &self.socket_control {
                 control.deregister();
             }
+
             self.out_rx = None;
             *self.book_writer.write() = None;
             return Err(KrakenWsError::ConnectionError(format!(
@@ -536,7 +539,6 @@ impl KrakenSpotWebSocketClient {
     /// Returns an error on timeout or explicit auth failure.
     pub async fn wait_until_authenticated(&self, timeout_secs: f64) -> Result<(), KrakenWsError> {
         let timeout = tokio::time::Duration::from_secs_f64(timeout_secs);
-
         if self.auth_tracker.wait_for_authenticated(timeout).await {
             Ok(())
         } else {
@@ -596,6 +598,7 @@ impl KrakenSpotWebSocketClient {
                 "Use subscribe_book_l3 / unsubscribe_book_l3 for the Level3 channel".to_string(),
             ));
         }
+
         let mut symbols_to_subscribe = Vec::new();
         let channel_str = channel.as_ref();
 
@@ -615,6 +618,7 @@ impl KrakenSpotWebSocketClient {
             channel,
             KrakenWsChannel::Executions | KrakenWsChannel::Balances
         );
+
         let token = if is_private {
             Some(self.auth_token().await.ok_or_else(|| {
                 KrakenWsError::AuthenticationError(
@@ -627,6 +631,7 @@ impl KrakenSpotWebSocketClient {
         };
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Subscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -680,6 +685,7 @@ impl KrakenSpotWebSocketClient {
         }
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Subscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -733,6 +739,7 @@ impl KrakenSpotWebSocketClient {
         }
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Unsubscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -779,6 +786,7 @@ impl KrakenSpotWebSocketClient {
                 "Use subscribe_book_l3 / unsubscribe_book_l3 for the Level3 channel".to_string(),
             ));
         }
+
         let mut symbols_to_unsubscribe = Vec::new();
         let channel_str = channel.as_ref();
 
@@ -802,6 +810,7 @@ impl KrakenSpotWebSocketClient {
             channel,
             KrakenWsChannel::Executions | KrakenWsChannel::Balances
         );
+
         let token = if is_private {
             Some(self.auth_token().await.ok_or_else(|| {
                 KrakenWsError::AuthenticationError(
@@ -814,6 +823,7 @@ impl KrakenSpotWebSocketClient {
         };
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Unsubscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -966,7 +976,6 @@ impl KrakenSpotWebSocketClient {
         _strategy_id: StrategyId,
     ) {
         let truncated = crate::common::parse::truncate_cl_ord_id(&client_order_id);
-
         if truncated != client_order_id.as_str() {
             self.truncated_id_map.insert(truncated, client_order_id);
         }
@@ -987,12 +996,14 @@ impl KrakenSpotWebSocketClient {
                 "Stream receiver already taken or client not connected".to_string(),
             )
         })?;
+
         let mut rx = Arc::try_unwrap(rx).map_err(|_| {
             KrakenWsError::ChannelError(
                 "Cannot take ownership of stream - other client clones still hold references"
                     .to_string(),
             )
         })?;
+
         Ok(async_stream::stream! {
             while let Some(msg) = rx.recv().await {
                 yield msg;
@@ -1077,6 +1088,7 @@ impl KrakenSpotWebSocketClient {
             })),
             req_id: Some(req_id),
         };
+
         self.record_book_request(req_id, symbol);
 
         let payload = match self.send_book_command(&request) {
@@ -1151,10 +1163,8 @@ impl KrakenSpotWebSocketClient {
         let key = format!("{channel_str}:{symbol}");
 
         let is_first_reference = self.subscriptions.add_reference(&key);
-
         if !is_first_reference {
             let existing_depth = self.l3_depths.lock().get(symbol.as_str()).copied();
-
             if existing_depth != Some(depth) {
                 self.subscriptions.remove_reference(&key);
                 return Err(KrakenWsError::InvalidMessage(format!(
@@ -1232,6 +1242,7 @@ impl KrakenSpotWebSocketClient {
         if !self.subscriptions.remove_reference(&key) {
             return Ok(());
         }
+
         self.subscriptions.mark_unsubscribe(&key);
 
         self.l3_subscriptions.remove(symbol.as_str());
@@ -1243,6 +1254,7 @@ impl KrakenSpotWebSocketClient {
 
         let token = self.auth_token().await;
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Unsubscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -1372,6 +1384,7 @@ impl KrakenSpotWebSocketClient {
         let unsubscribe = request.clone();
         request.method = KrakenWsMethod::Subscribe;
         request.req_id = Some(req_id);
+
         if let Some(KrakenWsParams::Channel(params)) = &mut request.params {
             params.snapshot = Some(true);
         }
@@ -1475,6 +1488,7 @@ impl KrakenSpotWebSocketClient {
             );
             return Ok(());
         };
+
         let depth = live.depth;
 
         let unsub = KrakenWsRequest {
@@ -1693,7 +1707,6 @@ impl KrakenSpotWebSocketClient {
     pub async fn subscribe_quotes(&self, instrument_id: InstrumentId) -> Result<(), KrakenWsError> {
         let symbol = to_ws_v2_symbol(instrument_id.symbol.inner());
         let key = format!("quotes:{symbol}");
-
         if !self.subscriptions.add_reference(&key) {
             return Ok(());
         }
@@ -1701,6 +1714,7 @@ impl KrakenSpotWebSocketClient {
         self.subscriptions.mark_subscribe(&key);
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Subscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -1835,7 +1849,6 @@ impl KrakenSpotWebSocketClient {
     async fn remove_book_reference(&self, symbol: Ustr) -> Result<(), KrakenWsError> {
         let channel_str = KrakenWsChannel::Book.as_ref();
         let key = format!("{channel_str}:{symbol}");
-
         if !self.subscriptions.remove_reference(&key) {
             return Ok(());
         }
@@ -1850,6 +1863,7 @@ impl KrakenSpotWebSocketClient {
         self.subscription_payloads.write().await.remove(&key);
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Unsubscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -1878,7 +1892,6 @@ impl KrakenSpotWebSocketClient {
     ) -> Result<(), KrakenWsError> {
         let symbol = to_ws_v2_symbol(instrument_id.symbol.inner());
         let key = format!("quotes:{symbol}");
-
         if !self.subscriptions.remove_reference(&key) {
             return Ok(());
         }
@@ -1886,6 +1899,7 @@ impl KrakenSpotWebSocketClient {
         self.subscriptions.mark_unsubscribe(&key);
 
         let req_id = self.get_next_req_id();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Unsubscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -2032,6 +2046,7 @@ impl SpotReplay {
             };
 
             self.subscriptions.mark_subscribe(topic);
+
             if topic.starts_with("book:") || topic.starts_with("level3:") {
                 if let Err(e) = self
                     .book_writer
@@ -2237,7 +2252,6 @@ fn bar_type_to_ws_interval(bar_type: BarType) -> Result<u32, KrakenWsError> {
     };
 
     let interval = base_minutes * step;
-
     if !VALID_INTERVALS.contains(&interval) {
         return Err(KrakenWsError::SubscriptionError(format!(
             "Invalid bar interval {interval} minutes for Kraken OHLC streaming. \
@@ -2466,6 +2480,7 @@ mod tests {
         log::set_max_level(LevelFilter::Trace);
 
         let client = test_client_without_credentials();
+
         let request = KrakenWsRequest {
             method: KrakenWsMethod::Subscribe,
             params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
@@ -2481,6 +2496,7 @@ mod tests {
             })),
             req_id: Some(426),
         };
+
         let payload_len = serde_json::to_string(&request).unwrap().len();
         OUTBOUND_LOG_CAPTURE.clear();
 
@@ -2645,6 +2661,7 @@ mod tests {
         let SpotBookOperation::Send(payload, _) = cmd.operation else {
             panic!("expected subscribe command");
         };
+
         assert_book_subscribe_payload(payload.expose_secret(), "BTC/USD", 10);
 
         assert_eq!(client.subscriptions.get_reference_count(key), 1);
@@ -2789,6 +2806,7 @@ mod tests {
         let SpotBookOperation::Send(payload, _) = cmd.operation else {
             panic!("expected unsubscribe command");
         };
+
         assert_book_unsubscribe_payload(payload.expose_secret(), "BTC/USD", 10);
     }
 
@@ -3139,6 +3157,7 @@ mod tests {
         else {
             panic!("expected a book command")
         };
+
         let subscribe_req_id = payload_req_id(payload.expose_secret());
 
         assert_eq!(
@@ -3460,6 +3479,7 @@ mod tests {
                 .await
         })
         .await;
+
         assert!(
             book_rx.try_recv().is_err(),
             "no command while a subscription change holds the lock"
@@ -3496,6 +3516,7 @@ mod tests {
         else {
             panic!("expected a book command")
         };
+
         assert_book_subscribe_payload(payload.expose_secret(), "BTC/USD", 10);
         assert!(book_rx.try_recv().is_err());
 
@@ -3516,6 +3537,7 @@ mod tests {
         else {
             panic!("expected a book command")
         };
+
         assert_book_unsubscribe_payload(payload.expose_secret(), "BTC/USD", 10);
         assert!(book_rx.try_recv().is_err());
         assert_eq!(client.l2_depths.get("BTC/USD"), None);

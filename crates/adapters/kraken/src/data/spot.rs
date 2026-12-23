@@ -132,6 +132,7 @@ impl KrakenSpotDataClient {
         let max_requests_per_second = config
             .max_requests_per_second
             .unwrap_or(KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND);
+
         let http = match (&config.api_key, &config.api_secret) {
             (Some(api_key), Some(api_secret)) => KrakenSpotHttpClient::with_credentials(
                 api_key.expose_secret().to_owned(),
@@ -293,6 +294,7 @@ impl KrakenSpotDataClient {
                 self.ws_l3 = None;
                 self.l3_handler_task = None;
             }
+
             self.finish_tasks().await?;
             self.session_tasks
                 .start_generation()
@@ -311,6 +313,7 @@ impl KrakenSpotDataClient {
             )?
             .with_socket_control(self.socket_factory.control("kraken-spot-data-streams"));
         }
+
         Ok(())
     }
 
@@ -318,6 +321,7 @@ impl KrakenSpotDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         let ws_result = self.ws.close().await;
+
         let ws_l3_result = if let Some(ws_l3) = self.ws_l3.as_mut() {
             ws_l3.close().await
         } else {
@@ -328,6 +332,7 @@ impl KrakenSpotDataClient {
             self.ws_l3 = None;
             self.l3_handler_task = None;
         }
+
         let tasks_result = self.finish_tasks().await;
         self.session_established.store(false, Ordering::Release);
         tasks_result?;
@@ -462,7 +467,6 @@ impl KrakenSpotDataClient {
 
         let future = async move {
             let mut handler_client = handler_client;
-
             if restart && let Err(e) = handler_client.close().await {
                 log::error!("Failed to close prior L3 WebSocket generation: {e}");
                 return;
@@ -490,6 +494,7 @@ impl KrakenSpotDataClient {
                     return;
                 }
             };
+
             tokio::pin!(stream);
 
             let mut books = L3Books::new(
@@ -766,6 +771,7 @@ impl KrakenSpotDataClient {
                         log::warn!("No instrument for symbol: {}", book.symbol);
                         continue;
                     };
+
                     let sequence = context.book_sequence.load(Ordering::Relaxed);
 
                     match l2_books.process_book(
@@ -1029,6 +1035,7 @@ impl DataClient for KrakenSpotDataClient {
                     "Kraken Spot data startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -1445,6 +1452,7 @@ impl DataClient for KrakenSpotDataClient {
 
         Ok(())
     }
+
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
@@ -1459,7 +1467,6 @@ impl DataClient for KrakenSpotDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
-
         self.spawn_command(async move {
             match http.request_trades(instrument_id, start, end, limit).await {
                 Ok(trades) => {
@@ -1500,7 +1507,6 @@ impl DataClient for KrakenSpotDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
-
         self.spawn_command(async move {
             match http.request_bars(bar_type, start, end, limit).await {
                 Ok(bars) => {
@@ -1582,6 +1588,7 @@ fn remove_l3_admission(
     let mut admissions = admissions.lock();
     if let Some(attempts) = admissions.get_mut(&id) {
         attempts.retain(|attempt| !Arc::ptr_eq(&attempt.cancellation, cancellation));
+
         if attempts.is_empty() {
             admissions.remove(&id);
         }
@@ -1708,6 +1715,7 @@ impl L3Books {
         let instrument = lookup_instrument_in_snapshot(&instrument_snapshot, symbol.as_str())?;
         let id = instrument.id();
         let book = self.sync.track(id, sub.generation, now);
+
         if self.live_requests.get(&id) != Some(&sub.latest_request) {
             return None;
         }
@@ -1790,6 +1798,7 @@ impl L3Books {
         if success {
             let sub = self.subscriptions.confirm_recovery(symbol, req_id)?;
             self.sync.track(id, sub.generation, now);
+
             if self.live_requests.insert(id, req_id) != Some(req_id)
                 && let Some(state) = self.states.get_mut(symbol.as_str())
             {
@@ -2239,6 +2248,7 @@ mod tests {
                 cancellation.cancelled().await;
             })
             .unwrap();
+
         client.l3_handler_task = Some(task.clone());
         client.ws_l3 = Some(
             KrakenSpotWebSocketClient::l3(config, client.cancellation_token.clone(), None).unwrap(),
@@ -2483,6 +2493,7 @@ mod tests {
                 ohlc_buffer: &self.ohlc_buffer,
                 clock: self.clock,
             };
+
             KrakenSpotDataClient::handle_ws_message(msg, &context, &mut self.l2_books)
         }
 
@@ -2516,8 +2527,10 @@ mod tests {
                 let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
                     panic!("expected a deltas event");
                 };
+
                 events.push(*deltas);
             }
+
             events
         }
     }
@@ -2705,6 +2718,7 @@ mod tests {
             checksum: Some(0),
             timestamp: "2024-01-01T00:00:00Z".parse().unwrap(),
         };
+
         harness.handle(KrakenSpotWsMessage::Book {
             data: vec![snapshot],
             is_snapshot: true,
@@ -2717,6 +2731,7 @@ mod tests {
         else {
             panic!("expected snapshot deltas");
         };
+
         assert_eq!(snapshot_deltas.deltas.len(), 21);
         assert_eq!(snapshot_deltas.deltas[0].action, BookAction::Clear);
         assert!(RecordFlag::F_LAST.matches(snapshot_deltas.deltas.last().unwrap().flags));
@@ -2728,6 +2743,7 @@ mod tests {
             checksum: Some(0),
             timestamp: "2024-01-01T00:00:01Z".parse().unwrap(),
         };
+
         harness.handle(KrakenSpotWsMessage::Book {
             data: vec![bid_update],
             is_snapshot: false,
@@ -2740,6 +2756,7 @@ mod tests {
         else {
             panic!("expected bid update deltas");
         };
+
         assert_eq!(bid_update_deltas.deltas.len(), 2);
         assert_eq!(bid_update_deltas.deltas[0].action, BookAction::Update);
         assert_eq!(bid_update_deltas.deltas[1].action, BookAction::Delete);
@@ -2753,6 +2770,7 @@ mod tests {
             checksum: Some(0),
             timestamp: "2024-01-01T00:00:02Z".parse().unwrap(),
         };
+
         harness.handle(KrakenSpotWsMessage::Book {
             data: vec![ask_update],
             is_snapshot: false,
@@ -2765,6 +2783,7 @@ mod tests {
         else {
             panic!("expected ask update deltas");
         };
+
         assert_eq!(ask_update_deltas.deltas.len(), 2);
         assert_eq!(ask_update_deltas.deltas[0].action, BookAction::Update);
         assert_eq!(ask_update_deltas.deltas[1].action, BookAction::Delete);

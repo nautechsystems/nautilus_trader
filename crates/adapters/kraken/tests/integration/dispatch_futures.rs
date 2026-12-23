@@ -528,6 +528,7 @@ fn test_futures_delta_drops_an_invalid_venue_order_id_before_the_side_caches(
     if already_filled {
         state.insert_filled(cid);
     }
+
     let order_instrument_map = empty_instrument_id_map();
     let venue_client_map = empty_string_map();
     let venue_order_qty = empty_quantity_map();
@@ -608,9 +609,11 @@ fn test_futures_delta_caches_a_valid_venue_order_id() {
     );
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = &events[0] else {
         panic!("expected Accepted, was {:?}", events[0]);
     };
+
     assert_eq!(accepted.venue_order_id, VenueOrderId::from("v-valid-1"));
 }
 
@@ -648,9 +651,11 @@ fn test_futures_cancel_delta_tracked_reports_the_venue_order_id() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 2);
+
     let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = &events[1] else {
         panic!("expected Canceled, was {:?}", events[1]);
     };
+
     assert_eq!(
         canceled.venue_order_id,
         Some(VenueOrderId::from("v-valid-2"))
@@ -713,9 +718,11 @@ fn test_futures_fills_delta_keeps_the_sibling_of_an_invalid_venue_order_id() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     let ExecutionEvent::Report(ExecutionReport::Fill(report)) = &events[0] else {
         panic!("expected a fill report, was {:?}", events[0]);
     };
+
     assert_eq!(report.venue_order_id, VenueOrderId::from("v-sibling"));
     assert_eq!(report.trade_id, TradeId::from("trade-sibling"));
 }
@@ -761,9 +768,11 @@ fn test_futures_delta_reports_an_invalid_client_order_id_as_absent(
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1, "{events:?}");
+
     let ExecutionEvent::Report(ExecutionReport::Order(report)) = &events[0] else {
         panic!("expected an order status report, was {:?}", events[0]);
     };
+
     assert_eq!(report.client_order_id, None);
     assert_eq!(report.venue_order_id, VenueOrderId::from("v-invalid-echo"));
     assert!(venue_client_map.load().is_empty());
@@ -819,17 +828,22 @@ fn test_futures_open_orders_cancel_treats_an_invalid_client_order_id_as_absent(
     );
 
     let events = drain_events(&mut rx);
+
     if tracked {
         assert_eq!(events.len(), 2, "{events:?}");
+
         let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = &events[1] else {
             panic!("expected OrderCanceled, was {:?}", events[1]);
         };
+
         assert_eq!(canceled.client_order_id, cid);
     } else {
         assert_eq!(events.len(), 1, "{events:?}");
+
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = &events[0] else {
             panic!("expected an order status report, was {:?}", events[0]);
         };
+
         assert_eq!(report.client_order_id, None);
         assert_eq!(report.venue_order_id, VenueOrderId::from("v-cancel-echo"));
     }
@@ -860,9 +874,11 @@ fn test_futures_fills_delta_keeps_the_sibling_of_an_invalid_fill_id(#[case] fill
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1, "{events:?}");
+
     let ExecutionEvent::Report(ExecutionReport::Fill(report)) = &events[0] else {
         panic!("expected a fill report, was {:?}", events[0]);
     };
+
     assert_eq!(report.trade_id, TradeId::from("trade-sibling"));
 }
 
@@ -905,20 +921,25 @@ fn test_futures_fills_delta_treats_an_invalid_client_order_id_as_absent(
     );
 
     let events = drain_events(&mut rx);
+
     if tracked {
         assert_eq!(events.len(), 2, "{events:?}");
+
         let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &events[1] else {
             panic!("expected OrderFilled, was {:?}", events[1]);
         };
+
         assert_eq!(
             filled.client_order_id,
             ClientOrderId::new("uuid-invalid-echo")
         );
     } else {
         assert_eq!(events.len(), 1, "{events:?}");
+
         let ExecutionEvent::Report(ExecutionReport::Fill(report)) = &events[0] else {
             panic!("expected a fill report, was {:?}", events[0]);
         };
+
         assert_eq!(report.client_order_id, None);
     }
 }
@@ -1098,6 +1119,7 @@ fn test_futures_delta_stop_price_change_emits_updated_trigger() {
         ),
     );
     let instruments = instruments_with(make_futures_perpetual());
+
     let stop_delta = |stop_price| {
         let mut delta = make_open_orders_delta(
             false,
@@ -1135,6 +1157,7 @@ fn test_futures_delta_stop_price_change_emits_updated_trigger() {
             _ => None,
         })
         .collect();
+
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].trigger_price, Some(Price::from("48500.0")));
     assert_eq!(updated[0].price, None);
@@ -1340,6 +1363,7 @@ fn test_futures_partial_fill_does_not_double_count_via_delta_and_fill() {
             quantity: Quantity::from("0.001"),
         },
     );
+
     let instruments = instruments_with(make_futures_perpetual());
 
     // Placement delta - filled=0
@@ -1384,6 +1408,7 @@ fn test_futures_partial_fill_does_not_double_count_via_delta_and_fill() {
         account_id(),
         UnixNanos::default(),
     );
+
     // Matching FillsDelta - last_qty=0.0005 (the same fill)
     let fill = KrakenFuturesFillsDelta {
         feed: KrakenFuturesFeed::Fills,
@@ -1402,6 +1427,7 @@ fn test_futures_partial_fill_does_not_double_count_via_delta_and_fill() {
             fee_currency: Some("USD".to_string()),
         }],
     };
+
     dispatch::futures::fills_delta(
         &fill,
         &state,
@@ -1486,6 +1512,7 @@ fn test_futures_modify_ack_refreshes_tracked_quantity() {
             quantity: Quantity::from("0.001"),
         },
     );
+
     let instruments = instruments_with(make_futures_perpetual());
 
     // Placement at qty=0.001
@@ -1554,6 +1581,7 @@ fn test_futures_amend_quantity_on_partially_filled_order_updates_tracked_size() 
             quantity: Quantity::from("0.002"),
         },
     );
+
     let instruments = instruments_with(make_futures_perpetual());
 
     // 1. Placement delta: qty=0.002, filled=0
@@ -1633,9 +1661,11 @@ fn test_futures_amend_quantity_on_partially_filled_order_updates_tracked_size() 
     );
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1, "expected OrderUpdated, saw {events:?}");
+
     let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = &events[0] else {
         panic!("expected OrderUpdated, was {:?}", events[0]);
     };
+
     assert_eq!(updated.quantity, Quantity::from("0.0025"));
 
     // Tracked identity quantity must be updated to 0.0025
@@ -1703,9 +1733,11 @@ fn test_truncated_id_map_resolves_full_client_order_id() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = &events[0] else {
         panic!("expected OrderAccepted, was {:?}", events[0]);
     };
+
     assert_eq!(accepted.client_order_id, full_cid);
 }
 
@@ -1960,6 +1992,7 @@ fn test_futures_split_amend_reduction_then_reprice(#[case] fills_first: bool) {
         "0.0040",
         OrderStatus::Accepted,
     );
+
     let reduced = (
         "0.0025",
         "70000.0",
@@ -1967,6 +2000,7 @@ fn test_futures_split_amend_reduction_then_reprice(#[case] fills_first: bool) {
         "0.0025",
         OrderStatus::Accepted,
     );
+
     let partial = (
         "0.0025",
         "70000.0",
@@ -1974,6 +2008,7 @@ fn test_futures_split_amend_reduction_then_reprice(#[case] fills_first: bool) {
         "0.0018",
         OrderStatus::PartiallyFilled,
     );
+
     let repriced = (
         "0.0025",
         "70123.5",

@@ -531,6 +531,7 @@ mod tests {
             event: KrakenFuturesEvent::Challenge,
             api_key: SecretString::from(test_api_key()),
         };
+
         let wire = serde_json::to_value(&request).unwrap();
         let debug = format!("{request:?}");
 
@@ -552,6 +553,7 @@ mod tests {
             original_challenge: SecretString::from("original-challenge"),
             signed_challenge: SecretString::from("signed-challenge"),
         };
+
         let wire = serde_json::to_value(&request).unwrap();
         let debug = format!("{request:?}");
 

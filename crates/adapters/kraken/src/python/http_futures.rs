@@ -139,7 +139,6 @@ impl KrakenFuturesHttpClient {
     #[pyo3(name = "request_instruments")]
     fn py_request_instruments<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instruments = client
                 .request_instruments()
@@ -161,7 +160,6 @@ impl KrakenFuturesHttpClient {
     #[pyo3(name = "request_instrument_statuses")]
     fn py_request_instrument_statuses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let statuses = client
                 .request_instrument_statuses()
@@ -176,6 +174,7 @@ impl KrakenFuturesHttpClient {
                         action.into_bound_py_any(py)?,
                     )?;
                 }
+
                 Ok(dict.into_any().unbind())
             })
         })
@@ -192,7 +191,6 @@ impl KrakenFuturesHttpClient {
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = client
                 .request_trades(instrument_id, start, end, limit)
@@ -218,7 +216,6 @@ impl KrakenFuturesHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mark_price = client
                 .request_mark_price(instrument_id)
@@ -236,7 +233,6 @@ impl KrakenFuturesHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let index_price = client
                 .request_index_price(instrument_id)
@@ -257,7 +253,6 @@ impl KrakenFuturesHttpClient {
         depth: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let book = client
                 .request_book_snapshot(instrument_id, depth)
@@ -279,7 +274,6 @@ impl KrakenFuturesHttpClient {
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bars = client
                 .request_bars(bar_type, start, end, limit)
@@ -313,7 +307,6 @@ impl KrakenFuturesHttpClient {
         account_id: AccountId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_state = client
                 .request_account_state(account_id)
@@ -336,7 +329,6 @@ impl KrakenFuturesHttpClient {
         open_only: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_order_status_reports(account_id, instrument_id, start, end, open_only)
@@ -365,7 +357,6 @@ impl KrakenFuturesHttpClient {
         end: Option<Timestamp>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_fill_reports(account_id, instrument_id, start, end)
@@ -392,7 +383,6 @@ impl KrakenFuturesHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_position_status_reports(account_id, instrument_id)
@@ -440,7 +430,6 @@ impl KrakenFuturesHttpClient {
         post_only: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let report = client
                 .submit_order(
@@ -490,7 +479,6 @@ impl KrakenFuturesHttpClient {
         trigger_price: Option<Price>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let new_venue_order_id = client
                 .modify_order(
@@ -528,7 +516,6 @@ impl KrakenFuturesHttpClient {
         venue_order_id: Option<VenueOrderId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .cancel_order(account_id, instrument_id, client_order_id, venue_order_id)
@@ -574,7 +561,6 @@ impl KrakenFuturesHttpClient {
         venue_order_ids: Vec<VenueOrderId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .cancel_orders_batch(venue_order_ids)
@@ -617,7 +603,6 @@ impl KrakenFuturesHttpClient {
         )>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let statuses = client
                 .submit_orders_batch(orders)
@@ -645,7 +630,6 @@ impl KrakenFuturesHttpClient {
         )>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .edit_orders_batch(orders)

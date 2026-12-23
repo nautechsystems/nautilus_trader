@@ -82,11 +82,11 @@ impl TestServerState {
                 sender.send(Message::Text("pong".into())).await.ok()?;
                 self.received_pong.store(true, Ordering::Relaxed);
             }
+
             return Some(());
         }
 
         let value: Value = serde_json::from_str(msg).ok()?;
-
         if let Some(method) = value.get("method").and_then(|v| v.as_str()) {
             match method {
                 "subscribe" => {
@@ -188,7 +188,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
     }
 
     let (mut sender, mut receiver) = socket.split();
-
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
             Message::Text(text) if state.handle_message(&text, &mut sender).await.is_none() => {
@@ -215,7 +214,6 @@ async fn start_test_server(state: Arc<TestServerState>) -> String {
     let app = create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -899,6 +897,7 @@ async fn test_websocket_cancel_all_requests() {
 #[tokio::test]
 async fn test_websocket_url_getter() {
     let url = "ws://test.example.com/v2";
+
     let config = KrakenDataClientConfig {
         ws_public_url: Some(url.to_string()),
         ..Default::default()

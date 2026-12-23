@@ -104,7 +104,6 @@ pub fn build_add_order_params(
     );
 
     let limit_price = order.price().map(|p| p.as_decimal());
-
     let trigger = if is_conditional {
         let trigger_ref = match order.trigger_type() {
             Some(TriggerType::IndexPrice) => KrakenSpotTrigger::Index,
@@ -113,6 +112,7 @@ pub fn build_add_order_params(
                 "Unsupported trigger type for Kraken Spot WS: {other:?} (only LastPrice and IndexPrice supported)",
             ),
         };
+
         order.trigger_price().map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
@@ -232,6 +232,7 @@ pub(crate) fn compute_ws_time_in_force(
             expire_time.ok_or_else(|| {
                 anyhow::anyhow!("GTD time in force requires expire_time parameter")
             })?;
+
             Ok(Some(KrakenTimeInForce::GoodTilDate))
         }
         _ => anyhow::bail!("Unsupported time in force: {time_in_force:?}"),
