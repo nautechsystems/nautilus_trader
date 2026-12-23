@@ -106,6 +106,7 @@ struct TestServerState {
     ticker_response: Option<Value>,
     candles_response: Option<Value>,
     book_failures: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    book_requests: Option<tokio::sync::mpsc::UnboundedSender<ProductBookQuery>>,
     // Counts single-product GETs so derivatives-poll tests can assert that
     // the REST path is reached at least once per poll tick.
     product_hits: Arc<AtomicUsize>,
@@ -130,6 +131,7 @@ impl Default for TestServerState {
             ticker_response: None,
             candles_response: None,
             book_failures: None,
+            book_requests: None,
             product_hits: Arc::default(),
             product_requests: None,
             product_stall_enabled: Arc::default(),
@@ -143,7 +145,6 @@ impl Default for TestServerState {
 
 #[derive(Deserialize)]
 struct ProductBookQuery {
-    #[allow(dead_code)]
     product_id: Option<String>,
     limit: Option<u32>,
 }
@@ -278,6 +279,10 @@ async fn handle_product_book(
                 asks.truncate(limit);
             }
         }
+    }
+
+    if let Some(tx) = state.book_requests {
+        tx.send(query).unwrap();
     }
 
     Json(book).into_response()
@@ -1173,46 +1178,60 @@ async fn test_data_client_request_instrument_uses_newer_cached_definition() {
 }
 
 #[rstest]
+#[case::wrapped("BTC-USD", false)]
+#[case::bare_alias("BTC-USDC", true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_book_snapshot() {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    replace_data_event_sender(tx);
+async fn test_data_client_request_book_snapshot(#[case] product: &str, #[case] bare: bool) {
+    let mut book = load_json("http_product_book.json");
+    book["pricebook"]["product_id"] = json!(product);
+    let response = if bare { book["pricebook"].take() } else { book };
+    let (book_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
 
-    let config = create_data_client_config(addr);
-    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    let state = TestServerState {
+        book_response: Some(response),
+        book_requests: Some(book_requests),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
+    let instrument_id = InstrumentId::from(format!("{product}.COINBASE").as_str());
+    let request_id = UUID4::new();
 
-    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
     let request = RequestBookSnapshot::new(
         instrument_id,
         None,
         Some(*COINBASE_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
     client.request_book_snapshot(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, None).await;
 
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timeout waiting for book snapshot response")
-        .expect("channel closed");
+    let Some(DataResponse::Book(response)) = response else {
+        panic!("Expected Book response, was: {response:?}");
+    };
 
-    match event {
-        DataEvent::Response(DataResponse::Book(book_response)) => {
-            assert_eq!(book_response.instrument_id, instrument_id);
-            let book = &book_response.data;
-            assert!(book.best_bid_price().is_some(), "book should have bids");
-            assert!(book.best_ask_price().is_some(), "book should have asks");
-        }
-        other => panic!("Expected Book response, was: {other:?}"),
-    }
-
-    client.disconnect().await.unwrap();
+    let query = requests.try_recv().unwrap();
+    assert_eq!(query.product_id.as_deref(), Some(product));
+    assert_eq!(query.limit, None);
+    assert_eq!(response.client_id, *COINBASE_CLIENT_ID);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, None);
+    assert_eq!(response.params, None);
+    let book = &response.data;
+    assert_eq!(book.instrument_id, instrument_id);
+    assert_eq!(book.book_type, BookType::L2_MBP);
+    assert_eq!(book.ts_last, UnixNanos::from(1_775_521_739_662_782_000));
+    assert_eq!(book.bids(None).count(), 5);
+    assert_eq!(book.asks(None).count(), 5);
+    assert_eq!(book.best_bid_price(), Some(Price::from("68923.66")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("68923.67")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from("0.17189468")));
+    assert_eq!(book.best_ask_size(), Some(Quantity::from("0.16987193")));
 }
 
 #[rstest]
@@ -1259,6 +1278,51 @@ async fn test_data_client_request_book_snapshot_with_depth() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::foreign_wrapped("BTC-USD", "BTC-USDC", false)]
+#[case::foreign_bare_before_parsing("BTC-USDC", "BTC-USD", true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_book_snapshot_rejects_mismatched_product(
+    #[case] requested: &str,
+    #[case] returned: &str,
+    #[case] bare: bool,
+) {
+    let mut book = load_json("http_product_book.json");
+    book["pricebook"]["product_id"] = json!(returned);
+    let response = if bare {
+        book["pricebook"]["time"] = json!("invalid");
+        book["pricebook"].take()
+    } else {
+        book
+    };
+
+    let state = TestServerState {
+        book_response: Some(response),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from(format!("{requested}.COINBASE").as_str());
+    let request_id = UUID4::new();
+
+    let request = RequestBookSnapshot::new(
+        instrument_id,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_book_snapshot(request).unwrap();
+
+    let reason = format!("expected product '{requested}', received '{returned}'");
+    let response = finish_request(&mut client, &mut rx, request_id, Some(&reason)).await;
+    assert!(response.is_none());
 }
 
 #[rstest]

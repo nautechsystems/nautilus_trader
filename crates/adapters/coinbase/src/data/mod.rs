@@ -1388,6 +1388,12 @@ impl DataClient for CoinbaseDataClient {
                 let pricebook_value = json.get("pricebook").cloned().unwrap_or(json);
                 let pricebook: PriceBook = serde_json::from_value(pricebook_value)
                     .context("failed to decode price book")?;
+                anyhow::ensure!(
+                    pricebook.product_id.as_str() == product_id,
+                    "expected product '{product_id}', received '{}'",
+                    pricebook.product_id,
+                );
+
                 let ts_init = clock.get_time_ns();
                 let deltas = parse_product_book_snapshot(
                     &pricebook,
