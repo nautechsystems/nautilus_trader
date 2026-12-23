@@ -92,6 +92,8 @@ pub(super) struct SpotFeedHandler {
     book_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SpotBookWrite>>,
     book_requests: BookRequests,
     book_write: Option<BoxFuture<'static, ()>>,
+    /// Restores the executions subscription beside the feed; a new connection retires it.
+    executions_recovery: Option<BoxFuture<'static, ()>>,
     observed_epoch: u64,
 }
 
@@ -113,6 +115,7 @@ impl SpotFeedHandler {
             book_rx: None,
             book_requests: BookRequests::default(),
             book_write: None,
+            executions_recovery: None,
             observed_epoch: 0,
         }
     }
@@ -124,6 +127,11 @@ impl SpotFeedHandler {
     ) {
         self.book_rx = Some(book_rx);
         self.book_requests = book_requests;
+    }
+
+    /// Runs `recovery` beside the feed until it ends or the connection is replaced.
+    pub(super) fn recover_executions(&mut self, recovery: BoxFuture<'static, ()>) {
+        self.executions_recovery = Some(recovery);
     }
 
     pub(super) fn book_epoch(&self) -> u64 {
@@ -149,6 +157,10 @@ impl SpotFeedHandler {
                 () = async { self.book_write.as_mut().expect("active book write").await },
                     if self.book_write.is_some() => {
                     self.book_write = None;
+                }
+                () = async { self.executions_recovery.as_mut().expect("active recovery").await },
+                    if self.executions_recovery.is_some() => {
+                    self.executions_recovery = None;
                 }
                 write = async { self.book_rx.as_mut().expect("book write channel").recv().await },
                     if self.book_write.is_none() && self.book_rx.is_some() && self.inner.is_some() => {
@@ -271,6 +283,7 @@ impl SpotFeedHandler {
                     if text == RECONNECTED {
                         log::debug!("Received WebSocket reconnected signal");
                         self.book_write = None;
+                        self.executions_recovery = None;
                         self.observed_epoch = epoch;
                         return Some(KrakenSpotWsMessage::Reconnected);
                     }

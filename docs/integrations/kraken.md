@@ -753,9 +753,9 @@ It covers open orders and orders filled or canceled in the last 5 seconds.
 
 The Spot execution client routes order submission, modification, cancellation,
 and batch cancellation through Kraken's authenticated WebSocket v2 trade
-channel by default. It falls back to REST when the WebSocket is inactive. Set
-`use_ws_trade=False` on `KrakenExecutionClientConfig` to route these operations
-through REST.
+channel by default. It falls back to REST when the WebSocket is inactive or
+holds no authentication token. Set `use_ws_trade=False` on
+`KrakenExecutionClientConfig` to route these operations through REST.
 
 ### Order shapes routed via REST
 
@@ -1003,6 +1003,14 @@ The initial connection clears terms from any prior session. It asks for the snap
 Spot client tracks an order, such as one it restores (see
 [Orders open across a restart](#orders-open-across-a-restart)), and skips the snapshot's entries for
 any other order, which stays with startup reconciliation as on a connection without the snapshot.
+
+Each resubscription needs a new WebSocket token. If Kraken does not issue one, the client repeats the
+request on the same connection, first after about 1 second and then at doubling delays of up to
+60 seconds, and logs a warning before each wait. Until a request succeeds, no execution updates arrive
+and order commands go over REST. The client does not repeat a request that Kraken refuses with
+`EAPI:Invalid key` or `EAPI:Invalid signature`, as
+[Kraken's error guide](https://docs.kraken.com/exchange/guides/general/errors) advises, and asks again
+after the next reconnect. Fills missed meanwhile stay eligible for REST reconciliation.
 
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.

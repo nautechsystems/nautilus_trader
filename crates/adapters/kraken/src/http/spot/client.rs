@@ -58,6 +58,7 @@ use nautilus_network::{
 use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -804,12 +805,18 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let response: KrakenResponse<WebSocketToken> = self
+        // Kraken documents an empty `result` beside an error, which is no token but must not hide
+        // the error from a caller deciding whether to repeat the request
+        let response: KrakenResponse<Box<RawValue>> = self
             .send_request(Method::POST, "/0/private/GetWebSocketsToken", None, true)
             .await?;
 
-        response.result.ok_or_else(|| {
+        let result = response.result.ok_or_else(|| {
             KrakenHttpError::ParseError("Missing result in websockets token response".to_string())
+        })?;
+
+        serde_json::from_str(result.get()).map_err(|e| {
+            KrakenHttpError::ParseError(format!("Failed to deserialize websockets token: {e}"))
         })
     }
 
