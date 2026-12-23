@@ -2154,6 +2154,14 @@ a vault address set through an environment variable. Signed exchange payloads st
 configured vault address.
 :::
 
+### Direct HTTP client
+
+- `HyperliquidHttpClient::with_credentials` in Rust and `HyperliquidHttpClient(...)` in Python
+  use the first nonblank value from `vault_address` or the vault environment variable for the
+  selected network. Signed exchange requests include that address in the signature payload and
+  the `vaultAddress` field.
+- Queries that use the client's resolved account follow the [execution account precedence](#agent-wallets).
+
 ## Funding rates
 
 Hyperliquid perpetual futures use a fixed 1-hour funding interval. The adapter sets

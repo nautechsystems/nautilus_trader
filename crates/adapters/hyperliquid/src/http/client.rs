@@ -23,6 +23,7 @@
 use std::{
     borrow::Borrow,
     collections::HashMap,
+    env,
     num::NonZeroU32,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -68,7 +69,10 @@ use serde_json::Value;
 use ustr::Ustr;
 
 use crate::{
-    account::{normalize_account_address, resolve_execution_account_address},
+    account::{
+        ACCOUNT_ADDRESS_ENV_VAR, normalize_account_address,
+        resolve_execution_account_address_from_values,
+    },
     common::{
         consts::{
             ASSET_INDEX_INFO_KEY, HYPERLIQUID_REST_WEIGHT_PER_MINUTE, HYPERLIQUID_VENUE,
@@ -1226,6 +1230,9 @@ impl HyperliquidHttpClient {
     /// - Testnet: `HYPERLIQUID_TESTNET_PK`, `HYPERLIQUID_TESTNET_VAULT`
     /// - Mainnet: `HYPERLIQUID_PK`, `HYPERLIQUID_VAULT`
     ///
+    /// A whitespace-only `vault_address` falls back to the network's vault environment
+    /// variable if it contains a nonblank value.
+    ///
     /// If no credentials are provided and no environment variables are set,
     /// creates an unauthenticated client for public endpoints only.
     ///
@@ -1241,23 +1248,30 @@ impl HyperliquidHttpClient {
         proxy_url: Option<String>,
     ) -> Result<Self> {
         let (pk_env_var, vault_env_var) = credential_env_vars(environment);
+        let env_private_key = env::var(pk_env_var).ok();
+        let env_account_address = env::var(ACCOUNT_ADDRESS_ENV_VAR).ok();
 
-        let resolved_account_address = resolve_execution_account_address(
+        let explicit_vault_address = vault_address.filter(|address| !address.trim().is_empty());
+        let env_vault_address = if explicit_vault_address.is_none() {
+            env::var(vault_env_var)
+                .ok()
+                .filter(|address| !address.trim().is_empty())
+        } else {
+            None
+        };
+
+        let resolved_account_address = resolve_execution_account_address_from_values(
             private_key.as_deref(),
-            vault_address.as_deref(),
+            explicit_vault_address.as_deref(),
             account_address,
-            environment,
+            env_private_key.as_deref(),
+            env_vault_address.as_deref(),
+            env_account_address.as_deref(),
         )?;
 
-        // Resolve private key: explicit value -> env var -> None (unauthenticated)
-        let resolved_pk = private_key.or_else(|| std::env::var(pk_env_var).ok());
-
-        // Resolve vault address: explicit value -> env var -> None
-        let resolved_vault = vault_address.or_else(|| std::env::var(vault_env_var).ok());
-
         Self::from_resolved_credentials(
-            resolved_pk,
-            resolved_vault.as_deref(),
+            private_key.or(env_private_key),
+            explicit_vault_address.or(env_vault_address).as_deref(),
             resolved_account_address,
             environment,
             timeout_secs,
