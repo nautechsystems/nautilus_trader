@@ -784,7 +784,7 @@ rate differ by product and Spot transport:
 
 | Product / transport | Diff-depth stream                          | Update rate               |
 | ------------------- | ------------------------------------------ | ------------------------- |
-| Spot SBE            | `<symbol>@depth`                           | 20ms                      |
+| Spot SBE            | `<symbol>@depth`                           | 10ms                      |
 | Spot JSON           | `<symbol>@depth` or `<symbol>@depth@100ms` | 100ms (default) or 1000ms |
 | Futures             | `<symbol>@depth@0ms`                       | 0ms (default)             |
 

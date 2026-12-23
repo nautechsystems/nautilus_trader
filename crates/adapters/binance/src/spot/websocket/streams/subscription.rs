@@ -19,7 +19,7 @@
 //!
 //! - `<symbol>@trade` - Trade stream
 //! - `<symbol>@bestBidAsk` - Best bid/ask stream (with auto-culling)
-//! - `<symbol>@depth` - SBE diff depth stream (25ms)
+//! - `<symbol>@depth` - SBE diff depth stream (10ms)
 //! - `<symbol>@depth20` - SBE partial book depth, top 20 levels (50ms)
 //!
 //! ## Connection URL Patterns
