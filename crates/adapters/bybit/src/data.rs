@@ -2153,7 +2153,9 @@ impl DataClient for BybitDataClient {
 
         let http = self.http_client.clone();
         let sender = self.data_sender.clone();
-        let depth = request.depth.map(|n| n.get() as u32);
+        let depth = request
+            .depth
+            .map(|depth| u32::try_from(depth.get()).unwrap_or(u32::MAX));
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;

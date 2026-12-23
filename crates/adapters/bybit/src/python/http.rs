@@ -1013,12 +1013,16 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request an orderbook snapshot for a given symbol.
+    /// Requests an order book snapshot for an instrument.
     ///
-    /// Bybit limits the amount of levels (depth) for each product type to:
-    /// - Spot: `1..=200` (default: `1`)
-    /// - Linear & Inverse: `1..=500` (default: `25`)
-    /// - Options: `1..=25` (default: `1`)
+    /// `limit` sets the maximum number of price levels per side. The adapter clamps
+    /// values above the product maximum. Bybit uses the default when `limit` is omitted.
+    ///
+    /// | Product            | Accepted range | Default |
+    /// | ------------------ | -------------- | ------- |
+    /// | Spot               | `[1, 1000]`    | `1`     |
+    /// | Linear and inverse | `[1, 1000]`    | `25`    |
+    /// | Options            | `[1, 25]`      | `1`     |
     ///
     /// # Errors
     ///
@@ -1029,7 +1033,7 @@ impl BybitHttpClient {
     ///
     /// # References
     ///
-    /// <https://bybit-exchange.github.io/docs/v5/market/orderbook>
+    /// [Bybit Get Orderbook request parameters](https://bybit-exchange.github.io/docs/v5/market/orderbook#request-parameters)
     #[pyo3(name = "request_orderbook_snapshot")]
     #[pyo3(signature = (product_type, instrument_id, limit=None))]
     fn py_request_orderbook_snapshot<'py>(

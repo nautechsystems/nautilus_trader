@@ -104,6 +104,7 @@ struct TestServerState {
     ping_count: Arc<AtomicUsize>,
     ticker_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    book_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     book_updates: Arc<tokio::sync::Mutex<Vec<Value>>>,
     book_snapshot_drops: Arc<AtomicUsize>,
     liquidation_frame: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -130,6 +131,7 @@ impl Default for TestServerState {
             ping_count: Arc::new(AtomicUsize::new(0)),
             ticker_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             ticker_response: Arc::new(tokio::sync::Mutex::new(None)),
+            book_queries: Arc::default(),
             book_updates: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             book_snapshot_drops: Arc::new(AtomicUsize::new(0)),
             liquidation_frame: Arc::new(tokio::sync::Mutex::new(None)),
@@ -233,7 +235,12 @@ async fn handle_get_server_time() -> impl IntoResponse {
     }))
 }
 
-async fn handle_get_orderbook() -> impl IntoResponse {
+async fn handle_get_orderbook(
+    State(state): State<TestServerState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    state.book_queries.lock().await.push(query);
+
     let orderbook = load_test_data("http_get_orderbook.json");
     Json(orderbook).into_response()
 }
@@ -2210,9 +2217,17 @@ async fn test_option_bulk_requests_load_all_base_coins(#[case] poll_instruments:
 }
 
 #[rstest]
+#[case::omitted(None, None)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    case::above_u32(NonZeroUsize::new(u32::MAX as usize + 2), Some("1000"))
+)]
 #[tokio::test]
-async fn test_data_client_request_book_snapshot() {
-    let (addr, _state) = start_test_server().await.unwrap();
+async fn test_data_client_request_book_snapshot(
+    #[case] depth: Option<NonZeroUsize>,
+    #[case] expected_limit: Option<&str>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
@@ -2220,33 +2235,49 @@ async fn test_data_client_request_book_snapshot() {
     let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
-
     let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let request_id = UUID4::new();
+
     let request = RequestBookSnapshot::new(
         instrument_id,
-        None,
+        depth,
         Some(*BYBIT_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
     client.request_book_snapshot(request).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timeout waiting for book snapshot response")
-        .expect("channel closed");
-
-    assert!(
-        matches!(event, DataEvent::Response(DataResponse::Book(_))),
-        "Expected Book response, was: {event:?}"
-    );
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("channel closed") {
+                DataEvent::Response(DataResponse::Book(response)) => return response,
+                DataEvent::Data(Data::Instrument(_)) => {}
+                event => panic!("Unexpected data event: {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for book snapshot response");
 
     client.disconnect().await.unwrap();
+
+    let mut expected = HashMap::from([
+        ("category".to_string(), "linear".to_string()),
+        ("symbol".to_string(), "BTCUSDT".to_string()),
+    ]);
+
+    if let Some(expected_limit) = expected_limit {
+        expected.insert("limit".to_string(), expected_limit.to_string());
+    }
+
+    assert_eq!(*state.book_queries.lock().await, vec![expected]);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.data.book_type, BookType::L2_MBP);
+    assert_eq!(response.data.bids(None).count(), 3);
+    assert_eq!(response.data.asks(None).count(), 3);
 }
 
 #[rstest]

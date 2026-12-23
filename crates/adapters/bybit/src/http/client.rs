@@ -4601,12 +4601,16 @@ impl BybitHttpClient {
         Ok(rates)
     }
 
-    /// Request an orderbook snapshot for a given symbol.
+    /// Requests an order book snapshot for an instrument.
     ///
-    /// Bybit limits the amount of levels (depth) for each product type to:
-    /// - Spot: `1..=200` (default: `1`)
-    /// - Linear & Inverse: `1..=500` (default: `25`)
-    /// - Options: `1..=25` (default: `1`)
+    /// `limit` sets the maximum number of price levels per side. The adapter clamps
+    /// values above the product maximum. Bybit uses the default when `limit` is omitted.
+    ///
+    /// | Product            | Accepted range | Default |
+    /// | ------------------ | -------------- | ------- |
+    /// | Spot               | `[1, 1000]`    | `1`     |
+    /// | Linear and inverse | `[1, 1000]`    | `25`    |
+    /// | Options            | `[1, 25]`      | `1`     |
     ///
     /// # Errors
     ///
@@ -4617,7 +4621,7 @@ impl BybitHttpClient {
     ///
     /// # References
     ///
-    /// <https://bybit-exchange.github.io/docs/v5/market/orderbook>
+    /// [Bybit Get Orderbook request parameters](https://bybit-exchange.github.io/docs/v5/market/orderbook#request-parameters)
     pub async fn request_orderbook_snapshot(
         &self,
         product_type: BybitProductType,
@@ -4633,10 +4637,12 @@ impl BybitHttpClient {
 
         if let Some(limit) = limit {
             let max_limit = match product_type {
-                BybitProductType::Spot => 200,
+                BybitProductType::Spot | BybitProductType::Linear | BybitProductType::Inverse => {
+                    1_000
+                }
                 BybitProductType::Option => 25,
-                BybitProductType::Linear | BybitProductType::Inverse => 500,
             };
+
             let clamped_limit = limit.min(max_limit);
             if limit > max_limit {
                 log::warn!(

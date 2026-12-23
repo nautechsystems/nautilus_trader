@@ -29,7 +29,7 @@ use ahash::AHashMap;
 use axum::{
     Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -1495,6 +1495,117 @@ async fn test_public_market_data_request_missing_cached_instrument_returns_looku
         result.unwrap_err().to_string(),
         InstrumentLookupError::not_found(instrument_id).to_string()
     );
+}
+
+#[rstest]
+#[case::spot(
+    BybitProductType::Spot,
+    "spot",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(200), Some(200)),
+        (Some(201), Some(201)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::linear(
+    BybitProductType::Linear,
+    "linear",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "inverse",
+    "BTCUSD",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::option(
+    BybitProductType::Option,
+    "option",
+    "ETH-26JUN26-16000-P",
+    &[(None, None), (Some(25), Some(25)), (Some(26), Some(25))]
+)]
+#[tokio::test]
+async fn test_request_orderbook_snapshot_depth_limits(
+    #[case] product_type: BybitProductType,
+    #[case] category: &'static str,
+    #[case] symbol: &'static str,
+    #[case] limits: &[(Option<u32>, Option<u32>)],
+) {
+    let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let app = Router::new()
+        .route("/v5/market/instruments-info", get(handle_get_instruments))
+        .route(
+            "/v5/market/orderbook",
+            get({
+                let queries = queries.clone();
+                move |method: Method, Query(params): Query<HashMap<String, String>>| {
+                    let queries = queries.clone();
+                    async move {
+                        queries.lock().await.push((method, params));
+                        StatusCode::BAD_REQUEST
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 5, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = client
+        .request_instruments(product_type, Some(symbol.to_string()), None)
+        .await
+        .unwrap();
+    let instrument_id = instruments
+        .iter()
+        .find(|instrument| instrument.raw_symbol().as_str() == symbol)
+        .unwrap()
+        .id();
+
+    let mut expected = Vec::new();
+
+    for &(limit, expected_limit) in limits {
+        let error = client
+            .request_orderbook_snapshot(product_type, instrument_id, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<BybitHttpError>(),
+            Some(BybitHttpError::UnexpectedStatus { status: 400, .. })
+        ));
+
+        let mut params = HashMap::from([
+            ("category".to_string(), category.to_string()),
+            ("symbol".to_string(), symbol.to_string()),
+        ]);
+
+        if let Some(expected_limit) = expected_limit {
+            params.insert("limit".to_string(), expected_limit.to_string());
+        }
+
+        expected.push((Method::GET, params));
+    }
+
+    server.abort();
+    assert_eq!(*queries.lock().await, expected);
 }
 
 #[rstest]
