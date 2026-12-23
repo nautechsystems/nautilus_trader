@@ -63,8 +63,9 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   connection. The first retry can be immediate. Repeated short-lived connections use exponential
   backoff capped at 5 seconds. On initial connection, explicit restart, or a new subscription,
   these errors leave the topic pending until its filters change or the connection is replaced.
-  Code 26 (subscription market limit) leaves the topic pending even during automatic replay and
-  does not itself trigger a reconnect. This retry rule excludes updates and unsubscriptions.
+  Code 26 (subscription market limit) leaves the topic pending even during automatic replay. This
+  retry rule excludes updates and unsubscriptions. Data client [order books](#order-books) are an
+  exception: their recovery replaces the connection after any of these rejections.
 
 Python live nodes use the configuration and factory classes from `nautilus_trader.adapters.kalshi`.
 The lower-level clients and provider are Rust components.
@@ -482,6 +483,10 @@ parameters. Ticker quotes remain independent of book subscriptions.
 
 #### Recovery
 
+- **Rejected book subscriptions**: If the venue rejects the `orderbook_delta` subscription with a
+  nonterminal error such as 18, 26, or 27, book recovery replaces the shared connection and replays
+  all retained subscriptions. This repeats while the venue keeps rejecting the subscription, and
+  each replacement interrupts the other feeds.
 - **Sequence scope**: Track one counter per server subscription ID (`sid`) across its markets and
   sequenced control replies. Duplicate and older frames produce no updates.
 - **Gap handling**: A gap suppresses every demanded book on that SID until a matching snapshot

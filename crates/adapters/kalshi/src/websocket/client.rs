@@ -45,7 +45,10 @@ use super::{
     messages::{KalshiSubscription, KalshiUpdateAction, KalshiWsMessage},
 };
 use crate::{
-    common::{consts::WS_PING_INTERVAL, credential::KalshiCredential},
+    common::{
+        consts::{RECONNECT_BASE_BACKOFF, RECONNECT_MAX_BACKOFF, WS_PING_INTERVAL},
+        credential::KalshiCredential,
+    },
     config::KalshiDataClientConfig,
 };
 
@@ -648,8 +651,8 @@ fn managed_connection_config(
 ) -> anyhow::Result<(WebSocketConfig, HeaderProvider)> {
     let (mut transport, credential, path) = connection_parts(config)?;
     transport.reconnect_max_attempts = None;
-    transport.reconnect_delay_initial_ms = Some(250);
-    transport.reconnect_delay_max_ms = Some(5_000);
+    transport.reconnect_delay_initial_ms = Some(RECONNECT_BASE_BACKOFF.as_millis() as u64);
+    transport.reconnect_delay_max_ms = Some(RECONNECT_MAX_BACKOFF.as_millis() as u64);
     transport.reconnect_backoff_factor = Some(2.0);
     transport.reconnect_jitter_ms = Some(200);
 
