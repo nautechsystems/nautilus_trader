@@ -18,6 +18,7 @@
 use std::{
     collections::HashMap,
     num::NonZeroU32,
+    ops::RangeInclusive,
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
@@ -56,6 +57,7 @@ use nautilus_network::{
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use ustr::Ustr;
 
 use super::{
@@ -122,6 +124,7 @@ use crate::{
 };
 
 const ORDER_HISTORY_PAGE_LIMIT: u32 = 1_000;
+const COIN_M_ORDER_HISTORY_PAGE_LIMIT: u32 = 100;
 
 const BINANCE_GLOBAL_RATE_KEY: &str = "binance:global";
 const BINANCE_ORDERS_RATE_KEY: &str = "binance:orders";
@@ -2662,139 +2665,109 @@ impl BinanceFuturesHttpClient {
         instrument_id: InstrumentId,
         start: UnixNanos,
         end: UnixNanos,
-    ) -> anyhow::Result<(
-        IndexMap<i64, BinanceFuturesOrder>,
-        IndexMap<i64, BinanceFuturesAlgoOrder>,
-    )> {
+    ) -> BinanceFuturesOrderHistory {
         const MAX_INTERVAL_MS: i64 = 7 * SECONDS_IN_DAY as i64 * 1_000;
 
         let symbol = format_binance_symbol(&instrument_id);
         let end_ms = end.as_i64() / NANOSECONDS_IN_MILLISECOND as i64;
         let mut window_start = start.as_i64() / NANOSECONDS_IN_MILLISECOND as i64;
-        let mut orders = IndexMap::new();
-        let mut algo_orders = IndexMap::new();
+
+        let mut history = BinanceFuturesOrderHistory {
+            orders: IndexMap::new(),
+            algo_orders: IndexMap::new(),
+            complete: true,
+        };
 
         while window_start <= end_ms {
             let window_end = window_start.saturating_add(MAX_INTERVAL_MS - 1).min(end_ms);
-            let page = self
-                .query_order_history_window(&symbol, window_start, window_end)
-                .await?;
-            orders.extend(page.into_iter().map(|order| (order.order_id, order)));
+            let window = window_start..=window_end;
+            let result = self
+                .query_order_history_window(&symbol, &window, end_ms, &mut history.orders)
+                .await;
+            history.complete &= order_history_complete(result, instrument_id, "regular");
 
             if self.product_type == BinanceProductType::UsdM {
-                let page = self
-                    .query_algo_history_window(&symbol, window_start, window_end)
-                    .await?;
-                algo_orders.extend(page.into_iter().map(|order| (order.algo_id, order)));
+                let result = self
+                    .query_algo_history_window(&symbol, &window, end_ms, &mut history.algo_orders)
+                    .await;
+                history.complete &= order_history_complete(result, instrument_id, "algo");
             }
 
             window_start = window_end + 1;
         }
 
-        Ok((orders, algo_orders))
+        history
     }
 
     async fn query_order_history_window(
         &self,
         symbol: &str,
-        start: i64,
-        end: i64,
-    ) -> anyhow::Result<Vec<BinanceFuturesOrder>> {
-        let mut orders = Vec::new();
-        let mut order_id = None;
+        window: &RangeInclusive<i64>,
+        cutoff: i64,
+        orders: &mut IndexMap<i64, BinanceFuturesOrder>,
+    ) -> anyhow::Result<bool> {
+        let limit = if self.product_type == BinanceProductType::CoinM {
+            COIN_M_ORDER_HISTORY_PAGE_LIMIT
+        } else {
+            ORDER_HISTORY_PAGE_LIMIT
+        };
 
-        loop {
-            let params = BinanceAllOrdersParams {
-                symbol: symbol.to_string(),
-                order_id,
-                start_time: order_id.is_none().then_some(start),
-                end_time: order_id.is_none().then_some(end),
-                limit: Some(ORDER_HISTORY_PAGE_LIMIT),
-                recv_window: None,
-            };
+        collect_order_history_window(
+            orders,
+            symbol,
+            *window.end(),
+            cutoff,
+            limit,
+            ("orderId", "time"),
+            async |order_id| {
+                let params = BinanceAllOrdersParams {
+                    symbol: symbol.to_string(),
+                    order_id,
+                    start_time: order_id.is_none().then_some(*window.start()),
+                    end_time: order_id.is_none().then_some(*window.end()),
+                    limit: Some(limit),
+                    recv_window: None,
+                };
 
-            let page = self.query_all_orders(&params).await?;
-            let page_len = page.len();
-
-            let Some(last_id) = page.iter().map(|order| order.order_id).max() else {
-                break;
-            };
-
-            let past_end = page
-                .iter()
-                .any(|order| order.time.is_some_and(|time| time > end));
-            orders.extend(
-                page.into_iter()
-                    .filter(|order| order.time.is_none_or(|time| time <= end)),
-            );
-
-            if page_len < ORDER_HISTORY_PAGE_LIMIT as usize || past_end {
-                break;
-            }
-
-            let next_id = last_id
-                .checked_add(1)
-                .context("Binance Futures order ID overflow during pagination")?;
-            anyhow::ensure!(
-                next_id > order_id.unwrap_or_default(),
-                "Binance Futures order history pagination made no progress"
-            );
-            order_id = Some(next_id);
-        }
-
-        Ok(orders)
+                self.inner
+                    .get("allOrders", Some(&params), true, false)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn query_algo_history_window(
         &self,
         symbol: &str,
-        start: i64,
-        end: i64,
-    ) -> anyhow::Result<Vec<BinanceFuturesAlgoOrder>> {
-        let mut orders = Vec::new();
-        let mut algo_id = None;
+        window: &RangeInclusive<i64>,
+        cutoff: i64,
+        orders: &mut IndexMap<i64, BinanceFuturesAlgoOrder>,
+    ) -> anyhow::Result<bool> {
+        collect_order_history_window(
+            orders,
+            symbol,
+            *window.end(),
+            cutoff,
+            ORDER_HISTORY_PAGE_LIMIT,
+            ("algoId", "createTime"),
+            async |algo_id| {
+                let params = BinanceAllAlgoOrdersParams {
+                    symbol: symbol.to_string(),
+                    algo_id,
+                    start_time: algo_id.is_none().then_some(*window.start()),
+                    end_time: algo_id.is_none().then_some(*window.end()),
+                    page: None,
+                    limit: Some(ORDER_HISTORY_PAGE_LIMIT),
+                    recv_window: None,
+                };
 
-        loop {
-            let params = BinanceAllAlgoOrdersParams {
-                symbol: symbol.to_string(),
-                algo_id,
-                start_time: algo_id.is_none().then_some(start),
-                end_time: algo_id.is_none().then_some(end),
-                page: None,
-                limit: Some(ORDER_HISTORY_PAGE_LIMIT),
-                recv_window: None,
-            };
-
-            let page = self.inner.query_all_algo_orders(&params).await?;
-            let page_len = page.len();
-
-            let Some(last_id) = page.iter().map(|order| order.algo_id).max() else {
-                break;
-            };
-
-            let past_end = page
-                .iter()
-                .any(|order| order.create_time.is_some_and(|time| time > end));
-            orders.extend(
-                page.into_iter()
-                    .filter(|order| order.create_time.is_none_or(|time| time <= end)),
-            );
-
-            if page_len < ORDER_HISTORY_PAGE_LIMIT as usize || past_end {
-                break;
-            }
-
-            let next_id = last_id
-                .checked_add(1)
-                .context("Binance Futures algo ID overflow during pagination")?;
-            anyhow::ensure!(
-                next_id > algo_id.unwrap_or_default(),
-                "Binance Futures algo history pagination made no progress"
-            );
-            algo_id = Some(next_id);
-        }
-
-        Ok(orders)
+                self.inner
+                    .get("allAlgoOrders", Some(&params), true, false)
+                    .await
+            },
+        )
+        .await
     }
 
     /// Fetches account information including balances and positions.
@@ -2828,6 +2801,15 @@ impl BinanceFuturesHttpClient {
         params: &BinanceUserTradesParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceUserTrade>> {
         self.inner.query_user_trades(params).await
+    }
+
+    pub(crate) async fn query_user_trade_history(
+        &self,
+        params: &BinanceUserTradesParams,
+    ) -> BinanceFuturesHttpResult<Vec<Value>> {
+        self.inner
+            .get("userTrades", Some(params), true, false)
+            .await
     }
 
     /// Submits a new order.
@@ -4295,6 +4277,121 @@ pub(crate) fn order_type_to_binance_futures(
         .ok_or(OrderDeniedReason::UnsupportedOrderType { order_type })
 }
 
+pub(crate) struct BinanceFuturesOrderHistory {
+    pub(crate) orders: IndexMap<i64, BinanceFuturesOrder>,
+    pub(crate) algo_orders: IndexMap<i64, BinanceFuturesAlgoOrder>,
+    pub(crate) complete: bool,
+}
+
+fn order_history_complete(
+    result: anyhow::Result<bool>,
+    instrument_id: InstrumentId,
+    order_kind: &str,
+) -> bool {
+    match result {
+        Ok(complete) => complete,
+        Err(e) => {
+            log::warn!(
+                "Failed to recover Binance Futures {order_kind} order history for {instrument_id}: {e}"
+            );
+            false
+        }
+    }
+}
+
+async fn collect_order_history_window<T: DeserializeOwned>(
+    orders: &mut IndexMap<i64, T>,
+    symbol: &str,
+    end: i64,
+    cutoff: i64,
+    limit: u32,
+    fields: (&str, &str),
+    query: impl AsyncFn(Option<i64>) -> BinanceFuturesHttpResult<Vec<Value>>,
+) -> anyhow::Result<bool> {
+    let (id_field, time_field) = fields;
+    let mut cursor = None;
+    let mut complete = true;
+
+    loop {
+        let page = query(cursor).await?;
+        let page_len = page.len();
+        let mut last_id = None;
+        let mut past_end = false;
+
+        for row in page {
+            if row["symbol"].as_str() != Some(symbol) {
+                log::warn!(
+                    "Binance Futures order history returned a missing or unexpected symbol for {symbol}"
+                );
+                complete = false;
+                continue;
+            }
+
+            let Some(order_id) = row[id_field].as_i64().filter(|id| *id >= 0) else {
+                log::warn!(
+                    "Binance Futures historical order for {symbol} has an invalid {id_field}"
+                );
+                complete = false;
+                continue;
+            };
+
+            let timestamp = |field: &str| {
+                row[field]
+                    .as_i64()
+                    .filter(|time| UnixNanos::from_millis_checked(*time).is_some())
+            };
+
+            let time = timestamp(time_field);
+            if time.is_none() && !row[time_field].is_null() {
+                log::warn!(
+                    "Binance Futures historical order {order_id} for {symbol} has an invalid {time_field}"
+                );
+                complete = false;
+                continue;
+            }
+
+            if time.is_some_and(|time| time > end) {
+                past_end = true;
+                continue;
+            }
+
+            last_id = last_id.max(Some(order_id));
+
+            let updated_after_cutoff = ["updateTime", "triggerTime"]
+                .into_iter()
+                .filter_map(timestamp)
+                .any(|time| time > cutoff);
+
+            if updated_after_cutoff {
+                continue;
+            }
+
+            match serde_json::from_value(row) {
+                Ok(order) => {
+                    orders.insert(order_id, order);
+                }
+                Err(e) => {
+                    log::warn!("Failed to decode Binance Futures historical order {order_id}: {e}");
+                    complete = false;
+                }
+            }
+        }
+
+        if page_len < limit as usize || past_end {
+            return Ok(complete);
+        }
+
+        let next_id = last_id
+            .and_then(|id| id.checked_add(1))
+            .context("Binance Futures order history page has no usable cursor")?;
+        anyhow::ensure!(
+            next_id > cursor.unwrap_or_default(),
+            "Binance Futures order history pagination made no progress"
+        );
+        cursor = Some(next_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4340,21 +4437,27 @@ mod tests {
         false,
         "BTCUSDT-PERP.BINANCE",
         "BTCUSDT",
-        "/fapi/v1/"
+        "/fapi/v1/",
+        1_000,
+        "0.001"
     )]
     #[case::usd_algo(
         BinanceProductType::UsdM,
         true,
         "BTCUSDT-PERP.BINANCE",
         "BTCUSDT",
-        "/fapi/v1/"
+        "/fapi/v1/",
+        1_000,
+        "0.001"
     )]
     #[case::coin_regular(
         BinanceProductType::CoinM,
         false,
         "BTCUSD_PERP.BINANCE",
         "BTCUSD_PERP",
-        "/dapi/v1/"
+        "/dapi/v1/",
+        100,
+        "1"
     )]
     #[tokio::test]
     async fn test_order_history_pages_with_fixed_cutoff(
@@ -4363,6 +4466,8 @@ mod tests {
         #[case] instrument: &str,
         #[case] symbol: &str,
         #[case] prefix: &str,
+        #[case] limit: usize,
+        #[case] qty: &str,
     ) {
         let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let app = Router::new()
@@ -4387,36 +4492,30 @@ mod tests {
         )
         .unwrap();
 
-        let (orders, algos) = client
+        let BinanceFuturesOrderHistory {
+            orders,
+            algo_orders,
+            complete,
+        } = client
             .query_order_history(
                 InstrumentId::from(instrument),
                 10_000_000.into(),
                 20_000_000.into(),
             )
-            .await
-            .unwrap();
+            .await;
         let instrument_id = InstrumentId::from(instrument);
+        let qty = Quantity::from(qty);
 
         let report = orders[&8_886_774]
             .to_order_status_report(
                 "BINANCE-001".into(),
                 instrument_id,
                 2,
-                if product == BinanceProductType::CoinM {
-                    0
-                } else {
-                    3
-                },
+                qty.precision,
                 false,
                 20_000_000.into(),
             )
             .unwrap();
-
-        let qty = if product == BinanceProductType::CoinM {
-            Quantity::from("1")
-        } else {
-            Quantity::from("0.001")
-        };
 
         let requests = captured.lock();
 
@@ -4443,11 +4542,13 @@ mod tests {
         assert_eq!(report.quantity, qty);
         assert_eq!(report.filled_qty, qty);
         assert_eq!(report.avg_px, Some(rust_decimal_macros::dec!(50000)));
-        assert_eq!(orders.len(), if page_algo { 1 } else { 1_001 });
+
+        assert!(complete);
+        assert_eq!(orders.len(), if page_algo { 1 } else { limit + 1 });
         assert_eq!(orders[&8_886_774].symbol.as_str(), symbol);
         assert_eq!(orders[&8_886_774].order_id, 8_886_774);
         assert_eq!(
-            algos.len(),
+            algo_orders.len(),
             if product == BinanceProductType::CoinM {
                 0
             } else if page_algo {
@@ -4458,7 +4559,7 @@ mod tests {
         );
         assert_eq!(pages.len(), 2);
         assert!(!pages[0].1.contains_key(cursor));
-        assert_eq!(pages[1].1[cursor], "1001");
+        assert_eq!(pages[1].1[cursor], (limit + 1).to_string());
 
         for (path, query) in requests.iter() {
             assert!(path.starts_with(prefix));
@@ -4472,7 +4573,7 @@ mod tests {
                 assert_eq!(query["endTime"], "20");
             }
 
-            assert_eq!(query["limit"], "1000");
+            assert_eq!(query["limit"], limit.to_string());
             assert!(!query.contains_key("page"));
         }
 
@@ -4480,7 +4581,7 @@ mod tests {
             assert_eq!(requests.len(), 2);
         } else {
             assert_eq!(requests.len(), 3);
-            assert_eq!(algos[&8_886_774].symbol.as_str(), symbol);
+            assert_eq!(algo_orders[&8_886_774].symbol.as_str(), symbol);
         }
 
         server.abort();
@@ -4504,8 +4605,21 @@ mod tests {
                  axum::extract::Query(query): axum::extract::Query<
                     std::collections::HashMap<String, String>,
                 >| async move {
+                    let mut rows = Vec::new();
+
+                    if uri.path().ends_with("allOrders") && query["startTime"] == "10" {
+                        let mut row: serde_json::Value = serde_json::from_str(include_str!(
+                            "../../../test_data/futures/http_json/order_response.json"
+                        ))
+                        .unwrap();
+                        row["symbol"] = serde_json::json!(query["symbol"]);
+                        row["time"] = serde_json::json!(11);
+                        row["updateTime"] = serde_json::json!(1_209_600_130_i64);
+                        rows.push(row);
+                    }
+
                     requests.lock().push((uri.path().to_string(), query));
-                    axum::Json(serde_json::json!([]))
+                    axum::Json(rows)
                 },
             ))
             .with_state(captured.clone());
@@ -4528,14 +4642,17 @@ mod tests {
         )
         .unwrap();
 
-        let (orders, algos) = client
+        let BinanceFuturesOrderHistory {
+            orders,
+            algo_orders,
+            complete,
+        } = client
             .query_order_history(
                 InstrumentId::from(instrument),
                 10_000_000.into(),
                 1_209_600_133_000_000.into(),
             )
-            .await
-            .unwrap();
+            .await;
         let requests = captured.lock();
 
         let endpoints = if product == BinanceProductType::UsdM {
@@ -4550,8 +4667,11 @@ mod tests {
             (1_209_600_010, 1_209_600_133),
         ];
 
-        assert!(orders.is_empty());
-        assert!(algos.is_empty());
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[&12_345_678].time, Some(11));
+        assert_eq!(orders[&12_345_678].update_time, Some(1_209_600_130));
+        assert!(algo_orders.is_empty());
+        assert!(complete);
         assert_eq!(requests.len(), windows.len() * endpoints.len());
 
         for ((path, query), ((start, end), endpoint)) in requests.iter().zip(
@@ -4562,7 +4682,14 @@ mod tests {
             assert_eq!(path, &format!("{prefix}{endpoint}"));
             assert_eq!(query["startTime"], start.to_string());
             assert_eq!(query["endTime"], end.to_string());
-            assert_eq!(query["limit"], "1000");
+            assert_eq!(
+                query["limit"],
+                if product == BinanceProductType::CoinM {
+                    "100"
+                } else {
+                    "1000"
+                }
+            );
             assert!(!query.contains_key("orderId"));
             assert!(!query.contains_key("algoId"));
         }
@@ -4618,7 +4745,7 @@ mod tests {
         template["avgPrice"] = serde_json::json!("50000.00");
 
         let ids: Vec<_> = if algo == page_algo && first_page {
-            (1..=1_000).collect()
+            (1..=query["limit"].parse::<i64>().unwrap()).collect()
         } else {
             vec![8_886_774, 8_886_775]
         };

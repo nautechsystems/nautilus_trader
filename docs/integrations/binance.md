@@ -481,28 +481,40 @@ can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded 
 and increase that timeout when needed. With no lookback, Spot scans all available order history; Futures
 applies the 88-day window described below.
 
-An order-history failure drops that instrument's historical orders and marks the snapshot incomplete.
-Open orders, positions, fills, and other instruments' historical orders remain available. A failed
-fill-history request fails mass status.
+On Spot, an order-history failure drops that instrument's historical orders and marks the snapshot
+incomplete. Open orders, fills, and other instruments' historical orders remain available.
+A failed fill-history request fails mass status.
 
 Spot startup history updates order facts only, including when `reconciliation_lookback_mins` is unset.
 Position recovery requires saved owned orders and positions in the configured cache backing store.
 Wallet balances do not establish ownership of individual positions. Startup history does not create missing
 Spot positions or advance stale saved positions.
 
+On USD-M and COIN-M Futures, the start of mass-status collection sets the upper bound for historical
+order updates and fill times. After the active-order and position reads succeed, the adapter keeps
+open orders, positions, and recovered history. It sets `reports_complete` to `false` if a required
+history read fails, a historical record cannot be parsed or resolved, or a historical fill lacks a
+matching order report or linked cached order. The adapter omits historical orders and fills that would
+be linked to the wrong order and marks the snapshot incomplete. Mass status fails if it encounters
+conflicting linkage for an active order or cannot parse or construct the commission for a required fill.
+
 #### Futures history retention
 
 Binance omits canceled or expired Futures orders with no fills once their creation time is more than three
-days old. It also omits orders created more than 90 days ago. Recovery depends on the history Binance retains;
-`reports_complete` does not detect orders removed by these venue limits.
+days old. It also omits orders created more than 90 days ago. Binance can omit these orders without an
+error, so `reports_complete` can be `true` when they are missing.
 
 Binance retains USD-M and COIN-M account trades for the past three months. Binance does not define whether
 this means calendar months or a fixed duration. Thus, the adapter uses the most recent 88 days as its complete
 Futures fill-history window.
 
-`generate_fill_reports` rejects an explicit start before that window. The boundary uses the
-command's `ts_init`, capped so it can trail the current client time by no more than 12 hours. An end
-time also requires a start time.
+For a loaded instrument, `generate_fill_reports` rejects an explicit start before that window. The
+boundary uses the command's `ts_init`, capped so it can trail the current client time by no more than
+12 hours. An end time also requires a start time.
+
+`generate_fill_reports` returns no fills when the request omits `instrument_id` or names an instrument
+outside the client's venue, product, or configured instrument selection. It fails for an in-scope
+instrument without a loaded definition.
 
 For mass status, an unset `reconciliation_lookback_mins` or a value longer than the complete window applies
 that window. The returned `ExecutionMassStatus` sets `lookback_start` to the applied boundary and
