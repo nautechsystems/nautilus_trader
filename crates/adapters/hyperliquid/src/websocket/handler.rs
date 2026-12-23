@@ -15,7 +15,6 @@
 
 //! WebSocket message handler for Hyperliquid.
 
-use dashmap::DashMap;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     future::Future,
@@ -27,6 +26,7 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
+use dashmap::DashMap;
 use nautilus_common::cache::fifo::FifoCache;
 use nautilus_core::{AtomicTime, Params, nanos::UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::book::snapshot::SnapshotGate;
@@ -455,17 +455,16 @@ impl FeedHandler {
 
                             self.subscribe(subscriptions).await;
                         }
-                        HandlerCommand::Unsubscribe { subscriptions } => {
+                        HandlerCommand::Unsubscribe { mut subscriptions } => {
+                            // Replay left these topics off the socket, so nothing needs tearing down
+                            subscriptions.retain(|sub| !self.is_skipped_expired(sub));
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
-                            let key = subscription_to_key(&subscription);
-                            if self.skipped_expired_topics.contains_key(&key) {
-                                log::debug!(
-                                    "Skipping queued resubscribe for expired HIP-4 outcome: topic={key}"
-                                );
+                            if self.is_skipped_expired(&subscription) {
                                 continue;
                             }
+
                             self.unsubscribe(vec![subscription.clone()]).await;
                             self.subscribe(vec![subscription]).await;
                         }
@@ -476,16 +475,13 @@ impl FeedHandler {
                             gate,
                             completion,
                         } => {
-                            let key = subscription_to_key(&subscription);
-                            if self.skipped_expired_topics.contains_key(&key) {
-                                log::debug!(
-                                    "Skipping queued WriteBook for expired HIP-4 outcome: topic={key}"
-                                );
-                                let _ = completion.send(Err(HyperliquidWsError::ClientError(format!(
-                                    "Skipped expired HIP-4 outcome: {key}"
-                                ))));
+                            if replace && self.is_skipped_expired(&subscription) {
+                                let key = subscription_to_key(&subscription);
+                                let message = format!("Skipped expired HIP-4 outcome: {key}");
+                                let _ = completion.send(Err(HyperliquidWsError::ClientError(message)));
                                 continue;
                             }
+
                             // The registry already counts the stream, so skipping or interrupting
                             // the write could leave a stream that depth shares unsubscribed; a
                             // later queued unsubscribe settles the final state instead.
@@ -581,18 +577,7 @@ impl FeedHandler {
                             self.candles.unregister(&key);
                         }
                         HandlerCommand::UpdateAssetContextSubs { coin, data_types } => {
-                            let previous_data_types = self.asset_context_subs.get(&coin).cloned();
-                            self.asset_context_caches.clear_removed(
-                                coin,
-                                previous_data_types.as_ref(),
-                                &data_types,
-                            );
-
-                            if data_types.is_empty() {
-                                self.asset_context_subs.remove(&coin);
-                            } else {
-                                self.asset_context_subs.insert(coin, data_types);
-                            }
+                            self.update_asset_context_subs(coin, data_types);
                         }
                         HandlerCommand::UpdateTradeSubs { coin, uses } => {
                             if uses.is_empty() {
@@ -888,6 +873,53 @@ impl FeedHandler {
         }
     }
 
+    /// Leaves an expired outcome's topic off the replacement socket.
+    ///
+    /// Queued recovery writes and unsubscribes for the topic are dropped until a new
+    /// subscription reopens it.
+    pub(super) fn skip_expired(&self, topic: &str) {
+        self.skipped_expired_topics.insert(topic.to_string(), ());
+        self.subscriptions.mark_unsubscribe(topic);
+        self.subscriptions.confirm_unsubscribe(topic);
+        self.rate_limits.release_subscription(self.client_id, topic);
+    }
+
+    /// Stops publishing every use of a skipped topic's stream.
+    pub(super) fn clear_stream_uses(&mut self, subscription: &SubscriptionRequest) {
+        match subscription {
+            SubscriptionRequest::L2Book { coin, .. } | SubscriptionRequest::L2 { coin, .. } => {
+                self.depth_subs.remove(coin);
+            }
+            SubscriptionRequest::Trades { coin } => {
+                self.trade_subs.remove(coin);
+            }
+            SubscriptionRequest::ActiveAssetCtx { coin } => {
+                self.update_asset_context_subs(*coin, AHashSet::new());
+            }
+            _ => {}
+        }
+    }
+
+    fn update_asset_context_subs(
+        &mut self,
+        coin: Ustr,
+        data_types: AHashSet<AssetContextDataType>,
+    ) {
+        let previous_data_types = self.asset_context_subs.get(&coin).cloned();
+        self.asset_context_caches
+            .clear_removed(coin, previous_data_types.as_ref(), &data_types);
+        if data_types.is_empty() {
+            self.asset_context_subs.remove(&coin);
+        } else {
+            self.asset_context_subs.insert(coin, data_types);
+        }
+    }
+
+    fn is_skipped_expired(&self, subscription: &SubscriptionRequest) -> bool {
+        let key = subscription_to_key(subscription);
+        self.skipped_expired_topics.contains_key(&key)
+    }
+
     fn is_pending_unsubscribe(&self, key: &str) -> bool {
         self.subscriptions
             .pending_unsubscribe_topics()
@@ -997,6 +1029,7 @@ impl FeedHandler {
         for subscription in subscriptions {
             let key = subscription_to_key(&subscription);
             self.subscriptions.mark_subscribe(&key);
+            self.skipped_expired_topics.remove(&key);
 
             if let Err(e) = self
                 .rate_limits
@@ -1097,7 +1130,7 @@ impl FeedHandler {
         } else {
             self.rate_limits.dequeue_subscription(self.client_id, &key);
             self.subscriptions.mark_subscribe(&key);
-
+            self.skipped_expired_topics.remove(&key);
             if let Err(e) = self
                 .rate_limits
                 .reserve_subscription(self.client_id, &subscription)
@@ -2389,7 +2422,7 @@ pub(crate) mod tests {
     use rstest::rstest;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
     use tokio_util::sync::CancellationToken;
     use ustr::Ustr;
@@ -3916,6 +3949,84 @@ pub(crate) mod tests {
 
         let result = handler.write_book(&book, true).await;
         assert!(result.as_ref().is_err_and(super::is_socket_drop_error));
+    }
+
+    #[rstest]
+    #[case::l2_book(SubscriptionRequest::L2Book {
+        coin: Ustr::from("BTC"),
+        n_sig_figs: None,
+        mantissa: None,
+    })]
+    #[case::l2(SubscriptionRequest::L2 {
+        coin: Ustr::from("BTC"),
+        n_sig_figs: None,
+        mantissa: None,
+    })]
+    #[tokio::test]
+    async fn queued_commands_for_skipped_topics_send_no_frame(#[case] book: SubscriptionRequest) {
+        let (client, mut socket) = connected_ws_client(0).await;
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+        handler.cmd_rx = cmd_rx;
+
+        let quote = SubscriptionRequest::Bbo {
+            coin: Ustr::from("BTC"),
+        };
+
+        let live = SubscriptionRequest::Bbo {
+            coin: Ustr::from("ETH"),
+        };
+
+        let (completion, completed) = tokio::sync::oneshot::channel();
+
+        for subscription in [&book, &quote] {
+            let topic = subscription_to_key(subscription);
+            handler.skip_expired(&topic);
+        }
+
+        for command in [
+            HandlerCommand::Resubscribe {
+                subscription: quote.clone(),
+            },
+            HandlerCommand::WriteBook {
+                subscription: book.clone(),
+                replace: true,
+                cancel: CancellationToken::new(),
+                gate: SnapshotGate::default(),
+                completion,
+            },
+            HandlerCommand::Unsubscribe {
+                subscriptions: vec![book, quote],
+            },
+            HandlerCommand::Subscribe {
+                subscriptions: vec![live],
+            },
+        ] {
+            cmd_tx.send(command).unwrap();
+        }
+
+        drop(cmd_tx);
+
+        let next = handler.next().await;
+        let write = completed.await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+
+        assert!(next.is_none());
+        assert!(matches!(
+            write,
+            Err(HyperliquidWsError::ClientError(message))
+                if message.starts_with("Skipped expired HIP-4 outcome")
+        ));
+        assert_eq!(
+            first,
+            json!({"method": "subscribe", "subscription": {"type": "bbo", "coin": "ETH"}})
+        );
     }
 
     #[tokio::test]

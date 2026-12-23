@@ -839,8 +839,8 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
-                                    book_sync.retain_instruments(|id| {
-                                        !ws_client.is_skipped_expired_book(id)
+                                    book_sync.retain(|instrument_id| {
+                                        !ws_client.is_skipped_expired_book(instrument_id)
                                     });
                                     stream_health.lock().retain(|channel, instrument_id| {
                                         match channel {

@@ -56,7 +56,8 @@ use nautilus_common::{
             RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
             SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeCustomData, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
+            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
         },
         system::SocketState,
     },
@@ -72,10 +73,10 @@ use nautilus_model::{
     data::{
         Bar, BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas, OrderBookDepth,
     },
-    enums::{BookAction, BookType, MarketStatusAction, RecordFlag},
-    identifiers::{InstrumentId, TraderId},
-    instruments::Instrument,
-    types::Price,
+    enums::{AssetClass, BookAction, BookType, MarketStatusAction, RecordFlag},
+    identifiers::{InstrumentId, Symbol, TraderId},
+    instruments::{BinaryOption, Instrument, InstrumentAny},
+    types::{Currency, Price, Quantity},
 };
 use nautilus_network::{
     TransportError,
@@ -92,7 +93,7 @@ use crate::{
         consts::{ASSET_INDEX_INFO_KEY, HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE},
         enums::HyperliquidEnvironment,
     },
-    config::HyperliquidDataClientConfig,
+    config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data::HyperliquidDataClient,
     data_types::{
         HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest, HyperliquidPublicTrade,
@@ -5658,21 +5659,20 @@ async fn advance_refresh_clock(duration: Duration) {
 }
 
 #[rstest]
+#[case::l2_book(HyperliquidBookFeed::L2Book, "l2Book")]
+#[case::l2(HyperliquidBookFeed::L2, "l2")]
 #[tokio::test]
-async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames() {
-    use nautilus_model::{
-        enums::AssetClass,
-        identifiers::Symbol,
-        instruments::{BinaryOption, InstrumentAny},
-        types::{Currency, Quantity},
-    };
-
+async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
+    #[case] book_feed: HyperliquidBookFeed,
+    #[case] book_type: &str,
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
     let mut config = create_data_client_config(addr);
+    config.book_feed = book_feed;
     config.stale_stream_receive_timeout_secs = 1;
     config.stream_health_check_interval_secs = 1;
     config.stale_stream_warning_cooldown_secs = 60;
@@ -5689,53 +5689,39 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
     drain_initial_events(&mut rx).await;
 
     let live_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let expired_id = InstrumentId::from("EXPIRED-OUTCOME.HYPERLIQUID");
-    let expired_coin = Symbol::from("#999990");
-
-    // Register an already-expired HIP-4 BinaryOption in the client's instrument cache
-    let expired_inst = InstrumentAny::BinaryOption(
-        BinaryOption::builder()
-            .instrument_id(expired_id)
-            .raw_symbol(expired_coin)
-            .asset_class(AssetClass::Alternative)
-            .currency(Currency::USDC())
-            .activation_ns(UnixNanos::from(1_000_000_000))
-            .expiration_ns(UnixNanos::from(1_600_000_000_000_000_000))
-            .price_precision(5)
-            .size_precision(0)
-            .price_increment(Price::from("0.00001"))
-            .size_increment(Quantity::from("1"))
-            .ts_event(UnixNanos::default())
-            .ts_init(UnixNanos::default())
-            .build()
-            .unwrap(),
-    );
-    client.ws_client.cache_instrument(expired_inst);
+    let expired_id = InstrumentId::from("99999-YES-OUTCOME.HYPERLIQUID");
+    let expired_coin = "#999990";
+    let expired_outcome = BinaryOption::builder()
+        .instrument_id(expired_id)
+        .raw_symbol(Symbol::from(expired_coin))
+        .asset_class(AssetClass::Alternative)
+        .currency(Currency::USDC())
+        .activation_ns(UnixNanos::from(1_000_000_000))
+        .expiration_ns(UnixNanos::from(1_600_000_000_000_000_000))
+        .price_precision(5)
+        .size_precision(0)
+        .price_increment(Price::from("0.00001"))
+        .size_increment(Quantity::from("1"))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    client
+        .ws_client
+        .cache_instrument(InstrumentAny::BinaryOption(expired_outcome));
 
     client
         .subscribe_book_deltas(book_deltas_subscription(live_id))
         .unwrap();
     client
-        .subscribe_quotes(SubscribeQuotes::new(
-            live_id,
-            Some(*HYPERLIQUID_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
+        .subscribe_quotes(quotes_subscription(live_id))
         .unwrap();
     wait_for_book_deltas(&mut rx).await;
 
-    // Subscribe expired HIP-4 outcome to deltas, depth, and quotes
-    client
-        .subscribe_book_deltas(book_deltas_subscription(expired_id))
-        .unwrap();
     client
         .subscribe_book_depth(SubscribeBookDepth::new(
             expired_id,
-            nautilus_model::enums::BookType::L2_MBP,
+            BookType::L2_MBP,
             Some(*HYPERLIQUID_CLIENT_ID),
             None,
             UUID4::new(),
@@ -5746,8 +5732,21 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
             None,
         ))
         .unwrap();
+    wait_for_frames(&state.subscriptions, book_type, expired_coin, 1).await;
+
+    if book_feed == HyperliquidBookFeed::L2 {
+        recv_compact_depth_only(&mut rx, expired_id).await;
+    }
+
+    // Deltas reopen the stream that depth holds, so a second frame shows both uses registered
     client
-        .subscribe_quotes(SubscribeQuotes::new(
+        .subscribe_book_deltas(book_deltas_subscription(expired_id))
+        .unwrap();
+    client
+        .subscribe_quotes(quotes_subscription(expired_id))
+        .unwrap();
+    client
+        .subscribe_trades(SubscribeTrades::new(
             expired_id,
             Some(*HYPERLIQUID_CLIENT_ID),
             None,
@@ -5757,21 +5756,22 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
             None,
         ))
         .unwrap();
+    client
+        .subscribe_mark_prices(SubscribeMarkPrices::new(
+            expired_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    wait_for_frames(&state.subscriptions, book_type, expired_coin, 2).await;
+    wait_for_frames(&state.subscriptions, "bbo", expired_coin, 1).await;
+    wait_for_frames(&state.subscriptions, "trades", expired_coin, 1).await;
+    wait_for_frames(&state.subscriptions, "activeAssetCtx", expired_coin, 1).await;
 
-    // Wait for initial subscriptions to reach the mock server
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                let subs = state.subscriptions.lock().await;
-                subs.iter().any(|s| s.to_string().contains("#999990"))
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    // Clear recorded frames before triggering reconnect
     state.subscriptions.lock().await.clear();
     state.unsubscriptions.lock().await.clear();
 
@@ -5781,78 +5781,132 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames()
             Ustr::from("hyperliquid-data-streams"),
         )
         .unwrap();
-    let reconnect = handle.request_reconnect();
-    assert_eq!(reconnect, SocketReconnectRequestOutcome::Accepted);
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    wait_for_frames(&state.subscriptions, book_type, "BTC", 1).await;
+    wait_for_frames(&state.subscriptions, "bbo", "BTC", 1).await;
 
-    // Wait for live BTC book replay on the replacement socket
+    // Both the stale-stream and book snapshot deadlines elapse
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    unsubscribe_book_deltas(&mut client, expired_id);
+    client
+        .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
+            expired_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    unsubscribe_quotes(&mut client, expired_id);
+
+    // No frame may follow, so only elapsed time can show their absence
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let skipped_subscriptions = frames_for(&state.subscriptions, expired_coin).await;
+    let skipped_unsubscriptions = frames_for(&state.unsubscriptions, expired_coin).await;
+
+    // A later subscription reaches the venue and can be torn down again
+    client
+        .subscribe_book_deltas(book_deltas_subscription(expired_id))
+        .unwrap();
+    client
+        .subscribe_quotes(quotes_subscription(expired_id))
+        .unwrap();
+    // Other uses of streams still held at the reconnect also reopen them
+    client
+        .ws_client
+        .subscribe_public_trades(expired_id)
+        .await
+        .unwrap();
+    client
+        .ws_client
+        .subscribe_index_prices(expired_id)
+        .await
+        .unwrap();
+    wait_for_frames(&state.subscriptions, book_type, expired_coin, 1).await;
+    wait_for_frames(&state.subscriptions, "bbo", expired_coin, 1).await;
+    wait_for_frames(&state.subscriptions, "trades", expired_coin, 1).await;
+    wait_for_frames(&state.subscriptions, "activeAssetCtx", expired_coin, 1).await;
+    unsubscribe_book_deltas(&mut client, expired_id);
+    unsubscribe_quotes(&mut client, expired_id);
+    wait_for_frames(&state.unsubscriptions, book_type, expired_coin, 1).await;
+    wait_for_frames(&state.unsubscriptions, "bbo", expired_coin, 1).await;
+
+    assert_eq!(skipped_subscriptions, Vec::<Value>::new());
+    assert_eq!(skipped_unsubscriptions, Vec::<Value>::new());
+    client.disconnect().await.unwrap();
+}
+
+fn quotes_subscription(instrument_id: InstrumentId) -> SubscribeQuotes {
+    SubscribeQuotes::new(
+        instrument_id,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn unsubscribe_book_deltas(client: &mut HyperliquidDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+            instrument_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+}
+
+fn unsubscribe_quotes(client: &mut HyperliquidDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe_quotes(&UnsubscribeQuotes::new(
+            instrument_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+}
+
+async fn frames_for(frames: &tokio::sync::Mutex<Vec<Value>>, coin: &str) -> Vec<Value> {
+    let frames = frames.lock().await;
+    frames
+        .iter()
+        .filter(|frame| frame["coin"] == coin || frame["c"] == coin)
+        .cloned()
+        .collect()
+}
+
+async fn wait_for_frames(
+    frames: &tokio::sync::Mutex<Vec<Value>>,
+    channel: &str,
+    coin: &str,
+    count: usize,
+) {
     wait_until_async(
-        || {
-            let state = state.clone();
-            async move { count_l2_book(&state.subscriptions.lock().await) >= 1 }
+        || async {
+            let frames = frames_for(frames, coin).await;
+            frames
+                .iter()
+                .filter(|frame| frame["type"] == channel)
+                .count()
+                >= count
         },
         Duration::from_secs(10),
     )
     .await;
-
-    // Allow both stale_stream_receive_timeout (1s) and book_snapshot_timeout (1s) to expire
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-
-    // Subsequent strategy unsubscribes for the expired outcome must all stay local-only
-    client
-        .unsubscribe_book_deltas(
-            &nautilus_common::messages::data::UnsubscribeBookDeltas::new(
-                expired_id,
-                Some(*HYPERLIQUID_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ),
-        )
-        .expect("unsubscribe_book_deltas for expired outcome should succeed");
-    client
-        .unsubscribe_book_depth(&nautilus_common::messages::data::UnsubscribeBookDepth::new(
-            expired_id,
-            Some(*HYPERLIQUID_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .expect("unsubscribe_book_depth for expired outcome should succeed");
-    client
-        .unsubscribe_quotes(&nautilus_common::messages::data::UnsubscribeQuotes::new(
-            expired_id,
-            Some(*HYPERLIQUID_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .expect("unsubscribe_quotes for expired outcome should succeed");
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let post_subs = state.subscriptions.lock().await.clone();
-    let post_unsubs = state.unsubscriptions.lock().await.clone();
-
-    assert!(
-        post_subs
-            .iter()
-            .any(|s| s.to_string().contains("BTC") && s.to_string().contains("bbo")),
-        "live quote subscription should be replayed after reconnect: {post_subs:?}",
-    );
-    assert!(
-        !post_subs.iter().any(|s| s.to_string().contains("#999990")),
-        "expired HIP-4 outcome should not be resubscribed after reconnect: {post_subs:?}",
-    );
-    assert!(
-        !post_unsubs
-            .iter()
-            .any(|u| u.to_string().contains("#999990")),
-        "expired HIP-4 outcome should not receive unsubscribe frames on replacement socket: {post_unsubs:?}",
-    );
 }

@@ -111,22 +111,10 @@ impl BookSyncTracker {
         self.books.lock().clear();
     }
 
-    pub(crate) fn retain_instruments(
-        &self,
-        mut keep: impl FnMut(&InstrumentId) -> bool,
-    ) -> Vec<InstrumentId> {
-        let mut books = self.books.lock();
-        let removed: Vec<InstrumentId> = books
-            .keys()
-            .copied()
-            .filter(|instrument_id| !keep(instrument_id))
-            .collect();
-
-        for instrument_id in &removed {
-            books.remove(instrument_id);
-        }
-
-        removed
+    pub(crate) fn retain(&self, mut keep: impl FnMut(&InstrumentId) -> bool) {
+        self.books
+            .lock()
+            .retain(|instrument_id, _| keep(instrument_id));
     }
 
     /// Accepts an `l2Book` frame as a snapshot, returning whether the book may emit it.
@@ -686,17 +674,18 @@ mod tests {
     }
 
     #[rstest]
-    fn retain_instruments_removes_only_unkept_books() {
+    fn retain_removes_and_cancels_only_unkept_books() {
         let tracker = BookSyncTracker::default();
         let kept = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let removed = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
         let now = Instant::now();
-        tracker.record_subscription(kept, now, SnapshotGate::default());
-        tracker.record_subscription(removed, now, SnapshotGate::default());
+        let kept_cancel = tracker.record_subscription(kept, now, SnapshotGate::default());
+        let removed_cancel = tracker.record_subscription(removed, now, SnapshotGate::default());
 
-        let pruned = tracker.retain_instruments(|id| *id == kept);
+        tracker.retain(|id| *id == kept);
 
-        assert_eq!(pruned, vec![removed]);
+        assert!(!kept_cancel.is_cancelled());
+        assert!(removed_cancel.is_cancelled());
         assert!(tracker.books.lock().contains_key(&kept));
         assert!(!tracker.books.lock().contains_key(&removed));
     }
