@@ -432,10 +432,15 @@ to that range, so filtering can leave fewer trades within the original bounds. S
   buckets and takes no granularity parameter. Subscribe with a `5-MINUTE-LAST-EXTERNAL` bar type
   such as `BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL`. The adapter rejects other bar types. See
   [Coinbase WebSocket candles](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/candles).
-- **Historical requests (REST).** Request `EXTERNAL` bars at 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h,
-  or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects other steps
-  or aggregations. See
+- **Historical requests (REST).** The adapter uses
   [Coinbase's public product candles endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles).
+  - **Bar types.** Request `EXTERNAL` bars at 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, or 1d. For 4h,
+    use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects other steps or aggregations.
+  - **Timestamps.** Each bar uses the candle open time for `ts_event` and the exact close time for
+    `ts_init`.
+  - **Bounds and ordering.** Inclusive `start` and `end` bounds apply to `ts_init`. The adapter
+    caps the upper bound at request time to exclude candles still in progress. It returns bars in
+    ascending `ts_init` order and keeps the newest matching bars when you set `limit`.
 
 ### Funding rates
 

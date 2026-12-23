@@ -57,8 +57,11 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{Data, InstrumentStatus, OrderBookDeltas, bar::BAR_SPEC_5_MINUTE_LAST},
-    enums::{BarAggregation, BookAction, BookType},
+    data::{
+        Data, InstrumentStatus, OrderBookDeltas,
+        bar::{BAR_SPEC_5_MINUTE_LAST, get_bar_interval_ns},
+    },
+    enums::{BookAction, BookType},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -1519,54 +1522,52 @@ impl DataClient for CoinbaseDataClient {
         let http = self.http_client.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let start = request.start;
-        let end = request.end;
         let limit = request.limit.map(|n| n.get());
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
+        let start_nanos = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end_nanos = request.end.map(try_datetime_to_unix_nanos).transpose()?;
         let params = request.params;
         let clock = self.clock;
-
         self.spawn_request(
             "bars request",
             request_id,
             async move {
-                let end_ts = end.unwrap_or_else(jiff::Timestamp::now).as_second();
-                let end_secs = end_ts.to_string();
+                let now = clock.get_time_ns();
+                let interval = get_bar_interval_ns(&bar_type);
+                let step_secs = interval.as_secs().cast_signed();
+                let bounds = start_nanos.unwrap_or_default()..=end_nanos.unwrap_or(now).min(now);
 
-                let start_secs = if let Some(s) = start {
-                    s.as_second().to_string()
+                // Coinbase bounds candle opens, while historical requests bound candle closes
+                let end_secs = (bounds.end().as_seconds().cast_signed() - step_secs).max(0);
+                let start_secs = if let Some(start) = start_nanos {
+                    (start.min(now).as_seconds().cast_signed() - step_secs).max(0)
                 } else {
-                    let spec = bar_type.spec();
-                    let step_secs = match spec.aggregation {
-                        BarAggregation::Minute => spec.step.get() as i64 * 60,
-                        BarAggregation::Hour => spec.step.get() as i64 * 3600,
-                        BarAggregation::Day => spec.step.get() as i64 * 86400,
-                        _ => 60,
-                    };
-
                     let count =
                         i64::try_from(limit.unwrap_or(300)).context("bar limit out of range")?;
-                    let start_ts = count
+                    count
                         .checked_mul(step_secs)
-                        .and_then(|span| end_ts.checked_sub(span))
-                        .context("bar request range out of bounds")?;
-                    start_ts.to_string()
+                        .and_then(|span| end_secs.checked_sub(span))
+                        .context("bar request range out of bounds")?
+                        .max(0)
                 };
 
                 let granularity_str = granularity.to_string();
                 let json = http
-                    .get_candles(&product_id, &start_secs, &end_secs, &granularity_str)
+                    .get_candles(
+                        &product_id,
+                        &start_secs.to_string(),
+                        &end_secs.to_string(),
+                        &granularity_str,
+                    )
                     .await
                     .with_context(|| format!("failed to fetch bars for {bar_type}"))?;
-                let ts_init = clock.get_time_ns();
                 let (bars, error) = parse_bars_response(
                     json,
                     bar_type,
                     price_precision,
                     size_precision,
                     limit,
-                    ts_init,
+                    interval,
+                    bounds,
                 )?;
 
                 let ts_init = clock.get_time_ns();

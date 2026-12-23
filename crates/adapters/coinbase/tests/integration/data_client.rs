@@ -16,10 +16,12 @@
 //! Integration tests for the Coinbase data client.
 
 use std::{
+    cell::{Cell, RefCell},
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -39,31 +41,39 @@ use axum::{
 use futures_util::StreamExt;
 use jiff::Timestamp;
 use nautilus_coinbase::{
-    CoinbaseDataClient, CoinbaseDataClientConfig,
+    CoinbaseDataClient, CoinbaseDataClientConfig, CoinbaseDataClientFactory,
     common::consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
 };
 use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_system_event_sender},
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
-            RequestBars, RequestBookSnapshot, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            DataResponseEnvelope, RequestBars, RequestBookSnapshot, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrumentStatus,
+            SubscribeQuotes, SubscribeTrades, SubscriptionError, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument,
         },
         system::SocketState,
     },
+    nautilus_actor,
     testing::wait_until_async,
 };
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
+use nautilus_live::{
+    SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    node::{LiveNode, LiveNodeHandle},
+};
 use nautilus_model::{
-    data::{BarType, Data},
+    data::{Bar, BarType, Data},
     enums::BookType,
-    identifiers::{ClientId, InstrumentId},
+    identifiers::{ClientId, InstrumentId, TraderId},
     instruments::Instrument,
+    types::{Price, Quantity},
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -102,7 +112,7 @@ struct TestServerState {
     // on the semaphore releases exactly one stalled handler.
     product_stall_enabled: Arc<AtomicBool>,
     product_release: Arc<tokio::sync::Semaphore>,
-    candle_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+    candle_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, CandlesQuery)>>,
     trade_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
     send_candles_before_ticker: bool,
 }
@@ -133,8 +143,10 @@ struct ProductBookQuery {
     limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct CandlesQuery {
+    start: i64,
+    end: i64,
     granularity: String,
 }
 
@@ -202,7 +214,7 @@ async fn handle_candles(
     Query(query): Query<CandlesQuery>,
 ) -> impl IntoResponse {
     if let Some(tx) = state.candle_requests {
-        tx.send((product_id, query.granularity)).unwrap();
+        tx.send((product_id, query)).unwrap();
     }
 
     let candles = state
@@ -1081,10 +1093,16 @@ async fn test_data_client_request_book_snapshot_decode_failure() {
 }
 
 #[rstest]
-#[case("1-HOUR", "ONE_HOUR")]
-#[case("4-HOUR", "FOUR_HOUR")]
+#[case("1-HOUR", "ONE_HOUR", None, 1_712_204_401)]
+#[case("4-HOUR", "FOUR_HOUR", None, 1_712_193_601)]
+#[case::future_end("5-MINUTE", "FIVE_MINUTE", Some(1_712_211_600), 1_712_207_701)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_bars(#[case] interval: &str, #[case] granularity: &str) {
+async fn test_data_client_request_bars(
+    #[case] interval: &str,
+    #[case] granularity: &str,
+    #[case] end: Option<i64>,
+    #[case] query_end: i64,
+) {
     let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let state = TestServerState {
@@ -1107,17 +1125,23 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
     let request = RequestBars::new(
         bar_type,
         None,
-        None,
+        end.map(|secs| Timestamp::from_second(secs).unwrap()),
         None,
         Some(*COINBASE_CLIENT_ID),
         UUID4::new(),
         UnixNanos::default(),
         None,
     );
-    client.request_bars(request).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
+    let clock = get_atomic_clock_realtime();
+    clock.make_static();
+    clock.set_time(UnixNanos::from(1_712_208_001_000_000_000));
+    let submitted = client.request_bars(request);
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    clock.make_realtime();
+
+    submitted.unwrap();
+    let event = event
         .expect("timeout waiting for bars response")
         .expect("channel closed");
 
@@ -1140,11 +1164,208 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
         other => panic!("Expected Bars response, was: {other:?}"),
     }
 
+    let (product_id, query) = candle_rx.try_recv().unwrap();
+    assert_eq!(product_id, "BTC-USD");
+    assert_eq!(query.granularity, granularity);
+    assert_eq!(query.end, query_end);
+    client.disconnect().await.unwrap();
+}
+
+#[derive(Debug)]
+struct BarRequestActor {
+    core: DataActorCore,
+    handle: LiveNodeHandle,
+    bar_type: BarType,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: NonZeroUsize,
+    request_id: Rc<Cell<Option<UUID4>>>,
+    responses: Rc<RefCell<Vec<DataResponseEnvelope>>>,
+}
+
+nautilus_actor!(BarRequestActor);
+
+impl DataActor for BarRequestActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let request_id = self.request_bars(
+            self.bar_type,
+            self.start,
+            self.end,
+            Some(self.limit),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+        )?;
+        self.request_id.set(Some(request_id));
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        self.responses.borrow_mut().push(response.clone());
+        self.handle.stop();
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::bounded(
+    Some(0), Some(1_798_019_700), 2, None, None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::partial(
+    Some(0),
+    Some(1_798_019_700),
+    2,
+    Some(2),
+    Some("failed to decode candles[2]: invalid type: null, expected a string"),
+    &[0, 2],
+    (1_798_018_800, 1_798_019_400)
+)]
+#[case::outside_end(
+    Some(0), Some(1_798_019_700), 2, Some(0), None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::fractional_start(
+    Some(1), Some(1_798_019_700), 3, Some(3), None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::start_only(
+    Some(0), None, 3, None, None, &[0, 1, 2], (1_798_018_800, 1_798_019_600)
+)]
+#[case::end_only(
+    None, Some(1_798_019_820), 1, None, None, &[2], (1_798_019_220, 1_798_019_520)
+)]
+#[tokio::test]
+async fn test_data_engine_request_bounded_bars(
+    #[case] start_offset_ns: Option<i32>,
+    #[case] end_secs: Option<i64>,
+    #[case] limit: usize,
+    #[case] invalid_row: Option<usize>,
+    #[case] failure_reason: Option<&str>,
+    #[case] retained: &[usize],
+    #[case] query_bounds: (i64, i64),
+) {
+    let mut candles = load_json("http_candles_five_minute.json");
+    if let Some(index) = invalid_row {
+        candles["candles"][index]["open"] = Value::Null;
+    }
+
+    let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_mock_server(TestServerState {
+        candles_response: Some(candles),
+        candle_requests: Some(candle_tx),
+        ..TestServerState::default()
+    })
+    .await;
+
+    let start = start_offset_ns.map(|nanos| Timestamp::new(1_798_019_100, nanos).unwrap());
+    let end = end_secs.map(|secs| Timestamp::from_second(secs).unwrap());
+    let fetch_time = UnixNanos::from(1_798_019_900_000_000_042);
+    let bar_type = BarType::from("BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL");
+    let request_id = Rc::new(Cell::new(None));
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("CoinbaseBarRequests")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(CoinbaseDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(BarRequestActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        handle: node.handle(),
+        bar_type,
+        start,
+        end,
+        limit: NonZeroUsize::new(limit).unwrap(),
+        request_id: request_id.clone(),
+        responses: responses.clone(),
+    })
+    .unwrap();
+
+    let clock = get_atomic_clock_realtime();
+    clock.make_static();
+    clock.set_time(fetch_time);
+    let result = tokio::time::timeout(Duration::from_secs(15), node.run()).await;
+    clock.make_realtime();
+    result.expect("bounded bars request must complete").unwrap();
+
+    let responses = responses.borrow();
+
+    let [envelope] = responses.as_slice() else {
+        panic!("Expected one completed response, was {responses:?}");
+    };
+
+    let request_id = request_id.get().unwrap();
+
+    let Some(DataResponse::Bars(response)) = envelope.response() else {
+        panic!("Expected bars response, was {envelope:?}");
+    };
+
+    let eligible_bars = [
+        Bar::new(
+            bar_type,
+            Price::from("47159.47"),
+            Price::from("47166.50"),
+            Price::from("47125.47"),
+            Price::from("47132.47"),
+            Quantity::from("5.85301358"),
+            UnixNanos::from(1_798_018_800_000_000_000),
+            UnixNanos::from(1_798_019_100_000_000_000),
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("47132.47"),
+            Price::from("47147.08"),
+            Price::from("47099.65"),
+            Price::from("47110.67"),
+            Quantity::from("8.00673737"),
+            UnixNanos::from(1_798_019_100_000_000_000),
+            UnixNanos::from(1_798_019_400_000_000_000),
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("47110.66"),
+            Price::from("47147.31"),
+            Price::from("47078.03"),
+            Price::from("47098.71"),
+            Quantity::from("11.25586641"),
+            UnixNanos::from(1_798_019_400_000_000_000),
+            UnixNanos::from(1_798_019_700_000_000_000),
+        ),
+    ];
+
+    assert_eq!(
+        response.data.as_ref(),
+        retained
+            .iter()
+            .map(|&index| eligible_bars[index])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(*envelope.correlation_id(), request_id);
+    assert!(envelope.completed());
+    assert_eq!(envelope.failure_reason(), failure_reason);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *COINBASE_CLIENT_ID);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, start.map(Into::into));
+    assert_eq!(response.end, end.map(Into::into));
+    assert_eq!(response.ts_init, fetch_time);
+    assert_eq!(response.params, None);
     assert_eq!(
         candle_rx.try_recv().unwrap(),
-        ("BTC-USD".to_owned(), granularity.to_owned()),
+        (
+            "BTC-USD".to_owned(),
+            CandlesQuery {
+                start: query_bounds.0,
+                end: query_bounds.1,
+                granularity: "FIVE_MINUTE".to_owned(),
+            },
+        ),
     );
-    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -1213,6 +1434,7 @@ async fn test_data_client_request_bars_completion(#[case] invalid_start: Option<
 #[case::between_retained("1712190600", Some(json!("invalid")), 2, Some("failed to convert candle"))]
 #[case::newer("1712196000", Some(json!("invalid")), 1, Some("failed to convert candle"))]
 #[case::unknown("invalid", None, 1, Some("Failed to parse epoch seconds"))]
+#[case::overflowing_future("18446744073", None, 1, None)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_bars_limits_failure_to_selected_rows(
     #[case] invalid_start: &str,

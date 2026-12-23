@@ -15,12 +15,12 @@
 
 //! Parsing functions for converting Coinbase API responses to Nautilus domain types.
 
-use std::str::FromStr;
+use std::{ops::RangeInclusive, str::FromStr};
 
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    DurationNanos, UUID4, UnixNanos,
     correctness::{CorrectnessError, check_valid_string_utf8},
     datetime::NANOSECONDS_IN_SECOND,
 };
@@ -495,7 +495,8 @@ pub(crate) fn parse_bars_response(
     price_precision: u8,
     size_precision: u8,
     limit: Option<usize>,
-    ts_init: UnixNanos,
+    interval: DurationNanos,
+    bounds: RangeInclusive<UnixNanos>,
 ) -> anyhow::Result<(Vec<Bar>, Option<anyhow::Error>)> {
     let mut newest_failure = None;
 
@@ -505,6 +506,13 @@ pub(crate) fn parse_bars_response(
             .and_then(Value::as_str)
             .with_context(|| format!("missing or invalid candles[{index}].start"))?;
         let ts_event = parse_epoch_secs_timestamp(start)?;
+
+        let Some(ts_init) = ts_event
+            .checked_add(interval)
+            .filter(|ts_init| bounds.contains(ts_init))
+        else {
+            return Ok(None);
+        };
 
         let parsed = serde_json::from_value::<Candle>(row)
             .with_context(|| format!("failed to decode candles[{index}]"))
@@ -525,9 +533,9 @@ pub(crate) fn parse_bars_response(
             Err(e) => {
                 if newest_failure
                     .as_ref()
-                    .is_none_or(|(time, _)| ts_event > *time)
+                    .is_none_or(|(time, _)| ts_init > *time)
                 {
-                    newest_failure = Some((ts_event, e));
+                    newest_failure = Some((ts_init, e));
                 }
 
                 Ok(None)
@@ -537,7 +545,7 @@ pub(crate) fn parse_bars_response(
     .context("failed to decode candles response")?;
 
     let (mut bars, error) = collect_response_rows(rows);
-    bars.sort_by_key(|bar| bar.ts_event);
+    bars.sort_by_key(|bar| bar.ts_init);
     if let Some(limit) = limit
         && bars.len() > limit
     {
@@ -548,7 +556,7 @@ pub(crate) fn parse_bars_response(
         let (time, e) = newest_failure?;
 
         // A full result excludes failures strictly older than its first retained bar
-        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_event) {
+        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_init) {
             return None;
         }
 
