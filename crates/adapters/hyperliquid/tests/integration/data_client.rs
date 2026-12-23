@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
     extract::{
@@ -94,7 +95,7 @@ use crate::{
         enums::HyperliquidEnvironment,
     },
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
-    data::HyperliquidDataClient,
+    data::{HyperliquidDataClient, MarketDataChannel},
     data_types::{
         HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest, HyperliquidPublicTrade,
         HyperliquidTwapHistory, HyperliquidTwapSliceFill,
@@ -5791,6 +5792,19 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
     // Both the stale-stream and book snapshot deadlines elapse
     tokio::time::sleep(Duration::from_millis(2500)).await;
 
+    let mut tracked_books = Vec::new();
+    client.book_sync.retain(|instrument_id| {
+        tracked_books.push(*instrument_id);
+        true
+    });
+    let tracked_streams: AHashSet<_> = client
+        .stream_health
+        .lock()
+        .streams
+        .keys()
+        .copied()
+        .collect();
+
     unsubscribe_book_deltas(&mut client, expired_id);
     client
         .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
@@ -5837,6 +5851,14 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
     wait_for_frames(&state.unsubscriptions, book_type, expired_coin, 1).await;
     wait_for_frames(&state.unsubscriptions, "bbo", expired_coin, 1).await;
 
+    assert_eq!(tracked_books, vec![live_id]);
+    assert_eq!(
+        tracked_streams,
+        AHashSet::from_iter([
+            (MarketDataChannel::Deltas, live_id),
+            (MarketDataChannel::Quote, live_id),
+        ])
+    );
     assert_eq!(skipped_subscriptions, Vec::<Value>::new());
     assert_eq!(skipped_unsubscriptions, Vec::<Value>::new());
     client.disconnect().await.unwrap();
