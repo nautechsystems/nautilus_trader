@@ -883,8 +883,13 @@ async fn test_exec_client_request_fill_reports_paginates_selector(
 }
 
 #[rstest]
+#[case::terminal_without_cursor(None)]
+#[case::terminal_empty_cursor(Some(""))]
+#[case::terminal_repeated_cursor(Some("acct+page/2="))]
 #[tokio::test]
-async fn test_exec_client_request_account_state_paginates_and_aggregates() {
+async fn test_exec_client_request_account_state_paginates_and_aggregates(
+    #[case] terminal_cursor: Option<&str>,
+) {
     let state = TestState::default();
     // Two pages of accounts; USD appears on both pages and must be summed.
     state.enqueue(
@@ -895,21 +900,23 @@ async fn test_exec_client_request_account_state_paginates_and_aggregates() {
                 account_json("BTC", "0.5", "0.1", "uuid-2"),
             ],
             "has_next": true,
-            "cursor": "acct-page2",
+            "cursor": "acct+page/2=",
             "size": 2
         }),
     );
-    state.enqueue(
-        "/accounts",
-        json!({
-            "accounts": [
-                account_json("USD", "2500.00", "25.00", "uuid-3"),
-            ],
-            "has_next": false,
-            "cursor": "",
-            "size": 1
-        }),
-    );
+    let mut terminal_page = json!({
+        "accounts": [
+            account_json("USD", "2500.00", "25.00", "uuid-3"),
+        ],
+        "has_next": false,
+        "size": 1
+    });
+
+    if let Some(cursor) = terminal_cursor {
+        terminal_page["cursor"] = json!(cursor);
+    }
+
+    state.enqueue("/accounts", terminal_page);
 
     let addr = start_mock_server(state.clone()).await;
     let client = create_http_client(addr);
@@ -936,16 +943,71 @@ async fn test_exec_client_request_account_state_paginates_and_aggregates() {
     assert_eq!(btc.free.as_decimal(), dec!(0.5));
     assert_eq!(btc.locked.as_decimal(), dec!(0.1));
 
-    // Cursor followed, so the second request carried cursor=acct-page2.
-    let account_requests = state.requests_for("/accounts");
-    assert_eq!(account_requests.len(), 2);
-    let second_pairs = query_pairs(&account_requests[1].raw_query);
-    assert!(
-        second_pairs
-            .iter()
-            .any(|(k, v)| k == "cursor" && v == "acct-page2"),
-        "second accounts request must carry cursor, query={}",
-        account_requests[1].raw_query
+    assert_eq!(btc.total.as_decimal(), dec!(0.6));
+
+    let requests = state.requests_for("/accounts");
+    let queries: Vec<_> = requests
+        .iter()
+        .map(|request| request.raw_query.as_str())
+        .collect();
+    assert_eq!(
+        queries,
+        ["limit=250", "limit=250&cursor=acct%2Bpage%2F2%3D"]
+    );
+}
+
+#[rstest]
+#[case::missing(
+    &[Some("page-2"), None],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::empty(
+    &[Some("page-2"), Some("")],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::repeated(
+    &[Some("page-2"), Some("page-2")],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::cycle(
+    &[Some("page-2"), Some("page-3"), Some("page-2")],
+    &["limit=250", "limit=250&cursor=page-2", "limit=250&cursor=page-3"],
+)]
+#[tokio::test]
+async fn test_exec_client_request_account_state_rejects_invalid_continuation(
+    #[case] cursors: &[Option<&str>],
+    #[case] expected_queries: &[&str],
+) {
+    let state = TestState::default();
+
+    for cursor in cursors {
+        let mut page = json!({
+            "accounts": [account_json("USD", "1000.00", "50.00", "uuid-1")],
+            "has_next": true,
+            "size": 1
+        });
+
+        if let Some(cursor) = cursor {
+            page["cursor"] = json!(cursor);
+        }
+
+        state.enqueue("/accounts", page);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+
+    let result = client.request_account_state(account_id()).await;
+
+    let requests = state.requests_for("/accounts");
+    let queries: Vec<_> = requests
+        .iter()
+        .map(|request| request.raw_query.as_str())
+        .collect();
+    assert_eq!(queries, expected_queries);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Failed to fetch accounts: decode error: Coinbase account list cursor did not advance"
     );
 }
 

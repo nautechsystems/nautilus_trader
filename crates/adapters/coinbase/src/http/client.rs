@@ -592,13 +592,19 @@ impl CoinbaseRawHttpClient {
     ///
     /// Returns the deserialized [`Account`] vector. Domain callers compose
     /// this with [`parse_account_state`] to build a Nautilus [`AccountState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a page request or decoding fails, or if a page with
+    /// `has_next` set to `true` has a missing, empty, or previously seen cursor.
     pub async fn fetch_all_accounts(&self) -> Result<Vec<Account>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
 
         loop {
             let mut pairs: Vec<(&str, &str)> = vec![(QUERY_KEY_LIMIT, ACCOUNTS_PAGE_LIMIT)];
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(c) = cursor.as_deref() {
                 pairs.push((QUERY_KEY_CURSOR, c));
             }
             let query_str = encode_query(&pairs);
@@ -608,9 +614,16 @@ impl CoinbaseRawHttpClient {
 
             all.extend(response.accounts);
 
-            if !response.has_next || response.cursor.is_empty() {
+            if !response.has_next {
                 break;
             }
+
+            if response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()) {
+                return Err(Error::decode(
+                    "Coinbase account list cursor did not advance",
+                ));
+            }
+
             cursor = Some(response.cursor);
         }
 
@@ -1263,6 +1276,7 @@ impl CoinbaseHttpClient {
     ///
     /// Returns an error if:
     /// - An accounts request fails or its response cannot be deserialized.
+    /// - A page with `has_next` set to `true` has a missing, empty, or previously seen cursor.
     /// - A non-empty wallet list contains no usable wallets.
     /// - An aggregated balance cannot be built.
     pub async fn request_account_state(
