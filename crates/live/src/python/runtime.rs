@@ -318,6 +318,7 @@ impl ClientRuntime {
         };
 
         self.discard_commands(py)?;
+
         for task in tasks {
             if task.call_method0(py, "done")?.extract::<bool>(py)? {
                 self.completed(py, task.bind(py))?;
@@ -359,6 +360,7 @@ impl ClientRuntime {
         let py = slf.py();
         let validation = (|| {
             slf.get().check_bound(py)?;
+
             if !slf.get().state.lock().accepting {
                 return Err(slf.get().shutting_down());
             }
@@ -721,6 +723,7 @@ impl RuntimeOperation {
                     };
 
                     runtime.discard_commands(py)?;
+
                     if let Some(worker) = worker {
                         runtime.cancel_task(worker.bind(py))?;
                     }

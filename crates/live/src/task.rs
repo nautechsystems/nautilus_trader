@@ -1332,6 +1332,7 @@ where
     F::Output: Send + 'static,
 {
     let (start, wait) = tokio::sync::oneshot::channel();
+
     let handle = spawn(async move {
         wait.await.expect("task start gate sender dropped");
         future.await
@@ -1424,6 +1425,7 @@ mod tests {
         let observed = Arc::new(AtomicUsize::new(0));
         let observed_task = Arc::clone(&observed);
         let generation = group.inner.current();
+
         group
             .spawn(async move {
                 observed_task.store(generation.tasks.len(), Ordering::Release);
@@ -1859,6 +1861,7 @@ mod tests {
     async fn shutdown_forces_abort_and_observes_canceled_join() {
         let group = TaskGroup::new();
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         group.spawn(future).expect("spawn");
         started_rx.await.expect("task should start");
 
@@ -1879,6 +1882,7 @@ mod tests {
         let group = TaskGroup::new();
         let dropped = Arc::new(AtomicBool::new(false));
         let drop_signal = DropSignal(Arc::clone(&dropped));
+
         group
             .spawn(async move {
                 let _drop_signal = drop_signal;
@@ -1903,6 +1907,7 @@ mod tests {
     async fn dropping_task_group_aborts_owned_tasks() {
         let group = TaskGroup::new();
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         group.spawn(future).expect("spawn");
         started_rx.await.expect("task should start");
 
@@ -1915,6 +1920,7 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn unexpected_task_cancellation_is_reported() {
         let group = TaskGroup::new();
+
         group.spawn(std::future::pending()).expect("spawn");
         let generation = group.inner.current();
         let registration =
@@ -1940,6 +1946,7 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn named_unexpected_cancellation_includes_identity() {
         let group = TaskGroup::new();
+
         group.spawn(std::future::pending()).expect("spawn");
         let generation = group.inner.current();
         let identity = Arc::new(TaskIdentity::new("canceled"));
@@ -2088,9 +2095,11 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn canceled_finish_preserves_tracked_task() {
         let group = Arc::new(TaskGroup::new());
+
         group.spawn(std::future::pending()).expect("spawn");
         group.begin_shutdown();
         let finishing_group = Arc::clone(&group);
+
         let finish = task::spawn(async move {
             finishing_group
                 .finish_shutdown(TEST_TIMEOUT, TEST_TIMEOUT)
@@ -2123,6 +2132,7 @@ mod tests {
     async fn canceled_finish_preserves_observed_join_failures() {
         let group = TaskGroup::new();
         let (panicking_tx, panicking_rx) = tokio::sync::oneshot::channel();
+
         group
             .spawn(async move {
                 let _ = panicking_tx.send(());
@@ -2136,6 +2146,7 @@ mod tests {
             .spawn(std::future::pending())
             .expect("spawn pending task");
         group.begin_shutdown();
+
         loop {
             let finish = group.finish_shutdown(TEST_TIMEOUT, TEST_TIMEOUT);
             tokio::pin!(finish);
@@ -2228,6 +2239,7 @@ mod tests {
         started_rx.await.expect("blocking task should start");
         group.begin_shutdown();
         let finishing_group = Arc::clone(&group);
+
         let finish = task::spawn(async move {
             finishing_group
                 .finish_shutdown(TEST_TIMEOUT, TEST_TIMEOUT)
@@ -2311,6 +2323,7 @@ mod tests {
         group.begin_shutdown();
 
         let finishing_group = Arc::clone(&group);
+
         let finish = task::spawn(async move {
             finishing_group
                 .finish_shutdown(Duration::ZERO, TEST_TIMEOUT)
@@ -2416,6 +2429,7 @@ mod tests {
         #[case] abort_timeout: Duration,
     ) {
         let group = TaskGroup::new();
+
         group.spawn(std::future::pending()).expect("spawn");
         group.begin_shutdown();
 
@@ -2450,6 +2464,7 @@ mod tests {
     #[tokio::test]
     async fn panic_join_is_reported_after_group_drains() {
         let group = TaskGroup::new();
+
         group
             .spawn(async {
                 panic!("task panic");
@@ -2523,6 +2538,7 @@ mod tests {
 
         slot.insert(task::spawn(std::future::pending::<u32>()));
         let finishing_slot = Arc::clone(&slot);
+
         let finish =
             task::spawn(async move { finishing_slot.finish(TEST_TIMEOUT, TEST_TIMEOUT).await });
 
@@ -2549,6 +2565,7 @@ mod tests {
 
         slot.insert(task::spawn(std::future::pending::<u32>()));
         let finishing_slot = Arc::clone(&slot);
+
         let finish = task::spawn(async move {
             finishing_slot
                 .finish(Duration::from_secs(10), TEST_TIMEOUT)
@@ -2645,6 +2662,7 @@ mod tests {
 
         slot.insert(task::spawn(std::future::pending::<()>()));
         let finishing_slot = Arc::clone(&slot);
+
         let finish =
             task::spawn(async move { finishing_slot.finish(TEST_TIMEOUT, TEST_TIMEOUT).await });
 
@@ -2770,6 +2788,7 @@ mod tests {
 
         slot.insert(task::spawn(std::future::pending::<()>()));
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         let candidate = task::spawn(future);
         started_rx.await.expect("candidate task should start");
 
@@ -2797,6 +2816,7 @@ mod tests {
     async fn dropping_shared_task_slot_aborts_owned_task() {
         let slot = SharedTaskSlot::new();
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         slot.insert(task::spawn(future));
         started_rx.await.expect("task should start");
 
@@ -2809,6 +2829,7 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn singular_task_preserves_typed_result() {
         let mut slot = TaskSlot::new();
+
         slot.spawn(async { 42 }).expect("spawn");
         let outcome = finish_task(&mut slot, TEST_TIMEOUT, TEST_TIMEOUT)
             .await
@@ -2828,6 +2849,7 @@ mod tests {
     async fn task_slot_insert_aborts_rejected_task_before_panicking() {
         let mut slot = TaskSlot::from_handle(task::spawn(std::future::pending::<()>()));
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         let candidate = task::spawn(future);
         started_rx.await.expect("candidate task should start");
 
@@ -2895,6 +2917,7 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn dropping_task_slot_aborts_owned_task() {
         let (future, started_rx, dropped) = pending_with_drop_signal();
+
         let slot = TaskSlot::from_handle(task::spawn(future));
         started_rx.await.expect("task should start");
 
@@ -2908,6 +2931,7 @@ mod tests {
     async fn singular_task_is_joined_after_forced_abort() {
         let dropped = Arc::new(AtomicBool::new(false));
         let signal = DropSignal(Arc::clone(&dropped));
+
         let mut slot = TaskSlot::from_handle(task::spawn(async move {
             let _signal = signal;
             std::future::pending::<()>().await;

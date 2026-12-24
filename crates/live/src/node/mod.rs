@@ -3452,6 +3452,7 @@ fn flush_all_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceiver
 fn buffer_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
     buffer_time_and_execution(pending, receivers);
     buffer_system(pending, receivers);
+
     while let Ok(evt) = receivers.data_evt.try_recv() {
         pending.data_evts.push(evt);
     }
@@ -3478,6 +3479,7 @@ fn buffer_time_and_execution(pending: &mut PendingEvents, receivers: &mut Runner
     }
 
     buffer_execution_events(pending, receivers, true);
+
     for cmd in (0..receivers.exec_cmd.len()).filter_map(|_| receivers.exec_cmd.try_recv().ok()) {
         pending.exec_cmds.push(cmd);
     }
@@ -3796,6 +3798,7 @@ mod tests {
         let mut node = LiveNode::build("StartupSignalNode".to_string(), None).unwrap();
         node.handle.set_starting();
         node.kernel.start_async().await;
+
         if shutting_down {
             node.handle.set_shutting_down();
         }
@@ -4392,6 +4395,7 @@ mod tests {
             .unwrap();
         let mut startup = integrated.then(StartupIngress::default);
         node.prepare_startup_ingress(startup.as_mut()).unwrap();
+
         if disconnected {
             drop(startup.as_mut().unwrap().receiver.take());
         }
@@ -7326,6 +7330,7 @@ mod tests {
 
         let mut pending = PendingEvents::default();
         pending.data_evts.push(stub_data_event().into());
+
         if buffered_command {
             pending.data_cmds.push(stub_data_command().into());
         }
@@ -11504,6 +11509,7 @@ mod tests {
             }
             drop(pending_collection);
             node.exec_clients = vec![failed, pending];
+
             if pending_first {
                 node.exec_clients.reverse();
             }
@@ -11941,6 +11947,7 @@ mod tests {
 
             let result = if hosted {
                 let handle = node.handle();
+
                 let stop = tokio::spawn(async move {
                     while !handle.is_running() {
                         tokio::task::yield_now().await;
@@ -12120,6 +12127,7 @@ mod tests {
             .commission(Money::zero(Currency::USDT()))
             .build();
             let handle = node.handle();
+
             if !hosted {
                 node.start().await.unwrap();
             }

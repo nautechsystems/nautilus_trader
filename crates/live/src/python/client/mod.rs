@@ -2759,6 +2759,7 @@ class Runtime:
             );
 
             client.request_quotes(request).unwrap();
+
             if disposed {
                 client.output.invalidate();
             }

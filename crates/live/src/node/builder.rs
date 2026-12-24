@@ -703,6 +703,7 @@ impl LiveNodeBuilder {
             {
                 let mut data_engine = kernel.data_engine.borrow_mut();
                 data_engine.register_client(adapter, venue);
+
                 if routing.default {
                     data_engine.set_default_client(client_id)?;
                 }
@@ -756,6 +757,7 @@ impl LiveNodeBuilder {
             {
                 let mut exec_engine = kernel.exec_engine.borrow_mut();
                 exec_engine.register_client(Box::new(client.clone()))?;
+
                 if routing.default {
                     exec_engine.set_default_client(client_id)?;
                     has_default_client = true;
@@ -766,6 +768,7 @@ impl LiveNodeBuilder {
                     exec_engine.register_venue_routing(client_id, route_venue)?;
                     venues_explicit.insert(route_venue);
                     instrument_venues.insert(route_venue);
+
                     if client.settles_contract_expirations() {
                         self_settling_venues.insert(route_venue);
                     }
@@ -774,6 +777,7 @@ impl LiveNodeBuilder {
 
             venue_candidates.entry(venue).or_default().push(client_id);
             instrument_venues.insert(venue);
+
             if client.settles_contract_expirations() {
                 self_settling_venues.insert(venue);
             }

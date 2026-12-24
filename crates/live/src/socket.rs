@@ -780,6 +780,7 @@ mod tests {
 
         let stale_handle = handle(&registry);
         let request_handle = stale_handle.clone();
+
         let request = thread::spawn(move || request_handle.request_reconnect());
         entered.wait();
 
@@ -849,6 +850,7 @@ mod tests {
             .map(|entry| entry.generation)
             .unwrap();
         let request_handle = stale_handle.clone();
+
         let request = thread::spawn(move || request_handle.request_reconnect());
         entered.wait();
 

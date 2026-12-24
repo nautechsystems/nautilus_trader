@@ -1446,6 +1446,7 @@ pub(crate) mod serial_tests {
 
                     *state.report_thread.lock() = Some(std::thread::current().id());
                     Self::run_report_cpu(&state, request_count);
+
                     if order_reports_complete {
                         state
                             .report_response_returned
@@ -2859,6 +2860,7 @@ pub(crate) mod serial_tests {
         let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
         let handle = node.handle();
         let state_handle = handle.clone();
+
         let log_thread = std::thread::spawn(move || {
             wait_until(|| state_handle.is_running(), Duration::from_secs(5));
             log::error!("LiveNode shutdown-on-error smoke test");
@@ -4670,6 +4672,7 @@ pub(crate) mod serial_tests {
         .unwrap();
 
         let handle = node.handle();
+
         let result = match mode {
             Some(mode) => node.run_with_mode(mode).await,
             None => node.start().await,

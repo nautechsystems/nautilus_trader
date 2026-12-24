@@ -629,6 +629,7 @@ impl ExecutionManager {
         self.order_lookback_warnings.shift_remove(client_order_id);
         self.order_coverage_unresolved.shift_remove(client_order_id);
         self.remove_targeted_order_queries(&[*client_order_id]);
+
         if drop_last_query {
             self.order_query_recency.remove(client_order_id);
         }
@@ -1683,6 +1684,7 @@ impl ExecutionManager {
         adjusted_reports: &AdjustedReports,
     ) {
         let fill_key = order_fill_key(fill);
+
         if !historical
             || retained_fill_state.fill_keys.contains(&fill_key)
             || adjusted_reports.order_only_fill_keys.contains(&fill_key)
@@ -2205,6 +2207,7 @@ impl ExecutionManager {
                     .client_order_id(&venue_order_id)
                     .copied()
                     .filter(|client_order_id| cache.order_exists(client_order_id));
+
                 for client_order_id in [direct_client_order_id, indexed_client_order_id]
                     .into_iter()
                     .flatten()
@@ -2286,6 +2289,7 @@ impl ExecutionManager {
 
         for client_order_id in to_check {
             self.confirm_submission_outcome(&client_order_id);
+
             if self
                 .config
                 .filtered_client_order_ids
@@ -2774,6 +2778,7 @@ impl ExecutionManager {
             let instrument = self.get_instrument(&report.instrument_id);
 
             let commission_client = report_client(clients, sourced.client_id);
+
             if order_report_has_missing_fills(
                 &report,
                 order.filled_qty(),
@@ -3011,6 +3016,7 @@ impl ExecutionManager {
         for result in results {
             let client_order_id = result.client_order_id;
             self.remove_targeted_order_queries(&[client_order_id]);
+
             if let Some(SourcedOrderStatusReport { client_id, report }) = result.report {
                 self.order_recon_retries.shift_remove(&client_order_id);
                 self.order_coverage_warnings.shift_remove(&client_order_id);
@@ -3219,6 +3225,7 @@ impl ExecutionManager {
             // A partial settlement can leave offsetting positions with no net discrepancy
             let partial_settlement = !comparison.cached_positions.is_empty()
                 && option_is_settled(&self.cache.borrow(), key.1, key.0);
+
             if comparison.quantities_match(tolerance) && !partial_settlement {
                 self.clear_position_reconciliation(&key);
                 continue;
@@ -5129,6 +5136,7 @@ impl ExecutionManager {
                     || report.filled_qty < working.filled_qty()
                     || report.order_status == OrderStatus::Filled
                         && report.quantity < working.quantity());
+
         if !requires_snapshot_projection {
             match self.reconcile_order_report(&working, report, instrument, commission_client) {
                 Ok(order_events) => events.extend(order_events),
@@ -5368,6 +5376,7 @@ impl ExecutionManager {
             .cache
             .borrow()
             .external_order_claim(&report.instrument_id);
+
         let (strategy_id, tags) = if let Some(claimed_strategy) = claimed_strategy {
             let order_id = report
                 .client_order_id
@@ -5662,6 +5671,7 @@ impl ExecutionManager {
             });
 
             order_events.pop_if(|event| matches!(event, OrderEventAny::Filled(_)));
+
             for (fill_event, fill_key) in prepared_fills {
                 fill_queue.push(&mut order_events, fill_event, fill_key);
             }
@@ -5854,6 +5864,7 @@ impl ExecutionManager {
 
         for instrument in &instruments_to_adjust {
             let instrument_id = instrument.id();
+
             let result = if self.config.generate_missing_orders {
                 process_mass_status_for_reconciliation(mass_status, instrument, None)
             } else {
@@ -6371,6 +6382,7 @@ fn position_fill_client_order_id(
     report: &FillReport,
 ) -> anyhow::Result<Option<ClientOrderId>> {
     let venue_owner = cache.client_order_id(&report.venue_order_id).copied();
+
     if report.client_order_id.is_some_and(|id| {
         id.as_str() == report.venue_order_id.as_str()
             && venue_owner.is_some_and(|owner| owner != id)
@@ -6414,6 +6426,7 @@ fn position_fill_report_totals<'a>(
         Quantity::zero(report.last_qty.precision),
         Money::zero(report.commission.currency),
     );
+
     let mut fills = replay.filter_map(|event| match event {
         PositionReplayEvent::Filled(fill)
             if fill.position_id == Some(position.id)
@@ -6425,6 +6438,7 @@ fn position_fill_report_totals<'a>(
         }
         _ => None,
     });
+
     let Some(source) = fills.next() else {
         return Some(zero);
     };
@@ -6449,7 +6463,6 @@ fn position_fill_report_totals<'a>(
         }
 
         let fee = fill.commission?;
-
         if fee.currency != commission.currency || fill.liquidity_side != source.liquidity_side {
             return None;
         }
@@ -6508,6 +6521,7 @@ fn corrected_fill_report_totals<'a>(
 
     let order = cache.order_ref(&source.client_order_id)?;
     let mut events = order.events_ref().iter();
+
     let original = events.find_map(|event| match event {
         OrderEventAny::Filled(fill) if fill.trade_id == source.trade_id => Some(fill),
         _ => None,
@@ -6526,6 +6540,7 @@ fn corrected_fill_report_totals<'a>(
         let fee = correction
             .commission_voided
             .unwrap_or(Money::zero(commission.currency));
+
         if fee.currency != commission.currency {
             return None;
         }
@@ -7144,6 +7159,7 @@ pub(crate) mod tests {
         .unwrap();
         let (mut report, mut fill) = external_report_with_partial_fill(&instrument);
         report.order_status = status;
+
         if status != OrderStatus::Filled {
             report.quantity = Quantity::from("20.0");
         }
@@ -8496,6 +8512,7 @@ pub(crate) mod tests {
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let submitted = TestOrderEventStubs::submitted(&order, account_id);
+
         if previously_registered {
             manager.register_submission(order.init_event(), None);
         }
@@ -8557,6 +8574,7 @@ pub(crate) mod tests {
         let second = UUID4::new();
         manager.register_inflight(client_order_id, first);
         manager.register_inflight(client_order_id, second);
+
         let (resolved, remaining) = if reverse {
             (second, first)
         } else {
@@ -10256,6 +10274,7 @@ pub(crate) mod tests {
             }
 
             let trade_id = report.trade_id;
+
             if missing {
                 report.trade_id = TradeId::from("T-MISSING");
             }
@@ -10343,6 +10362,7 @@ pub(crate) mod tests {
 
                 fragment.last_qty = Quantity::from("3.000");
                 fragment.commission = Some(Money::from("0.29 USDT"));
+
                 if conflicting_liquidity {
                     fragment.liquidity_side = LiquiditySide::Maker;
                 }
@@ -10611,6 +10631,7 @@ pub(crate) mod tests {
 
             let original_after =
                 manager.position_fill_reports_contained_prefix(&[report.clone(), report.clone()]);
+
             if change == "missing_source" {
                 report.venue_position_id = None;
                 report.last_qty = Quantity::from("1.000");
@@ -10703,6 +10724,7 @@ pub(crate) mod tests {
             let mut closing = original.clone();
             closing.last_qty = Quantity::from("2.000");
             closing.commission = Money::from("0.50 USDT");
+
             let opening = {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&destination_id).unwrap();
@@ -10967,9 +10989,11 @@ pub(crate) mod tests {
             {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&position_id).unwrap();
+
                 let PositionReplayEvent::Filled(source) = &mut position.replay_events[0] else {
                     unreachable!()
                 };
+
                 source.event_id = UUID4::new();
             }
 
@@ -11004,6 +11028,7 @@ pub(crate) mod tests {
 
             let mut next = fill.clone();
             next.event_id = UUID4::new();
+
             if !stale_quantity {
                 next.last_qty = reduced.last_qty;
                 next.last_px = Price::from("3102.00");
@@ -11098,7 +11123,6 @@ pub(crate) mod tests {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&position_id).unwrap();
                 let mut fill = position.events[0].clone();
-
                 for version in [&intermediate, &report] {
                     fill.event_id = UUID4::new();
                     fill.last_px = version.last_px;
@@ -11115,11 +11139,13 @@ pub(crate) mod tests {
             let mut unknown = intermediate.clone();
             unknown.last_px = Price::from("3102.00");
             let mut wrong_liquidity = intermediate.clone();
+
             wrong_liquidity.liquidity_side = if liquidity == LiquiditySide::Maker {
                 LiquiditySide::Taker
             } else {
                 LiquiditySide::Maker
             };
+
             assert!(manager.position_contains_fill_report(&report));
             assert!(manager.position_contains_fill_report(&intermediate));
             assert!(!manager.position_contains_fill_report(&unknown));

@@ -627,6 +627,7 @@ async fn request_open_order_reports(
     for client in clients {
         let client_id = client.client_id();
         queried_clients.insert(client_id);
+
         match client.collect_order_status_reports(&check.command).await {
             Ok(receipt) => receipts.push((client_id, receipt)),
             Err(e) => {
@@ -1261,6 +1262,7 @@ mod tests {
         }
 
         let deadline = dst::time::Instant::now() + node.config.timeout_reconciliation;
+
         let mut task = if positions {
             node.start_position_report_check().unwrap()
         } else {
@@ -2567,9 +2569,11 @@ mod tests {
             .borrow()
             .order_owned(&next.client_order_id.unwrap())
             .unwrap();
+
         let OrderEventAny::Filled(mut fill) = order.last_event().clone() else {
             unreachable!();
         };
+
         let mut historical = next.clone();
         historical.trade_id = fill.trade_id;
         historical.last_px = Price::from("99.0");
@@ -2673,9 +2677,11 @@ mod tests {
             .borrow_mut()
             .reconcile_fill_report(&report);
         let order = node.kernel.cache.borrow().order_owned(&id).unwrap();
+
         let OrderEventAny::Filled(fill) = order.last_event() else {
             unreachable!();
         };
+
         let mut opening = node
             .kernel
             .cache
@@ -2723,9 +2729,11 @@ mod tests {
             position_fill_test_fixture("PositionPriceReturnNode", Quantity::from("1.75"));
         let id = next.client_order_id.unwrap();
         let order = node.kernel.cache.borrow().order_owned(&id).unwrap();
+
         let OrderEventAny::Filled(fill) = order.last_event() else {
             unreachable!();
         };
+
         let mut price = fill.clone();
         price.event_id = UUID4::new();
         price.last_px = Price::from("99.0");
@@ -2733,6 +2741,7 @@ mod tests {
             OrderEventAny::FillVoided(history_fill_void(fill, "0.5", None)),
             OrderEventAny::Filled(price.clone()),
         ]);
+
         // The order took the new price but the position rejected the stale quantity.
         {
             let cache = node.kernel.cache.borrow();
@@ -2742,6 +2751,7 @@ mod tests {
                 dec!(100)
             );
         }
+
         let mut corrected = next.clone();
         corrected.report_id = UUID4::new();
         corrected.trade_id = fill.trade_id;
@@ -2755,6 +2765,7 @@ mod tests {
             OrderEventAny::Filled(price),
             OrderEventAny::FillVoided(history_fill_void(fill, "0.75", None)),
         ]);
+
         {
             let cache = node.kernel.cache.borrow();
             let position = cache.position_for_order_ref(&id).unwrap();
@@ -2769,6 +2780,7 @@ mod tests {
                 1,
             );
         }
+
         corrected.last_qty = Quantity::from("0.25");
         assert!(!node.exec_manager.position_contains_fill_report(&corrected));
         corrected.last_px = fill.last_px;
@@ -2789,9 +2801,11 @@ mod tests {
             .borrow()
             .order_owned(&client_order_id)
             .unwrap();
+
         let OrderEventAny::Filled(fill) = order.last_event() else {
             unreachable!();
         };
+
         let void = history_fill_void(fill, "0.5", None);
         let canceled =
             TestOrderEventStubs::canceled(&order, next.account_id, Some(next.venue_order_id));
@@ -2799,6 +2813,7 @@ mod tests {
         let mut corrected = next.clone();
         corrected.trade_id = fill.trade_id;
         corrected.last_qty = Quantity::from("0.5");
+
         if !with_client_order_id {
             corrected.client_order_id = None;
         }
@@ -3265,6 +3280,7 @@ mod tests {
 
         drop(cache);
         fill.reconciliation = true;
+
         if rejected {
             fill.last_qty = Quantity::zero(3);
         }
@@ -3688,6 +3704,7 @@ mod tests {
         let position_result = position_report_result(&node, venue_report);
         let mut conflicting_report = valid_report.clone();
         conflicting_report.trade_id = TradeId::from("T-CONFLICTING-FILL");
+
         match conflict {
             0 => conflicting_report.client_order_id = Some(ClientOrderId::from("O-CONFLICT")),
             1 => conflicting_report.venue_order_id = VenueOrderId::from("V-CONFLICT"),

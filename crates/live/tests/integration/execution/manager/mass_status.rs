@@ -159,6 +159,7 @@ fn test_external_pending_cancel_binds_order_before_later_reports(
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     ctx.add_instrument(test_instrument());
+
     if let Some(strategy_id) = claim {
         ctx.manager
             .claim_external_orders(instrument_id, strategy_id)
@@ -814,6 +815,7 @@ fn test_cancellation_after_pending_cancel_position_correction(
     report.filled_qty = filled_qty;
     report.avg_px = Some(avg_px);
     ctx.advance_time(10_000_000_000);
+
     for _ in 0..2 {
         ctx.manager.reconcile_execution_report(
             &ExecutionReport::Order(Box::new(report.clone())),
@@ -1248,6 +1250,7 @@ fn test_pending_cancel_after_partial_historical_fill(
     assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(1));
 
     report.order_status = OrderStatus::Canceled;
+
     if increased {
         report.filled_qty = Quantity::from("2.000");
         report.avg_px = Some(dec!(99.5));
@@ -3453,6 +3456,7 @@ async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
         UnixNanos::default(),
         Some(UUID4::new()),
     );
+
     let report = create_order_report(
         None,
         venue_order_id,
@@ -3481,6 +3485,7 @@ async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
             UnixNanos::from(1_000_000),
             None,
         );
+
         mass_status.add_fill_reports(vec![fill]);
     }
 
@@ -3496,6 +3501,7 @@ async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
             _ => None,
         })
         .collect();
+
     let inferred_fill_logs: Vec<_> = MANAGER_LOG_CAPTURE
         .order_info_messages
         .lock()
@@ -3506,12 +3512,14 @@ async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
     let expected_log = "Generated inferred fill for V-EXT-LOG (V-EXT-LOG) qty=1.000 px=3000.50";
 
     assert_eq!(fills.len(), 1);
+
     match fill_trade_id {
         Some(trade_id) => assert_eq!(fills[0].trade_id, TradeId::from(trade_id)),
         None => assert!(is_inferred_reconciliation_trade_id_format(
             &fills[0].trade_id
         )),
     }
+
     assert_eq!(inferred_fill_logs, vec![expected_log; expected_log_count]);
 }
 
@@ -5048,6 +5056,7 @@ async fn test_fill_qty_mismatch_venue_less_generates_fill_void(#[case] echo_cach
         Quantity::from("3.0"), // Less than our 5
     );
     mass_status.add_order_reports(vec![report]);
+
     if echo_cached_fill {
         mass_status.add_fill_reports(vec![create_fill_report(
             client_order_id,
@@ -7358,6 +7367,7 @@ fn test_pending_update_terminal_fill(#[case] total: &str, #[case] cancel: bool) 
     let cid = order.client_order_id();
     let vid = order.venue_order_id().unwrap();
     let instrument_id = order.instrument_id();
+
     if cancel {
         apply_pending_cancel(&mut order);
     }
@@ -7511,6 +7521,7 @@ fn test_authoritative_fills_preserve_amendment_until_eligible_report(
         .ts_init(UnixNanos::from(2_000_000))
         .build();
     order.apply(OrderEventAny::Updated(update)).unwrap();
+
     if status == OrderStatus::PendingCancel {
         apply_pending_cancel(&mut order);
     }

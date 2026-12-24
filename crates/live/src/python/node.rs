@@ -2006,6 +2006,7 @@ fn create_config_instance<'py>(
 
     // Convert config dict to Python dict
     let py_dict = PyDict::new(py);
+
     for (key, value) in config {
         let py_value = config_value_to_py(py, key, value)?;
         py_dict.set_item(key, py_value)?;
@@ -2396,6 +2397,7 @@ impl PyLiveNodeBuilder {
             let registry = get_global_pyo3_registry();
             let is_custom =
                 python_client_factory_is_custom(py, factory.bind(py), "DataClientFactory")?;
+
             if is_custom {
                 config.extract::<crate::config::DataClientConfig>(py)?;
                 let client_name =
@@ -2485,6 +2487,7 @@ impl PyLiveNodeBuilder {
             let registry = get_global_pyo3_registry();
             let is_custom =
                 python_client_factory_is_custom(py, factory.bind(py), "ExecutionClientFactory")?;
+
             if is_custom {
                 config.extract::<crate::config::ExecutionClientConfig>(py)?;
                 let client_name =
@@ -3084,6 +3087,7 @@ primary = KeyboardInterrupt("run failed")
             )
             .unwrap();
             let second_builder = Py::new(py, second_builder).unwrap();
+
             let result = match constructor {
                 "instance" => node.bind(py).call_method1("build", ("Extra",)),
                 "class" => py
@@ -4667,6 +4671,7 @@ class InvalidOmsConfig:
         let (locked_tx, locked_rx) = mpsc::channel();
         let dependency_lock = Arc::new(Mutex::new(()));
         let dependency_lock_for_thread = dependency_lock.clone();
+
         let wake_thread = thread::spawn(move || {
             let _guard = dependency_lock_for_thread.lock();
             locked_tx.send(()).unwrap();
@@ -6197,6 +6202,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             }
 
             let result = node.borrow(py).py_add_strategy(&strategy);
+
             if inspect_node {
                 config.setattr("node", py.None()).unwrap();
             }
