@@ -940,12 +940,12 @@ response. Live trades remain available through WebSocket `trades`.
 
 ### Order book precision controls
 
-To thin venue-side `l2Book` aggregation, pass `n_sig_figs` and `mantissa` in `params` on
-`subscribe_book_deltas` or `subscribe_book_depth`. The adapter forwards them as `nSigFigs` and `mantissa`.
+To aggregate price levels on the venue, pass `n_sig_figs` and `mantissa` in `params` on
+`subscribe_book_deltas` or `subscribe_book_depth`. The adapter sends them as `nSigFigs` and
+`mantissa` for `l2Book`, or as `s` and `m` for [compact `l2`](#compact-web-book-feed).
 
-Hyperliquid accepts `nSigFigs` values `2`, `3`, `4`, `5`, or omitted for full
-precision. `mantissa` is only valid when `nSigFigs=5` and accepts `1`, `2`, or
-`5`.
+Set `n_sig_figs` to `2`, `3`, `4`, or `5`. `mantissa` accepts `1`, `2`, or `5` and requires
+`n_sig_figs=5`. Omit both parameters for full price precision.
 
 ```python
 from nautilus_trader.model import BookType
@@ -957,15 +957,12 @@ self.subscribe_book_deltas(
 )
 ```
 
-Omitting both params subscribes at full price precision.
-
-Book deltas and depth snapshots for the same instrument share one venue
-`l2Book` stream:
+With either feed, book deltas and depth snapshots for the same instrument share one venue stream.
 
 - The first subscription opens the stream and sets its precision options.
 - Requesting different options while the stream is active logs a warning and keeps the active options.
 - The stream closes when the last of the two uses unsubscribes.
-- Reconnects restore the stream with its original precision options.
+- Per-book recovery, targeted resubscriptions, and reconnects use the stream's original precision options.
 
 ### Hyperliquid specific data
 
@@ -984,6 +981,12 @@ The adapter exposes these custom data types:
   event is one history/lifecycle row for a user address.
 - `HyperliquidTwapSliceFill` from the WebSocket `userTwapSliceFills` feed.
   Each event is one TWAP child-slice fill.
+
+Hyperliquid deprecates `allMids` in favor of `fastAssetCtxs` and `allDexsAssetCtxs` in favor of `pac`.
+`HyperliquidAllMids` and `HyperliquidAllDexsAssetCtxs` use the deprecated feeds. The replacements are
+unavailable through the adapter. See the [Hyperliquid WebSocket subscriptions][hyperliquid-websocket-subscriptions].
+
+[hyperliquid-websocket-subscriptions]: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions#subscription-messages
 
 #### All mids
 
@@ -1759,7 +1762,7 @@ The source is fixed for the client lifetime; strategy subscriptions do not selec
 config = HyperliquidDataClientConfig(book_feed="l2")
 ```
 
-The [Hyperliquid WebSocket subscription documentation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions#subscription-messages)
+The [Hyperliquid WebSocket subscription documentation][hyperliquid-websocket-subscriptions]
 describes both book feeds. On `l2`, `data.s` contains the initial `WsBook` snapshot. Later messages
 carry a `WsL2Diff` as an uncompressed JSON object in `data.u` or as a base64-encoded raw DEFLATE
 payload in `data.c`.
@@ -1779,33 +1782,48 @@ time. These snapshot records describe complete books, not individual exchange or
 Compact updates omit per-level order counts. Native depth snapshots retain their 10-level limit
 and report counts as `0` (unavailable) in this mode. Use book deltas to receive up to 20 levels.
 
-Reconnect and targeted resubscribe discard the compact baseline and wait for a new snapshot.
-An update cannot finish snapshot recovery. Invalid indices stop that book's output and trigger
-recovery; malformed compact messages with no identifiable coin reconnect the data socket.
-Deltas and depth share this recovery. If one subscription ends during recovery, the remaining
-subscription resumes after the replacement snapshot. The last unsubscribe cancels recovery.
+After a targeted resubscribe or a reconnect, the client discards the affected compact baselines.
+It waits for the new subscribe acknowledgement and a fresh snapshot before applying updates.
+
+- **Per-book recovery.** An invalid removal index or a conversion error in a decoded book stops
+  output for that instrument. The client unsubscribes and resubscribes the book on the same socket.
+  Deltas and depth share this recovery. If one subscription ends during recovery, the remaining
+  subscription resumes after the replacement snapshot. The last unsubscribe cancels recovery.
+- **Socket-wide recovery.** On the current, active socket, the client discards all compact book
+  baselines and requests a reconnect in these cases.
+
+  - The client reads a JSON `channel` of `l2` from a text frame but cannot decode the full message.
+  - The venue reports an error for a pending compact subscription operation, or gives an error with
+    no identifiable subscription while any compact operation is pending. The client treats an
+    `Already unsubscribed` reply for a compact subscription as an unsubscribe acknowledgement.
+  - A subscribe acknowledgement arrives when the next pending operation for that book is an
+    unsubscribe, or vice versa.
+
+  See [Connection management](#connection-management) for subscription replay.
 
 ### Order book recovery
 
-The data client tracks each order book delta subscription with the
-[shared book recovery machinery](../developer_guide/adapters.md#order-book-recovery-ownership).
-`l2Book` messages carry no sequence numbers, so the client accepts every message as a snapshot. It
-suppresses book output while a subscription write is in flight and resumes on the next snapshot.
+The data client uses the [shared book recovery machinery](../developer_guide/adapters.md#order-book-recovery-ownership)
+for `l2Book` delta subscriptions and for compact `l2` books, including depth-only subscriptions.
+`l2Book` messages carry no sequence numbers, so the client treats each decoded book as a snapshot.
+`l2Book` delta output pauses while a subscription write is in flight and resumes on the next valid snapshot.
 
-Recovery replaces the `l2Book` subscription with an unsubscribe and a subscribe on the same
-connection, echoing the stream's precision options. It starts when:
+Per-book recovery replaces the subscription with an unsubscribe and a subscribe on the same
+connection, using the stream's original precision options. Recovery starts in these cases.
 
 - An initial subscription write fails.
 - No snapshot arrives within `book_snapshot_timeout_secs` (default 10 seconds) after the initial
   subscription write completes or the connection reconnects.
-- A decoded `l2Book` frame is invalid because its prices, sizes, or timestamp cannot be converted.
+- A decoded book frame is invalid. For example, the client cannot convert its prices, sizes, or timestamp.
   The book stops emitting until a replacement snapshot arrives, and a running recovery's current
-  attempt fails without waiting for its snapshot deadline. A message that fails JSON decoding names
-  no book, so the client logs and drops it.
+  attempt fails without waiting for its snapshot deadline.
 - The stream health monitor reports the book stale while `stale_stream_recovery_enabled` is set.
   See [Stream health and recovery](#stream-health-and-recovery).
 
-A rejected subscription delivers no snapshot, so its snapshot deadline starts recovery. A
+The client logs and drops `l2Book` messages that fail decoding. For compact messages that fail
+decoding, see [Compact web book feed](#compact-web-book-feed).
+
+If the venue rejects a `l2Book` delta subscription, its snapshot deadline starts recovery. A
 subscription the client rejects before sending, such as one beyond the 1,000-subscription limit,
 starts no recovery, and its book emits nothing.
 
@@ -1818,9 +1836,11 @@ Recovery keeps trying until it accepts a snapshot:
 
 Unsubscribe or shutdown cancels recovery. It never ends in a failed state.
 
-Deltas and depth for an instrument share one `l2Book` stream, so recovering the delta book also
-refreshes depth snapshots. Subscribing to deltas while depth already holds the stream replaces the
-stream, so the book starts from a fresh snapshot. A depth-only stream emits no deltas.
+Deltas and depth for an instrument share one stream, so a replacement snapshot refreshes both.
+Subscribing to deltas while depth already holds the stream requests a fresh snapshot by replacing
+the subscription. For compact `l2`, this replacement happens if depth is already synchronized.
+If compact depth is waiting for a snapshot or recovering, the delta subscription shares that wait.
+A depth-only stream emits no deltas.
 
 For `l2Book`, the client does not correlate subscription acknowledgements with recovery attempts.
 A snapshot queued before a replacement can complete recovery once the replacement write finishes.
@@ -2073,13 +2093,13 @@ Recovery is off by default. When `stale_stream_recovery_enabled` is set:
 
 - The first stale check always warns.
 - A still-stale stream is acted on once per `stale_stream_recovery_cooldown_secs`.
-- A stale order book delta stream, or a depth stream that shares one, starts
-  [order book recovery](#order-book-recovery), which resubscribes until a fresh snapshot arrives
-  and never requests a reconnect.
-- A stale depth-only or BBO stream receives a targeted resubscribe. `l2Book` resubscribes preserve
-  the original precision options.
-- After `stale_stream_max_targeted_resubscribes` targeted resubscribes of a depth-only or BBO
-  stream, the client requests a full WebSocket reconnect.
+- A stale compact `l2` book, including depth-only, or a stale `l2Book` stream with a delta subscription
+  starts [per-book recovery](#order-book-recovery). The client resubscribes until a fresh snapshot
+  arrives. The stale monitor limits this recovery to the affected book.
+- A stale `l2Book` depth-only stream or BBO stream receives a targeted resubscribe. `l2Book`
+  resubscribes preserve the original precision options.
+- After `stale_stream_max_targeted_resubscribes` targeted resubscribes of a `l2Book` depth-only
+  stream or BBO stream, the client requests a full WebSocket reconnect.
 - Fresh data resets the stream's recovery ladder.
 
 ## API credentials
@@ -2357,9 +2377,9 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `stale_stream_receive_timeout_secs`      | `120`     | Stale receive threshold in seconds; `0` disables stream health monitoring.                           |
 | `stream_health_check_interval_secs`      | `15`      | Interval (seconds) between stream health checks. `0` disables monitoring.                            |
 | `stale_stream_warning_cooldown_secs`     | `60`      | Interval (seconds) between stale warnings for the same stream.                                       |
-| `stale_stream_recovery_enabled`          | `False`   | Stale-stream recovery: book recovery for deltas; resubscribe, then reconnect for depth-only and BBO. |
+| `stale_stream_recovery_enabled`          | `False`   | Per-book recovery for `l2` and delta streams. `l2Book` depth-only and BBO can escalate to reconnect. |
 | `stale_stream_recovery_cooldown_secs`    | `120`     | Interval (seconds) between recovery actions per stream. Must be positive for recovery to run.        |
-| `stale_stream_max_targeted_resubscribes` | `3`       | Depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                            |
+| `stale_stream_max_targeted_resubscribes` | `3`       | `l2Book` depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                   |
 | `book_snapshot_timeout_secs`             | `10`      | Initial, reconnect, and recovery snapshot wait in seconds; `0` disables deadlines.                   |
 | `book_feed`                              | `l2Book`  | Fixed book source. `l2Book` sends snapshots. `l2` sends a snapshot and incremental updates.          |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
