@@ -59,7 +59,7 @@ pub const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 pub const RECONNECT_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Maximum reconnect backoff for the WebSocket client.
-pub const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Basic-tier read token refill per second.
 pub const BASIC_READ_TOKENS_PER_SEC: u32 = 200;

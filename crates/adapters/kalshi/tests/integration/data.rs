@@ -82,6 +82,7 @@ async fn silent_websocket_disconnects_data_client() {
         channels.sort_unstable();
         assert_eq!(channels, ["market_lifecycle_v2", "trade"]);
 
+        peer.confirm.store(false, Ordering::SeqCst);
         tokio::time::pause();
         let silence = tokio::time::Instant::now();
         tokio::time::sleep_until(silence + Duration::from_secs(29)).await;
@@ -96,17 +97,71 @@ async fn silent_websocket_disconnects_data_client() {
         );
         tokio::time::resume();
 
-        let closed = tokio::time::timeout(Duration::from_secs(5), peer.commands.recv())
-            .await
-            .expect("Silent WebSocket did not close")
-            .unwrap();
-        assert_eq!(closed["cmd"], "closed");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), peer.commands.recv())
-                .await
-                .is_err(),
-            "Data client redialed after the receive timeout"
+        let mut replayed = [peer.command().await, peer.command().await];
+        replayed.sort_by_key(|command| command["params"]["channels"][0].to_string());
+        let mut initial = [first, second];
+        initial.sort_by_key(|command| command["params"]["channels"][0].to_string());
+        for (command, original) in replayed.iter().zip(&initial) {
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"], original["params"]);
+            assert_ne!(command["id"], original["id"]);
+        }
+
+        let ack = |command: &Value, sid: u64| {
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "subscribed", "id": command["id"],
+                        "msg": {"channel": command["params"]["channels"][0], "sid": sid},
+                    }),
+                ))
+                .unwrap();
+        };
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let mut trade = fixtures["trade"].clone();
+        trade["market_ticker"] = id.symbol.as_str().into();
+        let send_trade = |trade: &Value, seq: u64| {
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "trade", "sid": 22, "seq": seq, "msg": trade,
+                    }),
+                ))
+                .unwrap();
+        };
+        let mut next_trade = async || {
+            loop {
+                if let DataEvent::Data(Data::Trade(tick)) = events.recv().await.unwrap() {
+                    break tick;
+                }
+            }
+        };
+
+        ack(&replayed[1], 22);
+        let mut first_trade = trade.clone();
+        first_trade["trade_id"] = "trade-before-lifecycle-ack".into();
+        send_trade(&first_trade, 1);
+        let first_tick = next_trade().await;
+        assert_eq!(first_tick.instrument_id, id);
+        assert_eq!(first_tick.trade_id.as_str(), "trade-before-lifecycle-ack");
+        assert_eq!(first_tick.size.as_decimal(), "7.25".parse().unwrap());
+        assert_eq!(
+            first_tick.ts_event,
+            UnixNanos::from(1_700_000_123_456_000_000)
         );
+        assert!(client.is_disconnected());
+
+        ack(&replayed[0], 21);
+        send_trade(&trade, 2);
+        let tick = next_trade().await;
+        assert!(client.is_connected());
+        assert_eq!(tick.instrument_id, id);
+        assert_eq!(tick.trade_id.as_str(), trade["trade_id"].as_str().unwrap());
+        assert_eq!(tick.size.as_decimal(), "7.25".parse().unwrap());
+        assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_456_000_000));
         client.disconnect().await.unwrap();
     })
     .await

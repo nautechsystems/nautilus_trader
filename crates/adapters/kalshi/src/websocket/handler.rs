@@ -311,6 +311,7 @@ impl KalshiWsHandler {
                 desired,
                 deadline: time::Instant::now() + timeout,
                 book_cancel: None,
+                replayed_subscribe: false,
             },
         );
 
@@ -381,6 +382,12 @@ impl KalshiWsHandler {
             self.shared.subscriptions.reset_after_reconnect();
             self.shared.auth.succeed();
             self.reconcile().await;
+
+            for pending in self.pending.values_mut() {
+                if matches!(pending.operation, KalshiOperation::Subscribe { .. }) {
+                    pending.replayed_subscribe = true;
+                }
+            }
             return;
         }
 
@@ -795,8 +802,9 @@ impl KalshiWsHandler {
             }
         }
 
+        let code = KalshiWsErrorCode::from_repr(msg.code);
         let terminal = matches!(
-            KalshiWsErrorCode::from_repr(msg.code),
+            code,
             Some(
                 KalshiWsErrorCode::AuthenticationRequired
                     | KalshiWsErrorCode::ChannelError
@@ -810,9 +818,31 @@ impl KalshiWsHandler {
             return true;
         }
 
-        // A nonterminal ticker subscribe rejection fails only its pending topic.
-        // Emitting KalshiWsEvent::Error here would gap every healthy book.
+        let retry_replay = matches!(
+            code,
+            Some(KalshiWsErrorCode::CommandTimeout | KalshiWsErrorCode::TooManyRequests)
+        ) && pending.is_some_and(|pending| {
+            pending.replayed_subscribe
+                && self
+                    .shared
+                    .state
+                    .lock()
+                    .expect("client state lock is not poisoned")
+                    .desired
+                    .contains_key(&pending.topic)
+        });
+
+        if retry_replay
+            && (!self.owns_connection()
+                || self.cancellation.is_cancelled()
+                || self.shared.events.is_closed())
+        {
+            return false;
+        }
+
+        // Ticker subscribe rejections that leave the connection intact spare healthy books
         let ticker_rejection = !terminal
+            && !retry_replay
             && pending.is_some_and(|pending| {
                 matches!(
                     pending.operation,
@@ -841,7 +871,12 @@ impl KalshiWsHandler {
 
         let pending = self.pending.remove(id).expect("pending command exists");
         self.shared.subscriptions.mark_failure(&pending.topic);
-        self.blocked.insert(pending.topic, pending.desired);
+
+        if retry_replay {
+            self.recover();
+        } else {
+            self.blocked.insert(pending.topic, pending.desired);
+        }
         true
     }
 
@@ -932,6 +967,7 @@ struct PendingCommand {
     desired: Option<KalshiSubscription>,
     deadline: time::Instant,
     book_cancel: Option<CancellationToken>,
+    replayed_subscribe: bool,
 }
 
 /// Returns how `seq` advances from `previous`.
@@ -1337,15 +1373,14 @@ mod tests {
         Arc<WebSocketClient>,
         tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     ) {
-        let mut config = transport_config(config);
-        // Exercise shared epoch handling independently of Kalshi's disabled reconnect policy.
-        config.reconnect_max_attempts = None;
+        let (config, provider) = transport_config(config);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let changed = Arc::new(tokio::sync::Notify::new());
         let notification = Arc::clone(&changed);
 
         let ws_client = WebSocketClient::epoch_builder()
             .config(config)
+            .header_provider(provider)
             .epoch_handler(Arc::new(move |epoch, message| {
                 let reconnect = message.as_text() == Some(RECONNECTED);
 
@@ -1649,12 +1684,13 @@ mod tests {
 
             let (shared, mut events) = shared(config.clone());
             shared.auth.succeed();
-            let mut transport = transport_config(&config);
+            let (mut transport, provider) = transport_config(&config);
             transport.writer_capacity = Some(1);
 
             let ws_client = Arc::new(
                 WebSocketClient::epoch_builder()
                     .config(transport)
+                    .header_provider(provider)
                     .epoch_handler(Arc::new(|_, _| {}))
                     .connect()
                     .await
