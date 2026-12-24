@@ -99,7 +99,7 @@ use super::{
         OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
         OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
         OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
-        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
+        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
@@ -2678,14 +2678,8 @@ impl OKXRawHttpClient {
         &self,
         params: GetTransactionDetailsParams,
     ) -> Result<Vec<OKXTransactionDetail>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/trade/fills",
-            Some(&params),
-            None,
-            true,
-        )
-        .await
+        self.get_transaction_details(&params, FillHistory::Recent)
+            .await
     }
 
     /// Requests transaction details (fills) from the extended history.
@@ -2701,14 +2695,22 @@ impl OKXRawHttpClient {
         &self,
         params: GetTransactionDetailsParams,
     ) -> Result<Vec<OKXTransactionDetail>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/trade/fills-history",
-            Some(&params),
-            None,
-            true,
-        )
-        .await
+        self.get_transaction_details(&params, FillHistory::Extended)
+            .await
+    }
+
+    async fn get_transaction_details<T: DeserializeOwned>(
+        &self,
+        params: &GetTransactionDetailsParams,
+        history: FillHistory,
+    ) -> Result<Vec<T>, OKXHttpError> {
+        let path = match history {
+            FillHistory::Recent => "/api/v5/trade/fills",
+            FillHistory::Extended => "/api/v5/trade/fills-history",
+        };
+
+        self.send_request(Method::GET, path, Some(params), None, true)
+            .await
     }
 
     /// Requests information on your positions. When the account is in net mode, net positions will
@@ -5936,7 +5938,7 @@ impl OKXHttpClient {
         limit: Option<u32>,
         history: FillHistory,
         max_pages: usize,
-    ) -> anyhow::Result<PageSweep<OKXTransactionDetail>> {
+    ) -> anyhow::Result<PageSweep<OKXTransactionDetailWithFillTime>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         let mut exhausted = true;
@@ -5944,14 +5946,11 @@ impl OKXHttpClient {
         for _ in 0..max_pages {
             let mut params = base.clone();
             params.after = cursor.take();
-            let page = match history {
-                FillHistory::Recent => self.inner.get_fills(params).await,
-                FillHistory::Extended => self.inner.get_fills_history(params).await,
-            }
-            .map_err(|e| anyhow::anyhow!(e))?;
+            let page: Vec<OKXTransactionDetailWithFillTime> =
+                self.inner.get_transaction_details(&params, history).await?;
 
             let page_len = page.len();
-            cursor = page.last().map(|o| o.bill_id.to_string());
+            cursor = page.last().map(|row| row.detail.bill_id.to_string());
             all.extend(page);
 
             if page_len < OKX_PAGE_SIZE {
@@ -6203,7 +6202,7 @@ impl OKXHttpClient {
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::with_capacity(sweep.items.len());
 
-        for detail in sweep.items {
+        for OKXTransactionDetailWithFillTime { detail, fill_time } in sweep.items {
             // Skip fills with zero or negative quantity (cancelled orders, etc)
             if detail.fill_sz.is_empty() {
                 continue;
@@ -6218,6 +6217,7 @@ impl OKXHttpClient {
                 continue;
             }
 
+            // OKX applies begin and end to the record generation time
             if report_ts_outside_window(detail.ts, start_ns, end_ns) {
                 continue;
             }
@@ -6234,7 +6234,7 @@ impl OKXHttpClient {
                 }
             };
 
-            let report = parse_fill_report(
+            let mut report = parse_fill_report(
                 &detail,
                 account_id,
                 inst.id(),
@@ -6249,16 +6249,11 @@ impl OKXHttpClient {
                 )
             })?;
 
-            if let Some(start_ns) = start_ns
-                && report.ts_event < start_ns
-            {
-                continue;
-            }
-
-            if let Some(end_ns) = end_ns
-                && report.ts_event > end_ns
-            {
-                continue;
+            if let Some(fill_time) = fill_time {
+                report.ts_event = fill_time
+                    .checked_mul(NANOSECONDS_IN_MILLISECOND)
+                    .context("fill time exceeds Unix nanoseconds range")?
+                    .into();
             }
 
             reports.push(report);

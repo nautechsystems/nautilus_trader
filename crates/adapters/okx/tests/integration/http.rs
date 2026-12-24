@@ -51,7 +51,7 @@ use nautilus_model::{
     events::account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    types::{Price, Quantity},
+    types::{Currency, Money, Price, Quantity, money::MONEY_RAW_MAX},
 };
 use nautilus_network::http::{HttpClient, HttpClientError};
 use nautilus_okx::{
@@ -7416,10 +7416,33 @@ async fn test_http_get_fills_requires_credentials() {
 }
 
 #[rstest]
+#[case::recent(false, "/api/v5/trade/fills")]
+#[case::extended(true, "/api/v5/trade/fills-history")]
 #[tokio::test]
-async fn test_http_get_fills_returns_data() {
-    let addr = start_test_server(Arc::new(TestServerState::default())).await;
-    let base_url = format!("http://{addr}");
+async fn test_http_get_fills_returns_data(#[case] extended: bool, #[case] path: &str) {
+    let mut row = load_test_data("http_transaction_detail.json");
+    row["fillTime"] = json!("1625097599990");
+
+    let router = Router::new().route(
+        path,
+        get(move |headers: HeaderMap| {
+            let response = okx_response(std::slice::from_ref(&row));
+
+            async move {
+                assert!(has_auth_headers(&headers));
+                Json(response)
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service())
+            .await
+            .unwrap();
+    });
 
     let params = GetTransactionDetailsParamsBuilder::default()
         .build()
@@ -7428,7 +7451,7 @@ async fn test_http_get_fills_returns_data() {
         "test_key".to_string(),
         "test_secret".to_string(),
         "test_passphrase".to_string(),
-        base_url,
+        format!("http://{addr}"),
         60,
         3,
         1000,
@@ -7438,9 +7461,24 @@ async fn test_http_get_fills_returns_data() {
     )
     .unwrap();
 
-    let fills = client.get_fills(params).await.unwrap();
+    let fills = if extended {
+        client.get_fills_history(params).await.unwrap()
+    } else {
+        client.get_fills(params).await.unwrap()
+    };
 
-    assert!(!fills.is_empty());
+    let [fill] = fills.as_slice() else {
+        panic!("expected one transaction detail");
+    };
+
+    assert_eq!(fill.trade_id.as_str(), "123456789");
+    assert_eq!(fill.ts, 1_625_097_600_000);
+    assert!(
+        serde_json::to_value(fill)
+            .unwrap()
+            .get("fillTime")
+            .is_none()
+    );
 }
 
 // Error Handling Tests
@@ -10170,12 +10208,33 @@ async fn test_http_request_spot_position_reports_ignores_unreported_currencies()
 }
 
 #[rstest]
+#[case::missing_fee("http_transaction_detail_empty_fee.json", None, "missing fee")]
+#[case::fill_time_overflow(
+    "http_transaction_detail.json",
+    Some(("fillTime", "18446744073710".to_string())),
+    "fill time exceeds Unix nanoseconds range"
+)]
+#[case::commission_overflow(
+    "http_transaction_detail.json",
+    Some(("fee", (-Money::from_raw(MONEY_RAW_MAX, Currency::USDT()).as_decimal()
+        - Decimal::new(1, 1))
+        .to_string())),
+    "exceeded bounds"
+)]
 #[tokio::test]
-async fn test_http_request_fill_reports_fails_closed_on_missing_fee() {
-    let mut fill = load_test_data("http_transaction_detail_empty_fee.json");
+async fn test_http_request_fill_reports_rejects_invalid_details(
+    #[case] fixture: &str,
+    #[case] field: Option<(&str, String)>,
+    #[case] expected_error: &str,
+) {
+    let mut fill = load_test_data(fixture);
     fill["instType"] = json!("SWAP");
     fill["instId"] = json!("ETH-USDT-SWAP");
     fill["fillSz"] = json!("0.01");
+
+    if let Some((name, value)) = field {
+        fill[name] = json!(value);
+    }
 
     let router = Router::new().route(
         "/api/v5/trade/fills",
@@ -10225,7 +10284,7 @@ async fn test_http_request_fill_reports_fails_closed_on_missing_fee() {
         .unwrap_err();
 
     assert!(
-        format!("{error:#}").contains("missing fee"),
+        format!("{error:#}").contains(expected_error),
         "was {error:#}"
     );
 }
@@ -10287,6 +10346,97 @@ async fn test_http_request_fill_reports_skips_out_of_window_missing_fee() {
         .unwrap();
 
     assert!(reports.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_http_request_fill_reports_filters_by_generation_time() {
+    let template = load_test_data("http_transaction_detail.json");
+    let records = [
+        ("at-start", "1625097600000", Some("1625097599990")),
+        ("legacy", "1625097600001", None),
+        ("at-end", "1625097600002", Some("1625097600010")),
+        ("before", "1625097599999", Some("1625097600001")),
+        ("after", "1625097600003", Some("1625097600001")),
+    ]
+    .map(|(trade_id, ts, fill_time)| {
+        let mut row = template.clone();
+        row["instId"] = json!("ETH-USDT-SWAP");
+        row["instType"] = json!("SWAP");
+        row["tradeId"] = json!(trade_id);
+        row["ts"] = json!(ts);
+
+        if let Some(fill_time) = fill_time {
+            row["fillTime"] = json!(fill_time);
+        }
+
+        row
+    });
+
+    let router = Router::new().route(
+        "/api/v5/trade/fills",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let response = okx_response(&records);
+
+            async move {
+                assert_eq!(params["begin"], "1625097600000");
+                assert_eq!(params["end"], "1625097600002");
+                Json(response)
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service())
+            .await
+            .unwrap();
+    });
+
+    let client = OKXHttpClient::with_credentials(
+        Some("test_key".to_string()),
+        Some("test_secret".to_string()),
+        Some("test_passphrase".to_string()),
+        Some(format!("http://{addr}")),
+        60,
+        0,
+        1000,
+        10_000,
+        OKXEnvironment::Live,
+        None,
+    )
+    .unwrap();
+    let instrument = load_swap_instruments_any()
+        .into_iter()
+        .find(|instrument| instrument.id() == InstrumentId::from("ETH-USDT-SWAP.OKX"))
+        .expect("ETH-USDT-SWAP fixture");
+    client.cache_instrument(instrument);
+
+    let reports = client
+        .request_fill_reports(
+            AccountId::new("OKX-001"),
+            Some(OKXInstrumentType::Swap),
+            None,
+            Some(Timestamp::from_millisecond(1_625_097_600_000).unwrap()),
+            Some(Timestamp::from_millisecond(1_625_097_600_002).unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| (report.trade_id.as_str(), report.ts_event.as_u64()))
+            .collect::<Vec<_>>(),
+        [
+            ("at-start", 1_625_097_599_990_000_000),
+            ("legacy", 1_625_097_600_001_000_000),
+            ("at-end", 1_625_097_600_010_000_000),
+        ]
+    );
 }
 
 fn load_usdc_spot_instrument() -> (InstrumentAny, OKXInstrument) {

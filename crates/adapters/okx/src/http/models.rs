@@ -1442,6 +1442,15 @@ pub struct OKXTransactionDetail {
     pub ts: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OKXTransactionDetailWithFillTime {
+    #[serde(flatten)]
+    pub(super) detail: OKXTransactionDetail,
+    #[serde(default, deserialize_with = "deserialize_optional_string_to_u64")]
+    pub(super) fill_time: Option<u64>,
+}
+
 /// Represents a single historical position record from `GET /api/v5/account/positions-history`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

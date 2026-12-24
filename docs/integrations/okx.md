@@ -1789,6 +1789,11 @@ Values above 7 days are clamped to the longest complete window across the regula
 and spread trade history endpoints used for reconciliation. This is not a limit on all archived data
 available from OKX.
 
+For `/api/v5/trade/fills` and `/api/v5/trade/fills-history`, `begin` and `end` filter by record
+generation time (`ts`). Reports from these endpoints use the execution time (`fillTime`) for
+`ts_event`, or use `ts` when `fillTime` is absent. The adapter converts either value from Unix
+milliseconds to nanoseconds. A report's `ts_event` can fall outside the requested window.
+
 Order reconciliation, including startup, does not infer executions from order status. Executions retain
 the venue trade IDs and fees provided by private updates or fill reports. Queries do not request
 additional fill history. Reconciliation accepts orders while fills are missing, including open orders at

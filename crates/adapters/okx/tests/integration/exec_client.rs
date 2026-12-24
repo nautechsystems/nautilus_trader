@@ -11201,6 +11201,8 @@ async fn start_history_page_test_server(state: Arc<HistoryPageState>) -> SocketA
                         if path == "/api/v5/trade/fills" || path == "/api/v5/trade/fills-history" {
                             record["instId"] = json!("BTC-USDT-SWAP");
                             record["instType"] = json!("SWAP");
+                            record["tradeId"] = json!((9_000_000 + page * 100 + index).to_string());
+                            record["fillTime"] = json!("1625097599990");
                         }
 
                         if !pending {
@@ -11290,6 +11292,14 @@ async fn test_generate_mass_status_history_page_limits(
     assert_eq!(count(&format!("{fill_path}::")), expected_queries);
     assert_eq!(count(&format!("{unused_fill_path}::")), 0);
 
+    if let Some(fill_queries) = queries.get(&format!("{fill_path}::")) {
+        assert!(!fill_queries[0].contains_key("after"));
+
+        for (page, query) in fill_queries.iter().skip(1).enumerate() {
+            assert_eq!(query["after"], (7_000_099 + page * 100).to_string());
+        }
+    }
+
     for ord_type in ["oco", "conditional", "trigger", "move_order_stop"] {
         for state in ["effective", "canceled", "order_failed"] {
             assert_eq!(
@@ -11336,9 +11346,21 @@ async fn test_generate_mass_status_history_page_limits(
         Quantity::from("0.5")
     );
     let history_pages = full_pages.min(max_pages.unwrap_or(50).min(50) as usize);
+    let fill_reports = status.fill_reports();
     assert_eq!(
-        status.fill_reports().values().map(Vec::len).sum::<usize>(),
+        fill_reports.values().map(Vec::len).sum::<usize>(),
         200 * history_pages
+    );
+    let ordinary_fills: Vec<_> = fill_reports
+        .values()
+        .flatten()
+        .filter(|report| report.instrument_id == InstrumentId::from("BTC-USDT-SWAP.OKX"))
+        .collect();
+    assert_eq!(ordinary_fills.len(), 100 * history_pages);
+    assert!(
+        ordinary_fills
+            .iter()
+            .all(|report| report.ts_event.as_u64() == 1_625_097_599_990_000_000)
     );
     assert_eq!(
         order_reports
