@@ -1738,7 +1738,8 @@ Direct recovery would require tracking retired venue order IDs or draining fills
 
 ## Order books
 
-The default `book_feed="l2Book"` receives snapshots of up to 20 price levels per side.
+With the default `book_feed="l2Book"`, each book message contains a standalone snapshot with up to
+20 price levels per side.
 The adapter publishes each complete book as one event group: `Clear` then `Add` deltas, all flagged
 `F_SNAPSHOT`, with `F_LAST` on the final delta.
 
@@ -1749,7 +1750,7 @@ share the same book and the same venue-side precision options.
 
 ### Compact web book feed
 
-Set `book_feed="l2"` in `HyperliquidDataClientConfig` to use the web application's compact book feed,
+Set `book_feed="l2"` in `HyperliquidDataClientConfig` to use Hyperliquid's compact book feed,
 with up to 20 levels per side. Sparse books contain fewer levels.
 The source is fixed for the client lifetime; strategy subscriptions do not select or switch it.
 
@@ -1757,14 +1758,18 @@ The source is fixed for the client lifetime; strategy subscriptions do not selec
 config = HyperliquidDataClientConfig(book_feed="l2")
 ```
 
-The compact feed sends an initial snapshot followed by compressed updates. The adapter replaces its
-local baseline on a snapshot, removes the previous side's indexed levels before applying price
-upserts, and publishes the reconstructed full book through the same snapshot-style deltas interface.
-Updates are applied in arrival order, including equal timestamps, matching the web reducer.
+The [Hyperliquid WebSocket subscription documentation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions#subscription-messages)
+describes both book feeds. On `l2`, `data.s` contains the initial `WsBook` snapshot. Later messages
+carry a `WsL2Diff` as an uncompressed JSON object in `data.u` or as a base64-encoded raw DEFLATE
+payload in `data.c`.
 
-Once synchronized, each snapshot or update produces a complete event group, including repeated
-timestamps or unchanged levels. Recording subscribers can retain this full stream while strategies
-sample managed books at their chosen cadence.
+The adapter replaces its local baseline on a snapshot. For each update, it removes levels by index
+from each side of the previous book, then adds or replaces levels by price. It applies updates in
+arrival order, including updates with equal timestamps.
+
+For delta subscribers, each accepted snapshot or update produces a snapshot-style `OrderBookDeltas`
+group containing the entire reconstructed book, even when the levels do not change. Recording
+subscribers can retain every group while strategies sample managed books at their chosen cadence.
 
 Strategies continue to call `subscribe_book_deltas` with `BookType.L2_MBP`. Set `managed=True` to read
 the maintained book through `cache.order_book` in `on_book_deltas`; do not apply the deltas a second
@@ -1772,8 +1777,6 @@ time. These snapshot records describe complete books, not individual exchange or
 
 Compact updates omit per-level order counts. Native depth snapshots retain their 10-level limit
 and report counts as `0` (unavailable) in this mode. Use book deltas to receive up to 20 levels.
-The compact protocol is not listed in the public subscription documentation; its wire behavior
-follows the web application.
 
 Reconnect and targeted resubscribe discard the compact baseline and wait for a new snapshot.
 An update cannot finish snapshot recovery. Invalid indices stop that book's output and trigger
@@ -2357,7 +2360,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `stale_stream_recovery_cooldown_secs`    | `120`     | Interval (seconds) between recovery actions per stream. Must be positive for recovery to run.        |
 | `stale_stream_max_targeted_resubscribes` | `3`       | Depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                            |
 | `book_snapshot_timeout_secs`             | `10`      | Initial, reconnect, and recovery snapshot wait in seconds; `0` disables deadlines.                   |
-| `book_feed`                              | `l2Book`  | Fixed book source: documented `l2Book` snapshots or the web application's compact `l2` feed.         |
+| `book_feed`                              | `l2Book`  | Fixed book source. `l2Book` sends snapshots. `l2` sends a snapshot and incremental updates.          |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
