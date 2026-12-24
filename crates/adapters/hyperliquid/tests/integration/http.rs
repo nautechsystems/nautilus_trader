@@ -3966,6 +3966,103 @@ async fn assert_direct_http_constructor_routes(
 
 #[cfg(feature = "python")]
 #[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_submit_order_reports_normalized_hip3_limit_price() {
+    use nautilus_hyperliquid::http::parse::{create_instrument_from_def, parse_perp_instruments};
+    use nautilus_model::reports::OrderStatusReport;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        CONSTRUCTOR_KEY,
+        None,
+        HyperliquidEnvironment::Testnet,
+        5,
+        None,
+    )
+    .unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+    let account_id = AccountId::new("HYPERLIQUID-001");
+    client.set_account_id(account_id);
+
+    let meta: PerpMeta = serde_json::from_value(json!({
+        "universe": [{"name": "xyz:LOW", "szDecimals": 2, "maxLeverage": 10}],
+    }))
+    .unwrap();
+    let definitions = parse_perp_instruments(&meta, 110_000).unwrap();
+    let instrument = create_instrument_from_def(&definitions[0], UnixNanos::default()).unwrap();
+    client.cache_instrument(&instrument);
+
+    let instrument_id = InstrumentId::from("xyz:LOW-USD-PERP.HYPERLIQUID");
+    let client_order_id = ClientOrderId::new("O-PYTHON-HIP3-SUBMIT");
+    let cloid = client
+        .get_or_generate_client_order_id_cloid(client_order_id)
+        .to_hex();
+    let quantity = Quantity::from("1000.00");
+    Python::initialize();
+
+    let report: OrderStatusReport = Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item(
+                "args",
+                (
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    quantity,
+                    TimeInForce::Gtc,
+                    Price::from("0.01234"),
+                ),
+            )
+            .unwrap();
+        py.run(
+            c"import asyncio
+async def submit():
+    return await client.submit_order(*args, post_only=True)
+report = asyncio.run(submit())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        globals
+            .get_item("report")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    });
+
+    let request = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(
+        request["action"],
+        json!({
+            "type": "order",
+            "grouping": "na",
+            "orders": [{
+                "a": 110_000, "b": true, "p": "0.0123", "s": "1000", "r": false,
+                "t": {"limit": {"tif": "Alo"}}, "c": cloid
+            }]
+        })
+    );
+    assert_eq!(report.account_id, account_id);
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, VenueOrderId::new("12345"));
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.order_type, OrderType::Limit);
+    assert_eq!(report.price, Some(Price::from("0.0123")));
+    assert_eq!(report.trigger_price, None);
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, Quantity::zero(2));
+}
+
+#[cfg(feature = "python")]
+#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

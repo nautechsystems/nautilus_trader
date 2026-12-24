@@ -1580,6 +1580,336 @@ async fn create_test_trade_signer(addr: SocketAddr) -> HyperliquidHttpClient {
 }
 
 #[rstest]
+#[case::normalized(
+    true,
+    OrderType::StopLimit,
+    Some("54321.9"),
+    "56789.6",
+    "54322",
+    "56790"
+)]
+#[case::passthrough(
+    false,
+    OrderType::StopLimit,
+    Some("4321.700"),
+    "6789.400",
+    "4321.7",
+    "6789.4"
+)]
+#[case::trigger_market(true, OrderType::MarketIfTouched, None, "56789.6", "56506", "56790")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_order_reports_submitted_prices(
+    #[values(false, true)] websocket: bool,
+    #[case] normalize_prices: bool,
+    #[case] order_type: OrderType,
+    #[case] price: Option<&str>,
+    #[case] trigger_price: &str,
+    #[case] submitted_price: &str,
+    #[case] submitted_trigger_price: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = create_test_trade_signer(addr).await;
+    client.set_normalize_prices(normalize_prices);
+    client.set_include_builder_attribution(false);
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let client_order_id = ClientOrderId::new("O-DIRECT-STOP-LIMIT");
+    let quantity = Quantity::from("0.00024");
+
+    let report = if let Some(ws_client) = &ws_client {
+        ws_client
+            .submit_order(
+                &client,
+                instrument_id,
+                client_order_id,
+                OrderSide::Sell,
+                order_type,
+                quantity,
+                TimeInForce::Gtc,
+                price.map(Price::from),
+                Some(Price::from(trigger_price)),
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        client
+            .submit_order(
+                instrument_id,
+                client_order_id,
+                OrderSide::Sell,
+                order_type,
+                quantity,
+                TimeInForce::Gtc,
+                price.map(Price::from),
+                Some(Price::from(trigger_price)),
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+    };
+
+    if let Some(mut ws_client) = ws_client {
+        ws_client.disconnect().await.unwrap();
+    }
+
+    let cloid = client
+        .cached_client_order_id_cloid(&client_order_id)
+        .unwrap()
+        .to_hex();
+    let is_market = order_type == OrderType::MarketIfTouched;
+    assert_eq!(
+        *state.last_exchange_action.lock().await,
+        Some(json!({
+            "type": "order",
+            "grouping": "na",
+            "orders": [{
+                "a": 0, "b": false, "p": submitted_price, "s": "0.00024", "r": true,
+                "t": {"trigger": {
+                    "isMarket": is_market, "triggerPx": submitted_trigger_price,
+                    "tpsl": if is_market { "tp" } else { "sl" }
+                }},
+                "c": cloid
+            }]
+        }))
+    );
+    assert_eq!(report.account_id, AccountId::from("HYPERLIQUID-001"));
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, VenueOrderId::from("12345"));
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.order_type, order_type);
+    assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.order_side, Some(OrderSide::Sell));
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, Quantity::zero(5));
+    assert_eq!(report.trigger_type, Some(TriggerType::Default));
+    assert_eq!(report.price, price.map(|_| Price::from(submitted_price)));
+    assert_eq!(
+        report.trigger_price,
+        Some(Price::from(submitted_trigger_price))
+    );
+
+    let precision = if normalize_prices { 1 } else { 3 };
+    assert_eq!(
+        report.price.map(|price| price.precision),
+        price.map(|_| precision)
+    );
+    assert_eq!(report.trigger_price.unwrap().precision, precision);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_orders_reports_submitted_prices_and_identity(
+    #[values(false, true)] websocket: bool,
+    #[values(false, true)] linked: bool,
+) {
+    let state = TestServerState::default();
+    let statuses = json!([
+        {"filled": {"oid": 101, "totalSz": "0.0012", "avgPx": "57000"}},
+        if linked { json!("waitingForFill") } else { json!({"resting": {"oid": 202}}) },
+        {"resting": {"oid": 303}}
+    ]);
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": statuses}}
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = create_test_trade_signer(addr).await;
+    client.set_include_builder_attribution(false);
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let parent_id = ClientOrderId::new("O-DIRECT-BATCH-ENTRY");
+    let stop_id = ClientOrderId::new("O-DIRECT-BATCH-STOP");
+    let touched_id = ClientOrderId::new("O-DIRECT-BATCH-TOUCHED");
+    let mut entry = OrderTestBuilder::new(OrderType::Market);
+    entry
+        .instrument_id(instrument_id)
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.00120"))
+        .time_in_force(TimeInForce::Ioc);
+    let mut stop = OrderTestBuilder::new(OrderType::StopLimit);
+    stop.instrument_id(instrument_id)
+        .client_order_id(stop_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.00110"))
+        .price(Price::from("54321.9"))
+        .trigger_price(Price::from("54325.8"))
+        .trigger_type(TriggerType::LastPrice)
+        .reduce_only(true)
+        .time_in_force(TimeInForce::Gtc);
+    let mut touched = OrderTestBuilder::new(OrderType::MarketIfTouched);
+    touched
+        .instrument_id(instrument_id)
+        .client_order_id(touched_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.00100"))
+        .trigger_price(Price::from("58234.7"))
+        .trigger_type(TriggerType::LastPrice)
+        .reduce_only(true)
+        .time_in_force(TimeInForce::Gtc);
+
+    if linked {
+        entry
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![stop_id, touched_id]);
+        stop.contingency_type(ContingencyType::Ouo)
+            .parent_order_id(parent_id)
+            .linked_order_ids(vec![touched_id]);
+        touched
+            .contingency_type(ContingencyType::Ouo)
+            .parent_order_id(parent_id)
+            .linked_order_ids(vec![stop_id]);
+    }
+
+    let orders = [entry.build(), stop.build(), touched.build()];
+    let orders = [&orders[0], &orders[1], &orders[2]];
+    let reports = if let Some(mut ws_client) = ws_client {
+        let reports = ws_client.submit_orders(&client, &orders).await.unwrap();
+        ws_client.disconnect().await.unwrap();
+        reports
+    } else {
+        client.submit_orders(&orders).await.unwrap()
+    };
+
+    let [entry_cloid, stop_cloid, touched_cloid] = orders.map(|order| {
+        client
+            .cached_client_order_id_cloid(&order.client_order_id())
+            .unwrap()
+            .to_hex()
+    });
+
+    assert_eq!(
+        *state.last_exchange_action.lock().await,
+        Some(json!({
+            "type": "order",
+            "grouping": if linked { "normalTpsl" } else { "na" },
+            "orders": [
+                {
+                    "a": 0, "b": true, "p": "0", "s": "0.0012", "r": false,
+                    "t": {"limit": {"tif": "Ioc"}}, "c": entry_cloid
+                },
+                {
+                    "a": 0, "b": false, "p": "54322", "s": "0.0011", "r": true,
+                    "t": {"trigger": {"isMarket": false, "triggerPx": "54326", "tpsl": "sl"}},
+                    "c": stop_cloid
+                },
+                {
+                    "a": 0, "b": false, "p": "57944", "s": "0.001", "r": true,
+                    "t": {"trigger": {"isMarket": true, "triggerPx": "58235", "tpsl": "tp"}},
+                    "c": touched_cloid
+                }
+            ]
+        }))
+    );
+
+    assert_eq!(reports.len(), if linked { 2 } else { 3 });
+    let entry = &reports[0];
+    assert_eq!(entry.client_order_id, Some(parent_id));
+    assert_eq!(entry.venue_order_id, VenueOrderId::from("101"));
+    assert_eq!(entry.order_status, OrderStatus::Filled);
+    assert_eq!(entry.order_type, OrderType::Market);
+    assert_eq!(entry.quantity, Quantity::from("0.00120"));
+    assert_eq!(entry.filled_qty, Quantity::from("0.00120"));
+    assert_eq!(entry.price, None);
+    assert_eq!(entry.trigger_price, None);
+
+    if !linked {
+        let stop = &reports[1];
+        assert_eq!(stop.client_order_id, Some(stop_id));
+        assert_eq!(stop.venue_order_id, VenueOrderId::from("202"));
+        assert_eq!(stop.order_status, OrderStatus::Accepted);
+        assert_eq!(stop.order_type, OrderType::StopLimit);
+        assert_eq!(stop.quantity, Quantity::from("0.00110"));
+        assert_eq!(stop.filled_qty, Quantity::zero(5));
+        assert_eq!(stop.price, Some(Price::from("54322")));
+        assert_eq!(stop.trigger_price, Some(Price::from("54326")));
+    }
+
+    let touched = reports.last().unwrap();
+    assert_eq!(touched.client_order_id, Some(touched_id));
+    assert_eq!(touched.venue_order_id, VenueOrderId::from("303"));
+    assert_eq!(touched.order_status, OrderStatus::Accepted);
+    assert_eq!(touched.order_type, OrderType::MarketIfTouched);
+    assert_eq!(touched.quantity, Quantity::from("0.00100"));
+    assert_eq!(touched.filled_qty, Quantity::zero(5));
+    assert_eq!(touched.price, None);
+    assert_eq!(touched.trigger_price, Some(Price::from("58235")));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_orders_preserves_venue_rejection(
+    #[values(false, true)] websocket: bool,
+) {
+    let state = TestServerState::default();
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {
+            "type": "order",
+            "data": {"statuses": [
+                {"resting": {"oid": 101}},
+                {"error": "Order rejected: insufficient margin"}
+            ]}
+        }
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_test_trade_signer(addr).await;
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let first = make_limit_order("O-BATCH-FIRST");
+    let second = make_limit_order("O-BATCH-REJECTED");
+    let orders = [&first, &second];
+    let response = if let Some(mut ws_client) = ws_client {
+        let response = ws_client.submit_orders(&client, &orders).await;
+        ws_client.disconnect().await.unwrap();
+        response
+    } else {
+        client.submit_orders(&orders).await
+    };
+
+    let error = response.unwrap_err().to_string();
+    assert!(
+        error.contains("Order rejected: insufficient margin"),
+        "{error}"
+    );
+    assert_eq!(
+        state.last_exchange_action.lock().await.as_ref().unwrap()["orders"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+async fn connect_direct_submit_ws(
+    addr: SocketAddr,
+    websocket: bool,
+) -> Option<HyperliquidWebSocketClient> {
+    if !websocket {
+        return None;
+    }
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    client.set_post_timeout(Duration::from_secs(1));
+    client.connect().await.unwrap();
+    Some(client)
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_http_modify_order_uses_cached_cloid_target_without_venue_order_id() {
     let state = TestServerState::default();

@@ -1374,8 +1374,9 @@ the `SIGNIFICANT_FIGURES_5` tick scheme. See Hyperliquid's
 [tick and lot size rules](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
 
 The adapter rounds explicit limit and trigger prices to the significant-figure limit and then
-applies the instrument's decimal cap. It preserves integer prices such as $123,456. Submitted
-fractional prices may shift slightly.
+applies the instrument's decimal cap. It preserves integer prices such as $123,456. Direct HTTP
+and WebSocket submit reports use the explicit limit and trigger prices sent to Hyperliquid.
+
 Set `normalize_prices=False` in `HyperliquidExecutionClientConfig` to control formatting yourself.
 
 If you disable normalization, you can apply the same rounding in your strategy:

@@ -1054,18 +1054,35 @@ impl HyperliquidWebSocketClient {
 
         let payload_bytes = Self::response_bytes(&response);
 
+        let HyperliquidExchangeAction::Order { orders, .. } = action else {
+            unreachable!("constructed an order action");
+        };
+
         // Past the verdict, a build failure is local; defer to WS, never reject
-        let report = signer.build_submit_order_report(
-            instrument_id,
-            client_order_id,
-            order_side,
-            order_type,
-            quantity,
-            time_in_force,
-            price,
-            trigger_price,
-            response,
-        );
+        let report = signer
+            .build_submit_order_report(
+                instrument_id,
+                client_order_id,
+                order_side,
+                order_type,
+                quantity,
+                time_in_force,
+                price,
+                trigger_price,
+                response,
+            )
+            .and_then(|report| {
+                report
+                    .map(|report| {
+                        HyperliquidHttpClient::with_submitted_prices(
+                            report,
+                            &orders[0],
+                            price_precision,
+                        )
+                    })
+                    .transpose()
+            });
+
         Ok(self.resolve_submit_report(report, payload_bytes))
     }
 
@@ -1145,8 +1162,20 @@ impl HyperliquidWebSocketClient {
 
         let payload_bytes = Self::response_bytes(&response);
 
+        let HyperliquidExchangeAction::Order {
+            orders: requests, ..
+        } = action
+        else {
+            unreachable!("constructed an order action");
+        };
+
         // Past the verdict, a build failure is local; defer to WS, never reject
-        let reports = signer.build_submit_orders_reports(orders, grouping, response);
+        let reports = signer.build_submit_orders_reports_with_requests(
+            orders,
+            Some(&requests),
+            grouping,
+            response,
+        );
         Ok(self.resolve_submit_report(reports, payload_bytes))
     }
 

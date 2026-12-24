@@ -4488,15 +4488,14 @@ impl HyperliquidHttpClient {
                 OrderType::StopMarket | OrderType::MarketIfTouched
             ) =>
             {
-                match trigger_price {
-                    Some(tp) => derive_trigger_limit_price(
+                trigger_price.map_or(Decimal::ZERO, |tp| {
+                    derive_trigger_limit_price(
                         tp.as_decimal(),
                         is_buy,
                         price_precision.unwrap_or(2),
                         self.market_order_slippage_bps,
-                    ),
-                    None => Decimal::ZERO,
-                }
+                    )
+                })
             }
             None => return Err(Error::bad_request("Limit orders require a price")),
         };
@@ -4599,24 +4598,31 @@ impl HyperliquidHttpClient {
 
         let response = self.inner.post_action_exec(&action).await?;
 
+        let HyperliquidExchangeAction::Order { orders, .. } = action else {
+            unreachable!("constructed an order action");
+        };
+
         // A single (non-bracket) order should return an actionable status;
         // `None` (a deferred `Tag` child) is unexpected on this HTTP path.
-        self.build_submit_order_report(
-            instrument_id,
-            client_order_id,
-            order_side,
-            order_type,
-            quantity,
-            time_in_force,
-            price,
-            trigger_price,
-            response,
-        )?
-        .ok_or_else(|| {
-            Error::bad_request(
-                "Single-order submission returned no actionable status (deferred trigger child)",
-            )
-        })
+        let report = self
+            .build_submit_order_report(
+                instrument_id,
+                client_order_id,
+                order_side,
+                order_type,
+                quantity,
+                time_in_force,
+                price,
+                trigger_price,
+                response,
+            )?
+            .ok_or_else(|| {
+                Error::bad_request(
+                    "Single-order submission returned no actionable status (deferred trigger child)",
+                )
+            })?;
+
+        Self::with_submitted_prices(report, &orders[0], price_precision)
     }
 
     /// Submit an order using an `OrderAny` object.
@@ -4766,7 +4772,14 @@ impl HyperliquidHttpClient {
         // Submit to exchange using the typed exec endpoint
         let response = self.inner.post_action_exec(&action).await?;
 
-        self.build_submit_orders_reports(orders, grouping, response)
+        let HyperliquidExchangeAction::Order {
+            orders: requests, ..
+        } = action
+        else {
+            unreachable!("constructed an order action");
+        };
+
+        self.build_submit_orders_reports_with_requests(orders, Some(&requests), grouping, response)
     }
 
     /// Parses a Hyperliquid exchange order response for a single-order submit
@@ -4820,26 +4833,41 @@ impl HyperliquidHttpClient {
             order_status,
             account_id,
             ts_init,
+            None,
         )
     }
 
-    /// Parses a Hyperliquid exchange order response into per-order
-    /// [`OrderStatusReport`]s, paired positionally with `orders`.
+    /// Builds [`OrderStatusReport`]s from an HTTP or WebSocket batch submit response.
     ///
-    /// Shared by the HTTP and WebSocket batch-submit paths since the response
-    /// envelope is identical regardless of transport. Deferred `Tag` children
-    /// (for example `waitingForFill`) are elided from the result; those orders
-    /// stay `SUBMITTED` until the user-events stream delivers an `OrderAccepted`
-    /// with the real oid.
+    /// Pass `orders` in submission order. Reports match orders and response
+    /// statuses by position and use the input orders' prices. For grouped
+    /// submissions, reports cover only the matched pairs.
+    /// The result omits deferred `Tag` children such as `waitingForFill`.
+    /// Those orders stay `SUBMITTED` until the user-events stream delivers an
+    /// `OrderAccepted` with the venue order ID.
     ///
     /// # Errors
     ///
-    /// Returns an error if account credentials are missing, the response is
-    /// malformed, an order returned an `error` status, or, for ungrouped
-    /// submissions, the response status count diverges from the order count.
+    /// Returns an error if:
+    /// - The account ID is unset.
+    /// - The response is malformed.
+    /// - The venue rejects the submission or an order.
+    /// - An instrument cannot be resolved.
+    /// - A filled size is invalid.
+    /// - An ungrouped response has a different number of statuses than `orders`.
     pub fn build_submit_orders_reports(
         &self,
         orders: &[&OrderAny],
+        grouping: HyperliquidExchangeGrouping,
+        response: HyperliquidExchangeResponse,
+    ) -> Result<Vec<OrderStatusReport>> {
+        self.build_submit_orders_reports_with_requests(orders, None, grouping, response)
+    }
+
+    pub(crate) fn build_submit_orders_reports_with_requests(
+        &self,
+        orders: &[&OrderAny],
+        requests: Option<&[HyperliquidExchangePlaceOrderRequest]>,
         grouping: HyperliquidExchangeGrouping,
         response: HyperliquidExchangeResponse,
     ) -> Result<Vec<OrderStatusReport>> {
@@ -4866,7 +4894,10 @@ impl HyperliquidHttpClient {
         // The exchange returns statuses in submission order, so pair each order
         // with its status positionally.
         let mut reports = Vec::with_capacity(order_response.statuses.len());
-        for (order, order_status) in orders.iter().zip(order_response.statuses.iter()) {
+
+        for (index, (order, order_status)) in
+            orders.iter().zip(&order_response.statuses).enumerate()
+        {
             if let Some(report) = self.build_status_report(
                 order.instrument_id(),
                 order.client_order_id(),
@@ -4879,6 +4910,7 @@ impl HyperliquidHttpClient {
                 order_status,
                 account_id,
                 ts_init,
+                requests.map(|requests| &requests[index]),
             )? {
                 reports.push(report);
             }
@@ -4908,6 +4940,7 @@ impl HyperliquidHttpClient {
         order_status: &HyperliquidExchangeOrderStatus,
         account_id: AccountId,
         ts_init: UnixNanos,
+        request: Option<&HyperliquidExchangePlaceOrderRequest>,
     ) -> Result<Option<OrderStatusReport>> {
         if matches!(order_status, HyperliquidExchangeOrderStatus::Tag(_)) {
             return Ok(None);
@@ -4976,7 +5009,42 @@ impl HyperliquidHttpClient {
             HyperliquidExchangeOrderStatus::Tag(_) => unreachable!("handled above"),
         };
 
-        Ok(Some(report))
+        match request {
+            Some(request) => {
+                Self::with_submitted_prices(report, request, Some(instrument.price_precision()))
+                    .map(Some)
+            }
+            None => Ok(Some(report)),
+        }
+    }
+
+    pub(crate) fn with_submitted_prices(
+        mut report: OrderStatusReport,
+        request: &HyperliquidExchangePlaceOrderRequest,
+        price_precision: Option<u8>,
+    ) -> Result<OrderStatusReport> {
+        let project = |original: Price, submitted: Decimal| {
+            if original.as_decimal() == submitted {
+                return Ok(original);
+            }
+
+            let precision = price_precision.unwrap_or(original.precision);
+            Price::from_decimal_dp(submitted, precision.max(submitted.scale() as u8)).map_err(|e| {
+                Error::bad_request(format!("Invalid submitted price {submitted}: {e}"))
+            })
+        };
+
+        if let Some(price) = report.price {
+            report.price = Some(project(price, request.price)?);
+        }
+
+        if let (Some(price), HyperliquidExchangeOrderKind::Trigger { trigger }) =
+            (report.trigger_price, &request.kind)
+        {
+            report.trigger_price = Some(project(price, trigger.trigger_px)?);
+        }
+
+        Ok(report)
     }
 
     pub(crate) fn allows_venue_coin(&self, coin: &Ustr) -> bool {
