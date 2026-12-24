@@ -1777,7 +1777,9 @@ pub type BybitTransactionLogResponse = BybitCursorListResponse<BybitTransactionL
 
 /// API key permissions.
 ///
-/// An omitted `Compliance` category stays absent. An empty list indicates no grant.
+/// `FiatBitPay` contains `FaitPayOrder` when the queried, listed, or updated key has Bybit Pay
+/// Orders permission. Omitted list categories default to empty lists. An omitted `Compliance`
+/// category stays absent. An empty list indicates no grant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
@@ -1811,9 +1813,6 @@ pub struct BybitApiKeyPermissions {
     pub nft: Vec<String>,
     #[serde(default)]
     pub affiliate: Vec<String>,
-    // Newer permission buckets. Master-account responses populate them, sub-key
-    // responses typically omit or return empty arrays - both cases deserialize
-    // to an empty `Vec` via `serde(default)`.
     #[serde(default)]
     pub earn: Vec<String>,
     // Bybit uses `"FiatP2P"` - PascalCase rename would emit `"FiatP2p"`.
@@ -2838,23 +2837,34 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_sub_api_keys_response() {
+    #[case::granted("http_get_user_sub_apikeys_bybit_pay.json", true, &["FaitPayOrder"])]
+    #[case::omitted("http_get_user_sub_apikeys.json", false, &[])]
+    fn deserialize_sub_api_keys_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] fiat_bit_pay: &[&str],
+    ) {
         // `readOnly` arrives as a bool here; the masked `"******"` secret
         // collapses to `None` through the `masked_secret` Serde adapter.
-        let json = load_test_json("http_get_user_sub_apikeys.json");
+        let json = load_test_json(fixture);
         let response: BybitSubApiKeysResponse =
             serde_json::from_str(&json).expect("parse sub apikeys");
         assert_eq!(response.result.keys.len(), 1);
         let key = &response.result.keys[0];
         let debug = format!("{key:?}");
 
-        assert!(!key.read_only);
+        assert_eq!(key.read_only, read_only);
         assert_eq!(key.secret, None);
         assert_eq!(key.key_type, BybitApiKeyType::Hmac);
         assert_eq!(key.flag, "hmac");
         assert_eq!(key.deadline_day, Some(21));
         assert_eq!(key.permissions.contract_trade, vec!["Order", "Position"]);
         assert_eq!(key.permissions.spot, vec!["SpotTrade"]);
+        assert_eq!(
+            key.permissions.wallet,
+            vec!["AccountTransfer", "SubMemberTransferList"]
+        );
+        assert_eq!(key.permissions.fiat_bit_pay, fiat_bit_pay);
         assert!(key.permissions.earn.is_empty());
         assert_eq!(key.permissions.compliance, None);
         assert_eq!(response.result.next_page_cursor.as_deref(), Some(""));
@@ -2865,17 +2875,27 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_update_sub_api_response() {
-        let json = load_test_json("http_post_user_update_sub_api.json");
+    #[case::empty("http_post_user_update_sub_api_bybit_pay.json", true, &[])]
+    #[case::omitted("http_post_user_update_sub_api.json", false, &["AccountTransfer"])]
+    fn deserialize_update_sub_api_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] wallet: &[&str],
+    ) {
+        let json = load_test_json(fixture);
         let response: BybitUpdateSubApiResponse =
             serde_json::from_str(&json).expect("parse update sub api");
         let debug = format!("{:?}", response.result);
 
-        assert!(!response.result.read_only);
+        assert_eq!(response.result.read_only, read_only);
         assert_eq!(response.result.secret, None);
         assert_eq!(response.result.ips, vec!["*"]);
         assert_eq!(response.result.permissions.spot, vec!["SpotTrade"]);
-        assert_eq!(response.result.permissions.wallet, vec!["AccountTransfer"]);
+        assert_eq!(response.result.permissions.wallet, wallet);
+        assert_eq!(
+            response.result.permissions.fiat_bit_pay,
+            Vec::<String>::new()
+        );
         assert_eq!(response.result.permissions.compliance, None);
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: None"));

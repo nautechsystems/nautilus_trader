@@ -1006,17 +1006,19 @@ pub struct BybitTradeHistoryParams {
 /// Serialization omits unset categories and preserves explicit empty arrays.
 /// See [`crate::http::models::BybitApiKeyPermissions`] for response permissions.
 ///
-/// The field set is the superset of the master and sub-account permission
-/// tables. Buckets that only appear for master-account keys (`FiatP2P`,
-/// `FiatBybitPay`, `FiatBitPay`, `FiatConvertBroker`, `BitCard`, `ByXPost`)
-/// must not be set when calling `POST /v5/user/update-sub-api`; callers are
-/// expected to only populate the buckets documented for the endpoint being
-/// invoked.
+/// Callers set only the categories documented for the endpoint. With [`BybitUpdateSubApiParams`],
+/// follow the [subaccount request parameters](https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey#request-parameters)
+/// and include any other permissions to retain. For self-updates, the signing key needs Account
+/// Transfer or Sub Member Transfer permission.
 ///
-/// `Compliance` applies to Bybit Global read-write master keys. An unset `compliance` field
-/// is omitted from the request. When changing other permission categories, include the current
-/// list to retain the grant. An empty list revokes it. Revoke the grant before switching the key
-/// to read-only. Omit `permissions` on [`BybitUpdateMasterApiParams`] to leave permissions unchanged.
+/// Bybit Pay Orders applies to standard subaccounts (`memberType=1` in the subaccount list)
+/// whose master UID is on the Bybit Pay allowlist. Set `read_only(true)` to send `readOnly=1` and
+/// use `FiatBitPay` with `["FaitPayOrder"]` to grant the permission or `[]` to revoke it.
+///
+/// `Compliance` applies to Bybit Global read-write master keys. When changing other permission
+/// categories, include the current list to retain the grant. An empty list revokes it. Revoke the
+/// grant before switching the key to read-only. Omit `permissions` on [`BybitUpdateMasterApiParams`]
+/// to leave permissions unchanged.
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey>
@@ -1199,6 +1201,42 @@ mod tests {
 
         params.zeroize();
         assert!(params.api_key.is_none());
+    }
+
+    #[rstest]
+    #[case::grant(
+        Some(vec!["FaitPayOrder".to_string()]),
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"], "FiatBitPay": ["FaitPayOrder"]}),
+    )]
+    #[case::revoke(
+        Some(vec![]),
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"], "FiatBitPay": []}),
+    )]
+    #[case::omitted(
+        None,
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"]}),
+    )]
+    fn test_update_sub_api_serializes_fiat_bit_pay(
+        #[case] fiat_bit_pay: Option<Vec<String>>,
+        #[case] expected_permissions: serde_json::Value,
+    ) {
+        let permissions = BybitApiKeyPermissionUpdate {
+            spot: Some(vec!["SpotTrade".to_string()]),
+            wallet: Some(vec!["AccountTransfer".to_string()]),
+            fiat_bit_pay,
+            ..Default::default()
+        };
+
+        let params = BybitUpdateSubApiParamsBuilder::default()
+            .read_only(true)
+            .permissions(permissions)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            json!({"readOnly": 1, "permissions": expected_permissions}),
+        );
     }
 
     #[rstest]
