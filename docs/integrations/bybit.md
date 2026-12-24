@@ -202,7 +202,9 @@ Environment variables: `BYBIT_DEMO_API_KEY`, `BYBIT_DEMO_API_SECRET`
 :::warning
 **Demo environment limitations**:
 
-- The WebSocket Trade API is **not supported** for demo trading. NautilusTrader automatically uses the HTTP REST API for order operations in demo mode, including order lists, batch modifies, and batch cancels, which are sent as individual requests.
+- Bybit Demo supports order entry over REST only. NautilusTrader ignores `base_url_ws_trade` in
+  Demo and sends order operations over REST, including order lists, batch modifies, and batch
+  cancels as individual requests. See [Demo Trading Service](https://bybit-exchange.github.io/docs/v5/demo#domain).
 - The `execution.fast` private channel is **not supported**. Setting `use_ws_execution_fast=True` in demo mode is rejected; use the standard execution stream.
 - Native TP/SL and option params (`order_iv`, `mmp`) on new orders work in demo via the HTTP create-order endpoint.
 - The custom TP/SL trigger prices `tp_trigger_price` and `sl_trigger_price` are not supported in demo (orders
@@ -586,8 +588,13 @@ requires an account initial margin rate of at most 100% after the switch. Invers
 their settlement asset to be enabled as collateral. See
 [Bybit's margin mode requirements](https://www.bybit.com/en/help-center/article/Differences-Between-the-Margin-Modes-Under-the-Unified-Trading-Account).
 
-In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
-Rust execution client config. Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
+The Rust execution config exposes the `futures_leverages` and `position_mode` maps. The Python
+constructor leaves both unset. Use Nautilus symbols such as `BTCUSDT-LINEAR` as keys. At startup,
+the adapter attempts these settings for Linear and Inverse entries. It uses the same leverage for
+both sides and logs rejected leverage and position mode requests without failing startup.
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages`.
+Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
 returns empty strings for position-level leverage, initial and maintenance margin, and liquidation price.
 Monitor the account maintenance margin rate for liquidation risk.
 
@@ -617,13 +624,15 @@ to check `spotHedgingQty` for each coin.
 
 #### Hedge mode (BothSides)
 
-Bybit only accepts Both Sides mode on USDT linear perpetuals. Configure the position mode at Bybit. Then pass
-`position_idx` through the order `params`. Use `1` for the long side or `2` for the short side. Use `0` or
-omit the parameter for one-way mode.
+Enable hedge mode for the instrument at Bybit before passing `position_idx` through order `params`.
+Use `1` for the long side or `2` for the short side. In one-way mode, use `0` or omit the parameter
+when no Rust `position_mode` entry supplies a different default. See Bybit's contract and account
+requirements in [Switch Position Mode](https://bybit-exchange.github.io/docs/v5/position/position-mode)
+and the order parameters in [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order#request-parameters).
 
-Bybit documents these values in the V5 [switch position mode](https://bybit-exchange.github.io/docs/v5/position/position-mode)
-and [place order](https://bybit-exchange.github.io/docs/v5/order/create-order#request-parameters)
-APIs.
+Without an explicit `position_idx`, the adapter derives it from the Rust `position_mode` entry when
+present, even if the switch request failed. Confirm the venue's position mode before relying on
+the derived index.
 
 Orders and reports with `positionIdx=0` (one-way / Merged Single mode) carry no venue position ID. For
 hedge-mode indexes `1` and `2`, the adapter maps reports to venue position IDs ending in `-LONG` and `-SHORT`.
@@ -1011,14 +1020,15 @@ This can result in significant interest costs if left unattended.
 
 ### Automatic repayment (recommended)
 
-The execution client can automatically repay spot margin borrows after BUY orders fully fill
-on Spot instruments. This feature is disabled by default, so set
-`auto_repay_spot_borrows=True` to opt in.
+Set `auto_repay_spot_borrows=True` to enable automatic repayment after tracked Spot BUY orders
+fully fill. Keep `use_ws_execution_fast=False` so the client subscribes to the standard `execution`
+channel that triggers repayment.
 
 **How it works**:
 
-1. When a Spot BUY order fully fills on the standard `execution` channel, the execution client
-   attempts to repay the base coin borrow.
+1. On a full fill, the execution client attempts to repay the base coin borrow. With the standard
+   stream selected, REST fill recovery can also trigger repayment for a tracked quote-quantity
+   Spot market BUY order.
 1. The repayment is capped at the lesser of the outstanding borrow and the base quantity acquired
    across the order's executions.
 1. The execution client uses Bybit's converting repay endpoint to cover base-denominated trading
@@ -1035,12 +1045,13 @@ submits it. After restoring such an order, check the outstanding borrow before r
 
 ```python
 from nautilus_trader.adapters.bybit import BybitExecutionClientConfig
+from nautilus_trader.adapters.bybit import BybitProductType
 
 config = BybitExecutionClientConfig(
     api_key="YOUR_API_KEY",
     api_secret="YOUR_API_SECRET",
     product_types=[BybitProductType.SPOT],
-    auto_repay_spot_borrows=True,  # Opt in; default is False
+    auto_repay_spot_borrows=True,
 )
 ```
 
@@ -1063,6 +1074,8 @@ minutes 31 seconds past the hour.
 - Bybit documents the endpoint restrictions and result statuses in
   [Manual Repay](https://bybit-exchange.github.io/docs/v5/account/repay) and
   [Manual Repay Without Asset Conversion](https://bybit-exchange.github.io/docs/v5/account/no-convert-repay).
+- Automatic repayment in Demo is unverified. Bybit omits both repayment endpoints from its
+  [Demo API list](https://bybit-exchange.github.io/docs/v5/demo#available-api-list).
 - Manual borrowing is still required before opening short positions unless auto-borrow is enabled
   on your Bybit account. See [Manual margin operations](#manual-margin-operations).
 
@@ -1414,9 +1427,15 @@ For complete details on Bybit's fee structure and currency rules, refer to:
 
 ## Configuration
 
-The product types for each client must be specified in the configurations.
+Both clients use `[BybitProductType.LINEAR]` when `product_types` is omitted or empty. The Python
+config constructors and Rust client constructors reject duplicate product types. For execution,
+validation also covers `load_ids` and the fast execution restrictions below. The Python execution
+config constructor validates the `smp_type` string as well.
 
 ### Data client configuration options
+
+The data client uses public WebSockets and unsigned REST market requests. It can run without
+API credentials.
 
 | Option                             | Default    | Description                                                                                                     |
 | ---------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------- |
@@ -1426,14 +1445,14 @@ The product types for each client must be specified in the configurations.
 | `api_secret`                       | `None`     | API secret; loaded from the matching environment variable when omitted.                                         |
 | `base_url_http`                    | `None`     | Override for the REST base URL.                                                                                 |
 | `base_url_ws_public`               | `None`     | Override for the public WebSocket URL.                                                                          |
-| `base_url_ws_private`              | `None`     | Override for the private WebSocket URL.                                                                         |
+| `base_url_ws_private`              | `None`     | Unused by the data client.                                                                                      |
 | `proxy_url`                        | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                           |
 | `http_timeout_secs`                | `60`       | Timeout (seconds) for REST requests.                                                                            |
 | `max_retries`                      | `3`        | Maximum retry attempts for REST reads.                                                                          |
 | `retry_delay_initial_ms`           | `1,000`    | Initial retry delay for REST reads (milliseconds).                                                              |
 | `retry_delay_max_ms`               | `10,000`   | Maximum retry delay for REST reads (milliseconds).                                                              |
 | `heartbeat_interval_secs`          | `20`       | Interval (seconds) between WebSocket heartbeats.                                                                |
-| `recv_window_ms`                   | `5,000`    | Receive window (milliseconds) for signed REST requests.                                                         |
+| `recv_window_ms`                   | `5,000`    | Receive window in milliseconds. Unused because the data client sends unsigned requests.                         |
 | `update_instruments_interval_mins` | `60`       | Interval (minutes) between background instrument refreshes. `0` disables periodic refresh.                      |
 | `instrument_status_poll_secs`      | `60`       | Interval (seconds) between polls for subscribed instrument definitions and statuses. `0` disables polling.      |
 | `book_snapshot_timeout_secs`       | `10`       | Initial, reconnect, and recovery snapshot wait; `0` disables it.                                                |
@@ -1450,7 +1469,7 @@ The product types for each client must be specified in the configurations.
 | `api_secret`                | `None`     | API secret; loaded from the matching environment variable when omitted.                                                      |
 | `base_url_http`             | `None`     | Override for the REST base URL.                                                                                              |
 | `base_url_ws_private`       | `None`     | Override for the private WebSocket base URL.                                                                                 |
-| `base_url_ws_trade`         | `None`     | Override for the trade WebSocket base URL.                                                                                   |
+| `base_url_ws_trade`         | `None`     | Trade WebSocket URL override for Mainnet and Testnet.                                                                        |
 | `proxy_url`                 | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                                        |
 | `http_timeout_secs`         | `60`       | REST request timeout and total cancel-all confirmation deadline (seconds).                                                   |
 | `max_retries`               | `3`        | Maximum retry attempts for REST reads.                                                                                       |
@@ -1459,9 +1478,9 @@ The product types for each client must be specified in the configurations.
 | `heartbeat_interval_secs`   | `20`       | Interval (seconds) between WebSocket heartbeats.                                                                             |
 | `auth_timeout_secs`         | `None`     | Optional WebSocket authentication timeout (seconds).                                                                         |
 | `recv_window_ms`            | `5,000`    | Receive window (milliseconds) for signed REST and trade WebSocket requests.                                                  |
-| `account_id`                | `None`     | Optional account ID associated with this client.                                                                             |
+| `account_id`                | `None`     | Nautilus account ID used by the factory. The factory defaults to `BYBIT-001`.                                                |
 | `use_spot_position_reports` | `False`    | Report Spot wallet balances as positions for scoped requests; bulk reports omit Spot (no pair attribution).                  |
-| `auto_repay_spot_borrows`   | `False`    | Automatically repay tracked Spot margin borrows after BUY orders fully fill on the standard execution channel.               |
+| `auto_repay_spot_borrows`   | `False`    | Automatically repay Spot margin borrows after tracked BUY orders fully fill. Keep `use_ws_execution_fast=False`.             |
 | `use_ws_execution_fast`     | `False`    | Use `execution.fast` instead of `execution`; derives non-authoritative commissions. Rejected in demo mode and with `OPTION`. |
 | `margin_mode`               | `None`     | Unified margin mode setting for the account.                                                                                 |
 | `smp_type`                  | `None`     | Self-match prevention sent on every order. See [SMP](#self-match-prevention).                                                |
@@ -1471,15 +1490,16 @@ The product types for each client must be specified in the configurations.
 The compiled default is Sockudo when the `transport-sockudo` Cargo feature is enabled and
 Tungstenite otherwise.
 
+Direct Rust construction with `BybitExecutionClient::new(core, config)` always uses `core.account_id`.
+
 Use `BybitDataClientConfig` with `BybitDataClientFactory` and `BybitExecutionClientConfig` with
 `BybitExecutionClientFactory`. The current Python examples show the complete
 `LiveNode.builder(...)` configuration for data and execution clients.
 
 ### API credentials
 
-There are two options for supplying your credentials to the Bybit clients.
-Either pass the corresponding `api_key` and `api_secret` values to the configuration objects, or
-set the following environment variables:
+The execution client requires an API key and secret. Set `api_key` and `api_secret` in the client
+config or use the environment variables for your selected environment.
 
 For Bybit live clients, you can set:
 
@@ -1500,8 +1520,10 @@ For Bybit testnet clients, you can set:
 We recommend using environment variables to manage your credentials.
 :::
 
-When starting the trading node, you'll receive immediate confirmation of whether your
-credentials are valid and have trading permissions.
+At startup, the execution client queues WebSocket authentication and private subscription requests,
+and reads the account state over signed REST. Startup can complete before Bybit acknowledges the
+WebSocket requests. Trade WebSocket order commands wait for authentication before sending. Check
+your key's permissions for the trading operations you intend to use.
 
 ## Contributing
 
