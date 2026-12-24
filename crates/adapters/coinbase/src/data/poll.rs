@@ -341,7 +341,8 @@ pub(crate) fn emit_deriv_updates(
                 let next_funding = details
                     .funding_time
                     .as_deref()
-                    .and_then(|ts| crate::http::parse::parse_rfc3339_timestamp(ts).ok());
+                    .and_then(|ts| crate::http::parse::parse_rfc3339_timestamp(ts).ok())
+                    .filter(|&ts| ts > ts_now);
                 let interval = details
                     .funding_interval
                     .as_deref()
@@ -437,21 +438,28 @@ mod tests {
     }
 
     #[rstest]
-    fn test_emit_deriv_updates_sends_index_and_funding() {
-        let mut product = perp_product();
-        let details = product.future_product_details.as_mut().unwrap();
-        // The shared future fixture leaves funding fields off the PERP row
-        // because Coinbase only returns them when a contract is live; seed
-        // the minimum needed for this test so both event paths exercise
-        // the full build + send sequence.
-        details.index_price = Some("79190.103206".to_string());
-        details.funding_rate = "0.000004".to_string();
-        details.funding_time = Some("2026-04-22T15:00:00Z".to_string());
-        details.funding_interval = Some("3600s".to_string());
+    #[case::past(Some("2026-04-22T14:59:59.999999999Z"), None)]
+    #[case::equal(Some("2026-04-22T15:00:00Z"), None)]
+    #[case::future(
+        Some("2026-04-22T15:00:00.000000001Z"),
+        Some(1_776_870_000_000_000_001)
+    )]
+    #[case::absent(None, None)]
+    #[case::invalid(Some("not-a-timestamp"), None)]
+    fn test_emit_deriv_updates_sends_index_and_funding(
+        #[case] funding_time: Option<&str>,
+        #[case] next_funding_ns: Option<u64>,
+    ) {
+        let mut product = seeded_perp_product();
+        product
+            .future_product_details
+            .as_mut()
+            .unwrap()
+            .funding_time = funding_time.map(str::to_string);
 
-        let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
+        let instrument_id = perp_id();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let ts = UnixNanos::default();
+        let ts = UnixNanos::from("2026-04-22T15:00:00Z");
 
         emit_deriv_updates(instrument_id, &product, true, true, ts, &tx.into());
 
@@ -475,11 +483,16 @@ mod tests {
             Decimal::from_str_exact("79190.103206").unwrap()
         );
 
+        assert_eq!(ip.ts_event, ts);
+        assert_eq!(ip.ts_init, ts);
+
         let fr = got_funding.expect("funding update emitted");
         assert_eq!(fr.instrument_id, instrument_id);
         assert_eq!(fr.rate, Decimal::from_str_exact("0.000004").unwrap());
         assert_eq!(fr.interval, Some(60));
-        assert!(fr.next_funding_ns.is_some());
+        assert_eq!(fr.next_funding_ns, next_funding_ns.map(UnixNanos::from));
+        assert_eq!(fr.ts_event, ts);
+        assert_eq!(fr.ts_init, ts);
     }
 
     #[rstest]

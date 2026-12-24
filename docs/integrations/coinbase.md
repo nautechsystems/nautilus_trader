@@ -407,16 +407,18 @@ to that range, so filtering can leave fewer trades within the original bounds. S
 
 ### Funding rates
 
-The adapter polls the public REST `/market/products/{id}` endpoint at
-`derivatives_poll_interval_secs` (default 15 s) and emits a
-`FundingRateUpdate` from the FCM `future_product_details` payload when
-`funding_rate` is present. The funding interval is parsed from the
-`funding_interval` field (typically `"3600s"`, hourly funding) and the next
-funding timestamp from `funding_time`. Coinbase Advanced Trade does not
-publish `funding_rate` on the WebSocket `ticker` channel, so REST polling
-is the only live source.
+The adapter polls the public REST `/market/products/{id}` endpoint at `derivatives_poll_interval_secs`
+(default 15 s). It emits a [`FundingRateUpdate`](../concepts/data/funding_rate_update.md) when
+`funding_rate` in the FCM `future_product_details` payload parses as a decimal.
 
-Historical funding rate requests are not implemented.
+The update can include two optional fields.
+
+- `interval` comes from `funding_interval` in minutes. For example, `"3600s"` becomes 60.
+- `next_funding_ns` is set only when `funding_time` parses as an RFC 3339 timestamp strictly
+  later than the update's `ts_event` (poll time).
+
+Coinbase Advanced Trade does not publish `funding_rate` on the WebSocket `ticker` channel, so REST
+polling is the only live source. Historical funding rate requests are not implemented.
 
 ### Instrument status
 

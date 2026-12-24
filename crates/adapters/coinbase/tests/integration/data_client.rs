@@ -77,7 +77,7 @@ use nautilus_live::{
     node::{LiveNode, LiveNodeHandle},
 };
 use nautilus_model::{
-    data::{Bar, BarType, Data, QuoteTick, TradeTick},
+    data::{Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, QuoteTick, TradeTick},
     enums::{AggressorSide, BookType},
     identifiers::{ClientId, InstrumentId, TraderId},
     instruments::Instrument,
@@ -213,20 +213,7 @@ async fn handle_product(
         product["product_type"] = json!("UNKNOWN_PRODUCT_TYPE");
         Json(product).into_response()
     } else if product_id == "BIP-20DEC30-CDE" {
-        // Return a perpetual payload with the derivatives fields the poll
-        // manager reads. The shared future fixture has two products and
-        // doesn't populate funding fields on the PERP row, so splice in
-        // explicit values the tests assert against.
-        let payload = load_json("http_products_future.json");
-        let mut product = payload["products"][0].clone();
-        if let Some(details) = product.get_mut("future_product_details") {
-            details["index_price"] = json!("79190.103206");
-            details["funding_rate"] = json!("0.000004");
-            details["funding_time"] = json!("2026-04-22T15:00:00Z");
-            details["funding_interval"] = json!("3600s");
-        }
-
-        Json(product).into_response()
+        Json(perpetual_poll_product("2026-04-22T15:00:00Z")).into_response()
     } else {
         (
             axum::http::StatusCode::NOT_FOUND,
@@ -234,6 +221,17 @@ async fn handle_product(
         )
             .into_response()
     }
+}
+
+fn perpetual_poll_product(funding_time: &str) -> Value {
+    let payload = load_json("http_products_future.json");
+    let mut product = payload["products"][0].clone();
+    let details = &mut product["future_product_details"];
+    details["index_price"] = json!("79190.103206");
+    details["funding_rate"] = json!("0.000004");
+    details["funding_time"] = json!(funding_time);
+    details["funding_interval"] = json!("3600s");
+    product
 }
 
 async fn handle_candles(
@@ -3530,6 +3528,29 @@ async fn expect_poll_request(
         .expect("product request channel closed")
 }
 
+async fn receive_index_and_funding(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> (IndexPriceUpdate, FundingRateUpdate) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut index = None;
+        let mut funding = None;
+
+        loop {
+            match rx.recv().await.expect("data channel closed") {
+                DataEvent::Data(Data::IndexPrice(update)) => index = Some(update),
+                DataEvent::Data(Data::FundingRate(update)) => funding = Some(update),
+                _ => {}
+            }
+
+            if let (Some(index), Some(funding)) = (index, funding) {
+                break (index, funding);
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for index price and funding rate")
+}
+
 async fn assert_poll_stops(
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     message: &str,
@@ -3619,7 +3640,20 @@ async fn test_data_client_derivatives_subscription_eligibility(#[case] funding: 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
-    let (addr, release, mut requests) = start_stalled_poll_server(TestServerState::default()).await;
+    let now = Timestamp::now();
+    let next_funding = now.checked_add(Duration::from_secs(3600)).unwrap();
+    let elapsed_funding_time = now.checked_sub(Duration::from_secs(3600)).unwrap();
+
+    let state = TestServerState {
+        product_response: Some((
+            "BIP-20DEC30-CDE",
+            perpetual_poll_product(&next_funding.to_string()),
+        )),
+        product_response_once: Some((1, perpetual_poll_product(&elapsed_funding_time.to_string()))),
+        ..TestServerState::default()
+    };
+
+    let (addr, release, mut requests) = start_stalled_poll_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
@@ -3635,30 +3669,28 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
         .subscribe_funding_rates(subscribe_funding_cmd(instrument_id))
         .unwrap();
 
-    let (ip, fr) = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut index = None;
-        let mut funding = None;
+    // The first poll may snapshot its flags before the second subscription is registered
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
+    expect_poll_request(&mut requests).await;
 
-        loop {
-            tokio::select! {
-                request = requests.recv() => {
-                    request.expect("product request channel closed");
-                    release.add_permits(1);
-                }
-                event = rx.recv() => match event.expect("data channel closed") {
-                    DataEvent::Data(Data::IndexPrice(ip)) => index = Some(ip),
-                    DataEvent::Data(Data::FundingRate(fr)) => funding = Some(fr),
-                    _ => {}
-                }
-            }
+    while rx.try_recv().is_ok() {}
 
-            if let (Some(ip), Some(fr)) = (index, funding) {
-                break (ip, fr);
-            }
-        }
-    })
-    .await
-    .expect("timeout waiting for index price and funding rate");
+    release.add_permits(1);
+    let (elapsed_index, elapsed_funding) = receive_index_and_funding(&mut rx).await;
+
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
+    let (ip, fr) = receive_index_and_funding(&mut rx).await;
+
+    assert_eq!(elapsed_index.instrument_id, instrument_id);
+    assert_eq!(elapsed_index.value.as_decimal().to_string(), "79190.103206");
+    assert_eq!(elapsed_funding.instrument_id, instrument_id);
+    assert_eq!(elapsed_funding.rate.to_string(), "0.000004");
+    assert_eq!(elapsed_funding.interval, Some(60));
+    assert_eq!(elapsed_funding.next_funding_ns, None);
+    assert_eq!(elapsed_funding.ts_event, elapsed_index.ts_event);
+    assert_eq!(elapsed_funding.ts_init, elapsed_index.ts_init);
 
     assert_eq!(ip.instrument_id, instrument_id);
     assert_eq!(
@@ -3670,10 +3702,7 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
     assert_eq!(fr.instrument_id, instrument_id);
     assert_eq!(fr.rate.to_string(), "0.000004");
     assert_eq!(fr.interval, Some(60));
-    assert_eq!(
-        fr.next_funding_ns,
-        Some(UnixNanos::from("2026-04-22T15:00:00Z"))
-    );
+    assert_eq!(fr.next_funding_ns, Some(UnixNanos::from(next_funding)));
 
     // Park the next request so the watch starts with a known in-flight poll
     expect_poll_request(&mut requests).await;
@@ -3697,6 +3726,9 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_derivatives_poll_skips_foreign_product_and_resumes() {
+    let next_funding = Timestamp::now()
+        .checked_add(Duration::from_secs(3600))
+        .unwrap();
     let products = load_json("http_products_future.json");
     let mut foreign_product = products["products"][1].clone();
     assert_eq!(foreign_product["product_id"], "BIT-24APR26-CDE");
@@ -3709,6 +3741,10 @@ async fn test_data_client_derivatives_poll_skips_foreign_product_and_resumes() {
     let (product_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
 
     let state = TestServerState {
+        product_response: Some((
+            "BIP-20DEC30-CDE",
+            perpetual_poll_product(&next_funding.to_string()),
+        )),
         product_response_once: Some((1, foreign_product)),
         product_requests: Some(product_requests),
         ..TestServerState::default()
@@ -3758,24 +3794,7 @@ async fn test_data_client_derivatives_poll_skips_foreign_product_and_resumes() {
 
     release.add_permits(1);
 
-    let (index, funding) = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut index = None;
-        let mut funding = None;
-
-        loop {
-            match rx.recv().await.expect("data channel closed") {
-                DataEvent::Data(Data::IndexPrice(update)) => index = Some(update),
-                DataEvent::Data(Data::FundingRate(update)) => funding = Some(update),
-                _ => {}
-            }
-
-            if let (Some(index), Some(funding)) = (index, funding) {
-                break (index, funding);
-            }
-        }
-    })
-    .await
-    .expect("timeout waiting for both updates from the matching poll");
+    let (index, funding) = receive_index_and_funding(&mut rx).await;
 
     client.disconnect().await.unwrap();
 
@@ -3785,10 +3804,7 @@ async fn test_data_client_derivatives_poll_skips_foreign_product_and_resumes() {
     assert_eq!(funding.instrument_id, instrument_id);
     assert_eq!(funding.rate.to_string(), "0.000004");
     assert_eq!(funding.interval, Some(60));
-    assert_eq!(
-        funding.next_funding_ns,
-        Some(UnixNanos::from("2026-04-22T15:00:00Z"))
-    );
+    assert_eq!(funding.next_funding_ns, Some(UnixNanos::from(next_funding)));
     assert_eq!(funding.ts_event, index.ts_event);
     assert_eq!(funding.ts_init, index.ts_init);
 }
