@@ -1767,6 +1767,12 @@ impl TimeBarAggregator {
         &self.time_zone
     }
 
+    /// Returns the origin offset used to align bar boundaries.
+    #[must_use]
+    pub(crate) fn time_bars_origin_offset(&self) -> Option<SignedDuration> {
+        self.time_bars_origin_offset
+    }
+
     /// Sets the clock for the aggregator (internal method).
     pub fn set_clock_internal(&mut self, clock: Rc<RefCell<dyn Clock>>) {
         self.clock = clock;

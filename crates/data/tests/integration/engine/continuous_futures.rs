@@ -19,9 +19,12 @@ use nautilus_model::enums::BarIntervalType;
 use super::*;
 
 #[rstest]
+#[case::default_alignment(0)]
+#[case::origin_offset(250_000_000)]
 fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[case] offset_ns: u64,
 ) {
     let _ = stub_msgbus;
     let clock = data_engine_clock_at(14_000_000_000);
@@ -42,23 +45,28 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
     );
     let bar_type = BarType::from("ES.GLBX-1-SECOND-LAST-INTERNAL");
     let parent_id = UUID4::new();
-    let params = params_from_json(json!({
+    let mut params = json!({
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
         "continuous_future_transitions": [{
-            "transition_time_ns": 11_500_000_000_u64,
+            "transition_time_ns": 11_500_000_000_u64 + offset_ns,
             "pre_instrument_id": pre_id.to_string(),
             "post_instrument_id": post_id.to_string(),
             "pre_price": "100.00",
             "post_price": "95.00"
         }]
-    }));
+    });
+
+    if offset_ns != 0 {
+        params["origin_offset"] = json!(offset_ns);
+    }
+    let params = params_from_json(params);
     let (handler, saver) = get_response_saving_handler::<BarsResponse>(None);
     msgbus::register_response_handler(&parent_id, handler);
 
     let request = RequestBars::new(
         bar_type,
-        Some(UnixNanos::from(10_500_000_000).to_datetime_utc()),
-        Some(UnixNanos::from(12_000_000_000).to_datetime_utc()),
+        Some(UnixNanos::from(10_500_000_000 + offset_ns).to_datetime_utc()),
+        Some(UnixNanos::from(12_000_000_000 + offset_ns).to_datetime_utc()),
         None,
         Some(client_id),
         parent_id,
@@ -70,8 +78,8 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         .unwrap();
     let child = recorded_trades_request(&recorder, 0);
     let trades = vec![
-        make_trade(pre_id, "100.00", 2, "pre-open", 10_500_000_000),
-        make_trade(pre_id, "101.00", 3, "pre-close", 11_000_000_000),
+        make_trade(pre_id, "100.00", 2, "pre-open", 10_500_000_000 + offset_ns),
+        make_trade(pre_id, "101.00", 3, "pre-close", 11_000_000_000 + offset_ns),
     ];
     engine.response(DataResponse::Trades(TradesResponse::new(
         child.request_id,
@@ -80,7 +88,7 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         trades,
         None,
         None,
-        UnixNanos::from(11_000_000_000),
+        UnixNanos::from(11_000_000_000 + offset_ns),
         child.params,
     )));
     assert_eq!(cache.borrow().bars(&bar_type), None);
@@ -93,11 +101,17 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         Price::from("95.00"),
         Price::from("96.00"),
         Quantity::from(5),
-        UnixNanos::from(11_000_000_000),
-        UnixNanos::from(11_000_000_000),
+        UnixNanos::from(11_000_000_000 + offset_ns),
+        UnixNanos::from(11_000_000_000 + offset_ns),
     );
     let child = recorded_trades_request(&recorder, 1);
-    let trade = make_trade(post_id, "98.00", 5, "post-first", 12_000_000_000);
+    let trade = make_trade(
+        post_id,
+        "98.00",
+        5,
+        "post-first",
+        12_000_000_000 + offset_ns,
+    );
     engine.response_envelope(DataResponseEnvelope::new(
         DataResponse::Trades(TradesResponse::new(
             child.request_id,
@@ -106,7 +120,7 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
             vec![trade],
             None,
             None,
-            UnixNanos::from(12_000_000_000),
+            UnixNanos::from(12_000_000_000 + offset_ns),
             child.params.clone(),
         )),
         false,
@@ -115,7 +129,7 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
     assert_eq!(cache.borrow().bars(&bar_type), Some(vec![first]));
     assert_eq!(saver.get_messages().len(), 0);
 
-    let trade = make_trade(post_id, "99.00", 7, "post-last", 12_000_000_000);
+    let trade = make_trade(post_id, "99.00", 7, "post-last", 12_000_000_000 + offset_ns);
     engine.response(DataResponse::Trades(TradesResponse::new(
         child.request_id,
         client_id,
@@ -123,7 +137,7 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         vec![trade],
         None,
         None,
-        UnixNanos::from(12_000_000_000),
+        UnixNanos::from(12_000_000_000 + offset_ns),
         child.params,
     )));
 
@@ -134,8 +148,8 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         Price::from("98.00"),
         Price::from("99.00"),
         Quantity::from(12),
-        UnixNanos::from(12_000_000_000),
-        UnixNanos::from(12_000_000_000),
+        UnixNanos::from(12_000_000_000 + offset_ns),
+        UnixNanos::from(12_000_000_000 + offset_ns),
     );
     let responses = saver.get_messages();
     assert_eq!(cache.borrow().bars(&bar_type), Some(vec![last, first]));
@@ -1624,9 +1638,12 @@ fn test_subscribe_continuous_future_bars_external_uses_bar_source(
 }
 
 #[rstest]
+#[case::default_alignment(0)]
+#[case::origin_offset(250_000_000)]
 fn test_continuous_future_time_bar_close_order_matches_actual_source(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[case] offset_ns: u64,
 ) {
     let _ = stub_msgbus;
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -1634,7 +1651,7 @@ fn test_continuous_future_time_bar_close_order_matches_actual_source(
     let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let start = UnixNanos::from(3_500_000_000);
-    let close = UnixNanos::from(4_000_000_000);
+    let close = UnixNanos::from(4_000_000_000 + offset_ns);
     clock.borrow_mut().set_time(start);
 
     let config = DataEngineConfig {
@@ -1661,7 +1678,16 @@ fn test_continuous_future_time_bar_close_order_matches_actual_source(
     );
     let bar_fed = BarType::from("ES.GLBX-1-SECOND-LAST-INTERNAL@1-SECOND-EXTERNAL");
     let tick_fed = BarType::from("ES.GLBX-2-SECOND-LAST-INTERNAL@1-SECOND-INTERNAL");
-    let params = continuous_future_transitions_params(5_000_000_000, pre_id, post_id);
+    let mut params = IndexMap::clone(&continuous_future_transitions_params(
+        5_000_000_000,
+        pre_id,
+        post_id,
+    ));
+
+    if offset_ns != 0 {
+        params.insert("origin_offset".to_owned(), json!(offset_ns));
+    }
+    let params = Params::new(params);
 
     for bar_type in [bar_fed, tick_fed] {
         engine

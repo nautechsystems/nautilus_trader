@@ -497,6 +497,22 @@ An explicit `"UTC"` overrides a non-UTC configuration. Subscriptions sharing a l
 use the same zone. Historical requests with `"update_subscriptions": True` also share that
 instance, so a different zone is rejected. Independent request aggregators can use another zone.
 
+#### Origin offset overrides
+
+For internally aggregated time bars, pass `origin_offset` in subscription or request parameters
+to override the engine's configured offset for every time bar type in the command. The value is
+a signed 64-bit integer in nanoseconds and can be negative. For example, pass
+`params={"origin_offset": 120_000_000_000}` to align five-minute bars to closes two
+minutes past the usual boundaries. For historical aggregation requests, include the parameter
+alongside `"bar_types"`.
+
+An explicit zero removes a configured offset. When no offset is configured, omitting the
+parameter and passing zero are equivalent. Subscriptions and historical requests with
+`"update_subscriptions": True` that share an aggregator must resolve to the same exact offset.
+An offset of one full bar interval conflicts with zero. Independent historical request
+aggregators can use different offsets. The cache keeps one series per bar type, so bars built with
+different offsets for the same type interleave there.
+
 #### Calendar boundaries
 
 Origin offsets apply to nominal local boundaries before DST resolution:
@@ -504,6 +520,8 @@ Origin offsets apply to nominal local boundaries before DST resolution:
 - **DST gaps**: A boundary in a gap shifts forward by the gap.
 - **Repeated boundaries**: A repeated boundary uses its first occurrence.
 - **Month-end clamping**: Only the affected boundary is clamped. Later months keep the nominal origin.
+- **Negative month offsets**: The offset counts back from the start of each month. An offset of
+  -2 days opens the March bar on February 27, or February 28 in a leap year.
 
 Build delay adds elapsed microseconds after each resolved boundary. Bar timestamps stay UTC UNIX nanoseconds,
 and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
