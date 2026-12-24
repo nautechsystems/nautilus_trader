@@ -102,14 +102,13 @@ BTC-USD :  alias=""        alias_to=["BTC-USDC"]   # canonical
 BTC-USDC:  alias="BTC-USD" alias_to=[]             # alias of BTC-USD
 ```
 
-When a caller subscribes or submits using the alias side, the venue rewrites
-the request to the canonical id on the wire. The adapter records the
-`product_id -> alias` map at instrument bootstrap and handles the rewrite
-transparently on both sides:
+Coinbase reports the canonical product ID in WebSocket updates for aliased products.
+The adapter records the `product_id -> alias` map at instrument bootstrap.
 
-- Data subscriptions go out on the canonical id. The data WebSocket client
-  holds the reverse mapping and re-keys inbound messages back to the
-  caller-supplied id before parsing.
+- The adapter sends data subscriptions with the canonical product ID and restores the subscribed
+  instrument ID for incoming data. Each quote or trade channel uses one subscription per canonical
+  product until the last instrument unsubscribes. Every subscribed instrument receives ticks with
+  its own price and size precision.
 - Orders are submitted on the caller's `product_id`. Unfilled working updates restore that ID from
   submit-time metadata. Updates with fills and terminal reports use the product IDs from REST order
   details and fill history. Fill commissions use that instrument's quote currency. An alias-side order

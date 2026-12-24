@@ -28,6 +28,8 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
+use anyhow::Context;
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
@@ -105,6 +107,8 @@ pub struct CoinbaseWebSocketClient {
     /// their canonical form on the wire (e.g. `BTC-USDC -> BTC-USD`), so
     /// inbound messages must be re-keyed to the caller's id before parsing.
     subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
+    tick_subscriptions: Arc<AtomicMap<TickTopic, Vec<InstrumentId>>>,
+    route_ticks: bool,
     bar_types: ahash::AHashMap<String, BarType>,
     subscriptions: SubscriptionState,
     credential: Option<CoinbaseCredential>,
@@ -127,6 +131,8 @@ impl Clone for CoinbaseWebSocketClient {
             out_rx: None,
             instruments: Arc::clone(&self.instruments),
             subscription_aliases: Arc::clone(&self.subscription_aliases),
+            tick_subscriptions: Arc::clone(&self.tick_subscriptions),
+            route_ticks: self.route_ticks,
             bar_types: self.bar_types.clone(),
             subscriptions: self.subscriptions.clone(),
             credential: self.credential.clone(),
@@ -156,6 +162,8 @@ impl CoinbaseWebSocketClient {
             out_rx: None,
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases: Arc::new(AtomicMap::new()),
+            tick_subscriptions: Arc::new(AtomicMap::new()),
+            route_ticks: false,
             bar_types: ahash::AHashMap::new(),
             subscriptions: SubscriptionState::new('|'),
             credential: None,
@@ -171,6 +179,11 @@ impl CoinbaseWebSocketClient {
 
     pub(crate) fn with_connect_timeout(mut self, timeout_secs: u64) -> Self {
         self.connect_timeout_ms = timeout_secs.saturating_mul(MILLISECONDS_IN_SECOND);
+        self
+    }
+
+    pub(crate) fn with_tick_routing(mut self) -> Self {
+        self.route_ticks = true;
         self
     }
 
@@ -348,11 +361,15 @@ impl CoinbaseWebSocketClient {
         let credential = self.credential.clone();
         let cmd_tx_reconnect = cmd_tx.clone();
         let aliases_for_handler = Arc::clone(&self.subscription_aliases);
+        let tick_subscriptions = self
+            .route_ticks
+            .then(|| Arc::clone(&self.tick_subscriptions));
         let instruments = Arc::clone(&self.instruments);
 
         if let Err(e) = self.task_handle.spawn(async move {
             let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, aliases_for_handler)
-                .with_instruments(instruments);
+                .with_instruments(instruments)
+                .with_tick_subscriptions(tick_subscriptions);
 
             loop {
                 match handler.next().await {
@@ -468,6 +485,200 @@ impl CoinbaseWebSocketClient {
                 payload: unsub.payload,
             })
             .map_err(|e| anyhow::anyhow!("Failed to send Unsubscribe command: {e}"))
+    }
+
+    pub(crate) fn subscribe_ticks(
+        &self,
+        channel: CoinbaseWsChannel,
+        product_id: Ustr,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let current = self.tick_subscriptions.load();
+        let topic = (channel, product_id);
+
+        let previous = current.iter().find_map(|(&topic, owners)| {
+            (topic.0 == channel && owners.contains(&instrument_id)).then_some(topic)
+        });
+
+        if previous
+            .is_some_and(|previous| previous == topic || previous.1 != instrument_id.symbol.inner())
+        {
+            return Ok(());
+        }
+
+        let mut subscriptions = (**current).clone();
+        let superseded = previous.filter(|previous| {
+            subscriptions.get_mut(previous).is_some_and(|owners| {
+                owners.retain(|&owner| owner != instrument_id);
+                owners.is_empty()
+            })
+        });
+
+        if let Some(superseded) = superseded {
+            subscriptions.remove(&superseded);
+        }
+
+        let owners = subscriptions.entry(topic).or_default();
+        let first = owners.is_empty();
+        owners.push(instrument_id);
+
+        if first {
+            self.update_tick_subscription(
+                subscriptions,
+                topic,
+                CoinbaseWsAction::Subscribe,
+                superseded,
+            )
+        } else {
+            self.store_tick_subscriptions(subscriptions, superseded);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn unsubscribe_ticks(
+        &self,
+        channel: CoinbaseWsChannel,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let current = self.tick_subscriptions.load();
+
+        let Some((&topic, owners)) = current.iter().find(|((subscribed_channel, _), owners)| {
+            *subscribed_channel == channel && owners.contains(&instrument_id)
+        }) else {
+            return Ok(());
+        };
+
+        let mut subscriptions = (**current).clone();
+        if owners.len() == 1 {
+            subscriptions.remove(&topic);
+            self.update_tick_subscription(subscriptions, topic, CoinbaseWsAction::Unsubscribe, None)
+        } else {
+            let mut owners = owners.clone();
+            owners.retain(|&owner| owner != instrument_id);
+            subscriptions.insert(topic, owners);
+            self.tick_subscriptions.store(subscriptions);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn resolve_tick_subscriptions(
+        &self,
+        resolve_product_id: impl Fn(InstrumentId) -> Ustr,
+    ) {
+        let current = self.tick_subscriptions.load();
+        if current.is_empty() {
+            return;
+        }
+
+        let mut resolved: AHashMap<TickTopic, Vec<InstrumentId>> = AHashMap::new();
+
+        for (&(channel, _), owners) in current.iter() {
+            for &instrument_id in owners {
+                let product_id = resolve_product_id(instrument_id);
+                resolved
+                    .entry((channel, product_id))
+                    .or_default()
+                    .push(instrument_id);
+            }
+        }
+
+        if **current == resolved {
+            return;
+        }
+
+        for &(channel, product_id) in current
+            .keys()
+            .filter(|&topic| !resolved.contains_key(topic))
+        {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        for &(channel, product_id) in resolved
+            .keys()
+            .filter(|&topic| !current.contains_key(topic))
+        {
+            self.subscriptions
+                .mark_subscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.tick_subscriptions.store(resolved);
+    }
+
+    pub(crate) fn reset_tick_subscriptions(&self) {
+        for &(channel, product_id) in self.tick_subscriptions.load().keys() {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.tick_subscriptions.store(AHashMap::new());
+    }
+
+    fn update_tick_subscription(
+        &self,
+        subscriptions: AHashMap<TickTopic, Vec<InstrumentId>>,
+        (channel, product_id): TickTopic,
+        action: CoinbaseWsAction,
+        superseded: Option<TickTopic>,
+    ) -> anyhow::Result<()> {
+        let subscription = protect_subscription(CoinbaseWsSubscription {
+            msg_type: action,
+            product_ids: vec![product_id],
+            channel,
+            jwt: None,
+        })?;
+
+        // The data client serializes ownership changes and queues wire commands in the same order
+        let cmd_tx = self
+            .cmd_tx
+            .try_read()
+            .context("Coinbase WebSocket command sender is being replaced")?;
+        self.store_tick_subscriptions(subscriptions, superseded);
+
+        let topic = format!("{channel}|{product_id}");
+
+        let command = match action {
+            CoinbaseWsAction::Subscribe => {
+                self.subscriptions.mark_subscribe(&topic);
+
+                HandlerCommand::Subscribe {
+                    channel,
+                    product_ids: subscription.product_ids,
+                    payload: subscription.payload,
+                }
+            }
+            CoinbaseWsAction::Unsubscribe => {
+                self.subscriptions.mark_unsubscribe(&topic);
+
+                HandlerCommand::Unsubscribe {
+                    channel,
+                    product_ids: subscription.product_ids,
+                    payload: subscription.payload,
+                }
+            }
+        };
+
+        if !cmd_tx.is_closed()
+            && let Err(e) = cmd_tx.send(command)
+        {
+            log::debug!("Coinbase tick subscription retained for reconnect: {e}");
+        }
+
+        Ok(())
+    }
+
+    fn store_tick_subscriptions(
+        &self,
+        subscriptions: AHashMap<TickTopic, Vec<InstrumentId>>,
+        superseded: Option<TickTopic>,
+    ) {
+        // A provisional alias can already target the resolved venue topic
+        if let Some((channel, product_id)) = superseded {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.tick_subscriptions.store(subscriptions);
     }
 
     /// Subscribes to the `level2` channel for one product and waits for the write.
@@ -749,6 +960,8 @@ impl Drop for CoinbaseWebSocketClient {
         }
     }
 }
+
+pub(super) type TickTopic = (CoinbaseWsChannel, Ustr);
 
 struct ProtectedSubscription {
     channel: CoinbaseWsChannel,

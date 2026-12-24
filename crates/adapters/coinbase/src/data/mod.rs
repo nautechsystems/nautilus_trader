@@ -179,6 +179,7 @@ impl CoinbaseDataClient {
         let ws_url = config.ws_url();
         let ws_client = CoinbaseWebSocketClient::new(&ws_url, config.transport_backend, proxy_url)
             .with_connect_timeout(config.ws_timeout_secs)
+            .with_tick_routing()
             .with_socket_control(SocketControl::new(
                 client_id,
                 Some(*COINBASE_VENUE),
@@ -744,6 +745,7 @@ impl DataClient for CoinbaseDataClient {
         self.ws_client.begin_shutdown();
         self.session_established.store(false, Ordering::Relaxed);
         self.instrument_status_subs.lock().clear();
+        self.ws_client.reset_tick_subscriptions();
         self.book_sync.clear();
         Ok(())
     }
@@ -794,6 +796,11 @@ impl DataClient for CoinbaseDataClient {
                     true,
                 );
             }
+
+            // Tick subscriptions accepted before bootstrap may use an unresolved product ID
+            self.ws_client.resolve_tick_subscriptions(|instrument_id| {
+                self.resolve_wire_product_id(Self::product_id(instrument_id))
+            });
 
             self.spawn_ws()
                 .await
@@ -925,42 +932,17 @@ impl DataClient for CoinbaseDataClient {
 
     fn subscribe_quotes(&mut self, subscription: SubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
-            let ws = self.ws_client.clone();
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-            if wire_id != subscribed_id {
-                ws.register_subscription_alias(wire_id, subscribed_id);
-            }
-
-            self.spawn_command(async move {
-                if let Err(e) = ws.subscribe(CoinbaseWsChannel::Ticker, &[wire_id]).await {
-                    log::error!("Failed to subscribe to quotes: {e:?}");
-                }
-            });
-
-            Ok(())
+            let wire_id = self.resolve_wire_product_id(Self::product_id(instrument_id));
+            self.ws_client
+                .subscribe_ticks(CoinbaseWsChannel::Ticker, wire_id, instrument_id)
         })
     }
 
     fn subscribe_trades(&mut self, subscription: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
-            let ws = self.ws_client.clone();
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-            if wire_id != subscribed_id {
-                ws.register_subscription_alias(wire_id, subscribed_id);
-            }
-
-            self.spawn_command(async move {
-                if let Err(e) = ws
-                    .subscribe(CoinbaseWsChannel::MarketTrades, &[wire_id])
-                    .await
-                {
-                    log::error!("Failed to subscribe to trades: {e:?}");
-                }
-            });
-
-            Ok(())
+            let wire_id = self.resolve_wire_product_id(Self::product_id(instrument_id));
+            self.ws_client
+                .subscribe_ticks(CoinbaseWsChannel::MarketTrades, wire_id, instrument_id)
         })
     }
 
@@ -1062,15 +1044,6 @@ impl DataClient for CoinbaseDataClient {
         })
     }
 
-    // Unsubscribe paths intentionally do NOT call
-    // `unregister_subscription_alias`. The same canonical wire id is shared
-    // across multiple data channels (ticker, market_trades, level2,
-    // candles), so dropping the entry on the first unsubscribe would cause
-    // every still-active channel for the same alias to mistag inbound
-    // messages. The mapping is stable per product for the process lifetime
-    // and the venue does not deliver messages for products that aren't
-    // subscribed to, so leaving it in place is safe.
-
     fn unsubscribe_instrument(
         &mut self,
         _unsubscription: &UnsubscribeInstrument,
@@ -1109,38 +1082,16 @@ impl DataClient for CoinbaseDataClient {
     fn unsubscribe_quotes(&mut self, unsubscription: &UnsubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from quotes: {instrument_id}");
-
-            let ws = self.ws_client.clone();
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-            self.spawn_command(async move {
-                if let Err(e) = ws.unsubscribe(CoinbaseWsChannel::Ticker, &[wire_id]).await {
-                    log::error!("Failed to unsubscribe from quotes: {e:?}");
-                }
-            });
-
-            Ok(())
+            self.ws_client
+                .unsubscribe_ticks(CoinbaseWsChannel::Ticker, instrument_id)
         })
     }
 
     fn unsubscribe_trades(&mut self, unsubscription: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from trades: {instrument_id}");
-
-            let ws = self.ws_client.clone();
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-
-            self.spawn_command(async move {
-                if let Err(e) = ws
-                    .unsubscribe(CoinbaseWsChannel::MarketTrades, &[wire_id])
-                    .await
-                {
-                    log::error!("Failed to unsubscribe from trades: {e:?}");
-                }
-            });
-
-            Ok(())
+            self.ws_client
+                .unsubscribe_ticks(CoinbaseWsChannel::MarketTrades, instrument_id)
         })
     }
 

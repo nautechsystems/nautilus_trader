@@ -37,11 +37,13 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
-    common::consts::COINBASE_VENUE,
+    common::{consts::COINBASE_VENUE, enums::CoinbaseWsChannel},
     websocket::{
-        client::COINBASE_WS_SUBSCRIPTION_KEYS,
+        client::{COINBASE_WS_SUBSCRIPTION_KEYS, TickTopic},
         error::CoinbaseWsError,
-        messages::{CoinbaseWsMessage, WsEventType, WsOrderUpdate},
+        messages::{
+            CoinbaseWsMessage, WsEventType, WsMarketTradesEvent, WsOrderUpdate, WsTickerEvent,
+        },
         parse::{
             parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update, parse_ws_status_product,
             parse_ws_ticker, parse_ws_trade, parse_ws_user_event_to_order_status_report,
@@ -191,6 +193,7 @@ pub struct FeedHandler {
     /// `resolve_instrument_id_from_aliases` to re-key inbound messages whose wire
     /// `product_id` is the canonical alias of a subscribed/submitted product.
     subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
+    tick_subscriptions: Option<Arc<AtomicMap<TickTopic, Vec<InstrumentId>>>>,
     bar_types: AHashMap<String, BarType>,
     account_id: Option<AccountId>,
     buffer: Vec<NautilusWsMessage>,
@@ -214,6 +217,7 @@ impl FeedHandler {
             raw_rx,
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases,
+            tick_subscriptions: None,
             bar_types: AHashMap::new(),
             account_id: None,
             buffer: Vec::new(),
@@ -227,6 +231,14 @@ impl FeedHandler {
         instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     ) -> Self {
         self.instruments = instruments;
+        self
+    }
+
+    pub(super) fn with_tick_subscriptions(
+        mut self,
+        subscriptions: Option<Arc<AtomicMap<TickTopic, Vec<InstrumentId>>>>,
+    ) -> Self {
+        self.tick_subscriptions = subscriptions;
         self
     }
 
@@ -429,10 +441,10 @@ impl FeedHandler {
             }
             CoinbaseWsMessage::Ticker {
                 timestamp, events, ..
-            }
-            | CoinbaseWsMessage::TickerBatch {
+            } => self.handle_ticker(CoinbaseWsChannel::Ticker, &events, &timestamp, ts_init),
+            CoinbaseWsMessage::TickerBatch {
                 timestamp, events, ..
-            } => self.handle_ticker(&events, &timestamp, ts_init),
+            } => self.handle_ticker(CoinbaseWsChannel::TickerBatch, &events, &timestamp, ts_init),
             CoinbaseWsMessage::Candles { events, .. } => self.handle_candles(&events, ts_init),
             CoinbaseWsMessage::Heartbeats { events, .. } => {
                 for event in events {
@@ -537,114 +549,77 @@ impl FeedHandler {
 
     fn handle_market_trades(
         &mut self,
-        events: &[crate::websocket::messages::WsMarketTradesEvent],
+        events: &[WsMarketTradesEvent],
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
+        let channel = CoinbaseWsChannel::MarketTrades;
+        let subscriptions = self.tick_subscriptions.as_ref().map(|subs| subs.load());
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for trade in &event.trades {
-                let instrument_id = resolve_instrument_id_from_aliases(&aliases, &trade.product_id);
-
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+        for trade in events.iter().flat_map(|event| &event.trades) {
+            for instrument_id in tick_destinations(
+                subscriptions.as_deref().map(Arc::as_ref),
+                &aliases,
+                (channel, trade.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_trade(trade, instrument, ts_init) {
-                    Ok(tick) => {
-                        self.buffer_remaining_trades(events, event, trade, ts_init);
-                        // Reverse so pop() drains in exchange order
-                        self.buffer.reverse();
-                        return Some(NautilusWsMessage::Trade(tick));
-                    }
+                match parse_ws_trade(trade, instrument, ts_init).map(NautilusWsMessage::Trade) {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse trade: {e}"),
                 }
             }
         }
-        None
-    }
 
-    fn buffer_remaining_trades(
-        &mut self,
-        events: &[crate::websocket::messages::WsMarketTradesEvent],
-        current_event: &crate::websocket::messages::WsMarketTradesEvent,
-        current_trade: &crate::websocket::messages::WsTrade,
-        ts_init: UnixNanos,
-    ) {
-        let mut found_current = false;
-        let aliases = self.subscription_aliases.load();
-
-        for event in events {
-            let is_current_event = std::ptr::eq(event, current_event);
-
-            for trade in &event.trades {
-                if !found_current {
-                    if is_current_event && std::ptr::eq(trade, current_trade) {
-                        found_current = true;
-                    }
-                    continue;
-                }
-
-                let instrument_id = resolve_instrument_id_from_aliases(&aliases, &trade.product_id);
-
-                let instruments = self.instruments.load();
-                if let Some(instrument) = instruments.get(&instrument_id)
-                    && let Ok(tick) = parse_ws_trade(trade, instrument, ts_init)
-                {
-                    self.buffer.push(NautilusWsMessage::Trade(tick));
-                }
-            }
-        }
+        self.buffer.reverse();
+        first
     }
 
     fn handle_ticker(
         &mut self,
-        events: &[crate::websocket::messages::WsTickerEvent],
+        channel: CoinbaseWsChannel,
+        events: &[WsTickerEvent],
         timestamp: &str,
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
         let ts_event = crate::http::parse::parse_rfc3339_timestamp(timestamp).unwrap_or(ts_init);
-
-        let mut first: Option<NautilusWsMessage> = None;
+        let subscriptions = self
+            .tick_subscriptions
+            .as_ref()
+            .filter(|_| channel == CoinbaseWsChannel::Ticker)
+            .map(|subs| subs.load());
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for ticker in &event.tickers {
-                let instrument_id =
-                    resolve_instrument_id_from_aliases(&aliases, &ticker.product_id);
-
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+        for ticker in events.iter().flat_map(|event| &event.tickers) {
+            for instrument_id in tick_destinations(
+                subscriptions.as_deref().map(Arc::as_ref),
+                &aliases,
+                (channel, ticker.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_ticker(ticker, instrument, ts_event, ts_init) {
-                    Ok(quote) => {
-                        let msg = NautilusWsMessage::Quote(quote);
-
-                        if first.is_none() {
-                            first = Some(msg);
-                        } else {
-                            self.buffer.push(msg);
-                        }
-                    }
+                match parse_ws_ticker(ticker, instrument, ts_event, ts_init)
+                    .map(NautilusWsMessage::Quote)
+                {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse ticker: {e}"),
                 }
             }
         }
 
-        if first.is_some() {
-            self.buffer.reverse();
-        }
+        self.buffer.reverse();
         first
     }
 
@@ -849,6 +824,25 @@ impl FeedHandler {
         }
         first
     }
+}
+
+fn tick_destinations<'a>(
+    subscriptions: Option<&'a AHashMap<TickTopic, Vec<InstrumentId>>>,
+    aliases: &AHashMap<Ustr, Ustr>,
+    topic: TickTopic,
+) -> impl Iterator<Item = InstrumentId> + use<'a> {
+    let (subscribed, direct) = match subscriptions {
+        Some(subscriptions) => (
+            subscriptions.get(&topic).map_or(&[][..], Vec::as_slice),
+            None,
+        ),
+        None => (
+            &[][..],
+            Some(resolve_instrument_id_from_aliases(aliases, &topic.1)),
+        ),
+    };
+
+    subscribed.iter().copied().chain(direct)
 }
 
 #[cfg(test)]
