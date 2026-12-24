@@ -126,6 +126,7 @@ struct TestServerState {
     initial_bbo_message: Arc<tokio::sync::Notify>,
     healing_bbo_message: Arc<tokio::sync::Notify>,
     withhold_l2_book: Arc<tokio::sync::Mutex<bool>>,
+    withhold_next_l2_book: Arc<tokio::sync::Mutex<bool>>,
     // When set, `l2Book` frames carry a timestamp the adapter cannot convert
     invalid_l2_book: Arc<tokio::sync::Mutex<bool>>,
     // When set, the `recentTrades` info endpoint responds with HTTP 422 to
@@ -150,6 +151,13 @@ struct TestServerState {
     // When set, `candleSnapshot` waits until the server has a trades subscription,
     // then responds with HTTP 422 to fail a request while it seeds that subscription.
     fail_candles_after_trades_subscription: Arc<tokio::sync::Mutex<bool>>,
+}
+
+impl TestServerState {
+    async fn withhold_book_snapshot(&self) -> bool {
+        *self.withhold_l2_book.lock().await
+            || std::mem::take(&mut *self.withhold_next_l2_book.lock().await)
+    }
 }
 
 #[derive(Default)]
@@ -425,10 +433,12 @@ fn create_test_router(state: TestServerState) -> Router {
 }
 
 async fn start_mock_server(state: TestServerState) -> SocketAddr {
+    serve_test_router(create_test_router(state)).await
+}
+
+async fn serve_test_router(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
-    let router = create_test_router(state);
 
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -728,7 +738,7 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                             .await
                                             .unwrap();
 
-                                        if *state.withhold_l2_book.lock().await {
+                                        if state.withhold_book_snapshot().await {
                                             None
                                         } else {
                                             Some(compact_snapshot(
@@ -816,7 +826,7 @@ fn active_asset_ctx_message() -> Value {
 }
 
 async fn l2_book_message(state: &TestServerState) -> Option<Value> {
-    if *state.withhold_l2_book.lock().await {
+    if state.withhold_book_snapshot().await {
         return None;
     }
 
@@ -993,16 +1003,17 @@ fn twap_fixture_user(filename: &str) -> String {
 }
 
 async fn drain_initial_events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) {
-    wait_until_async(
-        || {
-            let found = rx
-                .try_recv()
-                .is_ok_and(|event| matches!(event, DataEvent::Data(Data::Instrument(_))));
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("data event sender closed");
+
+            if matches!(event, DataEvent::Data(Data::Instrument(_))) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for instrument bootstrap");
 
     while rx.try_recv().is_ok() {}
 }
@@ -4069,10 +4080,7 @@ async fn test_data_client_request_instruments() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     *state.new_perp_listed.lock().await = true;
 
@@ -4399,10 +4407,7 @@ async fn test_data_client_request_instrument() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     // requesting an already-known market still fetches the whole universe, so it
     // is the path that can discover a new listing first
@@ -4708,10 +4713,7 @@ async fn test_data_client_request_book_snapshot() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let request = RequestBookSnapshot::new(
@@ -4754,10 +4756,7 @@ async fn test_data_client_request_book_snapshot_with_depth() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let request = RequestBookSnapshot::new(
@@ -4804,10 +4803,7 @@ async fn test_data_client_request_trades() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let cmd = RequestTrades::new(
@@ -4857,9 +4853,7 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
     let request = RequestBars::new(
@@ -5285,10 +5279,7 @@ async fn test_data_client_request_trades_endpoint_unavailable() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events from connect
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let cmd = RequestTrades::new(
@@ -5667,12 +5658,28 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
     #[case] book_feed: HyperliquidBookFeed,
     #[case] book_type: &str,
 ) {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state.clone()).await;
+    let initial = TestServerState::default();
+    let replacement = TestServerState::default();
+    *replacement.withhold_next_l2_book.lock().await = true;
+
+    let sockets = Arc::new(Mutex::new(
+        [initial.clone(), replacement.clone()].into_iter(),
+    ));
+
+    let router = create_test_router(initial.clone()).route(
+        "/ws-reconnect",
+        axum::routing::get(move |upgrade: WebSocketUpgrade| {
+            let state = sockets.lock().next().expect("unexpected additional socket");
+            async move { upgrade.on_upgrade(move |socket| handle_ws_socket(socket, state)) }
+        }),
+    );
+
+    let addr = serve_test_router(router).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
     let mut config = create_data_client_config(addr);
+    config.base_url_ws = Some(format!("ws://{addr}/ws-reconnect"));
     config.book_feed = book_feed;
     config.stale_stream_receive_timeout_secs = 1;
     config.stream_health_check_interval_secs = 1;
@@ -5733,7 +5740,7 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
             None,
         ))
         .unwrap();
-    wait_for_frames(&state.subscriptions, book_type, expired_coin, 1).await;
+    wait_for_frames(&initial.subscriptions, book_type, expired_coin, 1).await;
 
     if book_feed == HyperliquidBookFeed::L2 {
         recv_compact_depth_only(&mut rx, expired_id).await;
@@ -5768,13 +5775,17 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
             None,
         ))
         .unwrap();
-    wait_for_frames(&state.subscriptions, book_type, expired_coin, 2).await;
-    wait_for_frames(&state.subscriptions, "bbo", expired_coin, 1).await;
-    wait_for_frames(&state.subscriptions, "trades", expired_coin, 1).await;
-    wait_for_frames(&state.subscriptions, "activeAssetCtx", expired_coin, 1).await;
-
-    state.subscriptions.lock().await.clear();
-    state.unsubscriptions.lock().await.clear();
+    wait_for_frames(&initial.subscriptions, book_type, expired_coin, 2).await;
+    wait_for_frames(&initial.subscriptions, "bbo", expired_coin, 1).await;
+    wait_for_frames(&initial.subscriptions, "trades", expired_coin, 1).await;
+    wait_for_frames(&initial.subscriptions, "activeAssetCtx", expired_coin, 1).await;
+    assert!(
+        client
+            .stream_health
+            .lock()
+            .streams
+            .contains_key(&(MarketDataChannel::Quote, expired_id))
+    );
 
     let handle = registry
         .handle(
@@ -5786,11 +5797,20 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
         handle.request_reconnect(),
         SocketReconnectRequestOutcome::Accepted
     );
-    wait_for_frames(&state.subscriptions, book_type, "BTC", 1).await;
-    wait_for_frames(&state.subscriptions, "bbo", "BTC", 1).await;
-
-    // Both the stale-stream and book snapshot deadlines elapse
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_frames(&replacement.unsubscriptions, book_type, "BTC", 1).await;
+    wait_for_frames(&replacement.subscriptions, book_type, "BTC", 2).await;
+    wait_for_frames(&replacement.unsubscriptions, "bbo", "BTC", 1).await;
+    wait_until_async(
+        || async {
+            !client
+                .stream_health
+                .lock()
+                .streams
+                .contains_key(&(MarketDataChannel::Quote, expired_id))
+        },
+        Duration::from_secs(5),
+    )
+    .await;
 
     let mut tracked_books = Vec::new();
     client.book_sync.retain(|instrument_id| {
@@ -5819,10 +5839,17 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
         .unwrap();
     unsubscribe_quotes(&mut client, expired_id);
 
-    // No frame may follow, so only elapsed time can show their absence
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let skipped_subscriptions = frames_for(&state.subscriptions, expired_coin).await;
-    let skipped_unsubscriptions = frames_for(&state.unsubscriptions, expired_coin).await;
+    wait_until_async(
+        || async { client.pending_tasks.all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    // The live trade subscription follows the completed unsubscribe tasks on the same socket.
+    client.ws_client.subscribe_trades(live_id).await.unwrap();
+    wait_for_frames(&replacement.subscriptions, "trades", "BTC", 1).await;
+
+    let skipped_subscriptions = frames_for(&replacement.subscriptions, expired_coin).await;
+    let skipped_unsubscriptions = frames_for(&replacement.unsubscriptions, expired_coin).await;
 
     // A later subscription reaches the venue and can be torn down again
     client
@@ -5842,14 +5869,20 @@ async fn test_data_client_reconnect_skips_expired_hip4_without_recovery_frames(
         .subscribe_index_prices(expired_id)
         .await
         .unwrap();
-    wait_for_frames(&state.subscriptions, book_type, expired_coin, 1).await;
-    wait_for_frames(&state.subscriptions, "bbo", expired_coin, 1).await;
-    wait_for_frames(&state.subscriptions, "trades", expired_coin, 1).await;
-    wait_for_frames(&state.subscriptions, "activeAssetCtx", expired_coin, 1).await;
+    wait_for_frames(&replacement.subscriptions, book_type, expired_coin, 1).await;
+    wait_for_frames(&replacement.subscriptions, "bbo", expired_coin, 1).await;
+    wait_for_frames(&replacement.subscriptions, "trades", expired_coin, 1).await;
+    wait_for_frames(
+        &replacement.subscriptions,
+        "activeAssetCtx",
+        expired_coin,
+        1,
+    )
+    .await;
     unsubscribe_book_deltas(&mut client, expired_id);
     unsubscribe_quotes(&mut client, expired_id);
-    wait_for_frames(&state.unsubscriptions, book_type, expired_coin, 1).await;
-    wait_for_frames(&state.unsubscriptions, "bbo", expired_coin, 1).await;
+    wait_for_frames(&replacement.unsubscriptions, book_type, expired_coin, 1).await;
+    wait_for_frames(&replacement.unsubscriptions, "bbo", expired_coin, 1).await;
 
     assert_eq!(tracked_books, vec![live_id]);
     assert_eq!(

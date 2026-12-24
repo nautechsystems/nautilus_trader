@@ -15,13 +15,7 @@
 
 //! Live execution client implementation for the Hyperliquid adapter.
 
-use std::{
-    cell::RefCell,
-    future::Future,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -909,7 +903,7 @@ impl HyperliquidExecutionClient {
             return Ok(());
         }
 
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
 
@@ -6452,7 +6446,12 @@ mod tests {
         );
 
         client.ws_client.connect().await.unwrap();
-        assert_eq!(handshakes.recv().await, Some(()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
         assert!(client.ws_client.request_reconnect());
         tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
             .await
@@ -6482,8 +6481,9 @@ mod tests {
         });
 
         let drive = async {
-            tokio::time::sleep(interval + Duration::from_millis(1)).await;
-            assert!(observed.try_recv().is_err());
+            let outage =
+                tokio::time::timeout(interval + Duration::from_millis(1), observed.recv()).await;
+            assert!(outage.is_err(), "refresh ran during the outage: {outage:?}");
 
             tokio::time::resume();
             upgrades.add_permits(1);
@@ -6502,12 +6502,15 @@ mod tests {
             }
 
             tokio::time::pause();
-            tokio::time::sleep(interval).await;
-            assert!(observed.try_recv().is_err());
+            let after_stop = tokio::time::timeout(interval, observed.recv()).await;
+            assert!(
+                after_stop.is_err(),
+                "refresh ran after shutdown: {after_stop:?}"
+            );
             tokio::time::resume();
         };
 
-        tokio::time::timeout(interval * 5, async { tokio::join!(refresh, drive) })
+        tokio::time::timeout(interval * 5, async { tokio::join!(biased; refresh, drive) })
             .await
             .unwrap();
         server.abort();

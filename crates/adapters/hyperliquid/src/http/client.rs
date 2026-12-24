@@ -6080,10 +6080,7 @@ mod tests {
 
                         Response::new(axum::body::Body::from_stream(stream))
                     }
-                    RetryFailure::Timeout => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        "delayed response".into_response()
-                    }
+                    RetryFailure::Timeout => std::future::pending().await,
                     RetryFailure::Response(status) => {
                         (StatusCode::from_u16(status).unwrap(), "retry failure").into_response()
                     }
