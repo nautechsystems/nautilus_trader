@@ -39,7 +39,7 @@ use crate::reconciliation::{
     generate_external_order_status_events, generate_reconciliation_order_events,
     generate_reconciliation_order_pre_fill_events, generate_reconciliation_order_snapshot_events,
     log_inferred_fills, needs_external_order_price_placeholder, preserve_order_amendment,
-    reconcile_fill_report as reconcile_fill, reconcile_order_report,
+    reconcile_fill_report as reconcile_fill,
 };
 
 /// Interprets venue reports and applies the resulting events synchronously.
@@ -331,10 +331,6 @@ impl<'a> ReportReconciler<'a> {
         for event in &events {
             self.process(event);
         }
-
-        if let [OrderEventAny::Filled(_)] = events.as_slice() {
-            self.reconcile_pending_filled_quantity(order, report, ts_now);
-        }
     }
 
     fn apply_pre_fill_events(
@@ -344,41 +340,6 @@ impl<'a> ReportReconciler<'a> {
         ts_now: UnixNanos,
     ) {
         for event in generate_reconciliation_order_pre_fill_events(order, report, ts_now) {
-            self.process(&event);
-        }
-    }
-
-    fn reconcile_pending_filled_quantity(
-        &mut self,
-        order: &OrderAny,
-        report: &OrderStatusReport,
-        ts_now: UnixNanos,
-    ) {
-        if !matches!(
-            order.status(),
-            OrderStatus::PendingCancel | OrderStatus::PendingUpdate
-        ) || report.order_status != OrderStatus::Filled
-            || report.quantity != report.filled_qty
-            || report.quantity >= order.quantity()
-        {
-            return;
-        }
-
-        let event = {
-            let cache = self.engine.cache.borrow();
-
-            let Some(order) = cache.order(&order.client_order_id()) else {
-                return;
-            };
-
-            if order.is_closed() || order.filled_qty() != report.quantity {
-                return;
-            }
-
-            reconcile_order_report(&order, report, None, ts_now)
-        };
-
-        if let Some(event) = event {
             self.process(&event);
         }
     }
@@ -682,7 +643,7 @@ impl<'a> ReportReconciler<'a> {
         }
 
         let raised_qty = order.filled_qty().checked_add(report.last_qty)?;
-        if raised_qty <= order.quantity()
+        if raised_qty <= order.pending_fill_quantity_limit()
             || !self
                 .engine
                 .client_allows_reconciliation_overfill(order, report)

@@ -6481,6 +6481,7 @@ async fn test_stop_replacement_trigger(
         UnixNanos::default(),
         false,
         Some(old_oid),
+        None,
     );
 
     let pending_order = cache

@@ -23,7 +23,8 @@ unless the order has never been accepted and submission retention applies:
 
 - `SUBMITTED`: rejects the order with reason `INFLIGHT_TIMEOUT`.
 - `PENDING_CANCEL` or `PENDING_UPDATE` under `ResolveLocally`: resolves the order to `CANCELED` with reason
-  `INFLIGHT_TIMEOUT`.
+  `INFLIGHT_TIMEOUT`, or closes it as `FILLED` via a reconciliation `OrderUpdated` when `filled_qty` already
+  covers the confirmed quantity.
 - `PENDING_CANCEL` or `PENDING_UPDATE` under `RetainUnresolved`: rejects the pending command with reason
   `INFLIGHT_TIMEOUT` and restores the order's status from before the command. The order stays open
   for later venue evidence.
@@ -34,10 +35,13 @@ per-order recovery queries while allowing later venue evidence to resolve the or
 [Submission recovery](#submission-recovery) for the retention rules.
 
 :::warning[Restored orders rely on later venue evidence]
-Under `RetainUnresolved`, no order closes on a timeout alone. If a venue cancel event is lost, the restored
-order needs a later event or report to close it. When periodic open-order checks are enabled, either mode
-can obtain that report; open-only checks use a targeted query, subject to the adapter's report semantics and
-the configured lookback. Use full-history checks when an adapter supplies closed orders only through bulk
+Under `RetainUnresolved`, no order closes on a timeout alone. If a venue cancel event is lost, or a
+fully filled order defers closure for a timed-out upsize whose outcome is lost, the restored order
+needs a later event or report to close it (continuous open-order checks via
+`open_check_interval_secs` provide that fallback). When periodic open-order checks are enabled,
+either mode can obtain that report; open-only checks use a targeted query, subject to the adapter's
+report semantics and the configured lookback. Use full-history checks when an adapter supplies
+closed orders only through bulk
 history. See [Open-only mode](#open-only-mode).
 :::
 
@@ -303,14 +307,14 @@ pacing delay; the next status attempt uses the configured delay and the remainin
 
 ## Runtime scenarios
 
-| Scenario                            | Description                                               | System behavior                                   |
-| ----------------------------------- | --------------------------------------------------------- | ------------------------------------------------- |
-| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | `ResolveLocally` rejects with `INFLIGHT_TIMEOUT`. |
-| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | `ResolveLocally` cancels with `INFLIGHT_TIMEOUT`. |
-| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.          |
-| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.    |
-| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.        |
-| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                  |
+| Scenario                            | Description                                               | System behavior                                                                      |
+| ----------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | `ResolveLocally` rejects with `INFLIGHT_TIMEOUT`.                                    |
+| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | `ResolveLocally` cancels with `INFLIGHT_TIMEOUT` (or closes as `FILLED` if covered). |
+| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.                                             |
+| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.                                       |
+| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.                                           |
+| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                                                     |
 
 The in-flight timeout rows do not apply to an unacknowledged order when the policy or its client requires
 submission retention. That order stays unresolved. Under `RetainUnresolved`, a cancel or update timeout on

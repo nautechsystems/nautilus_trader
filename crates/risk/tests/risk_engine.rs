@@ -8635,6 +8635,7 @@ fn test_modify_order_risk_rejection_restores_pending_update(
         UnixNanos::default(),
         false,
         order.venue_order_id(),
+        command.quantity,
     );
     pending.causation_id = Some(command.command_id);
     order.apply(OrderEventAny::PendingUpdate(pending)).unwrap();

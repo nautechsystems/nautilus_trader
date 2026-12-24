@@ -42,6 +42,9 @@ Released on TBD (UTC).
 - Changed shutdown to return an error for unfinished TWAP schedules or managed stops that miss the deadline
 - Changed `LiveNode` shutdown to report an error if trading commands remain queued when the grace period ends
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
+- Changed `OrderPendingUpdate::new` to take `quantity`. Pass `None` when the modification does not change quantity
+- Changed `Strategy::mark_order_pending_update`, `Strategy::generate_order_pending_update`, and `ExecutionAlgorithm::generate_order_pending_update` to take `quantity`. Pass `None` when the modification does not change quantity
+- Changed non-reconciliation `OrderUpdated` events with `quantity <= filled_qty` to close the order as `FILLED` when no higher pending upsize remains
 - Changed internal `RIGHT_OPEN` bars to close labels by default. Disable `time_bars_timestamp_on_close` for open labels
 - Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
@@ -128,6 +131,7 @@ Released on TBD (UTC).
 - Fixed simulated bracket entries refilling without exits after their exits close (#5945), thanks @JoanDuarte
 - Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
 - Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
+- Fixed premature order closure and false overfills when fills arrive before amendment acknowledgements
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed Bybit reconciliation missing older working orders outside the lookback window (#5920), thanks @yutianjiang39

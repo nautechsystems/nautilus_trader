@@ -5705,6 +5705,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             UnixNanos::default(),
             false,
             Some(voi),
+            None,
         ));
         cache.borrow_mut().update_order(&pending).unwrap();
         modifies.push(ModifyOrder::new(
@@ -10248,6 +10249,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(2),
         false,
         Some(venue_order_id),
+        None,
     ));
     cache
         .borrow_mut()
@@ -11707,6 +11709,7 @@ async fn test_order_batches_chunk_commands(
                     UnixNanos::default(),
                     false,
                     Some(venues[i]),
+                    None,
                 )))
                 .unwrap();
 

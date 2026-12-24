@@ -7935,6 +7935,7 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(original),
+                    None,
                 )))
             }
             Some(OrderStatus::PendingCancel) => {
@@ -8695,6 +8696,7 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(VenueOrderId::new("100")),
+                    None,
                 )))
                 .unwrap();
         }

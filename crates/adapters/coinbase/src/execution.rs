@@ -4585,6 +4585,7 @@ mod tests {
                 ts,
                 false,
                 order.venue_order_id(),
+                None,
             )),
             _ => unreachable!(),
         };

@@ -8,9 +8,15 @@ simulated matching engine can reject the request. Local refusals before sending 
 Typical transition: `PENDING_UPDATE` -> previous status (for example `ACCEPTED`). Handler:
 `on_order_modify_rejected`.
 
-In `SUBMITTED`, `ACCEPTED`, `TRIGGERED`, and `PARTIALLY_FILLED`, a rejection preserves the order's
-status and terms, including any amendments already applied by `OrderUpdated`. In `PENDING_CANCEL`,
-it preserves the pending cancellation.
+- **Deferred fills on last pending upsize**: If fills already reached or exceeded the confirmed
+  quantity while an upsize was pending, a venue rejection (`reconciliation=False`) of the last
+  pending upsize closes the order as `FILLED` (including from `PENDING_CANCEL`). A local timeout
+  rejection (`reconciliation=True`) keeps the order open for later venue evidence.
+- **Working states**: In `SUBMITTED`, `ACCEPTED`, `TRIGGERED`, and `PARTIALLY_FILLED`, a rejection
+  preserves the order's status and terms, including any amendments already applied by
+  `OrderUpdated`.
+- **Pending cancellation**: In `PENDING_CANCEL`, a rejection preserves the pending cancellation
+  unless the deferred-fill rule above closes the order.
 
 ## Fields
 

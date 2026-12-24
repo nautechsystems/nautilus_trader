@@ -29,8 +29,8 @@ use nautilus_model::{
         OrderSubmitted, OrderUpdated,
         order::spec::{
             OrderAcceptedSpec, OrderCanceledSpec, OrderFilledSpec, OrderInitializedSpec,
-            OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderRejectedSpec, OrderSubmittedSpec,
-            OrderUpdatedSpec,
+            OrderModifyRejectedSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec,
+            OrderRejectedSpec, OrderSubmittedSpec, OrderUpdatedSpec,
         },
     },
     identifiers::{
@@ -9837,4 +9837,483 @@ fn test_market_report_reconciles_matched_quantity_with_report_price(instrument: 
     assert_eq!(after.filled_qty(), Quantity::from(10));
     assert_eq!(after.leaves_qty(), Quantity::from(0));
     assert_eq!(after.price(), None);
+}
+
+fn accepted_buy_limit(
+    instrument: &InstrumentAny,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    quantity: u64,
+) -> OrderAny {
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(quantity))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+    order
+}
+
+fn apply_pending_update(
+    order: &mut OrderAny,
+    account_id: AccountId,
+    venue_order_id: VenueOrderId,
+    quantity: Option<u64>,
+) {
+    order
+        .apply(OrderEventAny::PendingUpdate(
+            OrderPendingUpdateSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .causation_id(UUID4::new())
+                .maybe_quantity(quantity.map(Quantity::from))
+                .build(),
+        ))
+        .unwrap();
+}
+
+#[rstest]
+#[case::within_pending_upsize(Some(200), 125, true)]
+#[case::exceeds_pending_upsize(Some(200), 201, false)]
+#[case::price_only_rejects_above_current(None, 101, false)]
+fn test_reconcile_fill_report_respects_pending_upsize_limit(
+    instrument: InstrumentAny,
+    #[case] requested_qty: Option<u64>,
+    #[case] fill_qty: u64,
+    #[case] expected_accepted: bool,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-FILL-LIMIT");
+    let venue_order_id = VenueOrderId::from("V-RECON-FILL-LIMIT");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    apply_pending_update(&mut order, account_id, venue_order_id, requested_qty);
+
+    let fill_report = create_test_fill_report(
+        instrument.id(),
+        venue_order_id,
+        TradeId::from("T-RECON-LIMIT"),
+        Quantity::from(fill_qty),
+        Price::from("1.00000"),
+    );
+
+    let result = reconcile_fill_report(
+        &order,
+        &fill_report,
+        &instrument,
+        UnixNanos::from(10),
+        false,
+    );
+
+    if expected_accepted {
+        let Some(OrderEventAny::Filled(filled)) = result else {
+            panic!("expected fill within pending upsize limit to be accepted, was {result:?}");
+        };
+
+        assert_eq!(filled.last_qty, Quantity::from(fill_qty));
+    } else {
+        assert_eq!(result, None);
+    }
+}
+
+#[rstest]
+fn test_generate_reconciliation_terminal_filled_with_inferred_fill_closes_pending_upsize(
+    instrument: InstrumentAny,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-INFERRED-CLOSE");
+    let venue_order_id = VenueOrderId::from("V-RECON-INFERRED-CLOSE");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    apply_fill(
+        &mut order,
+        &instrument,
+        TradeId::from("T-PARTIAL"),
+        Quantity::from(50),
+        Price::from("1.00000"),
+    );
+    apply_pending_update(&mut order, account_id, venue_order_id, Some(200));
+
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Filled,
+        Quantity::from(100),
+        Quantity::from(100),
+    );
+    report.price = Some(Price::from("1.00000"));
+    report.avg_px = Some(dec!(1.00000));
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(20),
+    );
+
+    let [OrderEventAny::Filled(fill), OrderEventAny::Updated(updated)] = events.as_slice() else {
+        panic!("expected inferred fill followed by closing update, was {events:?}");
+    };
+
+    assert_eq!(fill.last_qty, Quantity::from(50));
+    assert_eq!(updated.quantity, Quantity::from(100));
+    assert!(updated.reconciliation);
+
+    let after = apply_events(&order, &events);
+    assert_eq!(after.status(), OrderStatus::Filled);
+    assert_eq!(after.quantity(), Quantity::from(100));
+    assert_eq!(after.filled_qty(), Quantity::from(100));
+    assert_eq!(after.leaves_qty(), Quantity::from(0));
+}
+
+#[rstest]
+#[case::canceled(OrderStatus::Canceled)]
+#[case::expired(OrderStatus::Expired)]
+fn test_generate_reconciliation_canceled_at_reduced_filled_qty_applies_quantity(
+    instrument: InstrumentAny,
+    #[case] terminal_status: OrderStatus,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-TERM-REDUCED");
+    let venue_order_id = VenueOrderId::from("V-RECON-TERM-REDUCED");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    apply_fill(
+        &mut order,
+        &instrument,
+        TradeId::from("T-REDUCED-TERM"),
+        Quantity::from(40),
+        Price::from("1.00000"),
+    );
+    apply_pending_update(&mut order, account_id, venue_order_id, Some(40));
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        terminal_status,
+        Quantity::from(40),
+        Quantity::from(40),
+    );
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(40),
+    );
+
+    let after = apply_events(&order, &events);
+    assert_eq!(after.status(), OrderStatus::Filled);
+    assert_eq!(after.quantity(), Quantity::from(40));
+    assert_eq!(after.filled_qty(), Quantity::from(40));
+    assert_eq!(after.leaves_qty(), Quantity::from(0));
+}
+
+#[rstest]
+fn test_reconcile_order_report_filled_corrects_locally_canceled_partial_order(
+    instrument: InstrumentAny,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-LOCAL-CANCEL-FILLED");
+    let venue_order_id = VenueOrderId::from("V-RECON-LOCAL-CANCEL-FILLED");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    apply_fill(
+        &mut order,
+        &instrument,
+        TradeId::from("T-LOCAL-CANCEL"),
+        Quantity::from(40),
+        Price::from("1.00000"),
+    );
+    order
+        .apply(OrderEventAny::Canceled(
+            OrderCanceledSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .maybe_venue_order_id(Some(venue_order_id))
+                .maybe_account_id(Some(account_id))
+                .reconciliation(true)
+                .build(),
+        ))
+        .unwrap();
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Filled,
+        Quantity::from(40),
+        Quantity::from(40),
+    );
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(50),
+    );
+
+    let after = apply_events(&order, &events);
+    assert_eq!(after.status(), OrderStatus::Filled);
+    assert_eq!(after.quantity(), Quantity::from(40));
+    assert_eq!(after.filled_qty(), Quantity::from(40));
+    assert_eq!(after.leaves_qty(), Quantity::from(0));
+}
+
+#[rstest]
+#[case::partially_filled(OrderStatus::PartiallyFilled, 120, OrderStatus::PendingCancel)]
+#[case::accepted(OrderStatus::Accepted, 0, OrderStatus::PendingCancel)]
+fn test_reconcile_working_report_updates_timed_out_upsize_behind_pending_cancel(
+    instrument: InstrumentAny,
+    #[case] report_status: OrderStatus,
+    #[case] report_filled_qty: u64,
+    #[case] expected_status: OrderStatus,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-TIMED-OUT-CANCEL");
+    let venue_order_id = VenueOrderId::from("V-RECON-TIMED-OUT-CANCEL");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    let upsize_id = UUID4::new();
+    order
+        .apply(OrderEventAny::PendingUpdate(
+            OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                Some(account_id),
+                UUID4::new(),
+                UnixNanos::from(20),
+                UnixNanos::from(20),
+                false,
+                Some(venue_order_id),
+                Some(Quantity::from(200)),
+            )
+            .with_causation_id(Some(upsize_id)),
+        ))
+        .unwrap();
+    order
+        .apply(OrderEventAny::ModifyRejected(
+            OrderModifyRejectedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .account_id(account_id)
+                .reason(Ustr::from("INFLIGHT_TIMEOUT"))
+                .reconciliation(true)
+                .build(),
+        ))
+        .unwrap();
+    order
+        .apply(OrderEventAny::PendingCancel(
+            OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .maybe_account_id(Some(account_id))
+                .maybe_venue_order_id(Some(venue_order_id))
+                .build(),
+        ))
+        .unwrap();
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        report_status,
+        Quantity::from(200),
+        Quantity::from(report_filled_qty),
+    );
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(50),
+    );
+    assert!(
+        matches!(events.first(), Some(OrderEventAny::Updated(u)) if u.quantity == Quantity::from(200)),
+        "expected leading OrderUpdated(200), was {events:?}"
+    );
+
+    let after = apply_events(&order, &events);
+    assert_eq!(after.status(), expected_status);
+    assert_eq!(after.quantity(), Quantity::from(200));
+    assert_eq!(after.filled_qty(), Quantity::from(report_filled_qty));
+    assert_eq!(after.leaves_qty(), Quantity::from(200 - report_filled_qty));
+}
+
+#[rstest]
+fn test_reconcile_pre_fill_ignores_stale_working_report_behind_cached_fills(
+    instrument: InstrumentAny,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-STALE-WORKING");
+    let venue_order_id = VenueOrderId::from("V-RECON-STALE-WORKING");
+    let mut order = accepted_buy_limit(
+        &instrument,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        100,
+    );
+    apply_fill(
+        &mut order,
+        &instrument,
+        TradeId::from("T-STALE-WORKING-1"),
+        Quantity::from(40),
+        Price::from("1.00000"),
+    );
+    order
+        .apply(OrderEventAny::PendingUpdate(
+            OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                Some(account_id),
+                UUID4::new(),
+                UnixNanos::from(20),
+                UnixNanos::from(20),
+                false,
+                Some(venue_order_id),
+                Some(Quantity::from(200)),
+            )
+            .with_causation_id(Some(UUID4::new())),
+        ))
+        .unwrap();
+    order
+        .apply(OrderEventAny::PendingCancel(
+            OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .maybe_account_id(Some(account_id))
+                .maybe_venue_order_id(Some(venue_order_id))
+                .build(),
+        ))
+        .unwrap();
+
+    let stale_report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Accepted,
+        Quantity::from(200),
+        Quantity::from(0),
+    );
+
+    let events =
+        generate_reconciliation_order_pre_fill_events(&order, &stale_report, UnixNanos::from(50));
+    assert!(
+        events.is_empty(),
+        "stale working report with filled_qty=0 < cached 40 must not confirm amendment, was {events:?}"
+    );
+}
+
+#[rstest]
+fn test_should_reconciliation_update_allows_sub_unit_fill_tolerance() {
+    let instrument = crypto_perpetual_ethusdt();
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-RECON-TOLERANCE");
+    let venue_order_id = VenueOrderId::from("V-RECON-TOLERANCE");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("100.00"))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        ))
+        .unwrap();
+    apply_fill(
+        &mut order,
+        &InstrumentAny::CryptoPerpetual(instrument.clone()),
+        TradeId::from("T-TOL-1"),
+        Quantity::from("0.501"),
+        Price::from("100.00"),
+    );
+    order
+        .apply(OrderEventAny::PendingUpdate(
+            OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                Some(account_id),
+                UUID4::new(),
+                UnixNanos::from(20),
+                UnixNanos::from(20),
+                false,
+                Some(venue_order_id),
+                Some(Quantity::from("2.000")),
+            )
+            .with_causation_id(Some(UUID4::new())),
+        ))
+        .unwrap();
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::PartiallyFilled,
+        Quantity::from("2.000"),
+        Quantity::from("0.500"),
+    );
+
+    assert!(should_reconciliation_update(&order, &report));
 }

@@ -16083,6 +16083,7 @@ fn mark_order_pending_update(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, c
         UnixNanos::default(),
         false,
         order.venue_order_id(),
+        None,
     );
 
     pending_update.causation_id = Some(command_id);
@@ -25302,6 +25303,7 @@ fn mark_pending(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, pending: Order
             UnixNanos::default(),
             false,
             order.venue_order_id(),
+            None,
         )),
         _ => panic!("pending status required, was {pending:?}"),
     };

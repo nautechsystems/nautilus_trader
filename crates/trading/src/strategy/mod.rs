@@ -505,7 +505,8 @@ pub trait Strategy: DataActor {
 
         for (order, (_, quantity, price, trigger_price)) in orders.into_iter().zip(updates) {
             let command_id = UUID4::new();
-            if !self.mark_order_pending_update(&order, command_id)? {
+            let pending_quantity = order.pending_update_quantity(quantity);
+            if !self.mark_order_pending_update(&order, command_id, pending_quantity)? {
                 continue;
             }
 
@@ -729,6 +730,7 @@ pub trait Strategy: DataActor {
         &mut self,
         order: &OrderAny,
         command_id: UUID4,
+        quantity: Option<Quantity>,
     ) -> anyhow::Result<bool>
     where
         Self: StrategyNative,
@@ -739,8 +741,9 @@ pub trait Strategy: DataActor {
 
         let strategy_id = order.strategy_id();
         required_account_id(order, "pending update")?;
-        let event =
-            OrderEventAny::PendingUpdate(self.generate_order_pending_update(order, command_id));
+        let event = OrderEventAny::PendingUpdate(
+            self.generate_order_pending_update(order, command_id, quantity),
+        );
 
         {
             let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
@@ -834,6 +837,7 @@ pub trait Strategy: DataActor {
         &mut self,
         order: &OrderAny,
         command_id: UUID4,
+        quantity: Option<Quantity>,
     ) -> OrderPendingUpdate
     where
         Self: StrategyNative,
@@ -842,7 +846,7 @@ pub trait Strategy: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        let mut event = OrderPendingUpdate::new(
+        OrderPendingUpdate::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -853,9 +857,9 @@ pub trait Strategy: DataActor {
             ts_now,
             false,
             order.venue_order_id(),
-        );
-        event.causation_id = Some(command_id);
-        event
+            quantity,
+        )
+        .with_causation_id(Some(command_id))
     }
 
     /// Generates an `OrderPendingCancel` event for an order.
@@ -2118,7 +2122,8 @@ where
         }
 
         let command_id = UUID4::new();
-        if !self.mark_order_pending_update(&order, command_id)? {
+        let pending_quantity = order.pending_update_quantity(quantity);
+        if !self.mark_order_pending_update(&order, command_id, pending_quantity)? {
             return Ok(());
         }
 
@@ -2756,6 +2761,9 @@ pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
     let is_terminal = match event {
         OrderEventAny::FillVoided(event) => cached_order_is_closed.unwrap_or(!event.is_reopened),
         OrderEventAny::Filled(_) => cached_order_is_closed.unwrap_or(true),
+        OrderEventAny::Updated(_)
+        | OrderEventAny::ModifyRejected(_)
+        | OrderEventAny::ModifyDenied(_) => cached_order_is_closed.unwrap_or(false),
         OrderEventAny::Canceled(_)
         | OrderEventAny::Rejected(_)
         | OrderEventAny::Expired(_)
@@ -9667,5 +9675,94 @@ mod tests {
             cache.order(&third.client_order_id()).unwrap().status(),
             OrderStatus::PendingCancel
         );
+    }
+
+    #[rstest]
+    fn test_modify_order_honors_mark_order_pending_update_override() {
+        #[derive(Debug)]
+        struct BlockingPendingUpdateStrategy {
+            core: StrategyCore,
+            received_quantities: Vec<Option<Quantity>>,
+        }
+
+        impl DataActor for BlockingPendingUpdateStrategy {}
+
+        nautilus_strategy!(BlockingPendingUpdateStrategy, {
+            fn mark_order_pending_update(
+                &mut self,
+                _order: &OrderAny,
+                _command_id: UUID4,
+                quantity: Option<Quantity>,
+            ) -> anyhow::Result<bool>
+            where
+                Self: StrategyNative,
+            {
+                self.received_quantities.push(quantity);
+                Ok(false)
+            }
+        });
+
+        let mut strategy = BlockingPendingUpdateStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            received_quantities: Vec::new(),
+        };
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(
+                TraderId::from("TRADER-001"),
+                clock,
+                cache.clone(),
+                portfolio,
+            )
+            .unwrap();
+        strategy.initialize().unwrap();
+
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_execute(),
+            handler,
+        );
+
+        let order = make_accepted_market_order("O-OVERRIDE-MODIFY-001");
+        let order_id = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        strategy
+            .modify_order(
+                order_id,
+                Some(Quantity::from(200_000)),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        strategy
+            .modify_orders(
+                vec![(order_id, Some(Quantity::from(200_000)), None, None)],
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            strategy.received_quantities,
+            vec![Some(Quantity::from(200_000)), Some(Quantity::from(200_000))]
+        );
+        assert!(messages.get_messages().is_empty());
     }
 }

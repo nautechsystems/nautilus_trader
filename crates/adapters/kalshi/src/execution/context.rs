@@ -3950,6 +3950,7 @@ mod tests {
                 UnixNanos::from(3),
                 false,
                 order.venue_order_id(),
+                None,
             );
 
             pending.causation_id = Some(command_id);
@@ -4060,6 +4061,7 @@ mod tests {
                 UnixNanos::from(2),
                 false,
                 order.venue_order_id(),
+                None,
             );
 
             pending.causation_id = Some(command_id);
@@ -5019,6 +5021,7 @@ mod tests {
                 UnixNanos::from(544),
                 false,
                 order.venue_order_id(),
+                None,
             ))
         } else {
             OrderEventAny::PendingCancel(OrderPendingCancel::new(

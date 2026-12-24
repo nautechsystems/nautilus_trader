@@ -395,6 +395,7 @@ pub trait ExecutionAlgorithm: DataActor {
         &mut self,
         order: &OrderAny,
         command_id: UUID4,
+        quantity: Option<Quantity>,
     ) -> OrderPendingUpdate
     where
         Self: ExecutionAlgorithmNative,
@@ -403,7 +404,7 @@ pub trait ExecutionAlgorithm: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        let mut event = OrderPendingUpdate::new(
+        OrderPendingUpdate::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -414,9 +415,9 @@ pub trait ExecutionAlgorithm: DataActor {
             ts_now,
             false, // reconciliation
             order.venue_order_id(),
-        );
-        event.causation_id = Some(command_id);
-        event
+            quantity,
+        )
+        .with_causation_id(Some(command_id))
     }
 
     /// Generates an `OrderPendingCancel` event for an order.
@@ -1039,7 +1040,8 @@ pub trait ExecutionAlgorithm: DataActor {
 
         if !order.is_active_local() {
             required_account_id(order, "pending update")?;
-            let event = self.generate_order_pending_update(order, command_id);
+            let pending_quantity = order.pending_update_quantity(quantity);
+            let event = self.generate_order_pending_update(order, command_id, pending_quantity);
             let event = OrderEventAny::PendingUpdate(event);
 
             {

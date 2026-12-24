@@ -8146,7 +8146,7 @@ impl Cache {
         };
 
         let own_book_order = order.to_own_book_order();
-        if order.is_closed() {
+        if order.is_closed() || own_book_order.size.is_zero() {
             if let Err(e) = own_book.delete(own_book_order) {
                 log::debug!(
                     "Failed to delete order {} from own book: {e}",

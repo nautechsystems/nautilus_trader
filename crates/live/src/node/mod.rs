@@ -2043,6 +2043,11 @@ impl LiveNode {
             self.exec_manager
                 .confirm_submission_outcome(&event.client_order_id());
 
+            if matches!(event, OrderEventAny::Updated(_)) {
+                self.exec_manager
+                    .sync_inflight_after_report(&event.client_order_id());
+            }
+
             if let OrderEventAny::Filled(fill) = event {
                 self.exec_manager.commit_recent_fill_if_applied(fill);
             }
@@ -2075,6 +2080,11 @@ impl LiveNode {
             ExecutionEvent::Order(_) | ExecutionEvent::OrderCanceledBatch(_)
         );
 
+        let is_order_report = matches!(
+            &event,
+            ExecutionEvent::Report(ExecutionReport::Order(_) | ExecutionReport::OrderWithFills(..))
+        );
+
         let closed_report_id = match &event {
             ExecutionEvent::Report(
                 ExecutionReport::Order(report) | ExecutionReport::OrderWithFills(report, _),
@@ -2101,6 +2111,9 @@ impl LiveNode {
             if is_closed && (clear_closed_orders || closed_report_id == Some(*client_order_id)) {
                 self.exec_manager
                     .clear_recon_tracking(client_order_id, true);
+            } else if is_order_report {
+                self.exec_manager
+                    .sync_inflight_after_report(client_order_id);
             }
         }
     }
@@ -2775,24 +2788,26 @@ impl LiveNode {
     }
 
     fn order_report_client_order_id(&self, report: &ExecutionReport) -> Option<ClientOrderId> {
+        let cache = self.kernel.cache.borrow();
+
         match report {
             ExecutionReport::Order(order_report)
-            | ExecutionReport::OrderWithFills(order_report, _) => {
-                order_report.client_order_id.or_else(|| {
-                    self.kernel
-                        .cache
-                        .borrow()
-                        .client_order_id(&order_report.venue_order_id)
-                        .copied()
-                })
-            }
-            ExecutionReport::Fill(fill_report) => fill_report.client_order_id.or_else(|| {
-                self.kernel
-                    .cache
-                    .borrow()
-                    .client_order_id(&fill_report.venue_order_id)
-                    .copied()
-            }),
+            | ExecutionReport::OrderWithFills(order_report, _) => cache
+                .runtime_report_client_order_id(
+                    order_report.client_order_id,
+                    order_report.venue_order_id,
+                    order_report.account_id,
+                    order_report.instrument_id,
+                )
+                .or_else(|| cache.client_order_id(&order_report.venue_order_id).copied()),
+            ExecutionReport::Fill(fill_report) => cache
+                .runtime_report_client_order_id(
+                    fill_report.client_order_id,
+                    fill_report.venue_order_id,
+                    fill_report.account_id,
+                    fill_report.instrument_id,
+                )
+                .or_else(|| cache.client_order_id(&fill_report.venue_order_id).copied()),
             _ => None,
         }
     }

@@ -73,7 +73,7 @@ pub use orders::{
     incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
     initialize_external_order_price, log_inferred_fills, preserve_order_amendment,
     reconcile_fill_report, reconcile_order_report, reconcile_order_report_with_commission,
-    should_reconciliation_update,
+    should_reconciliation_update, terminal_filled_reconciliation_update,
 };
 pub use positions::{
     bound_inverse_reconciliation_price, calculate_reconciliation_price,

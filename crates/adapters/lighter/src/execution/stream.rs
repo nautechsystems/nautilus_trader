@@ -4774,7 +4774,7 @@ mod tests {
         };
 
         assert_eq!(update.quantity, Quantity::from("0.0001"));
-        assert!(update.reconciliation);
+        assert!(!update.reconciliation);
         assert_eq!(order.status(), OrderStatus::Accepted);
         assert_eq!(order.quantity(), Quantity::from("0.0001"));
         assert_eq!(order.leaves_qty(), Quantity::from("0.0001"));

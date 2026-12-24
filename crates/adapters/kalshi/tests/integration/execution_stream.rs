@@ -9795,6 +9795,7 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
                 now,
                 false,
                 cached.venue_order_id(),
+                None,
             );
 
             pending.causation_id = Some(command.command_id);

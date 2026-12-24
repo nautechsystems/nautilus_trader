@@ -44,7 +44,10 @@ use nautilus_execution::reconciliation::{
 };
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected},
+    events::{
+        OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected,
+        OrderUpdated,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, Venue,
         VenueOrderId,
@@ -1067,6 +1070,31 @@ pub(super) fn create_position_reconciliation_report(
     }
 
     report
+}
+
+/// Builds a terminal reconciliation update closing an open order whose fills already reached
+/// or exceeded its confirmed quantity without altering the confirmed terms.
+pub(super) fn create_reconciliation_filled_update(
+    order: &OrderAny,
+    ts_now: UnixNanos,
+) -> OrderEventAny {
+    OrderEventAny::Updated(OrderUpdated::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.quantity(),
+        UUID4::new(),
+        ts_now,
+        ts_now,
+        true, // reconciliation
+        order.venue_order_id(),
+        order.account_id(),
+        None, // price (preserve existing price / protection_price)
+        None, // trigger_price (preserve existing trigger_price)
+        None, // protection_price
+        order.is_quote_quantity(),
+    ))
 }
 
 /// Builds a reconciliation cancel for an order resolved without a venue status report.

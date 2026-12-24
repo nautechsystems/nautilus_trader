@@ -994,8 +994,9 @@ pub(crate) fn order_updated_from_shape(
     let ts_event = parse_optional_order_timestamp(order.updated_at)?;
     let venue_order_id = VenueOrderId::new(order.order_id.as_str());
 
-    // A late reduction must close an order whose final fill is already applied
-    let reconciliation = shape.quantity.as_decimal() < order.initial_base_amount;
+    // A terminal filled reduction must close an order even if an upsize is pending
+    let reconciliation = order.status == LighterOrderStatus::Filled
+        && shape.quantity.as_decimal() < order.initial_base_amount;
     Ok(OrderUpdated::new(
         trader_id,
         identity.strategy_id,
@@ -3988,7 +3989,8 @@ mod tests {
         assert_eq!(update.quantity, Quantity::from(expected));
         assert_eq!(
             update.reconciliation,
-            Decimal::from_str(expected).unwrap() < order.initial_base_amount
+            status == LighterOrderStatus::Filled
+                && Decimal::from_str(expected).unwrap() < order.initial_base_amount
         );
     }
 

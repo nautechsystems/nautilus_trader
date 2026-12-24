@@ -172,10 +172,40 @@ fn generate_reconciliation_order_events_inner(
     if let Some(event) =
         reconcile_order_report_with_commission(&working, report, instrument, ts_now, commission)
     {
+        let followup = terminal_filled_reconciliation_update(&working, &event, report, ts_now);
         events.push(event);
+        events.extend(followup);
     }
 
     events
+}
+
+/// Returns a closing reconciliation `OrderUpdated` when a reconciled `Filled` event leaves an
+/// order open at the venue-reported terminal filled quantity (for example, while an upsize is
+/// still pending).
+#[must_use]
+pub fn terminal_filled_reconciliation_update(
+    order: &OrderAny,
+    event: &OrderEventAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if !matches!(event, OrderEventAny::Filled(_))
+        || report.order_status != OrderStatus::Filled
+        || report.quantity > report.filled_qty
+    {
+        return None;
+    }
+
+    let mut working = order.clone();
+    if working.apply(event.clone()).is_err()
+        || working.is_closed()
+        || working.filled_qty() != report.filled_qty
+    {
+        return None;
+    }
+
+    Some(create_reconciliation_updated(&working, report, ts_now))
 }
 
 fn fill_qty_within_tolerance(reported: Quantity, cached: Quantity) -> bool {
@@ -311,7 +341,8 @@ fn prepare_reconciliation_order(
 
     if report_is_confirmed_state(report)
         && (is_working(working.status())
-            || working.status() == OrderStatus::PendingUpdate && is_working(report.order_status)
+            || (working.has_pending_update_command() || working.has_pending_quantity_upsizes())
+                && is_working(report.order_status)
             || pending_terminal_quantity_update(&working, report))
         && should_reconciliation_update(&working, report)
     {
@@ -472,10 +503,12 @@ fn reconcile_accepted_report(
         return None;
     }
 
-    if matches!(
+    if (matches!(
         order.status(),
         OrderStatus::Accepted | OrderStatus::PendingUpdate
-    ) && should_reconciliation_update(order, report)
+    ) || (order.status() == OrderStatus::PendingCancel
+        && (order.has_pending_update_command() || order.has_pending_quantity_upsizes())))
+        && should_reconciliation_update(order, report)
     {
         return Some(create_reconciliation_updated(order, report, ts_now));
     }
@@ -907,27 +940,8 @@ pub fn reconcile_fill_report(
         return None;
     }
 
-    let potential_filled_qty = order.filled_qty() + report.last_qty;
-    if potential_filled_qty > order.quantity() && !order.is_fill_report_order() {
-        if !allow_overfills {
-            log::warn!(
-                "Rejecting fill that would cause overfill for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, would result in filled_qty={}",
-                order.client_order_id(),
-                order.quantity(),
-                order.filled_qty(),
-                report.last_qty,
-                potential_filled_qty
-            );
-            return None;
-        }
-        log::warn!(
-            "Allowing overfill during reconciliation for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, will result in filled_qty={}",
-            order.client_order_id(),
-            order.quantity(),
-            order.filled_qty(),
-            report.last_qty,
-            potential_filled_qty
-        );
+    if fill_report_rejected_by_overfill(order, report, allow_overfills) {
+        return None;
     }
 
     let account_id = report.account_id;
@@ -972,6 +986,53 @@ pub fn reconcile_fill_report(
     )))
 }
 
+fn fill_report_rejected_by_overfill(
+    order: &OrderAny,
+    report: &FillReport,
+    allow_overfills: bool,
+) -> bool {
+    let Some(potential_filled_qty) = order.filled_qty().checked_add(report.last_qty) else {
+        log::warn!(
+            "Rejecting fill that overflows Quantity bounds for {}: order.filled_qty={}, fill.last_qty={}",
+            order.client_order_id(),
+            order.filled_qty(),
+            report.last_qty
+        );
+        return true;
+    };
+
+    if order.is_fill_report_order() {
+        return false;
+    }
+
+    let quantity_limit = order.pending_fill_quantity_limit();
+    if potential_filled_qty <= quantity_limit {
+        return false;
+    }
+
+    if !allow_overfills {
+        log::warn!(
+            "Rejecting fill that would cause overfill for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, would result in filled_qty={}",
+            order.client_order_id(),
+            quantity_limit,
+            order.filled_qty(),
+            report.last_qty,
+            potential_filled_qty
+        );
+        return true;
+    }
+
+    log::warn!(
+        "Allowing overfill during reconciliation for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, will result in filled_qty={}",
+        order.client_order_id(),
+        quantity_limit,
+        order.filled_qty(),
+        report.last_qty,
+        potential_filled_qty
+    );
+    false
+}
+
 /// Checks if the order should be updated based on quantity, price, or trigger price
 /// differences from the venue report.
 ///
@@ -980,6 +1041,23 @@ pub fn reconcile_fill_report(
 /// snapshot (for example, a Filled report that omits price but supplies
 /// `avg_px`) does not trigger a spurious `OrderUpdated`.
 pub fn should_reconciliation_update(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    // A working report cannot confirm a quantity at or below what is already filled,
+    // nor confirm a pending amendment with lagging fills or an older timestamp.
+    if is_working(report.order_status)
+        && ((!order.filled_qty().is_zero() && report.quantity <= order.filled_qty())
+            || ((order.has_pending_update_command() || order.has_pending_quantity_upsizes())
+                && ((report.filled_qty < order.filled_qty()
+                    && !fill_qty_within_tolerance(report.filled_qty, order.filled_qty()))
+                    || order.events_ref().iter().any(|event| {
+                        matches!(
+                            event,
+                            OrderEventAny::Updated(updated) if updated.ts_event > report.ts_last
+                        )
+                    }))))
+    {
+        return false;
+    }
+
     if report.quantity != order.quantity() && report.quantity >= order.filled_qty() {
         return true;
     }
@@ -1885,12 +1963,14 @@ fn reconcile_fill_quantity_mismatch(
         );
     }
 
-    // Quantities match but status differs: if the venue reduced the order
-    // quantity (e.g. partial cancel leaving filled_qty==quantity), emit
-    // OrderUpdated so the local state machine can transition; do not
+    // Quantities match but status differs: if the venue confirmed a terminal Filled state
+    // (including a reduced quantity or lost ModifyRejected after an early fill) or changed
+    // working terms, emit OrderUpdated so the local state machine can transition; do not
     // synthesize a fill since filled_qty already matches.
     if order.status() != report.order_status {
-        if should_reconciliation_update(order, report) {
+        if (!order.is_closed() && is_terminal_fill_status_confirmation(order, report))
+            || should_reconciliation_update(order, report)
+        {
             log::info!(
                 "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, \
                  filled_qty={}, updating quantity {}->{}",
@@ -1914,6 +1994,12 @@ fn reconcile_fill_quantity_mismatch(
     }
 
     None
+}
+
+fn is_terminal_fill_status_confirmation(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    report.order_status == OrderStatus::Filled
+        && !order.filled_qty().is_zero()
+        && report.quantity <= order.filled_qty()
 }
 
 /// Calculates the fill price for an incremental inferred fill.

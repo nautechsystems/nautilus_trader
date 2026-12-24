@@ -6973,6 +6973,7 @@ mod integration_tests {
                     check_time,
                     false,
                     Some(parent),
+                    None,
                 )))
                 .unwrap();
         }
@@ -7124,6 +7125,7 @@ mod integration_tests {
                     check_time,
                     check_time,
                     false,
+                    None,
                     None,
                 )))
                 .unwrap();
@@ -8624,6 +8626,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 false,
                 Some(parent),
+                None,
             )))
             .unwrap();
         let capture = load_test_data("captured/post-only-replace-rejected.json");

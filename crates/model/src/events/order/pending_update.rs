@@ -70,6 +70,9 @@ pub struct OrderPendingUpdate {
     /// The causation ID associated with the event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<UUID4>,
+    /// The requested order quantity, if the modification changes quantity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<Quantity>,
 }
 
 impl OrderPendingUpdate {
@@ -87,6 +90,7 @@ impl OrderPendingUpdate {
         ts_init: UnixNanos,
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
+        quantity: Option<Quantity>,
     ) -> Self {
         Self {
             trader_id,
@@ -99,8 +103,16 @@ impl OrderPendingUpdate {
             ts_init,
             reconciliation,
             venue_order_id,
+            quantity,
             causation_id: None,
         }
+    }
+
+    /// Returns this event with the given causation ID.
+    #[must_use]
+    pub const fn with_causation_id(mut self, causation_id: Option<UUID4>) -> Self {
+        self.causation_id = causation_id;
+        self
     }
 }
 
@@ -192,7 +204,7 @@ impl OrderEvent for OrderPendingUpdate {
     }
 
     fn quantity(&self) -> Option<Quantity> {
-        None
+        self.quantity
     }
 
     fn time_in_force(&self) -> Option<TimeInForce> {
