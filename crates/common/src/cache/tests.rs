@@ -2189,6 +2189,125 @@ fn test_build_index_replaces_combined_reload_and_preserves_persisted_mappings(
 }
 
 #[rstest]
+fn test_load_rebuilds_order_lists_from_restored_orders(#[values(false, true)] orders_only: bool) {
+    let instrument_id = InstrumentId::from("AUD/USD.SIM");
+    let strategy_id = StrategyId::from("S-001");
+    let list_id = OrderListId::from("OL-1");
+    let bracket_id = OrderListId::from("OL-2");
+    let stale_list_id = OrderListId::from("OL-STALE");
+
+    let build = |id: &str, list_id: Option<OrderListId>, parent: Option<&str>, ts_init: u64| {
+        let mut builder = OrderTestBuilder::new(OrderType::Market);
+        builder
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .quantity(Quantity::from(1))
+            .ts_init(UnixNanos::from(ts_init));
+
+        if let Some(list_id) = list_id {
+            builder.order_list_id(list_id);
+        }
+
+        if let Some(parent) = parent {
+            builder.parent_order_id(ClientOrderId::from(parent));
+        }
+
+        let order = builder.build();
+        (order.client_order_id(), order)
+    };
+
+    let spawned = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("O-9-E1"))
+        .order_list_id(list_id)
+        .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+        .exec_spawn_id(ClientOrderId::from("O-9"))
+        .quantity(Quantity::from(1))
+        .ts_init(UnixNanos::from(9))
+        .build();
+
+    let database = SnapshotBlobTestDatabase {
+        orders: AHashMap::from([
+            build("O-10", Some(list_id), None, 5),
+            build("O-9", Some(list_id), None, 5),
+            build("O-11", Some(list_id), None, 4),
+            build("O-1", Some(bracket_id), Some("O-3"), 7),
+            build("O-2", Some(bracket_id), Some("O-3"), 7),
+            build("O-3", Some(bracket_id), None, 8),
+            build("O-STANDALONE", None, None, 6),
+            (spawned.client_order_id(), spawned),
+        ]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    for order_list_id in [list_id, stale_list_id] {
+        let order_list = OrderList::new(
+            order_list_id,
+            instrument_id,
+            strategy_id,
+            vec![ClientOrderId::from("O-STALE")],
+            UnixNanos::default(),
+        );
+
+        cache.add_order_list(order_list).unwrap();
+    }
+
+    for _ in 0..2 {
+        if orders_only {
+            futures::executor::block_on(cache.cache_orders()).unwrap();
+        } else {
+            futures::executor::block_on(cache.cache_all()).unwrap();
+        }
+
+        let mut order_lists = cache.order_lists(None, None, Some(&strategy_id), None);
+        order_lists.sort_by_key(|order_list| order_list.id);
+
+        let fields = order_lists
+            .into_iter()
+            .map(|order_list| {
+                let members = order_list
+                    .client_order_ids
+                    .iter()
+                    .map(ClientOrderId::as_str)
+                    .collect::<Vec<_>>();
+
+                (
+                    order_list.id,
+                    order_list.instrument_id,
+                    order_list.strategy_id,
+                    members,
+                    order_list.ts_init.as_u64(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    list_id,
+                    instrument_id,
+                    strategy_id,
+                    vec!["O-11", "O-9", "O-10"],
+                    5
+                ),
+                (
+                    bracket_id,
+                    instrument_id,
+                    strategy_id,
+                    vec!["O-3", "O-1", "O-2"],
+                    8
+                ),
+            ]
+        );
+    }
+}
+
+#[rstest]
 fn test_build_index_restores_open_orders_for_position_after_load(audusd_sim: CurrencyPair) {
     let instrument = InstrumentAny::CurrencyPair(audusd_sim);
     let entry_order = OrderTestBuilder::new(OrderType::Market)

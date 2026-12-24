@@ -123,6 +123,8 @@ Released on TBD (UTC).
 - Fixed bid and ask rounding skipping valid prices on fixed and tiered tick grids
 - Fixed `BetPosition` realized PnL when reversing a position
 - Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
+- Fixed restarted or replaced strategies reusing client order and order list IDs within the same second
+- Fixed order lists missing from the cache after loading orders from Redis or PostgreSQL
 - Fixed simulated bracket entries refilling without exits after their exits close (#5945), thanks @JoanDuarte
 - Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
 - Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
@@ -157,6 +159,8 @@ Released on TBD (UTC).
 - Fixed Hyperliquid submitting `FOK` market and trigger-market orders instead of denying them
 - Fixed Hyperliquid canceled reduce-only orders reporting venue size reductions as fills
 - Fixed Hyperliquid stop modifications reporting missing or incorrect trigger prices
+- Fixed Hyperliquid never submitting or canceling held bracket exits after a process restart
+- Fixed Hyperliquid startup reconciliation duplicating restored bracket exits as external orders
 - Fixed Kalshi recovery attributing fills to the wrong orders (#5891), thanks @wangschien
 - Fixed Kalshi lifecycle sequence gaps caused by `event_finalized` messages (#5927), thanks @wangschien
 - Fixed Kalshi WebSocket connections failing to detect silent peers (#5955), thanks @wangschien

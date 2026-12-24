@@ -1287,12 +1287,41 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
-- **Restart**: When the cache contains the order list, the adapter restores held children and
-  submits those whose entry already has a fill. It skips resubmission of held `FOK` market and
-  trigger-market children. A skipped child that already reached the venue can appear as an
-  external order under its CLOID.
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
+
+#### Bracket recovery after a restart
+
+When the cache contains an order list and all its orders, the adapter restores the held children on
+connect. It looks up each held child by CLOID. If unsent children remain and the cache holds no fill
+for the entry, it looks up the entry too. If a lookup fails, the connection fails.
+
+- **Child unknown to the venue**: The adapter submits it once the entry has a fill, including a fill
+  that happened while the adapter was disconnected.
+- **Child already at the venue**: The child becomes `SUBMITTED` and is not sent again.
+  [Startup reconciliation](#startup-mass-status) resolves it if it is open or has a fill. A child
+  that closed without a fill can stay `SUBMITTED`.
+- **Child no longer needed**: The adapter emits `OrderCanceled` for each unsent child when:
+  - a sibling closed at the venue, with or without a fill;
+  - the entry closed without a fill; or
+  - the entry closed and the cache shows that its position has since closed. The cache can miss a
+    close made outside the strategy, such as a manual close at the venue.
+- **Entry still open after its position closed**: The adapter submits the children at once. The venue
+  can reject or cancel them while there is no position, which leaves later entry fills without exits.
+- **Child quantity**: The adapter submits a child for its full quantity, even when a sibling at the
+  venue partially filled while the adapter was disconnected. The child is reduce-only, but it can
+  close part of a position that other orders opened in the same instrument.
+
+The adapter does not restore:
+
+- **Emulated or algorithm-routed lists**: A list where any order has an emulation trigger, or whose
+  entry uses an execution algorithm.
+- **Quote-denominated lists without a cached quote**: A list with a
+  [quote-denominated](#quote-denominated-quantities) order needs a cached quote, which is usually
+  absent after a process restart. The adapter logs a `Cannot restore staged bracket` warning and
+  neither sends nor cancels the held children.
+- **Held `FOK` market and trigger-market children**: A child that already reached the venue can
+  appear as an external order under its CLOID.
 
 ### Market-order pricing
 
@@ -1444,7 +1473,9 @@ position reconciliation.
 :::
 
 Bulk `HyperliquidHttpClient` order and fill reports retain the venue CLOID as `client_order_id` when present.
-Startup mass status passes them unchanged; reconciliation matches by venue order ID to preserve cached client order IDs.
+Startup mass status replaces the CLOID with the cached client order ID for an order that was sent or found at the
+venue but has no cached venue order ID yet. It passes other CLOIDs unchanged, and reconciliation matches those reports
+by venue order ID to preserve cached client order IDs.
 
 `GenerateFillReports` replaces the raw CLOID with the cached client order ID for the venue order ID.
 If no cached order maps that venue order ID, `GenerateFillReports` leaves `client_order_id` unset.

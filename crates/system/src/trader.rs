@@ -585,7 +585,7 @@ impl Trader {
         self.strategy_state_callbacks.insert(
             strategy_id,
             ComponentStateCallbacks {
-                load: Self::load_component_state::<T>,
+                load: Self::load_strategy_state::<T>,
                 save: Self::save_component_state::<T>,
             },
         );
@@ -2287,6 +2287,22 @@ impl Trader {
         T::load_state(&entry, state)
     }
 
+    // State loads before the strategy starts, and `on_load` can already generate order IDs
+    fn load_strategy_state<T>(
+        component_id: Ustr,
+        state: PersistedComponentState,
+    ) -> anyhow::Result<()>
+    where
+        T: DataActor + DataActorNative + StrategyNative + Debug + 'static,
+    {
+        let entry = ActorEntry::<T>::find(&component_id).ok_or_else(|| {
+            anyhow::anyhow!("Component {component_id} not found in actor registry")
+        })?;
+
+        entry.read(|strategy| strategy.strategy_core().restore_order_id_counts())?;
+        T::load_state(&entry, state)
+    }
+
     fn save_component_state<T>(component_id: Ustr) -> anyhow::Result<PersistedComponentState>
     where
         T: DataActor + DataActorNative + Debug + 'static,
@@ -2663,6 +2679,22 @@ mod tests {
             self.position_events += 1;
         }
     });
+
+    #[derive(Debug)]
+    struct StateLoadStrategy {
+        core: StrategyCore,
+        generated_id: Option<ClientOrderId>,
+    }
+
+    impl DataActor for StateLoadStrategy {
+        fn on_load(&mut self, _state: IndexMap<String, Vec<u8>>) -> anyhow::Result<()> {
+            let client_order_id = self.core.order_factory().generate_client_order_id();
+            self.generated_id = Some(client_order_id);
+            Ok(())
+        }
+    }
+
+    nautilus_strategy!(StateLoadStrategy);
 
     #[derive(Debug)]
     struct LifecycleStrategy {
@@ -3387,6 +3419,55 @@ mod tests {
             trader
                 .strategy_ids()
                 .contains(&StrategyId::from("Test-Strategy"))
+        );
+    }
+
+    #[rstest]
+    fn test_load_strategy_state_restores_order_id_count_before_on_load() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+        let trader_id = TraderId::test_default();
+        let strategy_id = StrategyId::from("StateLoad-001");
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(InstrumentId::test_default())
+            .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-3"))
+            .quantity(Quantity::from(1))
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let mut trader = Trader::new(
+            trader_id,
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        trader
+            .add_strategy(StateLoadStrategy {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    order_id_tag: Some("001".to_string()),
+                    ..Default::default()
+                }),
+                generated_id: None,
+            })
+            .unwrap();
+
+        let (_, callbacks) = trader.strategy_state_callbacks().unwrap().remove(0);
+
+        (callbacks.load)(strategy_id.inner(), IndexMap::new()).unwrap();
+
+        let strategy = get_actor_unchecked::<StateLoadStrategy>(&strategy_id.inner());
+        assert_eq!(
+            strategy.generated_id,
+            Some(ClientOrderId::from("O-19700101-000001-001-001-4"))
         );
     }
 

@@ -159,6 +159,33 @@ impl ClientOrderIdGenerator {
         self.count = count;
     }
 
+    /// Raises the count to the highest sequence in `client_order_ids` that matches this
+    /// generator's format and tags.
+    pub fn restore_count(&mut self, client_order_ids: impl Iterator<Item = ClientOrderId>) {
+        self.count = client_order_ids
+            .filter_map(|client_order_id| self.parse_sequence(client_order_id.as_str()))
+            .fold(self.count, usize::max);
+    }
+
+    fn parse_sequence(&self, value: &str) -> Option<usize> {
+        let (prefix, datetime_len, separator) = if self.use_hyphens {
+            ("O-", DATETIME_TAG_LEN, "-")
+        } else {
+            ("O", DATETIME_TAG_COMPACT_LEN, "")
+        };
+
+        value
+            .strip_prefix(prefix)?
+            .get(datetime_len..)?
+            .strip_prefix(separator)?
+            .strip_prefix(self.trader_tag.as_str())?
+            .strip_prefix(separator)?
+            .strip_prefix(self.strategy_tag.as_str())?
+            .strip_prefix(separator)?
+            .parse()
+            .ok()
+    }
+
     pub const fn reset(&mut self) {
         self.count = 0;
     }
@@ -246,6 +273,25 @@ mod tests {
     fn test_init() {
         let generator = get_client_order_id_generator(None, false, true);
         assert_eq!(generator.count(), 0);
+    }
+
+    #[rstest]
+    #[case::hyphens(true, "O-19700101-000000-001-001-12", 12)]
+    #[case::compact(false, "O1970010100000000100112", 12)]
+    #[case::other_format(true, "O1970010100000000100112", 3)]
+    #[case::lower_sequence(true, "O-19700101-000000-001-001-2", 3)]
+    #[case::custom_id(true, "O-1", 3)]
+    #[case::uuid(true, "2d89666b-1a1e-4a75-b193-4eb3b454c757", 3)]
+    fn test_restore_count(
+        #[case] use_hyphens: bool,
+        #[case] client_order_id: ClientOrderId,
+        #[case] expected: usize,
+    ) {
+        let mut generator = get_client_order_id_generator(Some(3), false, use_hyphens);
+
+        generator.restore_count(std::iter::once(client_order_id));
+
+        assert_eq!(generator.count(), expected);
     }
 
     #[rstest]

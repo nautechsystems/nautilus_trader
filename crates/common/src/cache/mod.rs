@@ -661,6 +661,13 @@ impl Cache {
     /// The loaded instrument closes, Greeks, and yield curves replace their corresponding maps in
     /// memory, including values added directly before the persistent cache is loaded.
     ///
+    /// Order lists are not persisted, so they are rebuilt from the loaded orders that share an
+    /// [`OrderListId`], except orders spawned by an execution algorithm. Members without a parent
+    /// order come first, then members sort by `ts_init`, client order ID length, and client order
+    /// ID. The first member supplies the list's instrument and strategy, and the latest member
+    /// supplies its `ts_init`. These values and the member order can differ from the submitted
+    /// list, for example when its members have different instruments.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading cache data fails or a loaded yield curve fails
@@ -728,6 +735,7 @@ impl Cache {
 
         self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
+        self.restore_order_lists();
         self.restore_positions(cache_map.positions);
 
         if let Some(order_indexes) = order_indexes {
@@ -819,6 +827,8 @@ impl Cache {
 
     /// Clears and reloads the order cache from the database.
     ///
+    /// Rebuilds the order lists from the loaded orders as [`Self::cache_all`] does.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading orders cache fails.
@@ -835,6 +845,7 @@ impl Cache {
 
         self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
+        self.restore_order_lists();
 
         if let Some(db) = &self.database {
             let order_position = db.load_index_order_position()?;
@@ -846,6 +857,51 @@ impl Cache {
 
         self.assign_position_ids_to_contingencies();
         Ok(())
+    }
+
+    fn restore_order_lists(&mut self) {
+        let mut orders: Vec<_> = self
+            .orders
+            .values()
+            .map(|order_cell| order_cell.borrow())
+            .filter(|order| order.order_list_id().is_some() && !order.is_spawned())
+            .collect();
+
+        // Comparing lengths first keeps generated sequence 9 ahead of 10
+        orders.sort_by_key(|order| {
+            let client_order_id = order.client_order_id();
+
+            (
+                order.parent_order_id().is_some(),
+                order.ts_init(),
+                client_order_id.as_str().len(),
+                client_order_id,
+            )
+        });
+
+        let mut order_lists: AHashMap<OrderListId, OrderList> = AHashMap::new();
+
+        for order in orders {
+            let Some(order_list_id) = order.order_list_id() else {
+                continue;
+            };
+
+            let order_list = order_lists.entry(order_list_id).or_insert_with(|| {
+                OrderList::new(
+                    order_list_id,
+                    order.instrument_id(),
+                    order.strategy_id(),
+                    Vec::new(),
+                    order.ts_init(),
+                )
+            });
+
+            order_list.client_order_ids.push(order.client_order_id());
+            order_list.ts_init = order_list.ts_init.max(order.ts_init());
+        }
+
+        log::debug!("Restored {} order list(s)", order_lists.len());
+        self.order_lists = order_lists;
     }
 
     fn sanitize_order_position_index(

@@ -699,7 +699,10 @@ impl DataActor for PyStrategyInner {
 
     fn detached_hook(&mut self, operation: Lifecycle) -> Option<DetachedHook> {
         let result = match operation {
-            Lifecycle::Start => Strategy::on_start(self),
+            Lifecycle::Start => {
+                self.core.restore_order_id_counts();
+                Strategy::on_start(self)
+            }
             _ => Ok(()),
         };
 

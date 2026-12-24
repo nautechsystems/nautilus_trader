@@ -3078,6 +3078,11 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct StartOverrideStrategy {
+        core: StrategyCore,
+    }
+
+    #[derive(Debug)]
     struct TimerOverrideStrategy {
         core: StrategyCore,
         gtd_expiries: usize,
@@ -3115,6 +3120,14 @@ mod tests {
                 None,
             )
             .unwrap();
+        }
+    });
+
+    impl DataActor for StartOverrideStrategy {}
+
+    nautilus_strategy!(StartOverrideStrategy, {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            Ok(())
         }
     });
 
@@ -5256,6 +5269,46 @@ mod tests {
         assert_eq!(
             err,
             "Cannot submit order list OL-20250208-BORROWED: cache is currently borrowed"
+        );
+    }
+
+    #[rstest]
+    fn test_start_restores_order_id_count_when_strategy_overrides_on_start() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        let order = make_initialized_market_order("O-19700101-000000-001-001-3");
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let mut strategy = StartOverrideStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("TEST-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+        };
+
+        strategy
+            .core
+            .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+
+        strategy.start().unwrap();
+
+        let client_order_id = strategy.core.order_factory().generate_client_order_id();
+        assert_eq!(
+            client_order_id,
+            ClientOrderId::from("O-19700101-000000-001-001-4")
         );
     }
 

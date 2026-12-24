@@ -371,6 +371,22 @@ impl StrategyCore {
         DataActorNative::cache_rc(self)
     }
 
+    /// Restores the order factory's ID counts from the cache.
+    ///
+    /// The framework calls this before a strategy's `on_load` and `on_start` hooks, so an override
+    /// cannot skip it. Does nothing before registration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache is mutably borrowed or the order factory is already borrowed.
+    pub fn restore_order_id_counts(&self) {
+        if let Some(order_factory) = &self.order_factory {
+            order_factory
+                .borrow_mut()
+                .restore_id_counts(&self.cache_ref());
+        }
+    }
+
     /// Checks that the order factory is available before stopping a backtest.
     ///
     /// # Errors
