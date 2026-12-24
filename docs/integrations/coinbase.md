@@ -105,10 +105,11 @@ BTC-USDC:  alias="BTC-USD" alias_to=[]             # alias of BTC-USD
 Coinbase reports the canonical product ID in WebSocket updates for aliased products.
 The adapter records the `product_id -> alias` map at instrument bootstrap.
 
-- The adapter sends data subscriptions with the canonical product ID and restores the subscribed
-  instrument ID for incoming data. Each quote or trade channel uses one subscription per canonical
-  product until the last instrument unsubscribes. Every subscribed instrument receives ticks with
-  its own price and size precision.
+- The adapter subscribes with the canonical product ID and emits updates under the subscribed
+  instrument ID.
+- The `ticker`, `market_trades`, and [`candles`](#bars) channels each use one subscription per
+  canonical product until the last instrument subscribed to that product and channel unsubscribes.
+  The adapter applies each subscribed instrument's price and size precision to its updates.
 - Orders are submitted on the caller's `product_id`. Unfilled working updates restore that ID from
   submit-time metadata. Updates with fills and terminal reports use the product IDs from REST order
   details and fill history. Fill commissions use that instrument's quote currency. An alias-side order

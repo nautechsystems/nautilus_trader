@@ -95,7 +95,9 @@ use crate::{
         },
     },
     provider::{CoinbaseInstrumentProvider, InstrumentDefinitions},
-    websocket::{client::CoinbaseWebSocketClient, handler::NautilusWsMessage},
+    websocket::{
+        client::CoinbaseWebSocketClient, handler::NautilusWsMessage, parse::candle_bar_type,
+    },
 };
 
 /// Data client for Coinbase Advanced Trade.
@@ -179,7 +181,7 @@ impl CoinbaseDataClient {
         let ws_url = config.ws_url();
         let ws_client = CoinbaseWebSocketClient::new(&ws_url, config.transport_backend, proxy_url)
             .with_connect_timeout(config.ws_timeout_secs)
-            .with_tick_routing()
+            .with_market_data_routing()
             .with_socket_control(SocketControl::new(
                 client_id,
                 Some(*COINBASE_VENUE),
@@ -745,7 +747,7 @@ impl DataClient for CoinbaseDataClient {
         self.ws_client.begin_shutdown();
         self.session_established.store(false, Ordering::Relaxed);
         self.instrument_status_subs.lock().clear();
-        self.ws_client.reset_tick_subscriptions();
+        self.ws_client.reset_market_data_subscriptions();
         self.book_sync.clear();
         Ok(())
     }
@@ -797,10 +799,11 @@ impl DataClient for CoinbaseDataClient {
                 );
             }
 
-            // Tick subscriptions accepted before bootstrap may use an unresolved product ID
-            self.ws_client.resolve_tick_subscriptions(|instrument_id| {
-                self.resolve_wire_product_id(Self::product_id(instrument_id))
-            });
+            // Subscriptions accepted before bootstrap may use an unresolved product ID
+            self.ws_client
+                .resolve_market_data_subscriptions(|instrument_id| {
+                    self.resolve_wire_product_id(Self::product_id(instrument_id))
+                });
 
             self.spawn_ws()
                 .await
@@ -934,15 +937,18 @@ impl DataClient for CoinbaseDataClient {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
             let wire_id = self.resolve_wire_product_id(Self::product_id(instrument_id));
             self.ws_client
-                .subscribe_ticks(CoinbaseWsChannel::Ticker, wire_id, instrument_id)
+                .subscribe_market_data(CoinbaseWsChannel::Ticker, wire_id, instrument_id)
         })
     }
 
     fn subscribe_trades(&mut self, subscription: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
             let wire_id = self.resolve_wire_product_id(Self::product_id(instrument_id));
-            self.ws_client
-                .subscribe_ticks(CoinbaseWsChannel::MarketTrades, wire_id, instrument_id)
+            self.ws_client.subscribe_market_data(
+                CoinbaseWsChannel::MarketTrades,
+                wire_id,
+                instrument_id,
+            )
         })
     }
 
@@ -1007,40 +1013,19 @@ impl DataClient for CoinbaseDataClient {
 
     fn subscribe_bars(&mut self, subscription: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&subscription.bar_types, |bar_type| {
+            let instrument_id = bar_type.instrument_id();
             anyhow::ensure!(
-                bar_type.is_standard()
-                    && bar_type.is_externally_aggregated()
-                    && bar_type.spec() == BAR_SPEC_5_MINUTE_LAST,
+                bar_type == candle_bar_type(instrument_id),
                 "Coinbase live bars require {BAR_SPEC_5_MINUTE_LAST}-EXTERNAL, received {bar_type}",
             );
 
-            let instrument_id = bar_type.instrument_id();
             if !self.instruments.contains_key(&instrument_id) {
                 anyhow::bail!(InstrumentLookupError::not_found(instrument_id));
             }
 
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-            if wire_id != subscribed_id {
-                self.ws_client
-                    .register_subscription_alias(wire_id, subscribed_id);
-            }
-
-            let key = wire_id.to_string();
-
-            // Register on the original client so the bar type persists across clones
-            self.ws_client.register_bar_type(key.clone(), bar_type);
-
-            let mut ws = self.ws_client.clone();
-            self.spawn_command(async move {
-                ws.add_bar_type(key, bar_type).await;
-
-                if let Err(e) = ws.subscribe(CoinbaseWsChannel::Candles, &[wire_id]).await {
-                    log::error!("Failed to subscribe to bars: {e:?}");
-                }
-            });
-
-            Ok(())
+            let wire_id = self.resolve_wire_product_id(Self::product_id(instrument_id));
+            self.ws_client
+                .subscribe_market_data(CoinbaseWsChannel::Candles, wire_id, instrument_id)
         })
     }
 
@@ -1083,7 +1068,7 @@ impl DataClient for CoinbaseDataClient {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from quotes: {instrument_id}");
             self.ws_client
-                .unsubscribe_ticks(CoinbaseWsChannel::Ticker, instrument_id)
+                .unsubscribe_market_data(CoinbaseWsChannel::Ticker, instrument_id)
         })
     }
 
@@ -1091,7 +1076,7 @@ impl DataClient for CoinbaseDataClient {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from trades: {instrument_id}");
             self.ws_client
-                .unsubscribe_ticks(CoinbaseWsChannel::MarketTrades, instrument_id)
+                .unsubscribe_market_data(CoinbaseWsChannel::MarketTrades, instrument_id)
         })
     }
 
@@ -1142,16 +1127,12 @@ impl DataClient for CoinbaseDataClient {
     fn unsubscribe_bars(&mut self, unsubscription: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&unsubscription.bar_types, |bar_type| {
             let instrument_id = bar_type.instrument_id();
-            let subscribed_id = Self::product_id(instrument_id);
-            let wire_id = self.resolve_wire_product_id(subscribed_id);
-            let ws = self.ws_client.clone();
-            self.spawn_command(async move {
-                if let Err(e) = ws.unsubscribe(CoinbaseWsChannel::Candles, &[wire_id]).await {
-                    log::error!("Failed to unsubscribe from bars: {e:?}");
-                }
-            });
+            if bar_type != candle_bar_type(instrument_id) {
+                return Ok(());
+            }
 
-            Ok(())
+            self.ws_client
+                .unsubscribe_market_data(CoinbaseWsChannel::Candles, instrument_id)
         })
     }
 

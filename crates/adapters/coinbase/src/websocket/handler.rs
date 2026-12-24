@@ -39,14 +39,15 @@ use ustr::Ustr;
 use crate::{
     common::{consts::COINBASE_VENUE, enums::CoinbaseWsChannel},
     websocket::{
-        client::{COINBASE_WS_SUBSCRIPTION_KEYS, TickTopic},
+        client::{COINBASE_WS_SUBSCRIPTION_KEYS, MarketDataTopic},
         error::CoinbaseWsError,
         messages::{
             CoinbaseWsMessage, WsEventType, WsMarketTradesEvent, WsOrderUpdate, WsTickerEvent,
         },
         parse::{
-            parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update, parse_ws_status_product,
-            parse_ws_ticker, parse_ws_trade, parse_ws_user_event_to_order_status_report,
+            candle_bar_type, parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update,
+            parse_ws_status_product, parse_ws_ticker, parse_ws_trade,
+            parse_ws_user_event_to_order_status_report,
         },
     },
 };
@@ -193,7 +194,7 @@ pub struct FeedHandler {
     /// `resolve_instrument_id_from_aliases` to re-key inbound messages whose wire
     /// `product_id` is the canonical alias of a subscribed/submitted product.
     subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
-    tick_subscriptions: Option<Arc<AtomicMap<TickTopic, Vec<InstrumentId>>>>,
+    market_data_subscriptions: Option<Arc<AtomicMap<MarketDataTopic, Vec<InstrumentId>>>>,
     bar_types: AHashMap<String, BarType>,
     account_id: Option<AccountId>,
     buffer: Vec<NautilusWsMessage>,
@@ -217,7 +218,7 @@ impl FeedHandler {
             raw_rx,
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases,
-            tick_subscriptions: None,
+            market_data_subscriptions: None,
             bar_types: AHashMap::new(),
             account_id: None,
             buffer: Vec::new(),
@@ -234,11 +235,11 @@ impl FeedHandler {
         self
     }
 
-    pub(super) fn with_tick_subscriptions(
+    pub(super) fn with_market_data_subscriptions(
         mut self,
-        subscriptions: Option<Arc<AtomicMap<TickTopic, Vec<InstrumentId>>>>,
+        subscriptions: Option<Arc<AtomicMap<MarketDataTopic, Vec<InstrumentId>>>>,
     ) -> Self {
-        self.tick_subscriptions = subscriptions;
+        self.market_data_subscriptions = subscriptions;
         self
     }
 
@@ -273,8 +274,10 @@ impl FeedHandler {
                         HandlerCommand::SetClient(client) => {
                             self.client = Some(client);
                         }
-                        HandlerCommand::Subscribe { payload, .. }
-                        | HandlerCommand::Unsubscribe { payload, .. } => {
+                        HandlerCommand::Subscribe { channel, product_ids, payload } => {
+                            self.send_subscribe(channel, &product_ids, &payload).await;
+                        }
+                        HandlerCommand::Unsubscribe { payload, .. } => {
                             self.send_subscription(&payload).await;
                         }
                         HandlerCommand::BookSubscription { payloads, cancel, gate, completion } => {
@@ -337,6 +340,33 @@ impl FeedHandler {
                 else => return None,
             }
         }
+    }
+
+    async fn send_subscribe(
+        &self,
+        channel: CoinbaseWsChannel,
+        product_ids: &[Ustr],
+        payload: &SecretString,
+    ) {
+        // A queued replay can outlive the owner that requested it
+        if matches!(
+            channel,
+            CoinbaseWsChannel::Ticker
+                | CoinbaseWsChannel::MarketTrades
+                | CoinbaseWsChannel::Candles
+        ) && let Some(subscriptions) = &self.market_data_subscriptions
+        {
+            let subscriptions = subscriptions.load();
+
+            if product_ids
+                .iter()
+                .any(|&product_id| !subscriptions.contains_key(&(channel, product_id)))
+            {
+                return;
+            }
+        }
+
+        self.send_subscription(payload).await;
     }
 
     async fn send_subscription(&self, payload: &SecretString) {
@@ -553,13 +583,16 @@ impl FeedHandler {
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
         let channel = CoinbaseWsChannel::MarketTrades;
-        let subscriptions = self.tick_subscriptions.as_ref().map(|subs| subs.load());
+        let subscriptions = self
+            .market_data_subscriptions
+            .as_ref()
+            .map(|subs| subs.load());
         let aliases = self.subscription_aliases.load();
         let instruments = self.instruments.load();
         let mut first = None;
 
         for trade in events.iter().flat_map(|event| &event.trades) {
-            for instrument_id in tick_destinations(
+            for instrument_id in market_data_destinations(
                 subscriptions.as_deref().map(Arc::as_ref),
                 &aliases,
                 (channel, trade.product_id),
@@ -590,7 +623,7 @@ impl FeedHandler {
     ) -> Option<NautilusWsMessage> {
         let ts_event = crate::http::parse::parse_rfc3339_timestamp(timestamp).unwrap_or(ts_init);
         let subscriptions = self
-            .tick_subscriptions
+            .market_data_subscriptions
             .as_ref()
             .filter(|_| channel == CoinbaseWsChannel::Ticker)
             .map(|subs| subs.load());
@@ -599,7 +632,7 @@ impl FeedHandler {
         let mut first = None;
 
         for ticker in events.iter().flat_map(|event| &event.tickers) {
-            for instrument_id in tick_destinations(
+            for instrument_id in market_data_destinations(
                 subscriptions.as_deref().map(Arc::as_ref),
                 &aliases,
                 (channel, ticker.product_id),
@@ -777,59 +810,59 @@ impl FeedHandler {
         events: &[crate::websocket::messages::WsCandlesEvent],
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
-        let mut first: Option<NautilusWsMessage> = None;
+        let subscriptions = self
+            .market_data_subscriptions
+            .as_ref()
+            .map(|subs| subs.load());
+        let subscriptions = subscriptions.as_deref().map(Arc::as_ref);
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for candle in &event.candles {
+        for candle in events.iter().flat_map(|event| &event.candles) {
+            let direct_bar_type = if subscriptions.is_some() {
+                None
+            } else {
                 let key = candle.product_id.as_str();
 
-                let bar_type = match self.bar_types.get(key) {
-                    Some(bt) => *bt,
-                    None => {
-                        log::debug!("No bar type registered for {key}");
-                        continue;
-                    }
+                let Some(&bar_type) = self.bar_types.get(key) else {
+                    log::debug!("No bar type registered for {key}");
+                    continue;
                 };
 
-                let instrument_id =
-                    resolve_instrument_id_from_aliases(&aliases, &candle.product_id);
+                Some(bar_type)
+            };
 
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+            for instrument_id in market_data_destinations(
+                subscriptions,
+                &aliases,
+                (CoinbaseWsChannel::Candles, candle.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_candle(candle, bar_type, instrument, ts_init) {
-                    Ok(bar) => {
-                        let msg = NautilusWsMessage::Bar(bar);
-
-                        if first.is_none() {
-                            first = Some(msg);
-                        } else {
-                            self.buffer.push(msg);
-                        }
-                    }
+                let bar_type = direct_bar_type.unwrap_or_else(|| candle_bar_type(instrument_id));
+                match parse_ws_candle(candle, bar_type, instrument, ts_init)
+                    .map(NautilusWsMessage::Bar)
+                {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse candle: {e}"),
                 }
             }
         }
 
-        if first.is_some() {
-            self.buffer.reverse();
-        }
+        self.buffer.reverse();
         first
     }
 }
 
-fn tick_destinations<'a>(
-    subscriptions: Option<&'a AHashMap<TickTopic, Vec<InstrumentId>>>,
+fn market_data_destinations<'a>(
+    subscriptions: Option<&'a AHashMap<MarketDataTopic, Vec<InstrumentId>>>,
     aliases: &AHashMap<Ustr, Ustr>,
-    topic: TickTopic,
+    topic: MarketDataTopic,
 ) -> impl Iterator<Item = InstrumentId> + use<'a> {
     let (subscribed, direct) = match subscriptions {
         Some(subscriptions) => (

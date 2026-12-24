@@ -47,6 +47,8 @@ use nautilus_coinbase::{
         consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
         enums::CoinbaseWsChannel,
     },
+    http::{models::ProductsResponse, parse::parse_instrument},
+    websocket::{client::CoinbaseWebSocketClient, handler::NautilusWsMessage},
 };
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
@@ -61,8 +63,8 @@ use nautilus_common::{
             RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
             SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            UnsubscribeBars, UnsubscribeFundingRates, UnsubscribeIndexPrices,
+            UnsubscribeInstrument, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -81,7 +83,7 @@ use nautilus_model::{
     instruments::Instrument,
     types::{Currency, Price, Quantity},
 };
-use nautilus_network::TransportError;
+use nautilus_network::{TransportError, websocket::TransportBackend};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2740,6 +2742,366 @@ async fn test_data_client_subscribe_bars() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ws_routes_candles_using_direct_bar_type_registrations() {
+    let addr = start_mock_server(TestServerState::default()).await;
+    let url = format!("ws://{addr}/ws");
+    let mut client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+    let products: ProductsResponse =
+        serde_json::from_value(load_json("http_products.json")).unwrap();
+    let canonical = Ustr::from("BTC-USD");
+    let alias = Ustr::from("BTC-USDC");
+    let product = products
+        .products
+        .iter()
+        .find(|p| p.product_id == alias)
+        .unwrap();
+    let instrument = parse_instrument(product, UnixNanos::default()).unwrap();
+    client.initialize_instruments(vec![instrument]).await;
+    client.register_subscription_alias(canonical, alias);
+
+    let persisted = BarType::from("BTC-USDC.COINBASE-1-MINUTE-LAST-EXTERNAL");
+    let added = BarType::from("BTC-USDC.COINBASE-15-MINUTE-LAST-EXTERNAL");
+    client.register_bar_type(canonical.to_string(), persisted);
+    client.connect().await.unwrap();
+
+    for bar_type in [persisted, added] {
+        if bar_type == added {
+            client.add_bar_type(canonical.to_string(), added).await;
+        }
+
+        client
+            .subscribe(CoinbaseWsChannel::Candles, &[canonical])
+            .await
+            .unwrap();
+
+        let bar = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.next_message().await.unwrap() {
+                    NautilusWsMessage::Bar(bar) => break bar,
+                    NautilusWsMessage::SequenceGap { .. } => (),
+                    message => panic!("Unexpected WebSocket message {message:?}"),
+                }
+            }
+        })
+        .await
+        .expect("direct candle deadline");
+
+        assert_eq!(bar.bar_type, bar_type);
+        assert_eq!(
+            [
+                bar.open.to_string(),
+                bar.high.to_string(),
+                bar.low.to_string(),
+                bar.close.to_string(),
+                bar.volume.to_string(),
+            ],
+            [
+                "68900.00",
+                "68950.00",
+                "68850.00",
+                "68920.50",
+                "42.15000000"
+            ],
+        );
+        assert_eq!(bar.ts_event, UnixNanos::from(1_775_521_800_000_000_000));
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::retire_alias(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT)]
+#[case::retire_canonical(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT)]
+#[tokio::test]
+async fn test_data_client_shares_candle_topic_until_last_owner_leaves(
+    #[case] retiring: &str,
+    #[case] surviving: &str,
+) {
+    let (mut client, mut rx, mut sockets, registry) = tick_client(true).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let candle_channel = CoinbaseWsChannel::Candles;
+    let owners = [CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT];
+    let bar_types = owners.map(live_bar_type);
+
+    let subscription = SubscribeBars::new(
+        bar_types,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let duplicate = subscription.with_bar_types(live_bar_type(retiring));
+    client.subscribe_bars(subscription).unwrap();
+    client.subscribe_bars(duplicate).unwrap();
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    let retire = UnsubscribeBars::new(
+        live_bar_type(retiring),
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsupported = BarType::from(format!("{retiring}.COINBASE-1-MINUTE-LAST-EXTERNAL").as_str());
+    client
+        .unsubscribe_bars(&retire.with_bar_types(unsupported))
+        .unwrap();
+    assert_bar_routes(&mut socket, &mut rx, 1, &owners).await;
+
+    client.unsubscribe_bars(&retire).unwrap();
+    client.unsubscribe_bars(&retire).unwrap();
+    assert_bar_routes(&mut socket, &mut rx, 2, &[surviving]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    let handle = registry
+        .handle(*COINBASE_CLIENT_ID, Ustr::from("coinbase-data-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    let mut socket = next_tick_socket(&mut sockets).await;
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+    assert_bar_routes(&mut socket, &mut rx, 3, &[surviving]).await;
+
+    let retire = retire.with_bar_types(live_bar_type(surviving));
+    client.unsubscribe_bars(&retire).unwrap();
+    client.unsubscribe_bars(&retire).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    assert_bar_routes(&mut socket, &mut rx, 4, &[]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::canonical_book(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT, "68900.00", "1.50000000")]
+#[case::aliased_book(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT, "68900.000", "1.500000")]
+#[tokio::test]
+async fn test_data_client_routes_candle_and_book_aliases_independently(
+    #[case] book_product: &str,
+    #[case] candle_product: &str,
+    #[case] price: &str,
+    #[case] size: &str,
+) {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let book_id = InstrumentId::from(format!("{book_product}.COINBASE").as_str());
+
+    let book = SubscribeBookDeltas::new(
+        book_id,
+        BookType::L2_MBP,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        false,
+        None,
+        None,
+    );
+
+    client.subscribe_book_deltas(book).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command(
+            "subscribe",
+            CoinbaseWsChannel::Level2,
+            CANONICAL_TICK_PRODUCT
+        ),
+    );
+
+    let candle = SubscribeBars::new(
+        live_bar_type(candle_product),
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_bars(candle).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command(
+            "subscribe",
+            CoinbaseWsChannel::Candles,
+            CANONICAL_TICK_PRODUCT
+        ),
+    );
+
+    let snapshot = load_json_str("ws_l2_data_snapshot.json");
+    socket.send(Message::Text(snapshot.into())).await.unwrap();
+    let mut candle = candle_frame(1);
+    candle["sequence_num"] = json!(1);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+
+    let (deltas, bar) = tokio::time::timeout(Duration::from_secs(5), async {
+        let deltas = rx.recv().await.unwrap();
+
+        let DataEvent::Data(Data::BookDeltas(deltas)) = deltas else {
+            panic!("Expected book deltas, received {deltas:?}");
+        };
+
+        let bar = rx.recv().await.unwrap();
+
+        let DataEvent::Data(Data::Bar(bar)) = bar else {
+            panic!("Expected bar, received {bar:?}");
+        };
+
+        (deltas, bar)
+    })
+    .await
+    .expect("book and candle dispatch deadline");
+
+    assert_eq!(deltas.instrument_id, book_id);
+    assert_eq!(deltas.deltas.len(), 7);
+    assert_eq!(deltas.deltas[1].order.price.to_string(), price);
+    assert_eq!(deltas.deltas[1].order.size.to_string(), size);
+    assert_candle_bar(&bar, candle_product, 1);
+
+    client.disconnect().await.unwrap();
+}
+
+fn live_bar_type(product: &str) -> BarType {
+    BarType::from(format!("{product}.COINBASE-5-MINUTE-LAST-EXTERNAL").as_str())
+}
+
+fn candle_frame(round: u64) -> Value {
+    let mut frame = load_json("ws_candles.json");
+    frame["sequence_num"] = json!(round * 2);
+    let candle = &mut frame["events"][0]["candles"][0];
+    candle["start"] = json!((1_775_521_800 + round * 300).to_string());
+    candle["open"] = json!("68900.004");
+    candle["high"] = json!("68950.006");
+    candle["low"] = json!("68849.994");
+    candle["close"] = json!("68920.509");
+    candle["volume"] = json!("42.15000082");
+    frame
+}
+
+async fn assert_bar_routes(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    round: u64,
+    products: &[&str],
+) {
+    let mut barrier = load_json("ws_ticker.json");
+    barrier["sequence_num"] = json!(round * 2 + 1);
+    barrier["events"][0]["tickers"][0]["product_id"] = json!(TICK_BARRIER_PRODUCT);
+
+    for frame in [candle_frame(round), barrier] {
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    let mut bars = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                DataEvent::Data(Data::Bar(bar)) => bars.push(bar),
+                DataEvent::Data(Data::Quote(quote)) => {
+                    assert_eq!(quote.instrument_id.symbol.as_str(), TICK_BARRIER_PRODUCT);
+                    break;
+                }
+                event => panic!("Unexpected data-client event {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("candle dispatch deadline");
+
+    assert_eq!(bars.len(), products.len());
+
+    for &product in products {
+        let bar = bars
+            .iter()
+            .find(|bar| bar.bar_type.instrument_id().symbol.as_str() == product)
+            .expect("bar for subscribed product");
+        assert_candle_bar(bar, product, round);
+        assert_eq!(bar.ts_init, bars[0].ts_init);
+    }
+}
+
+fn assert_candle_bar(bar: &Bar, product: &str, round: u64) {
+    let expected = if product == ALIAS_TICK_PRODUCT {
+        [
+            "68900.004",
+            "68950.006",
+            "68849.994",
+            "68920.509",
+            "42.150001",
+        ]
+    } else {
+        [
+            "68900.00",
+            "68950.01",
+            "68849.99",
+            "68920.51",
+            "42.15000082",
+        ]
+    };
+
+    assert_eq!(bar.bar_type, live_bar_type(product));
+    assert_eq!(
+        [
+            bar.open.to_string(),
+            bar.high.to_string(),
+            bar.low.to_string(),
+            bar.close.to_string(),
+            bar.volume.to_string(),
+        ],
+        expected,
+    );
+    assert_eq!(
+        bar.ts_event,
+        UnixNanos::from((1_775_521_800 + round * 300) * 1_000_000_000),
+    );
 }
 
 #[rstest]
