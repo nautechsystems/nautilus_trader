@@ -276,6 +276,55 @@ Bybit's current testnet guidance also notes:
   account.
 - Bybit currently documents testnet account setup through a desktop browser.
 
+### Japan API endpoints
+
+Set `base_url_http` to the Japan REST origin for the selected `BybitEnvironment`. Use credentials
+issued for the same registration site and environment as the configured endpoints.
+See [Bybit REST integration guidance](https://bybit-exchange.github.io/docs/v5/guide#authentication).
+
+Bybit lists `stream.manepa.jp` as the regional mainnet WebSocket hostname for Japan. The examples
+pair that hostname with the published V5 paths, including `/v5/trade` for order entry. See the
+[WebSocket endpoints](https://bybit-exchange.github.io/docs/v5/ws/connect#websocket-endpoints).
+
+Public REST validation covers unsigned linear `BTCUSDT` instrument lookups on both Japan hosts.
+Japan WebSocket connectivity and authenticated REST access remain unverified. Before enabling a
+client that uses the regional WebSocket hostname, verify that the hostname resolves and the
+required endpoints are reachable from your deployment.
+
+Select one product when setting `base_url_ws_public`. The adapter uses the complete override URL
+for every configured product, so the path must match the selected product. Run the public-data
+example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
+
+```python
+from nautilus_trader.adapters.bybit import BybitDataClientConfig
+from nautilus_trader.adapters.bybit import BybitEnvironment
+from nautilus_trader.adapters.bybit import BybitExecutionClientConfig
+from nautilus_trader.adapters.bybit import BybitProductType
+
+data_config = BybitDataClientConfig(
+    product_types=[BybitProductType.LINEAR],
+    environment=BybitEnvironment.MAINNET,
+    base_url_http="https://api.manepa.jp",
+    base_url_ws_public="wss://stream.manepa.jp/v5/public/linear",
+)
+
+exec_config = BybitExecutionClientConfig(
+    product_types=[BybitProductType.LINEAR],
+    environment=BybitEnvironment.MAINNET,
+    api_key="YOUR_JAPAN_MAINNET_API_KEY",
+    api_secret="YOUR_JAPAN_MAINNET_API_SECRET",
+    base_url_http="https://api.manepa.jp",
+    base_url_ws_private="wss://stream.manepa.jp/v5/private",
+    base_url_ws_trade="wss://stream.manepa.jp/v5/trade",
+)
+```
+
+For Japan testnet REST, use `BybitEnvironment.TESTNET` with
+`base_url_http="https://api-testnet.manepa.jp"`. Bybit's regional WebSocket hostname list covers
+mainnet only. With a REST override alone, the adapter uses the [global testnet WebSocket URLs](#testnet)
+on `stream-testnet.bybit.com`. Confirm the WebSocket endpoints for your account before connecting
+with Japan testnet credentials.
+
 ## API key compliance permissions
 
 The Rust HTTP client preserves `permissions.Compliance` in API key information responses and

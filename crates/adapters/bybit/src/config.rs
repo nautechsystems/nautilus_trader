@@ -916,14 +916,28 @@ mod tests {
     }
 
     #[rstest]
-    fn test_data_config_http_url_override() {
-        let custom_url = "https://custom.bybit.com";
+    fn test_data_config_custom_urls() {
+        let http_url = "https://api.manepa.jp";
+        let public_url = "wss://stream.manepa.jp/v5/public/linear";
+        let private_url = "wss://stream.manepa.jp/v5/private";
+
         let config = BybitDataClientConfig {
-            base_url_http: Some(custom_url.to_string()),
+            product_types: vec![BybitProductType::Linear],
+            environment: BybitEnvironment::Mainnet,
+            base_url_http: Some(http_url.to_string()),
+            base_url_ws_public: Some(public_url.to_string()),
+            base_url_ws_private: Some(private_url.to_string()),
             ..Default::default()
         };
 
-        assert_eq!(config.http_base_url(), custom_url);
+        assert_eq!(config.http_base_url(), http_url);
+        assert_eq!(config.ws_public_url(), public_url);
+        assert_eq!(
+            config.ws_public_url_for(BybitProductType::Linear),
+            public_url
+        );
+        assert_eq!(config.ws_public_url_for(BybitProductType::Spot), public_url);
+        assert_eq!(config.ws_private_url(), private_url);
     }
 
     #[rstest]
@@ -1028,16 +1042,53 @@ mod tests {
 
     #[rstest]
     fn test_exec_config_custom_urls() {
+        let http_url = "https://api.manepa.jp";
+        let private_url = "wss://stream.manepa.jp/v5/private";
+        let trade_url = "wss://stream.manepa.jp/v5/trade";
+
         let config = BybitExecutionClientConfig {
-            base_url_http: Some("https://custom-http.bybit.com".to_string()),
-            base_url_ws_private: Some("wss://custom-private.bybit.com".to_string()),
-            base_url_ws_trade: Some("wss://custom-trade.bybit.com".to_string()),
+            product_types: vec![BybitProductType::Linear],
+            environment: BybitEnvironment::Mainnet,
+            base_url_http: Some(http_url.to_string()),
+            base_url_ws_private: Some(private_url.to_string()),
+            base_url_ws_trade: Some(trade_url.to_string()),
             ..Default::default()
         };
 
-        assert_eq!(config.http_base_url(), "https://custom-http.bybit.com");
-        assert_eq!(config.ws_private_url(), "wss://custom-private.bybit.com");
-        assert_eq!(config.ws_trade_url(), "wss://custom-trade.bybit.com");
+        assert_eq!(config.http_base_url(), http_url);
+        assert_eq!(config.ws_private_url(), private_url);
+        assert_eq!(config.ws_trade_url(), trade_url);
+    }
+
+    #[rstest]
+    fn test_config_japan_testnet_http_url_override() {
+        let http_url = "https://api-testnet.manepa.jp";
+        let private_url = "wss://stream-testnet.bybit.com/v5/private";
+
+        let data_config = BybitDataClientConfig {
+            environment: BybitEnvironment::Testnet,
+            base_url_http: Some(http_url.to_string()),
+            ..Default::default()
+        };
+
+        let execution_config = BybitExecutionClientConfig {
+            environment: BybitEnvironment::Testnet,
+            base_url_http: Some(http_url.to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(data_config.http_base_url(), http_url);
+        assert_eq!(
+            data_config.ws_public_url_for(BybitProductType::Linear),
+            "wss://stream-testnet.bybit.com/v5/public/linear"
+        );
+        assert_eq!(data_config.ws_private_url(), private_url);
+        assert_eq!(execution_config.http_base_url(), http_url);
+        assert_eq!(execution_config.ws_private_url(), private_url);
+        assert_eq!(
+            execution_config.ws_trade_url(),
+            "wss://stream-testnet.bybit.com/v5/trade"
+        );
     }
 
     #[rstest]
