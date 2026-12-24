@@ -972,14 +972,33 @@ impl DataClient for CoinbaseDataClient {
     }
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
+        let instruments = self.instruments.load();
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            if matches!(
+                instruments.get(&instrument_id),
+                Some(InstrumentAny::CurrencyPair(_))
+            ) {
+                anyhow::bail!(
+                    "Index prices are unavailable for Coinbase spot instrument {instrument_id}"
+                );
+            }
+
             self.deriv_polls.subscribe_index(instrument_id);
             Ok(())
         })
     }
 
     fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
+        let instruments = self.instruments.load();
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            if let Some(instrument) = instruments.get(&instrument_id)
+                && !matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+            {
+                anyhow::bail!(
+                    "Funding rates require a Coinbase perpetual instrument, received {instrument_id}"
+                );
+            }
+
             self.deriv_polls.subscribe_funding(instrument_id);
             Ok(())
         })
