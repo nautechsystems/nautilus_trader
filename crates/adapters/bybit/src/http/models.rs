@@ -1776,6 +1776,8 @@ where
 pub type BybitTransactionLogResponse = BybitCursorListResponse<BybitTransactionLog>;
 
 /// API key permissions.
+///
+/// An omitted `Compliance` category stays absent. An empty list indicates no grant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
@@ -1830,6 +1832,8 @@ pub struct BybitApiKeyPermissions {
     // Bybit uses `"ByXPost"` - PascalCase rename would emit `"ByxPost"`.
     #[serde(rename = "ByXPost", default)]
     pub byx_post: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compliance: Option<Vec<String>>,
 }
 
 /// Account details from API key info.
@@ -2852,6 +2856,7 @@ mod tests {
         assert_eq!(key.permissions.contract_trade, vec!["Order", "Position"]);
         assert_eq!(key.permissions.spot, vec!["SpotTrade"]);
         assert!(key.permissions.earn.is_empty());
+        assert_eq!(key.permissions.compliance, None);
         assert_eq!(response.result.next_page_cursor.as_deref(), Some(""));
         assert!(!response.result.has_more_pages());
         assert!(debug.contains("api_key: <redacted>"));
@@ -2871,6 +2876,7 @@ mod tests {
         assert_eq!(response.result.ips, vec!["*"]);
         assert_eq!(response.result.permissions.spot, vec!["SpotTrade"]);
         assert_eq!(response.result.permissions.wallet, vec!["AccountTransfer"]);
+        assert_eq!(response.result.permissions.compliance, None);
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: None"));
         assert!(!debug.contains("xxxxxx"));
@@ -2892,6 +2898,29 @@ mod tests {
         assert_eq!(perms.copy_trading, vec!["CopyTrading"]);
         assert!(perms.earn.is_empty());
         assert_eq!(perms.nft, vec!["NFTQueryProductList"]);
+        assert_eq!(perms.compliance, Some(vec!["ComplianceAppeal".to_string()]));
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some(vec![]))]
+    #[case::granted(Some(vec!["ComplianceAppeal"]))]
+    #[case::unknown(Some(vec!["ComplianceAppeal", "FutureCompliancePermission"]))]
+    fn roundtrip_compliance_permissions(#[case] compliance: Option<Vec<&str>>) {
+        let fixture = load_test_json("http_get_user_query_api.json");
+        let response: BybitAccountDetailsResponse = serde_json::from_str(&fixture).unwrap();
+        let mut wire = serde_json::to_value(&response.result.permissions).unwrap();
+        match compliance {
+            Some(values) => wire["Compliance"] = serde_json::json!(values),
+            None => {
+                wire.as_object_mut().unwrap().remove("Compliance");
+            }
+        }
+
+        let parsed: BybitApiKeyPermissions = serde_json::from_value(wire.clone()).unwrap();
+        let parsed = serde_json::to_value(parsed).unwrap();
+
+        assert_eq!(parsed, wire);
     }
 
     #[rstest]
@@ -2930,6 +2959,11 @@ mod tests {
         );
         assert_eq!(response.result.permissions.bit_card, vec!["BitCard"]);
         assert_eq!(response.result.permissions.byx_post, vec!["ByXPost"]);
+        assert_eq!(
+            response.result.permissions.compliance,
+            Some(vec!["ComplianceAppeal".to_string()]),
+        );
+        assert_eq!(response.result.read_only, 0);
         assert_eq!(response.result.unified, Some(0));
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: <redacted>"));

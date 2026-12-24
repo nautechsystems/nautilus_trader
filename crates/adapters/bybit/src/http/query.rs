@@ -1001,13 +1001,10 @@ pub struct BybitTradeHistoryParams {
     pub cursor: Option<String>,
 }
 
-/// Request-side permission patch for API-key update endpoints (`PascalCase`).
+/// Request-side permissions for API-key update endpoints (`PascalCase`).
 ///
-/// Kept separate from the response-side
-/// [`crate::http::models::BybitApiKeyPermissions`]: every field here is
-/// `Option<Vec<String>>` with `skip_serializing_if`, so an unset bucket is
-/// omitted from the request body entirely rather than being serialized as an
-/// explicit empty array (which the venue treats as "clear all permissions").
+/// Serialization omits unset categories and preserves explicit empty arrays.
+/// See [`crate::http::models::BybitApiKeyPermissions`] for response permissions.
 ///
 /// The field set is the superset of the master and sub-account permission
 /// tables. Buckets that only appear for master-account keys (`FiatP2P`,
@@ -1015,6 +1012,11 @@ pub struct BybitTradeHistoryParams {
 /// must not be set when calling `POST /v5/user/update-sub-api`; callers are
 /// expected to only populate the buckets documented for the endpoint being
 /// invoked.
+///
+/// `Compliance` applies to Bybit Global read-write master keys. An unset `compliance` field
+/// is omitted from the request. When changing other permission categories, include the current
+/// list to retain the grant. An empty list revokes it. Revoke the grant before switching the key
+/// to read-only. Omit `permissions` on [`BybitUpdateMasterApiParams`] to leave permissions unchanged.
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey>
@@ -1062,6 +1064,8 @@ pub struct BybitApiKeyPermissionUpdate {
     // Bybit uses `"ByXPost"` - PascalCase rename would emit `"ByxPost"`.
     #[serde(rename = "ByXPost", skip_serializing_if = "Option::is_none")]
     pub byx_post: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compliance: Option<Vec<String>>,
 }
 
 /// Body parameters for `POST /v5/user/update-sub-api`.
@@ -1172,6 +1176,7 @@ pub struct BybitSubApiKeysParams {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::json;
     use zeroize::Zeroize;
 
     use super::*;
@@ -1194,6 +1199,30 @@ mod tests {
 
         params.zeroize();
         assert!(params.api_key.is_none());
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::revoke(Some(vec![]))]
+    #[case::grant(Some(vec!["ComplianceAppeal"]))]
+    #[case::unknown(Some(vec!["ComplianceAppeal", "FutureCompliancePermission"]))]
+    fn test_roundtrip_master_api_key_permission_update(#[case] compliance: Option<Vec<&str>>) {
+        let mut body = json!({
+            "readOnly": 0,
+            "permissions": {
+                "Spot": ["SpotTrade"],
+                "Wallet": ["AccountTransfer", "SubMemberTransfer"],
+                "Exchange": ["ExchangeHistory"],
+            },
+        });
+
+        if let Some(values) = compliance {
+            body["permissions"]["Compliance"] = json!(values);
+        }
+
+        let params: BybitUpdateMasterApiParams = serde_json::from_value(body.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(params).unwrap(), body);
     }
 
     #[rstest]

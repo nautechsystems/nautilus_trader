@@ -1,5 +1,15 @@
 # Bybit Test Fixtures
 
+## API key compliance permissions
+
+The [query response](http_get_user_query_api.json) and
+[master update response](http_post_user_update_master_api.json) follow Bybit's
+[API key information](https://bybit-exchange.github.io/docs/v5/user/apikey-info) and
+[master update](https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey) examples.
+The query fixture changes `readOnly` from `1` to `0` to match the documented grant requirements.
+The [permission denial response](http_post_user_update_master_api_permission_denied.json)
+is synthetic and uses Bybit's generic [permission error `10005`](https://bybit-exchange.github.io/docs/v5/error#uta).
+
 ## Canceled IV-priced option order
 
 [`http_get_order_iv_canceled.json`](http_get_order_iv_canceled.json) contains a Bybit mainnet order

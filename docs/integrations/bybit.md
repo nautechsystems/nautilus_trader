@@ -276,6 +276,25 @@ Bybit's current testnet guidance also notes:
   account.
 - Bybit currently documents testnet account setup through a desktop browser.
 
+## API key compliance permissions
+
+The Rust HTTP client preserves `permissions.Compliance` in API key information responses and
+master key update requests and responses. An omitted response category stays absent. An empty
+list indicates no grant. See [Bybit API key information](https://bybit-exchange.github.io/docs/v5/user/apikey-info).
+
+Bybit grants `ComplianceAppeal` only to Bybit Global master accounts with read-write keys
+(`readOnly=0`). Subaccounts, other Bybit sites, OAuth keys, and TaxAPI keys are ineligible.
+The update applies to the calling key and requires Account Transfer, Subaccount Transfer, or
+Withdrawal permission.
+See [Bybit master key update](https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey).
+
+- To leave permissions unchanged, omit the `permissions` object.
+- To retain the grant while changing other permission categories, include the current `Compliance`
+  list. An unset `compliance` field is omitted from the request.
+- To grant the permission, send `"Compliance": ["ComplianceAppeal"]` in `permissions`.
+- To revoke the grant, send `"Compliance": []` in `permissions`. Revoke it before switching the
+  key to read-only.
+
 ## Quotes and order books
 
 For SPOT, LINEAR, and INVERSE products, quote subscriptions use Bybit's depth-1 order book

@@ -5718,6 +5718,14 @@ async fn user_handle_sub_apikeys(
     Json(load_test_data("http_get_user_sub_apikeys.json")).into_response()
 }
 
+async fn user_handle_query_api(headers: axum::http::HeaderMap) -> Response {
+    if let Some(r) = require_bybit_auth(&headers) {
+        return r;
+    }
+
+    Json(load_test_data("http_get_user_query_api.json")).into_response()
+}
+
 async fn user_handle_update_sub_api(
     State(cap): State<UserApiCapture>,
     headers: axum::http::HeaderMap,
@@ -5742,10 +5750,17 @@ async fn user_handle_update_master_api(
         return r;
     }
 
-    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-        *cap.last_body.lock().await = Some(value);
-    }
-    Json(load_test_data("http_post_user_update_master_api.json")).into_response()
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let response = if value["readOnly"] == 1
+        && value["permissions"]["Compliance"] == json!(["ComplianceAppeal"])
+    {
+        "http_post_user_update_master_api_permission_denied.json"
+    } else {
+        "http_post_user_update_master_api.json"
+    };
+
+    *cap.last_body.lock().await = Some(value);
+    Json(load_test_data(response)).into_response()
 }
 
 fn create_user_api_router(cap: UserApiCapture) -> Router {
@@ -5757,6 +5772,7 @@ fn create_user_api_router(cap: UserApiCapture) -> Router {
             get(user_handle_escrow_sub_members),
         )
         .route("/v5/user/sub-apikeys", get(user_handle_sub_apikeys))
+        .route("/v5/user/query-api", get(user_handle_query_api))
         .route("/v5/user/update-sub-api", post(user_handle_update_sub_api))
         .route("/v5/user/update-api", post(user_handle_update_master_api))
         // Exposed so the readiness probe can reach a known endpoint.
@@ -5959,17 +5975,85 @@ async fn test_update_sub_api_key_serializes_permissions_pascal_case() {
     client.update_sub_api_key(&params).await.unwrap();
 
     let body = cap.last_body.lock().await.clone().expect("body captured");
-    let perms = body
-        .get("permissions")
-        .and_then(Value::as_object)
-        .expect("permissions object");
-    // Permission keys must be serialized in PascalCase and must contain only
-    // the buckets that were explicitly set on the builder.
-    assert!(perms.contains_key("Spot"));
-    assert!(perms.contains_key("Wallet"));
-    assert!(
-        !perms.contains_key("ContractTrade"),
-        "unset permission keys must be skipped: {body}"
+    assert_eq!(
+        body["permissions"],
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"]}),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_retains_compliance_from_key_info() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdate, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let response = client.get_account_details().await.unwrap();
+    let current = response.result.permissions;
+
+    let permissions = BybitApiKeyPermissionUpdate {
+        wallet: Some(current.wallet),
+        options: Some(vec!["OptionsTrade".to_string()]),
+        compliance: current.compliance,
+        ..Default::default()
+    };
+
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let response = client.update_master_api_key(&params).await.unwrap();
+    let body = cap.last_body.lock().await.clone().unwrap();
+    let updated = response.result.permissions;
+
+    assert!(current.options.is_empty());
+    assert_eq!(
+        body,
+        json!({"permissions": {
+            "Wallet": ["AccountTransfer", "SubMemberTransfer"],
+            "Options": ["OptionsTrade"],
+            "Compliance": ["ComplianceAppeal"],
+        }}),
+    );
+    assert_eq!(updated.options, vec!["OptionsTrade"]);
+    assert_eq!(
+        updated.compliance,
+        Some(vec!["ComplianceAppeal".to_string()])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_reports_permission_denied() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdateBuilder, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let permissions = BybitApiKeyPermissionUpdateBuilder::default()
+        .compliance(vec!["ComplianceAppeal".to_string()])
+        .build()
+        .unwrap();
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .read_only(true)
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let error = client.update_master_api_key(&params).await.unwrap_err();
+    let body = cap.last_body.lock().await.clone().unwrap();
+
+    assert!(matches!(
+        error,
+        BybitHttpError::BybitError { error_code: 10005, message } if message == "Permission denied"
+    ));
+    assert_eq!(
+        body,
+        json!({"readOnly": 1, "permissions": {"Compliance": ["ComplianceAppeal"]}}),
     );
 }
 
