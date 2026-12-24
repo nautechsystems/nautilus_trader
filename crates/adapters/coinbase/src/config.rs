@@ -29,6 +29,8 @@ use crate::common::{
 };
 
 /// Configuration for the Coinbase data client.
+///
+/// Market data requests use public endpoints without authentication.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
@@ -63,16 +65,15 @@ pub struct CoinbaseDataClientConfig {
     #[builder(default = 60)]
     pub update_instruments_interval_mins: u64,
     /// Seconds between REST polls for derivatives-only data streams
-    /// (`IndexPriceUpdate`, `FundingRateUpdate`). Coinbase Advanced Trade
-    /// does not publish these on a WebSocket channel, so they are sourced
-    /// from periodic `/products/{id}` fetches.
+    /// (`IndexPriceUpdate`, `FundingRateUpdate`) using public `/market/products/{id}`.
+    /// The spot and US derivatives WebSocket channels do not publish these streams.
     #[builder(default = 15)]
     pub derivatives_poll_interval_secs: u64,
     /// Maximum time to wait for an initial, post-reconnect, or recovery order book
     /// snapshot in seconds. Set to 0 to disable snapshot deadlines.
     #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
     pub book_snapshot_timeout_secs: u64,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }
@@ -146,7 +147,7 @@ impl CoinbaseDataClientConfig {
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.coinbase")
 )]
 pub struct CoinbaseExecutionClientConfig {
-    /// Account identifier for the execution client.
+    /// Nautilus account identifier (defaults to `COINBASE-001`).
     #[builder(default = AccountId::from("COINBASE-001"))]
     pub account_id: AccountId,
     /// CDP API key name (falls back to `COINBASE_API_KEY` env var).
@@ -185,12 +186,10 @@ pub struct CoinbaseExecutionClientConfig {
     /// Optional default leverage applied to derivatives orders. Ignored on
     /// Cash accounts.
     pub default_leverage: Option<rust_decimal::Decimal>,
-    /// CDP retail portfolio UUID required when the API key is bound to a
-    /// non-default portfolio. When unset, the venue uses the key's default
-    /// portfolio. Coinbase rejects orders with `"account is not available"`
-    /// if the portfolio is non-default and this field is omitted.
+    /// Legacy portfolio UUID forwarded on create-order requests when set.
+    /// Leave unset for CDP keys, which use the key's permissioned portfolio.
     pub retail_portfolio_id: Option<String>,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }

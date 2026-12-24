@@ -95,7 +95,7 @@ Examples of full Nautilus instrument IDs:
 ### Aliased products (USDC and USD)
 
 Coinbase consolidates USDC- and USD-quoted versions of the same pair into one matching-engine book.
-`GET /products` exposes this relationship through `alias` and `alias_to`:
+`GET /market/products` exposes this relationship through `alias` and `alias_to`:
 
 ```text
 BTC-USD :  alias=""        alias_to=["BTC-USDC"]   # canonical
@@ -122,8 +122,7 @@ determined by the submitted `product_id`, so an order placed on
 
 ## Environments
 
-Coinbase provides two trading environments. Configure the appropriate
-environment using the `environment` field in your client configuration.
+The `environment` field in your client configuration selects the Coinbase endpoints.
 
 | Environment | `environment` value           | REST base URL                      |
 | ----------- | ----------------------------- | ---------------------------------- |
@@ -146,38 +145,35 @@ Environment variables: `COINBASE_API_KEY`, `COINBASE_API_SECRET`.
 
 ### Sandbox
 
-A static-mock test environment for integration plumbing, per the
-[Sandbox docs](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/sandbox).
+Use Coinbase's static REST sandbox to check response formats without credentials.
+It provides predefined responses and no live market data. This request returns JSON
+with an `accounts` array.
 
-```python
-config = CoinbaseExecutionClientConfig(
-    api_key="ANY_NON_EMPTY_STRING",  # required by the adapter constructor
-    api_secret="ANY_NON_EMPTY_STRING",
-    environment=CoinbaseEnvironment.SANDBOX,
-)
+```bash
+curl --fail --silent --show-error https://api-sandbox.coinbase.com/api/v3/brokerage/accounts
 ```
 
-The sandbox venue does not enforce authentication. But `CoinbaseExecutionClient::new` requires both fields (or
-the matching environment variables) for construction.
+The [sandbox endpoint list](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/sandbox)
+includes selected account, order, and portfolio routes. On some routes, the `X-Sandbox`
+request header selects a predefined response.
 
-:::warning
-**Sandbox is not a parallel trading venue**:
+:::warning[Node startup requires services outside the static sandbox]
 
-- All responses are static and pre-defined. There is no live market or dynamic pricing.
-- Only Accounts and Orders endpoints are available. Other resources are not.
-- Authentication is not required (and not enforced).
-- A custom `X-Sandbox` request header can trigger predefined error scenarios.
+- Both clients normally use `GET /market/products` to load instruments.
+- The data client connects to the market data WebSocket.
+- The execution client uses `GET /time` and subscribes to `user` on the authenticated WebSocket.
+  For CFM it also uses `GET /cfm/balance_summary` and subscribes to `futures_balance_summary`.
+  When startup reconciliation is enabled, it also reads `GET /cfm/positions` for CFM.
 
-Use sandbox to wire up your client and verify request/response shape. Use production (with real funds and
-care) for any realistic behavior testing.
+Use HTTP and WebSocket mocks to test node startup locally. Configure the execution client with
+a test key name and a P-256 private key in PEM format so it can sign requests and subscriptions.
 :::
 
 ## Authentication
 
-Coinbase Advanced Trade uses ES256 JWT authentication. Each REST request and
-each WebSocket subscription generates a short-lived JWT signed with your EC
-private key. The adapter resolves credentials from environment variables or
-from the config fields.
+For signed REST requests and authenticated WebSocket subscriptions, the adapter uses an
+ES256 JWT signed with your EC private key. It resolves credentials from environment
+variables or config fields.
 
 ### Creating an API key
 
@@ -196,7 +192,8 @@ Select the **Secret API Keys** tab and click **Create API key**.
 Enter a nickname (e.g. `nautilus-trading`).
 </Step>
 <Step>
-Expand **API restrictions** and set permissions to **View** and **Trade**.
+Expand **API restrictions**, select the portfolio you intend to trade in, and set permissions
+to **View** and **Trade**.
 </Step>
 <Step>
 Expand **Advanced Settings** and change the signature algorithm from Ed25519
@@ -257,62 +254,32 @@ A Coinbase account holds one or more **portfolios**. Each portfolio has its own 
 etc.), balances, and order scope. Every account has a `DEFAULT` portfolio. Users can create additional
 `CONSUMER` portfolios to segregate strategies, risk, or tax lots.
 
-A CDP API key is **bound to a single portfolio at creation time**. Every
-authenticated request (account lookup, order submission, cancel) operates
-against that portfolio unless a different one is explicitly specified.
+Each CDP key is scoped to the portfolio selected at creation. To trade in a
+different portfolio, use a [dedicated CDP key for that portfolio](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/guides/portfolios#api-keys).
 
-### Finding your portfolio UUIDs
+### Checking the key's portfolio
 
-Run the adapter's authenticated probe binary:
+Use the credentials you plan to configure for execution. Send each GET request to
+`https://api.coinbase.com` with the `/api/v3/brokerage` path prefix. Generate a JWT for
+each method and path and pass it in the `Authorization: Bearer <token>` header.
+See [Coinbase's JWT instructions](https://docs.cdp.coinbase.com/coinbase-app/authentication-authorization/api-key-authentication#generating-a-jwt).
 
-```bash
-cargo run --bin coinbase-http-private --package nautilus-coinbase
-```
+1. Read `portfolio_uuid` from [`GET /key_permissions`](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/data-api/get-api-key-permissions).
+   Check that `can_view` and `can_trade` are true.
+1. Match that UUID to the intended portfolio's `uuid` and name in
+   [`GET /portfolios`](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/portfolios/list-portfolios).
+1. Check the currency wallets and available balances from
+   [`GET /accounts`](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/accounts/list-accounts).
+   Each wallet's `retail_portfolio_id` should match the key's `portfolio_uuid`. If `has_next`
+   is true, use `cursor` to continue to the next page.
 
-It prints:
+### Legacy `retail_portfolio_id` field
 
-- The portfolios visible to your CDP key.
-- The account balances in the bound portfolio.
-- A few reference REST calls.
-
-Sample output:
-
-```text
-Found 1 portfolio(s)
-  name=Default type=DEFAULT uuid=ca7244bc-21d1-5e4c-bfe5-80f208ac5723 deleted=false
-Account has 3 balance(s)
-  USDC total=100.00000000 USDC free=100.00000000 USDC locked=0.00000000 USDC
-  AUD total=0.00 AUD free=0.00 AUD locked=0.00 AUD
-  BTC total=0.00000000 BTC free=0.00000000 BTC locked=0.00000000 BTC
-```
-
-Equivalent curl (you have to sign your own ES256 JWT with your CDP PEM
-key first):
-
-```bash
-curl -H "Authorization: Bearer $JWT" \
-  https://api.coinbase.com/api/v3/brokerage/portfolios
-```
-
-### When `retail_portfolio_id` is required
-
-Coinbase's `POST /orders` endpoint routes to the key's bound portfolio by
-default, so a single-portfolio account does not need to set this field.
-Set it on [`CoinbaseExecutionClientConfig`](#execution-client-configuration-options)
-when either is true:
-
-- The account holds multiple portfolios and you want to trade against one
-  that is not the key's default.
-- The venue rejects orders with `account is not available` and the wallet
-  diagnosis below has been ruled out.
-
-:::note
-Coinbase's [Create Order reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
-marks `retail_portfolio_id` as deprecated and applicable only to legacy keys,
-stating that CDP keys default to the key's permissioned portfolio. The adapter
-still sends the field when configured, so it remains available if the venue's
-default routing does not match your account layout.
-:::
+Leave `retail_portfolio_id` unset for CDP keys. Coinbase's
+[Create Order reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
+documents the key's permissioned portfolio as the default and marks the field deprecated and
+applicable only to legacy keys. The adapter omits the field from create-order requests when unset
+and forwards the supplied value when configured.
 
 ### Creating a new portfolio
 
@@ -323,39 +290,34 @@ on [coinbase.com/portfolios](https://www.coinbase.com/portfolios) only if you wa
 - Isolate risk or P&L between strategies.
 - Work around a restricted default (e.g. a Vault).
 
-After creating a portfolio, fund it (transfer from the default portfolio's
-wallet on coinbase.com) before sending any orders, otherwise the venue
-returns `account is not available` for the quote currency.
+After creating a portfolio, create a CDP key for it and fund the wallets you need before
+submitting orders. You can transfer funds from the default portfolio on coinbase.com.
 
 ### Troubleshooting `account is not available`
 
-The venue returns this error for several distinct reasons. Diagnose by running the probe binary above and
-inspecting the portfolio wallet list.
-
-| Symptom                                                              | Likely cause                                                                                                                                                                                  | Fix                                                                                                                                                                                                                                                                                      |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rejected only for a specific product (e.g. `BTC-USD` with only USDC) | Portfolio is missing a wallet for the product's quote currency. USD and USDC are separate on Coinbase, and the venue routes orders by the submitted `product_id`, not by the canonical alias. | Submit against the product whose quote currency you hold (e.g. `BTC-USDC` for USDC wallets). The adapter resolves the data-side alias internally; no config change needed. Funding the missing wallet via coinbase.com is also an option but unnecessary when only one currency is held. |
-| Every order rejected across all products                             | Key is bound to a non-default portfolio and `retail_portfolio_id` is unset.                                                                                                                   | Set `retail_portfolio_id` on `CoinbaseExecutionClientConfig` to the target portfolio UUID.                                                                                                                                                                                               |
-| Rejected for `*-USD` products on a non-US account                    | Jurisdictional restriction (e.g. AU accounts cannot trade USD-quoted pairs).                                                                                                                  | Use locally-available quotes (USDC, AUD, EUR, etc.) instead of USD.                                                                                                                                                                                                                      |
-| Rejected right after key rotation                                    | New key was created in a different portfolio than the previous one.                                                                                                                           | Update `retail_portfolio_id` to match the new key's portfolio, or move funds.                                                                                                                                                                                                            |
+| Symptom                                            | What to check                                                                   | Action                                                                             |
+| -------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| A spot buy is rejected.                            | Available balance in the quote currency wallet.                                 | Fund that wallet or use a matching product, such as `BTC-USDC` when you hold USDC. |
+| A spot sell is rejected.                           | Available balance in the base currency wallet.                                  | Fund that wallet, such as BTC for a sell on `BTC-USDC`.                            |
+| Orders fail across products or after key rotation. | The [configured key's permissions and portfolio](#checking-the-keys-portfolio). | Use a key with View and Trade permissions for the intended portfolio.              |
+| A quote currency is restricted in your region.     | Product eligibility for your Coinbase account.                                  | Use a supported quote currency, such as USDC, AUD, or EUR, where available.        |
 
 ## Market data
 
-The data client serves live subscriptions from WebSocket channels, except for
-derivatives index and funding data. Coinbase Advanced Trade does not publish index
-prices or funding rates on any WebSocket channel, so those two streams are
-sourced from REST polling instead.
+The data client uses unsigned public REST requests and public market data WebSocket
+channels, including when credentials are configured. The spot and US derivatives WebSocket
+channels do not publish derivatives index prices or funding rates.
 
-| Nautilus subscription | Source                      | Notes                                                                       |
-| --------------------- | --------------------------- | --------------------------------------------------------------------------- |
-| Book deltas           | `level2` channel            | `L2_MBP` only; other book types are rejected.                               |
-| Quotes                | `ticker` channel            | Top-of-book from the venue's ticker payload.                                |
-| Trades                | `market_trades` channel     | Also available as a REST request. See [Trades](#trades).                    |
-| Bars                  | `candles` channel           | `5-MINUTE-LAST-EXTERNAL` only. See [Bars](#bars).                           |
-| Instrument status     | `status` channel            | See [Instrument status](#instrument-status).                                |
-| Index prices          | REST `/products/{id}` poll  | Derivatives only, at `derivatives_poll_interval_secs`.                      |
-| Funding rates         | REST `/products/{id}` poll  | Perpetuals only; see [Funding rates](#funding-rates).                       |
-| Mark prices           | *Not supported by Coinbase* | The subscription is rejected rather than synthesized from settlement price. |
+| Nautilus subscription | Source                            | Notes                                                                       |
+| --------------------- | --------------------------------- | --------------------------------------------------------------------------- |
+| Book deltas           | `level2` channel                  | `L2_MBP` only; other book types are rejected.                               |
+| Quotes                | `ticker` channel                  | Top-of-book from the venue's ticker payload.                                |
+| Trades                | `market_trades` channel           | Also available as a REST request. See [Trades](#trades).                    |
+| Bars                  | `candles` channel                 | `5-MINUTE-LAST-EXTERNAL` only. See [Bars](#bars).                           |
+| Instrument status     | `status` channel                  | See [Instrument status](#instrument-status).                                |
+| Index prices          | REST `/market/products/{id}` poll | Derivatives only, at `derivatives_poll_interval_secs`.                      |
+| Funding rates         | REST `/market/products/{id}` poll | Perpetuals only; see [Funding rates](#funding-rates).                       |
+| Mark prices           | *Not supported by Coinbase*       | The subscription is rejected rather than synthesized from settlement price. |
 
 A `heartbeats` subscription is always sent on connect and replayed on every
 reconnect. It satisfies the venue's five-second subscribe deadline and keeps
@@ -445,7 +407,7 @@ to that range, so filtering can leave fewer trades within the original bounds. S
 
 ### Funding rates
 
-The adapter polls the REST `/products/{id}` endpoint at
+The adapter polls the public REST `/market/products/{id}` endpoint at
 `derivatives_poll_interval_secs` (default 15 s) and emits a
 `FundingRateUpdate` from the FCM `future_product_details` payload when
 `funding_rate` is present. The funding interval is parsed from the
@@ -864,8 +826,8 @@ command lost a race with the shutdown signal.
 
 | Option                             | Default   | Description                                                                     |
 | ---------------------------------- | --------- | ------------------------------------------------------------------------------- |
-| `api_key`                          | `None`    | Falls back to `COINBASE_API_KEY` env var.                                       |
-| `api_secret`                       | `None`    | Falls back to `COINBASE_API_SECRET` env var.                                    |
+| `api_key`                          | `None`    | Optional for public market data. Falls back to `COINBASE_API_KEY`.              |
+| `api_secret`                       | `None`    | Optional for public market data. Falls back to `COINBASE_API_SECRET`.           |
 | `base_url_rest`                    | `None`    | Override for the REST base URL.                                                 |
 | `base_url_ws`                      | `None`    | Override for the WebSocket market data URL.                                     |
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket transports.                           |
@@ -882,24 +844,24 @@ It also limits how long a subscription command waits for an active connection du
 
 ### Execution client configuration options
 
-| Option                   | Default   | Description                                                                                                                                |
-| ------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `account_id`             | `Venue`   | Nautilus account identifier; defaults to `COINBASE-001`.                                                                                   |
-| `api_key`                | `None`    | Falls back to `COINBASE_API_KEY` env var.                                                                                                  |
-| `api_secret`             | `None`    | Falls back to `COINBASE_API_SECRET` env var.                                                                                               |
-| `base_url_rest`          | `None`    | Override for the REST base URL.                                                                                                            |
-| `base_url_ws`            | `None`    | Override for the user data WebSocket URL.                                                                                                  |
-| `proxy_url`              | `None`    | Optional proxy URL for HTTP and WebSocket transports.                                                                                      |
-| `environment`            | `Live`    | `Live` or `Sandbox`.                                                                                                                       |
-| `http_timeout_secs`      | `10`      | HTTP request timeout (seconds).                                                                                                            |
-| `max_retries`            | `3`       | Maximum retry attempts for HTTP requests.                                                                                                  |
-| `retry_delay_initial_ms` | `100`     | Initial retry delay (milliseconds).                                                                                                        |
-| `retry_delay_max_ms`     | `5,000`   | Maximum HTTP retry delay (milliseconds), also used for recovery polls with a 1 ms minimum.                                                 |
-| `account_type`           | `Cash`    | `Cash` for spot or `Margin` for CFM derivatives. See [Execution scope](#execution-scope).                                                  |
-| `default_margin_type`    | `None`    | Default `CoinbaseMarginType` (`Cross` or `Isolated`) applied to derivatives orders. Ignored on Cash.                                       |
-| `default_leverage`       | `None`    | Default leverage applied to derivatives orders. Ignored on Cash.                                                                           |
-| `retail_portfolio_id`    | `None`    | CDP retail portfolio UUID, sent on create-order when set. Coinbase marks the field deprecated for CDP keys. See [Portfolios](#portfolios). |
-| `transport_backend`      | `Sockudo` | WebSocket transport backend.                                                                                                               |
+| Option                   | Default        | Description                                                                                          |
+| ------------------------ | -------------- | ---------------------------------------------------------------------------------------------------- |
+| `account_id`             | `COINBASE-001` | Nautilus account identifier.                                                                         |
+| `api_key`                | `None`         | Falls back to `COINBASE_API_KEY` env var.                                                            |
+| `api_secret`             | `None`         | Falls back to `COINBASE_API_SECRET` env var.                                                         |
+| `base_url_rest`          | `None`         | Override for the REST base URL.                                                                      |
+| `base_url_ws`            | `None`         | Override for the user data WebSocket URL.                                                            |
+| `proxy_url`              | `None`         | Optional proxy URL for HTTP and WebSocket transports.                                                |
+| `environment`            | `Live`         | `Live` or `Sandbox`.                                                                                 |
+| `http_timeout_secs`      | `10`           | HTTP request timeout (seconds).                                                                      |
+| `max_retries`            | `3`            | Maximum retry attempts for HTTP requests.                                                            |
+| `retry_delay_initial_ms` | `100`          | Initial retry delay (milliseconds).                                                                  |
+| `retry_delay_max_ms`     | `5,000`        | Maximum HTTP retry delay (milliseconds), also used for recovery polls with a 1 ms minimum.           |
+| `account_type`           | `Cash`         | `Cash` for spot or `Margin` for CFM derivatives. See [Execution scope](#execution-scope).            |
+| `default_margin_type`    | `None`         | Default `CoinbaseMarginType` (`Cross` or `Isolated`) applied to derivatives orders. Ignored on Cash. |
+| `default_leverage`       | `None`         | Default leverage applied to derivatives orders. Ignored on Cash.                                     |
+| `retail_portfolio_id`    | `None`         | Legacy order field. Leave unset for CDP keys. See [Portfolios](#portfolios).                         |
+| `transport_backend`      | `Sockudo`      | WebSocket transport backend.                                                                         |
 
 Configurations are constructed from the adapter's public Python module:
 
@@ -910,8 +872,6 @@ from nautilus_trader.adapters.coinbase import CoinbaseExecutionClientConfig
 from nautilus_trader.model import AccountId
 
 data_config = CoinbaseDataClientConfig(
-    api_key="YOUR_COINBASE_API_KEY",
-    api_secret="YOUR_COINBASE_API_SECRET",
     environment=CoinbaseEnvironment.LIVE,
 )
 
@@ -939,8 +899,7 @@ The current Python examples show how to pair these configs with
   subscriptions are rejected.
 - Live candles use fixed five-minute buckets. See [Bars](#bars).
 - Batch submit and batch modify are not available. Only batch cancel is.
-- Sandbox is a static-mock environment (Accounts and Orders endpoints only,
-  pre-defined responses, no real market data).
+- The [sandbox](#sandbox) returns static REST responses for a limited set of endpoints.
 - The user-channel WebSocket reports cumulative per-order state without per-trade IDs. Live fill delivery
   therefore requires REST order and fill reads.
 
@@ -982,7 +941,8 @@ account hygiene:
   configuring an API key.
 - `coinbase-http-private` lists portfolios, prints wallet balances, runs
   `/orders/preview` for `BTC-USD` and `BTC-USDC`, and surfaces per-product
-  gating flags. Recommended first stop when bringing a new account online.
+  gating flags. Run it with `cargo run --bin coinbase-http-private --package nautilus-coinbase`
+  when you need order previews.
 - `coinbase-cancel-all-open` cancels every open order on the authenticated
   CDP key. Useful between test runs to clear resting orders.
 
