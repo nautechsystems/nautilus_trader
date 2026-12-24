@@ -4122,3 +4122,580 @@ fn test_time_bar_close_order_uses_subscription_source_after_warmup(
         subscribe_to_ticks,
     );
 }
+
+// Base at 15:00 UTC on 2024-01-01; minute offsets 46..=65 cover 15:46..=16:05 UTC
+const WARMUP_BASE_NS: u64 = 1_704_121_200_000_000_000;
+
+fn warmup_minute_ns(minute: u64) -> UnixNanos {
+    UnixNanos::from(WARMUP_BASE_NS + minute * MINUTE)
+}
+
+fn make_source_bar(source_type: BarType, minute: u64, price: &str, volume: u64) -> Bar {
+    let price = Price::from(price);
+    let ts = warmup_minute_ns(minute);
+    Bar::new(
+        source_type,
+        price,
+        price,
+        price,
+        price,
+        Quantity::from(volume),
+        ts,
+        ts,
+    )
+}
+
+fn setup_aapl_warmup_engine(
+    client_id: ClientId,
+    now: UnixNanos,
+    config: DataEngineConfig,
+    target_bar_type: BarType,
+) -> (
+    DataEngine,
+    Rc<RefCell<VirtualClock>>,
+    TypedMessageSavingHandler<Bar>,
+    InstrumentId,
+    Venue,
+) {
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    let venue = instrument_id.venue;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(now);
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let (handler, live_bars) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(
+        switchboard::get_bars_topic(target_bar_type.standard()).into(),
+        handler,
+        None,
+    );
+
+    (engine, clock, live_bars, instrument_id, venue)
+}
+
+fn advance_engine_clock(clock: &Rc<RefCell<VirtualClock>>, to: UnixNanos) {
+    let events = clock.borrow_mut().advance_time(to, true);
+    let handlers = clock.borrow().match_handlers(events);
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+}
+
+#[rstest]
+#[case::closed_previous_boundary(55, 7)]
+#[case::expired_single_minute(56, 7)]
+#[case::expired_four_minutes(59, 7)]
+#[case::closed_current_open(60, 7)]
+#[case::current_interval_one_minute(61, 107)]
+#[case::current_interval_two_minutes(62, 207)]
+fn test_update_subscriptions_composite_warmup_discards_expired_interval(
+    #[case] last_history_minute: u64,
+    #[case] expected_volume: u64,
+    #[values(LeftOpen, RightOpen)] interval_type: BarIntervalType,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(WARMUP_BASE_NS + 62 * MINUTE + NANOSECONDS_IN_SECOND);
+    let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let config = DataEngineConfig {
+        time_bars_interval_type: interval_type,
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+    let (mut engine, clock, live_bars, instrument_id, venue) =
+        setup_aapl_warmup_engine(client_id, now, config, composite);
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [composite.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            source_type,
+            Some(warmup_minute_ns(44).into()),
+            Some(now.into()),
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        )))
+        .unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            composite,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let history: Vec<Bar> = (46..=last_history_minute)
+        .map(|minute| {
+            let price = if minute <= 60 { "100.00" } else { "104.00" };
+            make_source_bar(source_type, minute, price, 100)
+        })
+        .collect();
+
+    engine.response(DataResponse::Bars(BarsResponse::new(
+        request_id,
+        client_id,
+        source_type,
+        history,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    // Verify forming snapshot immediately after warmup carries no expired state
+    let snapshots: Vec<_> = engine.bar_aggregation_snapshots(instrument_id).collect();
+    assert_eq!(snapshots.len(), 1);
+    if last_history_minute <= 60 {
+        assert_eq!(snapshots[0].forming, None);
+    } else {
+        let forming = snapshots[0].forming.unwrap();
+        assert_eq!(forming.open, Price::from("104.00"));
+        assert_eq!(
+            forming.volume,
+            Quantity::from((last_history_minute - 60) * 100)
+        );
+    }
+
+    // Feed a late 16:00 bar (must be rejected) and a live 16:03 bar, then close at 16:05
+    if last_history_minute < 60 {
+        engine.process_data(Data::Bar(make_source_bar(source_type, 60, "101.00", 50)));
+    }
+    engine.process_data(Data::Bar(make_source_bar(source_type, 63, "104.00", 7)));
+
+    let close = warmup_minute_ns(65);
+    advance_engine_clock(&clock, close);
+
+    let published = live_bars.get_messages();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].ts_init, close);
+    assert_eq!(published[0].open, Price::from("104.00"));
+    assert_eq!(published[0].close, Price::from("104.00"));
+    assert_eq!(published[0].volume, Quantity::from(expected_volume));
+}
+
+#[rstest]
+#[case::no_updates_disabled(false, 46, 0)]
+#[case::no_updates_enabled_without_prior_close(true, 56, 1)]
+fn test_update_subscriptions_composite_warmup_expired_interval_without_live_updates(
+    #[case] build_with_no_updates: bool,
+    #[case] first_history_minute: u64,
+    #[case] expected_live_bars: usize,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(WARMUP_BASE_NS + 62 * MINUTE + NANOSECONDS_IN_SECOND);
+    let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: build_with_no_updates,
+        ..DataEngineConfig::default()
+    };
+    let (mut engine, clock, live_bars, _, venue) =
+        setup_aapl_warmup_engine(client_id, now, config, composite);
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [composite.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            source_type,
+            Some(warmup_minute_ns(44).into()),
+            Some(now.into()),
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        )))
+        .unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            composite,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let history: Vec<Bar> = (first_history_minute..=59)
+        .map(|minute| make_source_bar(source_type, minute, "100.00", 100))
+        .collect();
+
+    engine.response(DataResponse::Bars(BarsResponse::new(
+        request_id,
+        client_id,
+        source_type,
+        history,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    advance_engine_clock(&clock, warmup_minute_ns(65));
+
+    let published = live_bars.get_messages();
+    assert_eq!(published.len(), expected_live_bars);
+    if expected_live_bars == 1 {
+        assert_eq!(published[0].open, Price::from("100.00"));
+        assert_eq!(published[0].close, Price::from("100.00"));
+        assert_eq!(published[0].volume, Quantity::from(0));
+    }
+}
+
+#[rstest]
+#[case::subscribe_after_response(false)]
+#[case::response_while_stopped(true)]
+fn test_update_subscriptions_composite_warmup_discards_expired_interval_deferred_activation(
+    #[case] response_while_stopped: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(WARMUP_BASE_NS + 62 * MINUTE + NANOSECONDS_IN_SECOND);
+    let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+    let (mut engine, clock, live_bars, _, venue) =
+        setup_aapl_warmup_engine(client_id, now, config, composite);
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [composite.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            source_type,
+            Some(warmup_minute_ns(44).into()),
+            Some(now.into()),
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        )))
+        .unwrap();
+
+    let subscribe = || {
+        SubscribeCommand::Bars(SubscribeBars::new(
+            composite,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        ))
+    };
+
+    if response_while_stopped {
+        engine.execute_subscribe(subscribe()).unwrap();
+        engine.stop();
+    }
+
+    let history: Vec<Bar> = (46..=59)
+        .map(|minute| make_source_bar(source_type, minute, "100.00", 100))
+        .collect();
+
+    engine.response(DataResponse::Bars(BarsResponse::new(
+        request_id,
+        client_id,
+        source_type,
+        history,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    if response_while_stopped {
+        assert_eq!(clock.borrow().timer_count(), 0);
+        // Late expired-interval bars arriving before `start` must also be rejected
+        engine.process_data(Data::Bar(make_source_bar(source_type, 60, "101.00", 50)));
+        engine.process_data(Data::Bar(make_source_bar(source_type, 63, "104.00", 7)));
+        engine.start();
+    } else {
+        engine.execute_subscribe(subscribe()).unwrap();
+        engine.process_data(Data::Bar(make_source_bar(source_type, 60, "101.00", 50)));
+        engine.process_data(Data::Bar(make_source_bar(source_type, 63, "104.00", 7)));
+    }
+
+    advance_engine_clock(&clock, warmup_minute_ns(65));
+
+    let published = live_bars.get_messages();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].open, Price::from("104.00"));
+    assert_eq!(published[0].volume, Quantity::from(7));
+}
+
+#[rstest]
+#[case::left_open_running(LeftOpen, false, "104.00", 7)]
+#[case::right_open_running(RightOpen, false, "102.00", 12)]
+#[case::left_open_stopped(LeftOpen, true, "104.00", 7)]
+fn test_update_subscriptions_trade_warmup_discards_expired_interval_and_guards_boundary(
+    #[case] interval_type: BarIntervalType,
+    #[case] response_while_stopped: bool,
+    #[case] expected_open: &str,
+    #[case] expected_volume: u64,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(WARMUP_BASE_NS + 62 * MINUTE + NANOSECONDS_IN_SECOND);
+    let bar_type = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL");
+    let config = DataEngineConfig {
+        time_bars_interval_type: interval_type,
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+    let (mut engine, clock, live_bars, instrument_id, venue) =
+        setup_aapl_warmup_engine(client_id, now, config, bar_type);
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            Some(warmup_minute_ns(55).into()),
+            Some(now.into()),
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        )))
+        .unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        )))
+        .unwrap();
+
+    if response_while_stopped {
+        engine.stop();
+    }
+
+    let history = vec![
+        make_trade(
+            instrument_id,
+            "100.00",
+            100,
+            "hist-1",
+            warmup_minute_ns(58).as_u64(),
+        ),
+        make_trade(
+            instrument_id,
+            "100.00",
+            100,
+            "hist-2",
+            warmup_minute_ns(59).as_u64(),
+        ),
+    ];
+
+    engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        history,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    // A late 15:59:30 trade belongs to the expired interval, while 16:00:00 belongs to expired
+    // (15:55, 16:00] for LeftOpen and to live [16:00, 16:05) for RightOpen.
+    engine.process_data(Data::Trade(make_trade(
+        instrument_id,
+        "101.00",
+        3,
+        "late",
+        warmup_minute_ns(59).as_u64() + 30 * NANOSECONDS_IN_SECOND,
+    )));
+    engine.process_data(Data::Trade(make_trade(
+        instrument_id,
+        "102.00",
+        5,
+        "boundary",
+        warmup_minute_ns(60).as_u64(),
+    )));
+    engine.process_data(Data::Trade(make_trade(
+        instrument_id,
+        "104.00",
+        7,
+        "live",
+        warmup_minute_ns(63).as_u64(),
+    )));
+
+    if response_while_stopped {
+        engine.start();
+    }
+
+    advance_engine_clock(&clock, warmup_minute_ns(65));
+
+    let published = live_bars.get_messages();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].open, Price::from(expected_open));
+    assert_eq!(published[0].close, Price::from("104.00"));
+    assert_eq!(published[0].volume, Quantity::from(expected_volume));
+}
+
+#[rstest]
+fn test_update_subscriptions_chain_warmup_discards_expired_source_and_composite(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(WARMUP_BASE_NS + 62 * MINUTE + NANOSECONDS_IN_SECOND);
+    let source = BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL");
+    let composite = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL");
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+    let (mut engine, clock, live_bars, instrument_id, venue) =
+        setup_aapl_warmup_engine(client_id, now, config, composite);
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [source.to_string(), composite.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            Some(warmup_minute_ns(55).into()),
+            Some(now.into()),
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        )))
+        .unwrap();
+
+    for bar_type in [source, composite] {
+        engine
+            .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                now,
+                None,
+                None,
+            )))
+            .unwrap();
+    }
+
+    // Historical trades produce closed 1m bars at 15:57 and 15:58 (leaving 5m unclosed in
+    // (15:55, 16:00]) plus an unclosed 1m trade at 15:58:30.
+    let history = vec![
+        make_trade(
+            instrument_id,
+            "100.00",
+            100,
+            "hist-1",
+            warmup_minute_ns(56).as_u64() + 30 * NANOSECONDS_IN_SECOND,
+        ),
+        make_trade(
+            instrument_id,
+            "100.00",
+            100,
+            "hist-2",
+            warmup_minute_ns(57).as_u64() + 30 * NANOSECONDS_IN_SECOND,
+        ),
+        make_trade(
+            instrument_id,
+            "100.00",
+            100,
+            "hist-3",
+            warmup_minute_ns(58).as_u64() + 30 * NANOSECONDS_IN_SECOND,
+        ),
+    ];
+
+    engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        history,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    engine.process_data(Data::Trade(make_trade(
+        instrument_id,
+        "104.00",
+        7,
+        "live-1",
+        warmup_minute_ns(62).as_u64() + 30 * NANOSECONDS_IN_SECOND,
+    )));
+
+    advance_engine_clock(&clock, warmup_minute_ns(65));
+
+    let published = live_bars.get_messages();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].open, Price::from("104.00"));
+    assert_eq!(published[0].close, Price::from("104.00"));
+    assert_eq!(published[0].volume, Quantity::from(7));
+}

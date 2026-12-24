@@ -1139,11 +1139,18 @@ impl DataEngine {
             } else {
                 aggregator.borrow_mut().set_clock(Rc::clone(&self.clock));
 
-                // A stopped engine re-arms live timers in `start`, but time bar source cycle
-                // detection still needs the self-reference that starting the timer would set
+                // A stopped engine re-arms live timers in `start`, while source cycle
+                // detection needs the self-reference and expired historical bars must be cleared.
                 if self.is_stopped {
                     let aggregator_weak = Rc::downgrade(aggregator);
-                    aggregator.borrow_mut().set_aggregator_weak(aggregator_weak);
+                    let mut guard = aggregator.borrow_mut();
+                    guard.set_aggregator_weak(aggregator_weak);
+
+                    if let Some(time_aggregator) =
+                        guard.as_any_mut().downcast_mut::<TimeBarAggregator>()
+                    {
+                        time_aggregator.discard_expired_bar_at_clock();
+                    }
                 } else {
                     aggregator
                         .borrow_mut()
