@@ -126,6 +126,8 @@ pub struct WsDispatchState {
     seen_trade_ids: Arc<Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>>,
     emitted_accepted: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
     filled_orders: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
+    /// Filled quantities already reported by stream recovery, by venue order.
+    recovered_fills: Mutex<FifoCacheMap<(InstrumentId, VenueOrderId), Quantity, DEDUP_CAPACITY>>,
     /// Cancel-replace request IDs mapped to their `cancelNewClientOrderId`.
     pub cancel_replace_request_ids: DashMap<String, String>,
     cancel_replace_outcomes: Mutex<FifoCacheMap<String, CancelReplaceOutcome, DEDUP_CAPACITY>>,
@@ -146,6 +148,7 @@ impl Default for WsDispatchState {
             seen_trade_ids: Arc::new(Mutex::new(FifoCache::new())),
             emitted_accepted: Mutex::new(FifoCache::new()),
             filled_orders: Mutex::new(FifoCache::new()),
+            recovered_fills: Mutex::new(FifoCacheMap::new()),
             cancel_replace_request_ids: DashMap::new(),
             cancel_replace_outcomes: Mutex::new(FifoCacheMap::new()),
         }
@@ -332,6 +335,32 @@ impl WsDispatchState {
         self.filled_orders.lock().add(cid);
     }
 
+    /// Records the filled quantity in a recovery report.
+    ///
+    /// The engine books it as an inferred fill without a venue trade ID, so a trade the
+    /// report includes can only be recognized by its cumulative quantity. Without a price
+    /// the engine books nothing, so the trade must still be dispatched.
+    pub(crate) fn record_recovered_fill(&self, report: &OrderStatusReport) {
+        let has_price = report.avg_px.is_some() || report.price.is_some();
+        if report.filled_qty.is_positive() && has_price {
+            self.recovered_fills.lock().insert(
+                (report.instrument_id, report.venue_order_id),
+                report.filled_qty,
+            );
+        }
+    }
+
+    pub(crate) fn recovered_filled_qty(
+        &self,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+    ) -> Option<Quantity> {
+        self.recovered_fills
+            .lock()
+            .get(&(instrument_id, venue_order_id))
+            .copied()
+    }
+
     /// Records the `cancelNewClientOrderId` sent with a cancel-replace request.
     pub fn insert_cancel_replace(&self, cancel_id: String) {
         self.cancel_replace_outcomes
@@ -419,6 +448,10 @@ impl WsDispatchState {
         self.order_updates
             .get(cid)
             .map(|binding| binding.current.venue_order_id)
+    }
+
+    pub(crate) fn current_order_update(&self, cid: &ClientOrderId) -> Option<OrderUpdate> {
+        self.order_updates.get(cid).map(|binding| binding.current)
     }
 
     /// Returns `None` for a superseded venue order ID.
@@ -816,11 +849,11 @@ struct PendingReplacement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OrderUpdate {
+pub(crate) struct OrderUpdate {
     venue_order_id: VenueOrderId,
-    quantity: Quantity,
-    price: Price,
-    trigger_price: Option<Price>,
+    pub(crate) quantity: Quantity,
+    pub(crate) price: Price,
+    pub(crate) trigger_price: Option<Price>,
 }
 
 #[derive(Debug)]

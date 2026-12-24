@@ -363,9 +363,13 @@ pub(crate) fn dispatch_order_update(
         .get(&client_order_id)
         .map(|r| r.clone());
 
+    let venue_order_id = VenueOrderId::new(order.order_id.to_string());
+    let recovered_qty = dispatch_state.recovered_filled_qty(instrument_id, venue_order_id);
+
     if let Some(identity) = identity {
-        let fill_fields = if order.execution_type == BinanceExecutionType::Trade && !use_trade_lite
-        {
+        // TRADE_LITE is ignored for a recovered order, so its fills come from this update
+        let emits_fill = !use_trade_lite || recovered_qty.is_some();
+        let fill_fields = if order.execution_type == BinanceExecutionType::Trade && emits_fill {
             match parse_order_fill_event_fields(
                 order,
                 price_precision,
@@ -382,7 +386,6 @@ pub(crate) fn dispatch_order_update(
             None
         };
 
-        let venue_order_id = VenueOrderId::new(order.order_id.to_string());
         if dispatch_state.promote_algo_order_id(client_order_id, venue_order_id) == Some(true) {
             emit_venue_order_id_update(
                 &identity,
@@ -438,7 +441,8 @@ pub(crate) fn dispatch_order_update(
             BinanceExecutionType::Trade => {
                 let dedup_key = (order.symbol, order.trade_id);
                 let is_duplicate =
-                    dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids);
+                    dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids)
+                        || is_trade_recovered(order, recovered_qty);
 
                 if is_duplicate && !use_trade_lite {
                     log::debug!(
@@ -475,7 +479,7 @@ pub(crate) fn dispatch_order_update(
                     dispatch_state,
                 );
 
-                if !use_trade_lite && !is_duplicate {
+                if emits_fill && !is_duplicate {
                     let (last_qty, last_px, _, commission) =
                         fill_fields.expect("TRADE fields validated before dispatch");
 
@@ -669,8 +673,17 @@ pub(crate) fn dispatch_order_update(
             dispatch_state,
             seen_trade_ids,
             ts_init,
+            recovered_qty,
         );
     }
+}
+
+/// Returns whether a recovery report already carried this trade in its filled quantity.
+fn is_trade_recovered(order: &OrderUpdateData, recovered_qty: Option<Quantity>) -> bool {
+    recovered_qty.is_some_and(|recovered_qty| {
+        parse_required_decimal(&order.cumulative_filled_qty, "cumulative_filled_qty")
+            .is_ok_and(|cumulative_qty| cumulative_qty <= recovered_qty.as_decimal())
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -689,6 +702,7 @@ fn dispatch_untracked_order_update(
     dispatch_state: &WsDispatchState,
     seen_trade_ids: &Arc<Mutex<FifoCache<(ustr::Ustr, i64), DEDUP_CAPACITY>>>,
     ts_init: UnixNanos,
+    recovered_qty: Option<Quantity>,
 ) {
     let order = &msg.order;
     let terminal = dispatch_state.is_terminal(&client_order_id);
@@ -724,6 +738,7 @@ fn dispatch_untracked_order_update(
             ts_init,
             terminal,
             client_order_id,
+            recovered_qty,
         ),
         BinanceExecutionType::New
         | BinanceExecutionType::Canceled
@@ -786,10 +801,12 @@ fn dispatch_untracked_trade(
     ts_init: UnixNanos,
     terminal: bool,
     client_order_id: ClientOrderId,
+    recovered_qty: Option<Quantity>,
 ) {
     let order = &msg.order;
     let dedup_key = (order.symbol, order.trade_id);
-    let is_duplicate = dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids);
+    let is_duplicate = dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids)
+        || is_trade_recovered(order, recovered_qty);
 
     if is_duplicate {
         log::debug!(
@@ -1264,6 +1281,17 @@ pub(crate) fn dispatch_trade_lite(
         return;
     };
 
+    let venue_order_id = VenueOrderId::new(msg.order_id.to_string());
+
+    // TRADE_LITE has no cumulative quantity to compare with a recovery report
+    if dispatch_state
+        .recovered_filled_qty(instrument_id, venue_order_id)
+        .is_some()
+    {
+        log::debug!("TRADE_LITE for recovered order {client_order_id}, awaiting full update");
+        return;
+    }
+
     let (last_qty, last_px) =
         match parse_trade_lite_fill_event_fields(msg, price_precision, size_precision) {
             Ok(fields) => fields,
@@ -1273,7 +1301,6 @@ pub(crate) fn dispatch_trade_lite(
             }
         };
 
-    let venue_order_id = VenueOrderId::new(msg.order_id.to_string());
     if dispatch_state.promote_algo_order_id(client_order_id, venue_order_id) == Some(true) {
         emit_venue_order_id_update(
             &identity,
