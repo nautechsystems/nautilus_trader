@@ -93,6 +93,7 @@ use crate::{
     http::client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
     websocket::{
         client::BybitWebSocketClient,
+        error::BybitWsError,
         messages::{BybitWsMessage, BybitWsOrderbookDepthMsg},
         parse::{
             parse_kline_topic, parse_millis_i64, parse_orderbook_deltas, parse_orderbook_quote,
@@ -950,7 +951,6 @@ fn handle_ws_message(
     }
 }
 
-// Validates the update ID before parsing, so a delta without levels still advances the book
 #[expect(clippy::too_many_arguments)]
 fn handle_orderbook_deltas(
     msg: &BybitWsOrderbookDepthMsg,
@@ -964,51 +964,88 @@ fn handle_orderbook_deltas(
     ts_init: UnixNanos,
 ) {
     let instrument_id = instrument.id();
-    let is_snapshot = msg.msg_type.eq_ignore_ascii_case("snapshot");
 
-    let outcome = match u64::try_from(msg.data.u) {
-        Ok(update_id) => book_sync.validate(instrument_id, is_snapshot, update_id, Instant::now()),
+    let outcome = if msg.msg_type.eq_ignore_ascii_case("snapshot") {
+        handle_orderbook_snapshot(msg, instrument, data_sender, book_sync, ts_init)
+    } else {
+        handle_orderbook_delta(msg, instrument, data_sender, book_sync, ts_init)
+    };
+
+    if outcome == BookSequenceOutcome::Recover {
+        start_recovery(
+            instrument_id,
+            book_depths,
+            book_sync,
+            ws_client,
+            snapshot_timeout,
+            tasks,
+        );
+    }
+}
+
+fn handle_orderbook_snapshot(
+    msg: &BybitWsOrderbookDepthMsg,
+    instrument: &InstrumentAny,
+    data_sender: &EventSender<DataEvent>,
+    book_sync: &BookSyncTracker,
+    ts_init: UnixNanos,
+) -> BookSequenceOutcome {
+    let instrument_id = instrument.id();
+
+    let snapshot = book_sync.accept_snapshot(instrument_id, || {
+        let deltas = parse_orderbook_deltas(msg, instrument, ts_init).map_err(|e| {
+            log::error!("Failed to parse orderbook snapshot for {instrument_id}: {e}");
+            BybitWsError::Json(e.to_string())
+        })?;
+
+        // Parsing validates the update ID even when the snapshot has no levels
+        let update_id = msg.data.u.cast_unsigned();
+        Ok((update_id, deltas))
+    });
+
+    match snapshot {
+        Ok(deltas) => {
+            send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+            BookSequenceOutcome::Accept
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+fn handle_orderbook_delta(
+    msg: &BybitWsOrderbookDepthMsg,
+    instrument: &InstrumentAny,
+    data_sender: &EventSender<DataEvent>,
+    book_sync: &BookSyncTracker,
+    ts_init: UnixNanos,
+) -> BookSequenceOutcome {
+    let instrument_id = instrument.id();
+
+    let update_id = match u64::try_from(msg.data.u) {
+        Ok(update_id) => update_id,
         Err(e) => {
             log::error!(
                 "Invalid orderbook update ID {} for {instrument_id}: {e}",
                 msg.data.u
             );
-            BookSequenceOutcome::Recover
+            return BookSequenceOutcome::Recover;
         }
     };
 
-    match outcome {
-        BookSequenceOutcome::Accept => {}
-        BookSequenceOutcome::Suppress => return,
-        BookSequenceOutcome::Recover => {
-            start_recovery(
-                instrument_id,
-                book_depths,
-                book_sync,
-                ws_client,
-                snapshot_timeout,
-                tasks,
-            );
-            return;
-        }
-    }
-
-    if !is_snapshot && msg.data.b.is_empty() && msg.data.a.is_empty() {
-        return;
+    // A delta without levels still advances the update ID
+    let outcome = book_sync.validate_delta(instrument_id, update_id, Instant::now());
+    if outcome != BookSequenceOutcome::Accept || (msg.data.b.is_empty() && msg.data.a.is_empty()) {
+        return outcome;
     }
 
     match parse_orderbook_deltas(msg, instrument, ts_init) {
-        Ok(deltas) => send_data(data_sender, Data::BookDeltas(Box::new(deltas))),
+        Ok(deltas) => {
+            send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+            BookSequenceOutcome::Accept
+        }
         Err(e) => {
             log::error!("Failed to parse orderbook deltas for {instrument_id}: {e}");
-            start_recovery(
-                instrument_id,
-                book_depths,
-                book_sync,
-                ws_client,
-                snapshot_timeout,
-                tasks,
-            );
+            BookSequenceOutcome::Recover
         }
     }
 }
@@ -2762,7 +2799,7 @@ pub(crate) mod tests {
         handle_ws_message, remove_owned_liquidation_sub, validate_orderbook_depth,
     };
     use crate::{
-        book::{BookSequenceOutcome, sync::BookSyncTracker},
+        book::sync::BookSyncTracker,
         common::{
             consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             credential::Credential,
@@ -4062,8 +4099,8 @@ pub(crate) mod tests {
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
 
         // The delta fixture follows the snapshot fixture's update ID
-        let synced = book_sync.validate(instrument_id, true, 123_456_789, Instant::now());
-        assert_eq!(synced, BookSequenceOutcome::Accept);
+        let synced = book_sync.accept_snapshot(instrument_id, || Ok((123_456_789, ())));
+        assert_eq!(synced, Ok(()));
         quote_subs.insert(instrument_id);
 
         let mut funding_cache = AHashMap::new();
@@ -4197,11 +4234,82 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    #[case::gap(102, "27450.00")]
-    #[case::malformed_level(101, "not-a-price")]
-    #[case::negative_update_id(-1, "27450.00")]
+    #[case::invalid_price(0, true)]
+    #[case::invalid_size(1, false)]
+    #[tokio::test]
+    async fn test_rejected_orderbook_snapshot_keeps_recovery(
+        #[case] field: usize,
+        #[case] replacement_has_levels: bool,
+    ) {
+        let instrument = linear_instrument();
+        let instrument_id = instrument.id();
+        let (_, _, _, book_depths, _, _) = empty_subs();
+        let book_sync = BookSyncTracker::default();
+        let ws_client = BybitWebSocketClient::new_public(None, 20);
+        let tasks = TaskGroup::new();
+        let spawner = tasks.spawner().unwrap();
+        book_depths.insert(instrument_id, 50);
+        book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
+        let recovery = book_sync.claim_recovery(instrument_id).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = tx.into();
+
+        let handle = |msg: &BybitWsOrderbookDepthMsg| {
+            handle_orderbook_deltas(
+                msg,
+                &instrument,
+                &sender,
+                &book_depths,
+                &book_sync,
+                &ws_client,
+                Duration::from_secs(10),
+                &spawner,
+                UnixNanos::new(1),
+            );
+        };
+
+        let mut invalid = orderbook_msg("snapshot", 200, true);
+        invalid.data.a[0][field] = "invalid".to_string();
+
+        handle(&invalid);
+        handle(&orderbook_msg("delta", 201, true));
+
+        assert!(recovery.is_running(), "invalid image completed recovery");
+        assert!(book_sync.claim_recovery(instrument_id).is_none());
+        rx.try_recv().unwrap_err();
+
+        handle(&orderbook_msg("snapshot", 1, replacement_has_levels));
+        handle(&orderbook_msg("delta", 2, true));
+
+        assert!(recovery.is_accepted());
+
+        let DataEvent::Data(Data::BookDeltas(snapshot)) = rx.try_recv().unwrap() else {
+            panic!("Expected a replacement snapshot");
+        };
+
+        let DataEvent::Data(Data::BookDeltas(delta)) = rx.try_recv().unwrap() else {
+            panic!("Expected an incremental update");
+        };
+
+        assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+        assert_eq!(
+            snapshot.deltas.len(),
+            if replacement_has_levels { 5 } else { 1 },
+        );
+        assert_eq!(delta.deltas[0].action, BookAction::Update);
+        assert_eq!(delta.deltas[0].order.order_id, 2);
+        rx.try_recv().unwrap_err();
+        tasks.begin_shutdown();
+    }
+
+    #[rstest]
+    #[case::gap("delta", 102, "27450.00")]
+    #[case::malformed_delta("delta", 101, "not-a-price")]
+    #[case::negative_update_id("delta", -1, "27450.00")]
+    #[case::malformed_snapshot("snapshot", 200, "not-a-price")]
     #[tokio::test]
     async fn test_handle_orderbook_fault_suppresses_output_and_claims_recovery(
+        #[case] msg_type: &str,
         #[case] update_id: i64,
         #[case] bid_price: &str,
     ) {
@@ -4216,7 +4324,7 @@ pub(crate) mod tests {
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = tx.into();
-        let mut fault = orderbook_msg("delta", update_id, true);
+        let mut fault = orderbook_msg(msg_type, update_id, true);
         fault.data.b[0][0] = bid_price.to_string();
 
         for msg in [orderbook_msg("snapshot", 100, true), fault] {
@@ -4256,8 +4364,8 @@ pub(crate) mod tests {
         let spawner = tasks.spawner().unwrap();
         book_depths.insert(instrument_id, 50);
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
-        let synced = book_sync.validate(instrument_id, true, 100, Instant::now());
-        assert_eq!(synced, BookSequenceOutcome::Accept);
+        let synced = book_sync.accept_snapshot(instrument_id, || Ok((100, ())));
+        assert_eq!(synced, Ok(()));
 
         let mut funding_cache = AHashMap::new();
         let clock = get_atomic_clock_realtime();

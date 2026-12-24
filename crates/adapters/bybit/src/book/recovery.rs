@@ -291,7 +291,7 @@ fn spawn_recovery_task(
                 |attempt_cancel, gate| ws_client.resubscribe_book(
                     instrument_id, depth, attempt_cancel, gate,
                 ),
-                should_retry_bybit_error,
+                should_retry_book_recovery_error,
                 BybitWsError::ClientError,
                 || BybitWsError::ClientError(format!(
                     "Book snapshot timed out after {}ms",
@@ -304,5 +304,72 @@ fn spawn_recovery_task(
     // A refused task drops the guard, which cancels the claimed episode
     if let Err(e) = tasks.spawn(task) {
         log::debug!("Skipping book recovery for {instrument_id} after Bybit shutdown began: {e}");
+    }
+}
+
+fn should_retry_book_recovery_error(error: &BybitWsError) -> bool {
+    matches!(error, BybitWsError::Json(_)) || should_retry_bybit_error(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::ready, sync::Arc};
+
+    use nautilus_live::book::snapshot::SnapshotGate;
+
+    use super::{
+        BookSyncTracker, BybitWsError, Duration, Instant, InstrumentId,
+        should_retry_book_recovery_error,
+    };
+    use crate::book::BookSequenceOutcome;
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_snapshot_retries_within_budget() {
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let tracker = BookSyncTracker::default();
+        tracker.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
+        let recovery = tracker.claim_recovery(instrument_id).unwrap();
+        let episode = Arc::clone(&recovery);
+        let (writes, mut writes_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let task = tokio::spawn(async move {
+            episode
+                .run(
+                    instrument_id,
+                    Duration::ZERO,
+                    |_, gate| {
+                        gate.open();
+                        writes.send(()).unwrap();
+                        ready(Ok(()))
+                    },
+                    should_retry_book_recovery_error,
+                    BybitWsError::ClientError,
+                    || BybitWsError::ClientError("Snapshot timeout".to_string()),
+                )
+                .await;
+        });
+
+        let limit = Duration::from_secs(10);
+
+        assert_eq!(
+            tokio::time::timeout(limit, writes_rx.recv()).await.unwrap(),
+            Some(())
+        );
+
+        let rejected = tracker.accept_snapshot::<()>(instrument_id, || {
+            Err(BybitWsError::Json("Invalid level".to_string()))
+        });
+
+        assert_eq!(rejected, Err(BookSequenceOutcome::Suppress));
+
+        assert_eq!(
+            tokio::time::timeout(limit, writes_rx.recv()).await.unwrap(),
+            Some(())
+        );
+        let snapshot = tracker.accept_snapshot(instrument_id, || Ok((200, ())));
+
+        assert_eq!(snapshot, Ok(()));
+        tokio::time::timeout(limit, task).await.unwrap().unwrap();
+        assert!(recovery.is_accepted());
     }
 }
