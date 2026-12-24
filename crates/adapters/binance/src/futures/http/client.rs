@@ -41,7 +41,7 @@ use nautilus_model::{
         OrderType, PriceType, TimeInForce,
     },
     events::{AccountState, OrderDeniedReason},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, any::InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport},
@@ -108,7 +108,7 @@ use crate::{
             BinanceHttpRateLimitKeys, sha256,
         },
         http_weights::request_weight_futures,
-        instruments::BinanceInstrumentSelector,
+        instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
             parse_coinm_instrument_with_fees, parse_millis, parse_required_price_at_precision,
@@ -116,7 +116,7 @@ use crate::{
             should_warn_on_instrument_parse_error,
         },
         status::{SymbolTradingStatus, futures_symbol_status},
-        symbol::{format_binance_symbol, format_instrument_id},
+        symbol::{format_binance_symbol, format_instrument_id, is_delivery_symbol},
         urls::get_http_base_url,
     },
     config::BinanceInstrumentProviderConfig,
@@ -2079,6 +2079,15 @@ impl BinanceFuturesHttpClient {
         }
     }
 
+    pub(crate) fn cache_requested_instrument(
+        &self,
+        raw: BinanceFuturesInstrument,
+        instrument: &InstrumentAny,
+    ) {
+        self.instruments.insert(raw.symbol(), raw);
+        self.cache_reconciliation_instrument(instrument.clone());
+    }
+
     pub(crate) fn instrument_ids_reconciliation(&self) -> Vec<InstrumentId> {
         self.instruments_reconciliation
             .read()
@@ -2338,6 +2347,80 @@ impl BinanceFuturesHttpClient {
         self.load_instruments(config, None, Some((publish_lock, cancel)), apply_cache)
             .await
             .map(|(instruments, _)| instruments)
+    }
+
+    pub(crate) async fn fetch_instrument(
+        &self,
+        config: &BinanceInstrumentProviderConfig,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<(InstrumentAny, BinanceFuturesInstrument)> {
+        let selector = BinanceInstrumentSelector::new(config, self.product_type)?;
+        let ts_init = self.clock.get_time_ns();
+        let raw_symbol = Symbol::new_checked(format_binance_symbol(&instrument_id))
+            .with_context(|| format!("invalid Binance Futures instrument ID {instrument_id}"))?;
+        anyhow::ensure!(
+            format_instrument_id(&raw_symbol.inner(), self.product_type) == instrument_id,
+            "Invalid Binance Futures instrument ID {instrument_id} for {:?}",
+            self.product_type
+        );
+
+        let (instrument, raw) = match self.product_type {
+            BinanceProductType::UsdM => {
+                let info: BinanceFuturesUsdExchangeInfo = self
+                    .inner
+                    .get("exchangeInfo", None::<&()>, false, false)
+                    .await?;
+                let symbol = find_instrument_symbol(
+                    info.symbols,
+                    instrument_id,
+                    raw_symbol.as_str(),
+                    |s| s.symbol.as_str(),
+                )?;
+                selector.validate_venue_filters(
+                    instrument_id,
+                    &symbol.symbol,
+                    &symbol.base_asset,
+                    &symbol.quote_asset,
+                    Some(&symbol.contract_type),
+                )?;
+                let instrument = parse_usdm_instrument_with_fees(&symbol, ts_init, ts_init)?;
+                (instrument, BinanceFuturesInstrument::UsdM(symbol))
+            }
+            BinanceProductType::CoinM => {
+                let info: BinanceFuturesCoinExchangeInfo = self
+                    .inner
+                    .get("exchangeInfo", None::<&()>, false, false)
+                    .await?;
+                let symbol = find_instrument_symbol(
+                    info.symbols,
+                    instrument_id,
+                    raw_symbol.as_str(),
+                    |s| s.symbol.as_str(),
+                )?;
+                selector.validate_venue_filters(
+                    instrument_id,
+                    &symbol.symbol,
+                    &symbol.base_asset,
+                    &symbol.quote_asset,
+                    Some(&symbol.contract_type),
+                )?;
+                let instrument = parse_coinm_instrument_with_fees(&symbol, ts_init, ts_init)?;
+                (instrument, BinanceFuturesInstrument::CoinM(symbol))
+            }
+            _ => anyhow::bail!("Invalid product type for futures"),
+        };
+
+        raw.precisions()?;
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "Binance Futures definition for {raw_symbol} does not match requested ID {instrument_id}"
+        );
+        anyhow::ensure!(
+            is_delivery_symbol(raw_symbol.as_str())
+                == matches!(instrument, InstrumentAny::CryptoFuture(_)),
+            "Binance Futures contract type does not match requested ID {instrument_id}"
+        );
+        Ok((instrument, raw))
     }
 
     async fn load_instruments(
@@ -4406,6 +4489,39 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[rstest]
+    #[case(BinanceProductType::UsdM, "-PERP.BINANCE")]
+    #[case(BinanceProductType::CoinM, " -PERP.BINANCE")]
+    #[tokio::test]
+    async fn test_fetch_instrument_rejects_invalid_raw_symbol(
+        #[case] product_type: BinanceProductType,
+        #[case] requested: &str,
+    ) {
+        let client = BinanceFuturesHttpClient::new(
+            product_type,
+            BinanceEnvironment::Testnet,
+            get_atomic_clock_realtime(),
+            None,
+            None,
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            Some(1),
+            None,
+            false,
+        )
+        .unwrap();
+        let instrument_id = InstrumentId::from(requested);
+        let error = client
+            .fetch_instrument(&BinanceInstrumentProviderConfig::default(), instrument_id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("invalid Binance Futures instrument ID {instrument_id}")
+        );
+    }
 
     #[rstest]
     #[case("MARK")]

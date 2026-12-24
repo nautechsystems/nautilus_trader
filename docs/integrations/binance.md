@@ -1845,10 +1845,19 @@ instrument_provider = BinanceInstrumentProviderConfig(
 )
 ```
 
-`load_all=False` selects only `load_ids`. Venue filters then apply as an intersection. Supported filters are
-`symbols`, `bases`, and `quotes`, plus `contract_types` for Futures. Values are a string or non-empty list of
-strings, and matching is case-insensitive. The adapter rejects `filter_callable`. Use the supported
-declarative filters.
+- **Selection.** At startup, on periodic refresh, and for bulk requests, `load_all=False` limits
+  new definitions to `load_ids`. A single-instrument request fetches its exact ID independently
+  of both settings.
+- **Venue filters.** Instruments must match every configured filter. A single-instrument request
+  fails if a filter excludes the ID. Supported filters are `symbols`, `bases`, and `quotes`, plus
+  `contract_types` for Futures. `symbols` takes Binance symbols such as `BTCUSDT` for a USD-M
+  perpetual, whose Nautilus ID is `BTCUSDT-PERP.BINANCE`. Each filter takes a non-blank string or a
+  non-empty list of non-blank strings. Matching is case-insensitive, and list entries must be
+  unique after trimming and case normalization. The adapter rejects `filter_callable`.
+- **Request bounds.** Instrument requests fetch current definitions from Binance. Without `start`
+  or `end`, a successful request updates the live cache and publishes new or changed definitions.
+  With either bound, the definitions appear only in the response. A single-instrument request
+  rejects bounds outside the supported Unix nanosecond range.
 
 Parsed instruments do not carry maker or taker fee rates.
 `query_commission_rates` does not copy account commission onto instruments.

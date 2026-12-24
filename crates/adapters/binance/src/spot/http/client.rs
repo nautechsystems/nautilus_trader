@@ -112,7 +112,7 @@ use crate::{
         },
         http::{BinanceHttpBackoff, BinanceHttpRateLimitKeys},
         http_weights::request_weight_spot,
-        instruments::BinanceInstrumentSelector,
+        instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
             get_currency, parse_fill_report_sbe, parse_klines_to_binance_bars,
@@ -3137,6 +3137,56 @@ impl BinanceSpotHttpClient {
             .map(|(instruments, _)| instruments)
     }
 
+    pub(crate) async fn fetch_instrument(
+        &self,
+        config: &BinanceInstrumentProviderConfig,
+        us: bool,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let selector = BinanceInstrumentSelector::new(config, BinanceProductType::Spot)?;
+        let ts_init = self.generate_ts_init();
+        let raw_symbol = instrument_id.symbol.as_str();
+
+        let instrument = if us {
+            let info = self.inner.exchange_info_json().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_json_with_fees(&symbol, ts_init, ts_init)?
+        } else {
+            let info = self.exchange_info().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_sbe_with_fees(&symbol, ts_init, ts_init)?
+        };
+
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "Parsed Binance Spot instrument {} does not match requested ID {instrument_id}",
+            instrument.id()
+        );
+        Ok(instrument)
+    }
+
     async fn load_instruments(
         &self,
         config: &BinanceInstrumentProviderConfig,
@@ -3282,6 +3332,14 @@ impl BinanceSpotHttpClient {
                 cache.insert(symbol, instrument.clone());
             }
         }
+    }
+
+    pub(crate) fn cache_requested_instrument(&self, instrument: &InstrumentAny) {
+        self.cache_instruments_from_request(
+            std::slice::from_ref(instrument),
+            instrument.ts_init(),
+            false,
+        );
     }
 
     /// Requests recent trades for an instrument.

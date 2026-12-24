@@ -47,7 +47,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap, Params,
-    datetime::datetime_to_unix_nanos,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     nanos::UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -90,6 +90,7 @@ use crate::{
         credential::resolve_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
+        instruments::spawn_instrument_request,
         parse::{
             bar_spec_to_binance_interval, parse_micros_or_init, parse_millis_or_init,
             quote_to_l1_deltas,
@@ -1738,91 +1739,63 @@ impl DataClient for BinanceSpotDataClient {
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
+        anyhow::ensure!(
+            instrument_id.venue == self.venue(),
+            "Binance cannot request instrument {instrument_id} from another venue"
+        );
+        let start_nanos = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end_nanos = request.end.map(try_datetime_to_unix_nanos).transpose()?;
+        let publish = start_nanos.is_none() && end_nanos.is_none();
 
         let http = self.http_client.clone();
+        let fetch_http = http.clone();
         let ws = self.ws_client.clone();
         let sender = self.data_sender.clone();
-        let instrument_update_lock = self.instrument_update_lock.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let instruments = self.instruments.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let start = request.start;
-        let end = request.end;
-        let publish = start.is_none() && end.is_none();
         let params = request.params;
         let clock = self.clock;
         let provider = self.config.instrument_provider.clone();
         let us = self.config.us;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let Some(_update_guard) = cancel
-                .run_until_cancelled(instrument_update_lock.lock())
-                .await
-            else {
-                return;
-            };
-
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
-                    &provider,
-                    us,
-                    &instrument_publish_lock,
-                    &cancel,
-                    publish,
-                )))
-                .await
-            else {
-                return;
-            };
-
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            match result {
-                Ok(all_instruments) => {
-                    Self::apply_requested_instruments(
-                        &instruments,
-                        &all_instruments,
-                        &ws,
-                        &sender,
-                        publish,
-                    );
-
-                    let instrument = all_instruments
-                        .into_iter()
-                        .find(|i| i.id() == instrument_id);
-
-                    if let Some(instrument) = instrument {
-                        let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                            request_id,
-                            client_id,
-                            instrument.id(),
-                            instrument,
-                            start_nanos,
-                            end_nanos,
-                            clock.get_time_ns(),
-                            params,
-                        )));
-
-                        if let Err(e) = sender.send(DataEvent::Response(response)) {
-                            log::error!("Failed to send instrument response: {e}");
-                        }
-                    } else {
-                        log::error!("Instrument not found: {instrument_id}");
-                    }
+        spawn_instrument_request(
+            &self.command_tasks,
+            sender.clone(),
+            request_id,
+            self.instrument_update_lock.clone(),
+            self.instrument_publish_lock.clone(),
+            Box::pin(async move {
+                fetch_http
+                    .fetch_instrument(&provider, us, instrument_id)
+                    .await
+                    .with_context(|| format!("failed to fetch Binance instrument {instrument_id}"))
+            }),
+            move |instrument| {
+                if publish {
+                    http.cache_requested_instrument(&instrument);
                 }
-                Err(e) => log::error!("Instrument request failed: {e:?}"),
-            }
-        });
 
-        Ok(())
+                Self::apply_requested_instruments(
+                    &instruments,
+                    std::slice::from_ref(&instrument),
+                    &ws,
+                    &sender,
+                    publish,
+                );
+
+                DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    instrument,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
