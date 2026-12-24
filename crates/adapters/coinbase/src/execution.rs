@@ -29,6 +29,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
     clients::ExecutionClient,
+    config::{ConfigError, check_range},
     factories::OrderEventFactory,
     live::runner::get_exec_event_sender,
     messages::{
@@ -63,7 +64,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Price, Quantity},
 };
-use nautilus_network::retry::RetryConfig;
+use nautilus_network::{backoff::ExponentialBackoff, retry::RetryConfig};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use ustr::Ustr;
@@ -131,12 +132,43 @@ impl CoinbaseExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credentials cannot be resolved or the underlying
-    /// HTTP / WebSocket client cannot be constructed.
+    /// Returns an error if the HTTP timing settings are invalid, credentials cannot be resolved,
+    /// or the HTTP client fails to initialize. Retry delay checks apply even when retries are disabled.
     pub fn new(
         core: ExecutionClientCore,
         config: CoinbaseExecutionClientConfig,
     ) -> anyhow::Result<Self> {
+        check_range(
+            "http_timeout_secs",
+            config.http_timeout_secs > 0,
+            "must be positive",
+        )?;
+        check_range(
+            "retry_delay_initial_ms",
+            config.retry_delay_initial_ms > 0,
+            "must be positive",
+        )?;
+
+        let retry_config = RetryConfig {
+            max_retries: config.max_retries,
+            initial_delay_ms: config.retry_delay_initial_ms,
+            max_delay_ms: config.retry_delay_max_ms,
+            backoff_factor: 2.0,
+            jitter_ms: 250,
+            operation_timeout_ms: Some(60_000),
+            immediate_first: false,
+            max_elapsed_ms: Some(180_000),
+        };
+
+        ExponentialBackoff::new(
+            Duration::from_millis(retry_config.initial_delay_ms),
+            Duration::from_millis(retry_config.max_delay_ms),
+            retry_config.backoff_factor,
+            retry_config.jitter_ms,
+            retry_config.immediate_first,
+        )
+        .map_err(|e| ConfigError::range("retry_delay_max_ms", e.to_string()))?;
+
         let credential = CoinbaseCredential::resolve(
             config.api_key.as_ref().map(|value| value.expose_secret()),
             config
@@ -153,17 +185,6 @@ impl CoinbaseExecutionClient {
             .proxy_url
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
-
-        let retry_config = RetryConfig {
-            max_retries: config.max_retries,
-            initial_delay_ms: config.retry_delay_initial_ms,
-            max_delay_ms: config.retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 250,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
 
         let http_client = CoinbaseHttpClient::with_credentials(
             credential.clone(),
@@ -2337,8 +2358,13 @@ struct OrderContext {
 mod tests {
     mod reports;
 
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
+    use axum::{Json, Router, http::StatusCode, routing::get};
     use nautilus_common::{
         cache::Cache,
         enums::Environment,
@@ -2367,7 +2393,7 @@ mod tests {
     use super::*;
     use crate::{
         common::{
-            consts::COINBASE_VENUE,
+            consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
             enums::{
                 CoinbaseContractExpiryType, CoinbaseOrderSide as CbSide,
                 CoinbaseOrderStatus as CbStatus, CoinbaseOrderType as CbType,
@@ -2377,6 +2403,121 @@ mod tests {
         },
         websocket::messages::WsOrderUpdate,
     };
+
+    fn execution_core(config: &CoinbaseExecutionClientConfig) -> ExecutionClientCore {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            *COINBASE_CLIENT_ID,
+            *COINBASE_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            config.account_type,
+            None,
+            cache,
+        )
+    }
+
+    #[rstest]
+    #[case::timeout(0, 25, 25, "invalid http_timeout_secs: must be positive")]
+    #[case::initial(7, 0, 25, "invalid retry_delay_initial_ms: must be positive")]
+    #[case::cap_below_initial(
+        7,
+        25,
+        24,
+        "invalid retry_delay_max_ms: delay_max must be >= delay_initial"
+    )]
+    #[case::cap_above_limit(
+        7,
+        25,
+        18_446_744_073_710,
+        "invalid retry_delay_max_ms: delay_max exceeds maximum representable duration (≈584 years)"
+    )]
+    fn test_execution_client_rejects_invalid_http_timing(
+        #[case] http_timeout_secs: u64,
+        #[case] retry_delay_initial_ms: u64,
+        #[case] retry_delay_max_ms: u64,
+        #[case] expected_error: &str,
+        #[values(0, 3)] max_retries: u32,
+    ) {
+        let config = CoinbaseExecutionClientConfig {
+            api_key: Some("test-key".into()),
+            api_secret: Some("test-secret".into()),
+            http_timeout_secs,
+            max_retries,
+            retry_delay_initial_ms,
+            retry_delay_max_ms,
+            ..Default::default()
+        };
+
+        let core = execution_core(&config);
+
+        let result = CoinbaseExecutionClient::new(core, config);
+
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some(expected_error),
+        );
+    }
+
+    #[rstest]
+    #[case::success(25, StatusCode::OK)]
+    #[case::at_limit(18_446_744_073_709, StatusCode::OK)]
+    #[case::retryable_failure(25, StatusCode::SERVICE_UNAVAILABLE)]
+    #[tokio::test]
+    async fn test_execution_client_get_runs_once_with_zero_retries(
+        #[case] delay_ms: u64,
+        #[case] status: StatusCode,
+    ) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let wire_requests = Arc::clone(&requests);
+        let product: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/http_product.json")).unwrap();
+        let wire_product = product.clone();
+
+        let router = Router::new().route(
+            "/api/v3/brokerage/market/products/BTC-USD",
+            get(move || async move {
+                wire_requests.fetch_add(1, Ordering::Relaxed);
+                (status, Json(wire_product))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let url = format!("http://{addr}");
+
+        // Use the mock as its own proxy to keep the test independent of ambient proxy settings
+        let config = CoinbaseExecutionClientConfig {
+            api_key: Some("test-key".into()),
+            api_secret: Some("test-secret".into()),
+            base_url_rest: Some(url.clone()),
+            proxy_url: Some(url.into()),
+            http_timeout_secs: 7,
+            max_retries: 0,
+            retry_delay_initial_ms: delay_ms,
+            retry_delay_max_ms: delay_ms,
+            ..Default::default()
+        };
+
+        let core = execution_core(&config);
+        let client = CoinbaseExecutionClient::new(core, config).unwrap();
+
+        let result = client.http_client.get_product("BTC-USD").await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        if status.is_success() {
+            assert_eq!(result.unwrap(), product);
+        } else {
+            assert!(matches!(result, Err(CoinbaseHttpError::Exchange(_))));
+        }
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
 
     #[rstest]
     #[case::limit(101, false, 100)]

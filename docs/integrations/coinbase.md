@@ -660,7 +660,7 @@ REST order quantity even when the user channel zeroes `leaves_quantity`.
 Live fill delivery waits for REST visibility. Incomplete or failed reads hold the whole recovery batch
 pending for retry while connected. Polling continues even after an empty scan, so delayed fills from closed orders
 and pending queries do not require another WebSocket update. Polls have no attempt limit and run at
-intervals of `retry_delay_max_ms` (at least 1 ms); each HTTP request uses the existing retry policy.
+intervals of `retry_delay_max_ms`. Each HTTP request uses the existing retry policy.
 Recovery publication is serialized across queries and user updates. A changed target or a REST state
 older than a previously published recovery leaves the batch pending. A slow, failing, or incomplete
 read delays all processing on the user channel, including acceptances, amendments, reconnect account
@@ -832,7 +832,7 @@ command lost a race with the shutdown signal.
 | `base_url_ws`                      | `None`    | Override for the WebSocket market data URL.                                     |
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket transports.                           |
 | `environment`                      | `Live`    | `Live` or `Sandbox`.                                                            |
-| `http_timeout_secs`                | `10`      | HTTP request timeout (seconds).                                                 |
+| `http_timeout_secs`                | `10`      | Timeout for each HTTP attempt (at least 1 second).                              |
 | `ws_timeout_secs`                  | `30`      | Market-data WebSocket connection timeout (positive seconds).                    |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh. |
 | `derivatives_poll_interval_secs`   | `15`      | Interval (seconds) to poll REST for `IndexPriceUpdate` and `FundingRateUpdate`. |
@@ -853,15 +853,18 @@ It also limits how long a subscription command waits for an active connection du
 | `base_url_ws`            | `None`         | Override for the user data WebSocket URL.                                                            |
 | `proxy_url`              | `None`         | Optional proxy URL for HTTP and WebSocket transports.                                                |
 | `environment`            | `Live`         | `Live` or `Sandbox`.                                                                                 |
-| `http_timeout_secs`      | `10`           | HTTP request timeout (seconds).                                                                      |
-| `max_retries`            | `3`            | Maximum retry attempts for HTTP requests.                                                            |
-| `retry_delay_initial_ms` | `100`          | Initial retry delay (milliseconds).                                                                  |
-| `retry_delay_max_ms`     | `5,000`        | Maximum HTTP retry delay (milliseconds), also used for recovery polls with a 1 ms minimum.           |
+| `http_timeout_secs`      | `10`           | Timeout for each HTTP attempt (at least 1 second).                                                   |
+| `max_retries`            | `3`            | Adapter retry limit for HTTP GET and DELETE requests. Set to `0` to disable these retries.           |
+| `retry_delay_initial_ms` | `100`          | Initial retry delay (at least 1 ms).                                                                 |
+| `retry_delay_max_ms`     | `5,000`        | HTTP retry cap and recovery polling interval (milliseconds). See the bounds below.                   |
 | `account_type`           | `Cash`         | `Cash` for spot or `Margin` for CFM derivatives. See [Execution scope](#execution-scope).            |
 | `default_margin_type`    | `None`         | Default `CoinbaseMarginType` (`Cross` or `Isolated`) applied to derivatives orders. Ignored on Cash. |
 | `default_leverage`       | `None`         | Default leverage applied to derivatives orders. Ignored on Cash.                                     |
 | `retail_portfolio_id`    | `None`         | Legacy order field. Leave unset for CDP keys. See [Portfolios](#portfolios).                         |
 | `transport_backend`      | `Sockudo`      | WebSocket transport backend.                                                                         |
+
+`retry_delay_max_ms` must be at least `retry_delay_initial_ms` and at most 18,446,744,073,709 ms.
+The execution client validates both delays at construction, including when `max_retries` is `0`.
 
 Configurations are constructed from the adapter's public Python module:
 

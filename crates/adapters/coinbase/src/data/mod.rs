@@ -133,8 +133,13 @@ impl CoinbaseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the WebSocket timeout is zero or the HTTP client fails to initialize.
+    /// Returns an error if the HTTP or WebSocket timeout is zero or the HTTP client fails to initialize.
     pub fn new(client_id: ClientId, config: CoinbaseDataClientConfig) -> anyhow::Result<Self> {
+        check_range(
+            "http_timeout_secs",
+            config.http_timeout_secs > 0,
+            "must be positive",
+        )?;
         check_range(
             "ws_timeout_secs",
             config.ws_timeout_secs > 0,
@@ -1621,6 +1626,24 @@ mod tests {
         common::{consts::COINBASE_CLIENT_ID, testing::load_test_fixture},
         http::{models::ProductsResponse, parse::parse_instrument},
     };
+
+    #[rstest]
+    fn test_data_client_rejects_zero_http_timeout() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let config = CoinbaseDataClientConfig {
+            http_timeout_secs: 0,
+            ..Default::default()
+        };
+
+        let result = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config);
+
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("invalid http_timeout_secs: must be positive"),
+        );
+    }
 
     #[rstest]
     #[case::step("BTC-USDC.COINBASE-1-MINUTE-LAST-EXTERNAL")]

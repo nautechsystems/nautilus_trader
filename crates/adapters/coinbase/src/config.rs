@@ -55,7 +55,7 @@ pub struct CoinbaseDataClientConfig {
     pub base_url_ws: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// HTTP timeout in seconds.
+    /// Timeout for each HTTP attempt, in seconds. Must be positive.
     #[builder(default = 10)]
     pub http_timeout_secs: u64,
     /// WebSocket timeout in seconds.
@@ -136,6 +136,8 @@ impl CoinbaseDataClientConfig {
 }
 
 /// Configuration for the Coinbase execution client.
+///
+/// The client validates both retry delays even when `max_retries` is 0.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
@@ -163,17 +165,18 @@ pub struct CoinbaseExecutionClientConfig {
     pub base_url_ws: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// Timeout in seconds for HTTP requests.
+    /// Timeout for each HTTP attempt, in seconds. Must be positive.
     #[builder(default = 10)]
     pub http_timeout_secs: u64,
-    /// Maximum number of retry attempts for HTTP requests.
+    /// Maximum adapter retries for HTTP GET and DELETE requests. Set to 0 to disable these retries.
     #[builder(default = 3)]
     pub max_retries: u32,
-    /// Initial retry delay in milliseconds.
+    /// Initial retry delay in milliseconds. Must be positive.
     #[builder(default = 100)]
     pub retry_delay_initial_ms: u64,
     /// Maximum HTTP retry delay and recovery polling interval, in milliseconds.
-    /// Recovery polls use at least 1 ms and continue while connected.
+    /// Must be at least `retry_delay_initial_ms` and at most 18,446,744,073,709.
+    /// Recovery polls continue while connected.
     #[builder(default = 5000)]
     pub retry_delay_max_ms: u64,
     /// Selects the execution scope: `Cash` for spot, `Margin` for CFM
