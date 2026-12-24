@@ -169,6 +169,256 @@ async fn silent_websocket_disconnects_data_client() {
 }
 
 #[tokio::test]
+async fn repeated_connect_preserves_recovering_session() {
+    use futures_util::{SinkExt, StreamExt};
+    use nautilus_network::dst::net::TcpStream;
+    use serde_json::json;
+    use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+    use crate::http::{assert_no_connection, bind_peer};
+
+    async fn subscribe(socket: &mut WebSocketStream<TcpStream>) -> Value {
+        let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+            panic!("expected a subscribe command");
+        };
+        let command: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(command["cmd"], "subscribe");
+        command
+    }
+
+    let ack = |id: u64, channel: &str, sid: u64| {
+        Message::text(
+            json!({
+                "type": "subscribed", "id": id, "msg": {"channel": channel, "sid": sid},
+            })
+            .to_string(),
+        )
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let (listener, address) = bind_peer(0).await;
+        let mut config = peer.config.clone();
+        config.base_url_ws = Some(format!("ws://{address}/trade-api/ws/v2").into());
+        config.ws_timeout_secs = 30;
+        let id = ids()[0];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client =
+            KalshiDataClient::new(*KALSHI_CLIENT_ID, config, vec![id], sender.into()).unwrap();
+
+        let (connected, mut socket1) = tokio::join!(client.connect(), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let command = subscribe(&mut socket).await;
+            assert_eq!(
+                command["params"],
+                json!({"channels": ["market_lifecycle_v2"]})
+            );
+            let command_id = command["id"].as_u64().unwrap();
+            assert_ne!(command_id, 0);
+            socket
+                .send(ack(command_id, "market_lifecycle_v2", 11))
+                .await
+                .unwrap();
+            socket
+        });
+        connected.unwrap();
+        assert!(client.is_connected());
+        assert_eq!(definition(&mut events).await.id, id);
+        socket1.close(None).await.unwrap();
+        drop(socket1);
+
+        let (stream, _) = listener.accept().await.unwrap();
+        assert!(!client.is_connected());
+        client.subscribe_quotes(quotes(id)).unwrap();
+        client
+            .subscribe_book_deltas(SubscribeBookDeltas::new(
+                id,
+                BookType::L2_MBP,
+                Some(*KALSHI_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+                true,
+                None,
+                None,
+            ))
+            .unwrap();
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                id,
+                Some(*KALSHI_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+                None,
+            ))
+            .unwrap();
+        let DataEvent::Data(Data::InstrumentStatus(status)) = next_data_event(&mut events).await
+        else {
+            panic!("expected instrument status before replacement upgrade");
+        };
+        assert_eq!(status.instrument_id, id);
+
+        assert_no_connection(&listener, address, async {
+            let mut socket2 = accept_async(stream).await.unwrap();
+            let mut commands = BTreeMap::new();
+
+            for _ in 0..3 {
+                let command = subscribe(&mut socket2).await;
+                let params = &command["params"];
+                let channel = params["channels"][0].as_str().unwrap();
+                let expected = match channel {
+                    "market_lifecycle_v2" => json!({"channels": [channel]}),
+                    "orderbook_delta" => json!({
+                        "channels": [channel], "market_tickers": [id.symbol.as_str()],
+                        "use_yes_price": true,
+                    }),
+                    "ticker" => json!({
+                        "channels": [channel], "market_tickers": [id.symbol.as_str()],
+                        "send_initial_snapshot": true,
+                    }),
+                    _ => panic!("unexpected subscription channel {channel}"),
+                };
+                assert_eq!(*params, expected);
+                let command_id = command["id"].as_u64().unwrap();
+                assert_ne!(command_id, 0);
+                assert!(
+                    !commands.values().any(|&id| id == command_id),
+                    "duplicate subscribe ID {command_id}"
+                );
+                assert!(
+                    commands.insert(channel.to_owned(), command_id).is_none(),
+                    "duplicate subscription channel {channel}"
+                );
+            }
+
+            peer.revision.store(1, Ordering::SeqCst);
+            let lifecycle = "market_lifecycle_v2";
+            let book = "orderbook_delta";
+            socket2
+                .send(ack(commands[lifecycle], lifecycle, 21))
+                .await
+                .unwrap();
+            socket2.send(ack(commands[book], book, 22)).await.unwrap();
+            let mut snapshot = fixture_books()["snapshot"].clone();
+            snapshot["market_ticker"] = id.symbol.as_str().into();
+            let frame = json!({
+                "type": "orderbook_snapshot", "sid": 22, "seq": 1, "msg": snapshot,
+            });
+            socket2
+                .send(Message::text(frame.to_string()))
+                .await
+                .unwrap();
+
+            let mut recovered_definition = false;
+            let mut recovered_book = false;
+            while !(recovered_definition && recovered_book) {
+                match next_data_event(&mut events).await {
+                    DataEvent::Data(Data::Instrument(instrument)) => {
+                        let InstrumentAny::BinaryOption(instrument) = *instrument else {
+                            panic!("expected a binary option recovery definition");
+                        };
+                        assert_eq!(instrument.id, id);
+                        assert_eq!(instrument.description.unwrap().as_str(), "revision-1");
+                        recovered_definition = true;
+                    }
+                    DataEvent::Data(Data::BookDeltas(batch)) => {
+                        assert_eq!(batch.instrument_id, id);
+                        recovered_book = true;
+                    }
+                    DataEvent::Data(Data::InstrumentStatus(status)) => {
+                        assert_eq!(status.instrument_id, id);
+                    }
+                    event => panic!("unexpected recovery event {event:?}"),
+                }
+            }
+            let requests = peer.requests.load(Ordering::SeqCst);
+
+            assert!(!client.is_connected());
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    biased;
+                    frame = socket2.next() => {
+                        panic!("replacement socket changed during repeated connect: {frame:?}");
+                    }
+                    result = DataClient::connect(&mut client) => result,
+                }
+            })
+            .await
+            .expect("repeated connect did not return while ticker confirmation was withheld");
+            let error = result.expect_err("repeated connect succeeded before ticker confirmation");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Kalshi data client session is not ready"),
+                "{error}"
+            );
+            assert!(!client.is_connected());
+            assert_eq!(peer.requests.load(Ordering::SeqCst), requests);
+
+            socket2
+                .send(ack(commands["ticker"], "ticker", 23))
+                .await
+                .unwrap();
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+            let mut ticker = fixtures["ticker"].clone();
+            ticker["market_ticker"] = id.symbol.as_str().into();
+            let frame = json!({
+                "type": "ticker", "sid": 23, "seq": 1, "msg": ticker,
+            });
+            socket2
+                .send(Message::text(frame.to_string()))
+                .await
+                .unwrap();
+
+            tokio::select! {
+                biased;
+                frame = socket2.next() => {
+                    panic!("unexpected frame before ready connect completed: {frame:?}");
+                }
+                () = async {
+                    let DataEvent::Data(Data::Quote(tick)) = next_data_event(&mut events).await
+                    else {
+                        panic!("expected quote after ticker confirmation");
+                    };
+                    assert_eq!(tick.instrument_id, id);
+                    assert_eq!(tick.bid_price.as_decimal(), "0.123456".parse().unwrap());
+                    assert_eq!(tick.ask_price.as_decimal(), "0.789123".parse().unwrap());
+                    assert_eq!(tick.bid_size.as_decimal(), "3.25".parse().unwrap());
+                    assert_eq!(tick.ask_size.as_decimal(), "6.75".parse().unwrap());
+                    assert!(client.is_connected());
+                    DataClient::connect(&mut client).await.unwrap();
+                } => {},
+            }
+            assert_eq!(peer.requests.load(Ordering::SeqCst), requests);
+
+            let ping = Message::Ping(b"heartbeat".to_vec().into());
+            socket2.send(ping).await.unwrap();
+            assert_eq!(
+                socket2.next().await.unwrap().unwrap(),
+                Message::Pong(b"heartbeat".to_vec().into()),
+            );
+
+            client.disconnect().await.unwrap();
+            assert!(!client.is_connected());
+            let closure = socket2.next().await;
+            assert!(
+                matches!(closure, None | Some(Ok(Message::Close(_)))),
+                "expected replacement socket closure, received {closure:?}"
+            );
+            assert_eq!(peer.requests.load(Ordering::SeqCst), requests);
+        })
+        .await;
+    })
+    .await
+    .expect("timed out testing repeated connect during recovery");
+}
+
+#[tokio::test]
 async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
     let mut peer = Peer::new().await;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
