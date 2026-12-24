@@ -259,7 +259,15 @@ impl DerivPollManager {
                         let result = tokio::select! {
                             () = cancel.cancelled() => break,
                             res = http_client.request_raw_product(product_id.as_str()) => res,
-                        };
+                        }
+                        .and_then(|product| {
+                            anyhow::ensure!(
+                                product.product_id == product_id,
+                                "expected product '{product_id}', received '{}'",
+                                product.product_id,
+                            );
+                            Ok(product)
+                        });
 
                         match result {
                             Ok(product) => {
