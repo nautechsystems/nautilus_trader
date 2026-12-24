@@ -1791,11 +1791,18 @@ async fn test_v2_trading_approvals_refuse_invalid_limits_before_submit(
 #[tokio::test]
 async fn test_v2_operations_use_router_and_asset_holder(
     #[case] operation: &str,
-    #[values(1_u8, 2_u8)] module: u8,
+    #[values(1_u8, 2_u8, 4_u8)] module: u8,
     #[values(false, true)] native: bool,
 ) {
     let state = TestServerState::default();
-    let market = market_v2_json(module);
+    let market = if module == 4 {
+        serde_json::from_str(include_str!(
+            "../../test_data/clob_market_directional_threshold.json"
+        ))
+        .unwrap()
+    } else {
+        market_v2_json(module)
+    };
     let condition_id = market["condition_id"].as_str().unwrap().to_string();
     *state.market.lock().await = market;
     let addr = start_mock_server(state.clone()).await;

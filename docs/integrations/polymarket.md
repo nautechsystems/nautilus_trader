@@ -600,7 +600,8 @@ that authorization remains active.
 to pUSD, and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
 which Relayer policy blocks for bounded Deposit Wallet limits.
 The client supports Deposit Wallet (`PolymarketSignatureType::Poly1271`) only. Safe, Proxy, and EOA paths are not available. The client does not deploy wallets, batch
-unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products are unsupported.
+unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products and directional
+bucket positions are unsupported.
 
 ### Inputs and approvals
 
@@ -608,7 +609,7 @@ Each split, merge, or redeem call verifies the public CLOB market's explicit pro
 and `neg_risk` value.
 CTF calls use the standard or negative-risk collateral adapter. V2 calls use
 [Router and PositionManager](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations)
-with verified binary or negative-risk position IDs. Callers do not supply contract addresses.
+with verified binary, negative-risk, or directional threshold position IDs. Callers do not supply contract addresses.
 
 - **Condition IDs**: Both protocols require a `0x` prefix. CTF requires a 32-byte value. V2 accepts native
   31-byte IDs or 32-byte IDs with a zero final byte. Nonzero padding is rejected before narrowing.
