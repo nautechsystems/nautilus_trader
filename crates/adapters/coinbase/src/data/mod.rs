@@ -1413,6 +1413,15 @@ impl DataClient for CoinbaseDataClient {
                             return Ok(None);
                         }
 
+                        let row_product_id = row
+                            .get("product_id")
+                            .and_then(Value::as_str)
+                            .with_context(|| format!("missing or invalid trades[{index}].product_id"))?;
+                        anyhow::ensure!(
+                            row_product_id == product_id,
+                            "trades[{index}]: expected product '{product_id}', received '{row_product_id}'",
+                        );
+
                         let trade: Trade = serde_json::from_value(row)
                             .with_context(|| format!("failed to decode trades[{index}]"))?;
 

@@ -2580,11 +2580,129 @@ async fn test_data_client_request_trades_completion(
 }
 
 #[rstest]
-#[case::conversion(json!("invalid"))]
-#[case::decode(Value::Null)]
+#[case::mixed(1..2, "BTC-USDC", true)]
+#[case::all_foreign(0..3, "ETH-USD", false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_trades_ignores_malformed_out_of_range_rows(#[case] price: Value) {
+async fn test_data_client_request_trades_rejects_unexpected_products(
+    #[case] foreign_rows: Range<usize>,
+    #[case] foreign_product: &str,
+    #[case] expect_partial: bool,
+) {
     let mut ticker = load_json("http_ticker.json");
+    let trades = ticker["trades"].as_array_mut().unwrap();
+    let foreign_index = foreign_rows.start;
+
+    for trade in &mut trades[foreign_rows] {
+        trade["product_id"] = json!(foreign_product);
+    }
+
+    if expect_partial {
+        trades[foreign_index]["price"] = json!("invalid");
+        trades[foreign_index]["size"] = json!("invalid");
+    }
+
+    let state = TestServerState {
+        ticker_response: Some(ticker),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let client_id = ClientId::from("TRADE-REQUEST");
+    let request_id = UUID4::new();
+    let start = "2026-04-07T00:28:57.2Z".parse::<Timestamp>().unwrap();
+    let end = "2026-04-07T00:28:58.6Z".parse::<Timestamp>().unwrap();
+    let params = Params::new([("source".to_owned(), json!("request_trades"))].into());
+    let request_ts = get_atomic_clock_realtime().get_time_ns();
+
+    let request = RequestTrades::new(
+        instrument_id,
+        Some(start),
+        Some(end),
+        None,
+        Some(client_id),
+        request_id,
+        request_ts,
+        Some(params.clone()),
+    );
+
+    client.request_trades(request).unwrap();
+    let reason = format!(
+        "trades[{foreign_index}]: expected product 'BTC-USD', received '{foreign_product}'",
+    );
+    let response = finish_request(&mut client, &mut rx, request_id, Some(&reason)).await;
+
+    if !expect_partial {
+        assert!(
+            response.is_none(),
+            "Unexpected partial response: {response:?}"
+        );
+        return;
+    }
+
+    let Some(DataResponse::Trades(response)) = response else {
+        panic!("Expected trades payload, was: {response:?}");
+    };
+
+    assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.params, Some(params));
+    assert!(response.ts_init >= request_ts);
+
+    let trades: Vec<_> = response
+        .data
+        .iter()
+        .map(|trade| {
+            assert_eq!(trade.instrument_id, instrument_id);
+            assert_eq!(trade.price.precision, 2);
+            assert_eq!(trade.size.precision, 8);
+            assert_eq!(trade.ts_init, trade.ts_event);
+
+            (
+                trade.trade_id.as_str(),
+                trade.price,
+                trade.size,
+                trade.aggressor_side,
+                trade.ts_event.as_u64(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        trades,
+        [
+            (
+                "995098661",
+                Price::from("68924.94"),
+                Quantity::from("0.01450854"),
+                AggressorSide::Sell,
+                1_775_521_737_296_283_000,
+            ),
+            (
+                "995098663",
+                Price::from("68923.67"),
+                Quantity::from("0.00064000"),
+                AggressorSide::Buy,
+                1_775_521_738_544_778_000,
+            ),
+        ]
+    );
+}
+
+#[rstest]
+#[case::conversion("BTC-USD", json!("invalid"))]
+#[case::decode("BTC-USD", Value::Null)]
+#[case::foreign_product("ETH-USD", json!("invalid"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_trades_ignores_malformed_out_of_range_rows(
+    #[case] product: &str,
+    #[case] price: Value,
+) {
+    let mut ticker = load_json("http_ticker.json");
+    ticker["trades"][0]["product_id"] = json!(product);
     ticker["trades"][0]["price"] = price;
 
     let state = TestServerState {
