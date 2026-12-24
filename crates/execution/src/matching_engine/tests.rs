@@ -1922,7 +1922,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         assert_eq!(
             engine
                 .orders
-                .closed_oto_order_ids
+                .closed_order_ids
                 .borrow()
                 .iter()
                 .copied()
@@ -1953,7 +1953,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         engine.iterate(UnixNanos::from(4), AggressorSide::NoAggressor);
     }
 
-    assert!(engine.orders.closed_oto_order_ids.borrow().is_empty());
+    assert!(engine.orders.closed_order_ids.borrow().is_empty());
 }
 
 #[rstest]
@@ -7534,13 +7534,7 @@ fn test_parent_modify_does_not_resize_canceled_oto_child() {
         engine.cache.borrow().order(&child_id).unwrap().status(),
         OrderStatus::Canceled
     );
-    assert!(
-        !engine
-            .orders
-            .closed_oto_order_ids
-            .borrow()
-            .contains(&child_id)
-    );
+    assert!(!engine.orders.closed_order_ids.borrow().contains(&child_id));
     events.borrow_mut().clear();
     engine.process_modify(
         &ModifyOrder::new(
@@ -8774,6 +8768,18 @@ fn test_restore_open_order_respects_oto_terminal(#[case] terminal: Option<OrderE
 
     let expected: Vec<_> = terminal.into_iter().map(|kind| (child_id, kind)).collect();
     assert_eq!(terminals, expected);
+
+    // The set forgets an order once the cache shows its end
+    if !expected.is_empty() {
+        let accepted =
+            TestOrderEventStubs::accepted(&child, account_id, VenueOrderId::from("V-CHILD"));
+        let mut cache = engine.cache.borrow_mut();
+        cache.update_order(&accepted).unwrap();
+        cache.update_order(&events.borrow()[0]).unwrap();
+    }
+
+    engine.purge_applied_order_state();
+    assert!(engine.orders.closed_order_ids.borrow().is_empty());
 }
 
 #[rstest]

@@ -9769,7 +9769,8 @@ fn test_ouo_sibling_adjusted_after_resolving_order_fill(
 
 #[rstest]
 #[case("0.600", None, None, true)]
-#[case("1.000", Some("1495.00"), Some("0.400"), false)]
+// The partner is only partly filled: filled in full it would have ended, and get no cancel
+#[case("0.700", Some("1495.00"), Some("0.100"), false)]
 fn test_ouo_child_cancelled_after_parent_modify(
     instrument_eth_usdt: InstrumentAny,
     account_id: AccountId,
