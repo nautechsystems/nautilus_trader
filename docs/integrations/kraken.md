@@ -1012,6 +1012,10 @@ and order commands go over REST. The client does not repeat a request that Krake
 [Kraken's error guide](https://docs.kraken.com/exchange/guides/general/errors) advises, and asks again
 after the next reconnect. Fills missed meanwhile stay eligible for REST reconciliation.
 
+A network error, an HTTP error status other than 401 or 403, or a rate-limit error from Kraken is first
+retried within the same request, up to three times about 1 to 5 seconds apart. The delays above run
+between such requests.
+
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.
 That covers orders open before the node connected that the Spot client does not restore (see

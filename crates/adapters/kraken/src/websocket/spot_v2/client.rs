@@ -434,9 +434,9 @@ impl KrakenSpotWebSocketClient {
         let replay = SpotReplay::new(self, book_writer);
 
         let handler_task = async move {
-            let mut handler = SpotFeedHandler::new(signal.clone(), cmd_rx, raw_rx, subscriptions);
+            let mut handler = SpotFeedHandler::new(signal, cmd_rx, raw_rx, subscriptions);
             handler.manage_book_writes(book_rx, Arc::clone(&replay.book_requests));
-            replay.run_feed(handler, signal, cmd_tx, out_tx).await;
+            replay.run_feed(handler, cmd_tx, out_tx).await;
         };
 
         if let Err(e) = handler_spawner.spawn(handler_task) {
@@ -1955,6 +1955,7 @@ impl KrakenSpotWebSocketClient {
 #[derive(Clone)]
 struct SpotReplay {
     config: KrakenDataClientConfig,
+    signal: Arc<AtomicBool>,
     auth_token: Arc<tokio::sync::RwLock<Option<SecretString>>>,
     auth_tracker: AuthTracker,
     subscriptions: SubscriptionState,
@@ -1971,6 +1972,7 @@ impl SpotReplay {
     fn new(client: &KrakenSpotWebSocketClient, book_writer: SpotBookWriter) -> Self {
         Self {
             config: client.config.clone(),
+            signal: Arc::clone(&client.signal),
             auth_token: client.auth_token.clone(),
             auth_tracker: client.auth_tracker.clone(),
             subscriptions: client.subscriptions.clone(),
@@ -1987,13 +1989,12 @@ impl SpotReplay {
     async fn run_feed(
         &self,
         mut handler: SpotFeedHandler,
-        signal: Arc<AtomicBool>,
         cmd_tx: tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
         out_tx: tokio::sync::mpsc::UnboundedSender<KrakenSpotWsMessage>,
     ) {
         while let Some(message) = handler.next().await {
             if matches!(message, KrakenSpotWsMessage::Reconnected) {
-                if signal.load(Ordering::Relaxed) {
+                if self.signal.load(Ordering::Relaxed) {
                     continue;
                 }
 
@@ -2006,7 +2007,10 @@ impl SpotReplay {
                     .replay_subscriptions(handler.book_epoch(), &cmd_tx)
                     .await
                 {
-                    let recovery = self.clone().recover_executions(Arc::clone(&signal));
+                    let recovery = self
+                        .clone()
+                        .recover_executions(handler.book_epoch(), cmd_tx.clone());
+
                     handler.recover_executions(Box::pin(recovery));
                 }
             }
@@ -2061,6 +2065,10 @@ impl SpotReplay {
             }
         }
 
+        if self.signal.load(Ordering::Relaxed) {
+            return false;
+        }
+
         let token = self.auth_token.read().await.clone();
         for (topic, payload) in payloads.iter() {
             let payload = self.replay_payload(topic, payload, token.as_ref());
@@ -2078,7 +2086,9 @@ impl SpotReplay {
                 {
                     log::error!("Failed to replay book subscription for {topic}: {e}");
                 }
-            } else if let Err(e) = cmd_tx.send(SpotHandlerCommand::Subscribe { payload }) {
+            } else if let Err(e) =
+                cmd_tx.send(SpotHandlerCommand::SubscribeOnConnection { payload, epoch })
+            {
                 log::error!("Failed to send resubscribe command for {topic}: {e}");
             }
         }
@@ -2086,8 +2096,13 @@ impl SpotReplay {
         recover_executions
     }
 
-    /// Repeats the token request until Kraken issues a token, then subscribes to executions.
-    async fn recover_executions(self, signal: Arc<AtomicBool>) {
+    /// Repeats the token request until Kraken issues a token, then subscribes to executions on the
+    /// connection at `epoch`.
+    async fn recover_executions(
+        self,
+        epoch: u64,
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
+    ) {
         let mut backoff = ExponentialBackoff::new(
             TOKEN_RETRY_DELAY_INITIAL,
             TOKEN_RETRY_DELAY_MAX,
@@ -2102,7 +2117,7 @@ impl SpotReplay {
             log::warn!("Executions stream is down, requesting another token in {delay:?}");
             tokio::time::sleep(delay).await;
 
-            if signal.load(Ordering::Relaxed) {
+            if self.signal.load(Ordering::Relaxed) {
                 return;
             }
 
@@ -2118,10 +2133,14 @@ impl SpotReplay {
             }
         }
 
+        if self.signal.load(Ordering::Relaxed) {
+            return;
+        }
+
         let token = self.auth_token.read().await.clone();
         let payloads = self.payloads.read().await;
 
-        let Some((payload, cancel)) = payloads
+        let Some((payload, _)) = payloads
             .get("executions")
             .and_then(|payload| self.replay_payload("executions", payload, token.as_ref()))
         else {
@@ -2130,11 +2149,7 @@ impl SpotReplay {
 
         log::info!("Resubscribing to executions with a new token");
 
-        // Unlike the command channel, this queue drops a payload whose connection was replaced
-        if let Err(e) = self
-            .book_writer
-            .queue(SpotBookOperation::Send(payload, cancel))
-        {
+        if let Err(e) = cmd_tx.send(SpotHandlerCommand::SubscribeOnConnection { payload, epoch }) {
             log::error!("Failed to resubscribe to executions: {e}");
         }
     }
@@ -3010,6 +3025,58 @@ mod tests {
         assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
     }
 
+    /// Each replayed subscribe belongs to the connection the replay ran on, so a connection that
+    /// replaces it during the token request does not receive it. The subscribes share the command
+    /// channel with orders and unsubscribes, which keeps them in order.
+    #[rstest]
+    #[tokio::test]
+    async fn test_replay_binds_each_subscribe_to_its_connection() {
+        let topics = ["executions", "trade:BTC/USD"];
+        let (client, _requests, server) = client_with_token_response(None, &topics).await;
+        let mut book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        replay.replay_subscriptions(7, &tx).await;
+        server.abort();
+
+        let mut sent = [next_bound_subscribe(&mut rx), next_bound_subscribe(&mut rx)];
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                Some((7, "fresh".to_string())),
+                Some((7, "stale".to_string()))
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(book_rx.try_recv().is_err());
+    }
+
+    /// A client stopped while the replay waits for a token subscribes to nothing.
+    #[rstest]
+    #[case::issued(None)]
+    #[case::unavailable(Some("EService:Unavailable"))]
+    #[tokio::test]
+    async fn test_replay_sends_nothing_once_the_client_is_stopped(#[case] error: Option<&str>) {
+        let topics = ["executions", "trade:BTC/USD"];
+        let (client, requests, server) = client_with_token_response(error, &topics).await;
+        let mut book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        client.begin_shutdown();
+        let repeat = replay.replay_subscriptions(7, &tx).await;
+        server.abort();
+
+        assert!(!repeat);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert!(book_rx.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
     /// The answer to a repeated token request ends the recovery: a token resubscribes to executions
     /// on the connection the replay ran on, and a refused key sends nothing.
     #[rstest]
@@ -3021,31 +3088,36 @@ mod tests {
         #[case] expected: Option<(u64, &str)>,
     ) {
         let (client, requests, server) = client_with_token_response(error, &["executions"]).await;
-        let mut book_rx = book_queue(&client);
+        let _book_rx = book_queue(&client);
         let writer = client.book_writer.read().as_ref().unwrap().clone();
-        writer.epoch.store(7, Ordering::Release);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let recovery =
-            SpotReplay::new(&client, writer).recover_executions(Arc::new(AtomicBool::new(false)));
+        let recovery = SpotReplay::new(&client, writer).recover_executions(7, tx);
         tokio::time::timeout(Duration::from_secs(3), recovery)
             .await
             .expect("recovery outlived the answer");
         server.abort();
 
-        let sent = book_rx.try_recv().ok().map(|write| {
-            let SpotBookOperation::Send(payload, _) = write.operation else {
-                panic!("expected a single send");
-            };
-
-            let payload: serde_json::Value = serde_json::from_str(payload.expose_secret()).unwrap();
-            (write.epoch, payload["params"]["token"].clone())
-        });
-
         assert_eq!(
-            sent,
-            expected.map(|(epoch, token)| (epoch, serde_json::json!(token))),
+            next_bound_subscribe(&mut rx),
+            expected.map(|(epoch, token)| (epoch, token.to_string())),
         );
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    /// Returns the connection epoch and token of the next queued subscribe, if there is one.
+    fn next_bound_subscribe(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SpotHandlerCommand>,
+    ) -> Option<(u64, String)> {
+        let command = rx.try_recv().ok()?;
+
+        let SpotHandlerCommand::SubscribeOnConnection { payload, epoch } = command else {
+            panic!("expected a subscribe bound to a connection, was {command:?}");
+        };
+
+        let payload: serde_json::Value = serde_json::from_str(payload.expose_secret()).unwrap();
+        let token = payload["params"]["token"].as_str().unwrap();
+        Some((epoch, token.to_string()))
     }
 
     /// Returns a client holding a subscription to each of `topics`, whose token requests all get
