@@ -93,6 +93,14 @@ impl PositionChanged {
         event_id: UUID4,
         ts_init: UnixNanos,
     ) -> Self {
+        let unrealized_pnl = position.unrealized_pnl(fill.last_px).unwrap_or_else(|e| {
+            log::error!(
+                "Failed to calculate unrealized PnL for position {}: {e}",
+                position.id
+            );
+            Money::zero(position.settlement_currency)
+        });
+
         Self {
             trader_id: position.trader_id,
             strategy_id: position.strategy_id,
@@ -112,7 +120,7 @@ impl PositionChanged {
             avg_px_close: position.avg_px_close,
             realized_return: position.realized_return,
             realized_pnl: position.realized_pnl,
-            unrealized_pnl: Money::zero(position.quote_currency),
+            unrealized_pnl,
             event_id,
             ts_opened: position.ts_opened,
             ts_event: fill.ts_event,
@@ -135,7 +143,10 @@ mod tests {
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
             VenueOrderId,
         },
-        instruments::{InstrumentAny, stubs::audusd_sim},
+        instruments::{
+            Instrument, InstrumentAny,
+            stubs::{audusd_sim, btcusd_bybit},
+        },
         position::Position,
         types::{Currency, Money, Price, Quantity},
     };
@@ -228,12 +239,93 @@ mod tests {
         assert_eq!(position_changed.realized_pnl, position.realized_pnl);
         assert_eq!(
             position_changed.unrealized_pnl,
-            Money::new(0.0, position.quote_currency)
+            Money::new(0.50, position.quote_currency)
         );
         assert_eq!(position_changed.event_id, event_id);
         assert_eq!(position_changed.ts_opened, position.ts_opened);
         assert_eq!(position_changed.ts_event, change_fill.ts_event);
         assert_eq!(position_changed.ts_init, ts_init);
+    }
+
+    #[rstest]
+    fn test_position_changed_create_with_applied_fill() {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let opening_fill = OrderFilledSpec::builder()
+            .strategy_id(StrategyId::from("S-001"))
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-1"))
+            .venue_order_id(VenueOrderId::from("V-1"))
+            .trade_id(TradeId::from("T-1"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("100000"))
+            .last_px(Price::from("1.00000"))
+            .position_id(PositionId::from("P-1"))
+            .build();
+        let change_fill = OrderFilledSpec::builder()
+            .strategy_id(StrategyId::from("S-001"))
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-2"))
+            .venue_order_id(VenueOrderId::from("V-2"))
+            .trade_id(TradeId::from("T-2"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("100000"))
+            .last_px(Price::from("1.00100"))
+            .position_id(PositionId::from("P-1"))
+            .build();
+
+        let mut position = Position::new(&instrument, opening_fill);
+        position.apply(&change_fill);
+
+        let event = PositionChanged::create(
+            &position,
+            &change_fill,
+            UUID4::default(),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(event.unrealized_pnl, Money::from("100.00 USD"));
+        assert_eq!(
+            event.unrealized_pnl,
+            position.unrealized_pnl(change_fill.last_px).unwrap()
+        );
+    }
+
+    #[rstest]
+    fn test_position_changed_unrealized_pnl_uses_settlement_currency() {
+        let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+        let opening_fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-001"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("10000"))
+            .last_px(Price::from("10000.0"))
+            .currency(Currency::USD())
+            .build();
+        let change_fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-001"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("10000"))
+            .last_px(Price::from("12500.0"))
+            .currency(Currency::USD())
+            .trade_id(TradeId::from("T-002"))
+            .build();
+        let mut position = Position::new(&instrument, opening_fill);
+        position.apply(&change_fill);
+
+        let event = PositionChanged::create(
+            &position,
+            &change_fill,
+            UUID4::default(),
+            UnixNanos::default(),
+        );
+
+        assert_eq!(event.currency, Currency::USD());
+        assert_eq!(event.unrealized_pnl.currency, Currency::BTC());
+        assert_eq!(
+            event.unrealized_pnl,
+            position.unrealized_pnl(change_fill.last_px).unwrap()
+        );
     }
 
     #[rstest]
