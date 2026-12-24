@@ -1966,8 +1966,14 @@ The client forwards `Reconnected` before replaying active subscriptions. Order b
 snapshots. Each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
 
-An unsubscribe still queued at reconnect can run after replay. If replay includes an expired
-outcome, the venue can close the replacement socket before the unsubscribe takes effect.
+Hyperliquid closes a socket that subscribes to a delisted HIP-4 outcome. Replay therefore skips an outcome
+once its known expiry has passed, even if a strategy still holds the subscription. The client logs a warning
+for each skipped topic and stops book recovery and stream health checks for it. To request the data again,
+unsubscribe and then subscribe.
+
+Replay includes outcomes without a known expiry. An unsubscribe still queued at reconnect can run after
+replay. If replay includes a delisted outcome, the venue can close the replacement socket before the
+unsubscribe takes effect.
 
 A heartbeat ping is sent every 30 seconds to keep the connection alive (Hyperliquid closes
 idle connections after 60 seconds). The shared transport treats 90 seconds without any inbound

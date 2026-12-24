@@ -34,7 +34,10 @@ use nautilus_common::{
 };
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::{AtomicMap, datetime::MILLISECONDS_IN_SECOND, string::secret::SecretString};
+use nautilus_core::{
+    AtomicMap, UnixNanos, datetime::MILLISECONDS_IN_SECOND, string::secret::SecretString,
+    time::get_atomic_clock_realtime,
+};
 use nautilus_live::{
     SocketControl,
     book::snapshot::SnapshotGate,
@@ -73,7 +76,8 @@ use crate::{
             bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
+            parse_outcome_symbol, time_in_force_to_hyperliquid_tif,
+            validate_market_order_time_in_force,
         },
     },
     config::HyperliquidBookFeed,
@@ -98,7 +102,7 @@ use crate::{
         },
         enums::HyperliquidWsChannel,
         error::HyperliquidWsError,
-        handler::{FeedHandler, HandlerCommand},
+        handler::{FeedHandler, HandlerCommand, subscription_to_key},
         messages::{
             ExecutionReport, NautilusWsMessage, PostRequest, PostResponse, PostResponsePayload,
             SubscriptionRequest,
@@ -158,6 +162,7 @@ pub struct HyperliquidWebSocketClient {
     trade_streams: TradeStreamRegistry,
     trade_stream_lock: Arc<Mutex<()>>,
     quote_streams: Arc<DashMap<Ustr, ()>>,
+    skipped_expired_topics: Arc<DashMap<String, ()>>,
     instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     cache_tx: Arc<Mutex<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     bar_types: Arc<AtomicMap<String, BarType>>,
@@ -196,6 +201,7 @@ impl Clone for HyperliquidWebSocketClient {
             trade_streams: self.trade_streams.clone(),
             trade_stream_lock: Arc::clone(&self.trade_stream_lock),
             quote_streams: Arc::clone(&self.quote_streams),
+            skipped_expired_topics: Arc::clone(&self.skipped_expired_topics),
             instruments: Arc::clone(&self.instruments),
             cache_tx: Arc::clone(&self.cache_tx),
             bar_types: Arc::clone(&self.bar_types),
@@ -273,6 +279,7 @@ impl HyperliquidWebSocketClient {
             trade_streams: TradeStreamRegistry::default(),
             trade_stream_lock: Arc::new(Mutex::new(())),
             quote_streams: Arc::new(DashMap::new()),
+            skipped_expired_topics: Arc::new(DashMap::new()),
             instruments: Arc::new(AtomicMap::new()),
             cache_tx: Arc::new(Mutex::new(cmd_tx.clone())),
             bar_types: Arc::new(AtomicMap::new()),
@@ -427,8 +434,13 @@ impl HyperliquidWebSocketClient {
         let account_id = self.account_id;
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
+        let instruments = Arc::clone(&self.instruments);
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
+        let quote_streams = Arc::clone(&self.quote_streams);
+        let trade_streams = self.trade_streams.clone();
+        let asset_context_subs = Arc::clone(&self.asset_context_subs);
+        let skipped_expired_topics = Arc::clone(&self.skipped_expired_topics);
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
         let connection_permit = Arc::clone(&self.connection_permit);
@@ -445,7 +457,47 @@ impl HyperliquidWebSocketClient {
                 post_router,
                 Arc::clone(&rate_limits),
                 client_id,
+                skipped_expired_topics,
             );
+
+            let retire_expired_outcomes = |handler: &mut FeedHandler| {
+                let now_ns = get_atomic_clock_realtime().get_time_ns();
+                let instruments = instruments.load();
+
+                for topic in subscriptions.all_topics() {
+                    let Ok(subscription) = subscription_from_topic(&topic) else {
+                        continue;
+                    };
+
+                    if !is_expired_outcome_subscription(&subscription, &instruments, now_ns) {
+                        continue;
+                    }
+
+                    log::warn!("Skipping resubscription to expired HIP-4 outcome: topic={topic}");
+
+                    handler.skip_expired(&topic);
+
+                    // A queued subscribe registered the stream again and owns its state
+                    if rate_limits.is_subscription_queued(client_id, &topic) {
+                        continue;
+                    }
+
+                    match &subscription {
+                        SubscriptionRequest::L2Book { coin, .. }
+                        | SubscriptionRequest::L2 { coin, .. } => book_streams.remove(coin),
+                        SubscriptionRequest::Bbo { coin } => {
+                            quote_streams.remove(coin);
+                        }
+                        SubscriptionRequest::Trades { coin } => trade_streams.remove(coin),
+                        SubscriptionRequest::ActiveAssetCtx { coin } => {
+                            asset_context_subs.remove(coin);
+                        }
+                        _ => {}
+                    }
+
+                    handler.clear_stream_uses(&subscription);
+                }
+            };
 
             let resubscribe_all = async |handler: &mut FeedHandler| {
                 let topics = subscriptions.all_topics();
@@ -504,6 +556,8 @@ impl HyperliquidWebSocketClient {
                         subscriptions.reset_after_reconnect();
                         log::info!("WebSocket reconnected");
 
+                        // The data client reads the skipped topics when it handles `Reconnected`
+                        retire_expired_outcomes(&mut handler);
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
                                 log::debug!("Failed to send reconnect event (receiver dropped)");
@@ -742,6 +796,7 @@ impl HyperliquidWebSocketClient {
         self.trade_streams = TradeStreamRegistry::default();
         self.trade_stream_lock = Arc::new(Mutex::new(()));
         self.quote_streams = Arc::new(DashMap::new());
+        self.skipped_expired_topics = Arc::new(DashMap::new());
         self.instruments = Arc::new(AtomicMap::new());
         let (cache_tx, _) = tokio::sync::mpsc::unbounded_channel();
         self.cache_tx = Arc::new(Mutex::new(cache_tx));
@@ -1720,6 +1775,29 @@ impl HyperliquidWebSocketClient {
         self.subscriptions.len()
     }
 
+    pub(crate) fn is_skipped_expired_book(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                let coin = instrument.raw_symbol().inner();
+                let subscription = self.book_subscription(coin, BookStreamOptions::default());
+                let topic = subscription_to_key(&subscription);
+
+                // A new subscription can register the stream before its write clears the topic
+                self.skipped_expired_topics.contains_key(&topic)
+                    && self.book_streams.options(&coin).is_none()
+            })
+    }
+
+    pub(crate) fn is_skipped_expired_quote(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                let coin = instrument.raw_symbol().inner();
+                let topic = subscription_to_key(&SubscriptionRequest::Bbo { coin });
+                self.skipped_expired_topics.contains_key(&topic)
+                    && !self.quote_streams.contains_key(&coin)
+            })
+    }
+
     pub(crate) async fn wait_for_subscriptions_confirmed(
         &self,
         timeout: Duration,
@@ -1915,6 +1993,11 @@ impl HyperliquidWebSocketClient {
         let cmd_tx = self.cmd_tx.write().await;
 
         if self.book_streams.options(&coin).is_none() {
+            book_sync.release_compact(
+                instrument_id,
+                stream_use,
+                BookStreamRelease::Unsubscribe(BookStreamOptions::default()),
+            );
             return Ok(());
         }
 
@@ -3203,17 +3286,71 @@ fn subscription_from_topic(topic: &str) -> anyhow::Result<SubscriptionRequest> {
     }
 }
 
+fn subscription_coin(subscription: &SubscriptionRequest) -> Option<&str> {
+    match subscription {
+        SubscriptionRequest::L2Book { coin, .. }
+        | SubscriptionRequest::L2 { coin, .. }
+        | SubscriptionRequest::Trades { coin }
+        | SubscriptionRequest::Bbo { coin }
+        | SubscriptionRequest::Candle { coin, .. }
+        | SubscriptionRequest::ActiveAssetCtx { coin }
+        | SubscriptionRequest::ActiveSpotAssetCtx { coin } => Some(coin.as_str()),
+        SubscriptionRequest::ActiveAssetData { coin, .. } => Some(coin.as_str()),
+        SubscriptionRequest::AllMids { .. }
+        | SubscriptionRequest::AllDexsAssetCtxs
+        | SubscriptionRequest::Notification { .. }
+        | SubscriptionRequest::WebData2 { .. }
+        | SubscriptionRequest::ClearinghouseState { .. }
+        | SubscriptionRequest::SpotState { .. }
+        | SubscriptionRequest::OrderUpdates { .. }
+        | SubscriptionRequest::UserEvents { .. }
+        | SubscriptionRequest::UserFills { .. }
+        | SubscriptionRequest::UserFundings { .. }
+        | SubscriptionRequest::UserNonFundingLedgerUpdates { .. }
+        | SubscriptionRequest::UserTwapSliceFills { .. }
+        | SubscriptionRequest::UserTwapHistory { .. } => None,
+    }
+}
+
+fn is_expired_outcome_subscription(
+    subscription: &SubscriptionRequest,
+    instruments: &AHashMap<Ustr, InstrumentAny>,
+    now_ns: UnixNanos,
+) -> bool {
+    let Some(coin) = subscription_coin(subscription) else {
+        return false;
+    };
+
+    if parse_outcome_symbol(coin).is_err() {
+        return false;
+    }
+
+    let Some(instrument) = instruments.get(&Ustr::from(coin)) else {
+        return false;
+    };
+
+    let Some(expiration_ns) = instrument.expiration_ns() else {
+        return false;
+    };
+
+    expiration_ns.as_u64() > 0 && expiration_ns <= now_ns
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     use nautilus_core::nanos::UnixNanos;
     use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
     use nautilus_model::{
-        enums::OrderStatus, identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt,
+        enums::{AssetClass, OrderStatus},
+        identifiers::{ClientId, Symbol},
+        instruments::{BinaryOption, stubs::crypto_perpetual_ethusdt},
+        types::Currency,
     };
     use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
+    use tokio_tungstenite::tungstenite::Message;
     use ustr::Ustr;
 
     use super::*;
@@ -5125,5 +5262,275 @@ pub(crate) mod tests {
         let err = map_post_payload_error(payload.to_string(), 1);
 
         assert!(matches!(err, HyperliquidError::Exchange(_)));
+    }
+
+    fn outcome_instrument(raw_symbol: &str, symbol: &str, expiration_ns: u64) -> InstrumentAny {
+        let instrument_id = InstrumentId::from(format!("{symbol}.HYPERLIQUID").as_str());
+        let outcome = BinaryOption::builder()
+            .instrument_id(instrument_id)
+            .raw_symbol(Symbol::from(raw_symbol))
+            .asset_class(AssetClass::Alternative)
+            .currency(Currency::USDC())
+            .activation_ns(UnixNanos::from(1_000_000_000))
+            .expiration_ns(UnixNanos::from(expiration_ns))
+            .price_precision(5)
+            .size_precision(0)
+            .price_increment(Price::from("0.00001"))
+            .size_increment(Quantity::from("1"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+
+        InstrumentAny::BinaryOption(outcome)
+    }
+
+    #[rstest]
+    fn test_is_expired_outcome_subscription_filters_only_expired_outcomes() {
+        let mut instruments = AHashMap::new();
+        instruments.insert(
+            Ustr::from("#663100"),
+            outcome_instrument("#663100", "66310-YES-OUTCOME", 1_700_000_000_000_000_000),
+        );
+        instruments.insert(
+            Ustr::from("#716910"),
+            outcome_instrument("#716910", "71691-YES-OUTCOME", 1_900_000_000_000_000_000),
+        );
+        instruments.insert(
+            Ustr::from("#716920"),
+            outcome_instrument("#716920", "71692-YES-OUTCOME", 0),
+        );
+
+        let now_ns = UnixNanos::from(1_800_000_000_000_000_000);
+
+        let expired_book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("#663100"),
+            mantissa: None,
+            n_sig_figs: None,
+        };
+
+        let active_book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("#716910"),
+            mantissa: None,
+            n_sig_figs: None,
+        };
+
+        let unset_expiry_trades = SubscriptionRequest::Trades {
+            coin: Ustr::from("#716920"),
+        };
+
+        let non_outcome_book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            mantissa: None,
+            n_sig_figs: None,
+        };
+
+        assert!(is_expired_outcome_subscription(
+            &expired_book,
+            &instruments,
+            now_ns,
+        ));
+        assert!(!is_expired_outcome_subscription(
+            &active_book,
+            &instruments,
+            now_ns,
+        ));
+        assert!(!is_expired_outcome_subscription(
+            &unset_expiry_trades,
+            &instruments,
+            now_ns,
+        ));
+        assert!(!is_expired_outcome_subscription(
+            &non_outcome_book,
+            &instruments,
+            now_ns,
+        ));
+    }
+
+    #[rstest]
+    #[case::l2_book(HyperliquidBookFeed::L2Book)]
+    #[case::l2(HyperliquidBookFeed::L2)]
+    fn registered_streams_are_not_skipped_expired(#[case] book_feed: HyperliquidBookFeed) {
+        let client = HyperliquidWebSocketClient::new_with_book_feed(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+            book_feed,
+        );
+        let instrument =
+            outcome_instrument("#663100", "66310-YES-OUTCOME", 1_700_000_000_000_000_000);
+        let instrument_id = instrument.id();
+        let coin = instrument.raw_symbol().inner();
+        client.cache_instrument(instrument);
+
+        for subscription in [
+            client.book_subscription(coin, BookStreamOptions::default()),
+            SubscriptionRequest::Bbo { coin },
+        ] {
+            let topic = subscription_to_key(&subscription);
+            client.skipped_expired_topics.insert(topic, ());
+        }
+
+        let skipped = (
+            client.is_skipped_expired_book(&instrument_id),
+            client.is_skipped_expired_quote(&instrument_id),
+        );
+
+        client.register_book_stream(coin, BookStreamUse::Deltas, None, None);
+        client.quote_streams.insert(coin, ());
+
+        let registered = (
+            client.is_skipped_expired_book(&instrument_id),
+            client.is_skipped_expired_quote(&instrument_id),
+        );
+
+        assert_eq!(skipped, (true, true));
+        assert_eq!(registered, (false, false));
+    }
+
+    #[tokio::test]
+    async fn reconnect_skips_expired_hip4_outcome_book_deltas_and_cleans_state() {
+        let expired_coin = Ustr::from("#663100");
+        let active_coin = Ustr::from("#716910");
+        let expired_instrument =
+            outcome_instrument("#663100", "66310-YES-OUTCOME", 1_700_000_000_000_000_000);
+        let active_instrument =
+            outcome_instrument("#716910", "71691-YES-OUTCOME", 4_102_444_800_000_000_000);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_conn_tx, mut first_conn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (drop_first_tx, drop_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (second_conn_tx, mut second_conn_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: accept, acknowledge initial subscriptions, then close on signal
+            let (socket1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(socket1).await.unwrap();
+            let mut drop_first_rx = std::pin::pin!(drop_first_rx);
+
+            loop {
+                tokio::select! {
+                    _ = &mut drop_first_rx => {
+                        let _ = ws1.send(Message::Close(None)).await;
+                        drop(ws1);
+                        break;
+                    }
+                    msg = ws1.next() => {
+                        let Some(Ok(Message::Text(text))) = msg else { break };
+                        let payload: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                        if payload.get("method").and_then(|v| v.as_str()) == Some("subscribe") {
+                            let ack = serde_json::json!({
+                                "channel": "subscriptionResponse",
+                                "data": payload,
+                            });
+                            ws1.send(Message::Text(ack.to_string().into())).await.unwrap();
+                            let _ = first_conn_tx.send(payload);
+                        }
+                    }
+                }
+            }
+
+            // Connection 2: capture resubscriptions after reconnect
+            let (socket2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            while let Some(Ok(msg)) = ws2.next().await {
+                if let Message::Text(text) = msg {
+                    let payload: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    if payload.get("method").and_then(|v| v.as_str()) == Some("subscribe") {
+                        let ack = serde_json::json!({
+                            "channel": "subscriptionResponse",
+                            "data": payload,
+                        });
+                        let _ = ws2.send(Message::Text(ack.to_string().into())).await;
+                        let _ = second_conn_tx.send(payload);
+                    }
+                }
+            }
+        });
+
+        let mut ws_client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{addr}")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        ws_client.cache_instrument(expired_instrument.clone());
+        ws_client.cache_instrument(active_instrument.clone());
+        ws_client.connect().await.expect("connect failed");
+
+        ws_client
+            .subscribe_book(expired_instrument.id())
+            .await
+            .expect("subscribe expired outcome failed");
+        ws_client
+            .subscribe_book(active_instrument.id())
+            .await
+            .expect("subscribe active outcome failed");
+
+        ws_client
+            .subscribe_quotes(expired_instrument.id())
+            .await
+            .expect("subscribe expired quotes failed");
+
+        let mut initial_coins = Vec::new();
+
+        for _ in 0..3 {
+            let payload = tokio::time::timeout(Duration::from_secs(3), first_conn_rx.recv())
+                .await
+                .expect("timed out waiting for initial subscribe")
+                .expect("initial channel closed");
+            initial_coins.push(
+                payload["subscription"]["coin"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+
+        initial_coins.sort();
+        assert_eq!(initial_coins, vec!["#663100", "#663100", "#716910"]);
+        assert!(ws_client.book_streams.options(&expired_coin).is_some());
+        assert!(ws_client.book_streams.options(&active_coin).is_some());
+
+        // Another quote subscribe waits in the command queue when the socket drops
+        let quote_topic = subscription_to_key(&SubscriptionRequest::Bbo { coin: expired_coin });
+        ws_client
+            .rate_limits
+            .queue_subscription(ws_client.client_id, &quote_topic);
+
+        // Trigger server-side disconnect to force reconnection
+        drop_first_tx.send(()).unwrap();
+
+        let replayed = tokio::time::timeout(Duration::from_secs(5), second_conn_rx.recv())
+            .await
+            .expect("timed out waiting for post-reconnect subscribe")
+            .expect("second connection channel closed");
+        assert_eq!(replayed["subscription"]["coin"], "#716910");
+
+        // Ensure no second subscribe message is sent for the expired outcome
+        let extra = tokio::time::timeout(Duration::from_millis(250), second_conn_rx.recv()).await;
+        assert!(
+            extra.is_err(),
+            "expired outcome must not be resubscribed after reconnect: {extra:?}"
+        );
+
+        assert_eq!(ws_client.book_streams.options(&expired_coin), None);
+        assert!(ws_client.book_streams.options(&active_coin).is_some());
+        assert!(ws_client.skipped_expired_topics.contains_key(&quote_topic));
+        assert!(ws_client.quote_streams.contains_key(&expired_coin));
+
+        // Strategy later unsubscribing the expired outcome should succeed cleanly
+        ws_client
+            .unsubscribe_book(expired_instrument.id())
+            .await
+            .expect("unsubscribe expired outcome should succeed");
+
+        ws_client.disconnect().await.expect("disconnect failed");
+        server.abort();
     }
 }
