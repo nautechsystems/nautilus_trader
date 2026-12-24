@@ -828,6 +828,16 @@ All other modifies remain an `Update`, as do those in other datasets and in snap
 was not received, its first modify also remains an `Update`, as its earlier size is unknown. Reload any
 `GLBX.MDP3` deltas saved with an earlier version to apply this rule.
 
+Replay these deltas as complete events. `BacktestNode` does this by default, as described in
+[order book delta replay](../concepts/backtesting/apis-and-runs.md#order-book-delta-replay). If the deltas are
+replayed one at a time, by passing loader output directly to `BacktestEngine.add_data()` or by setting
+`batch_deltas=False`, the matching engine runs between the `Delete` and the `Add`. When the order is the only
+one at the best price, the best price moves briefly, which can fill orders that should not fill. To use
+`BacktestEngine` directly, first group the deltas of each event into one `OrderBookDeltas`.
+
+When one trade refills two icebergs at the same price, the order of the modify records does not give their new
+queue order, so their positions in the book can differ from those at CME.
+
 ### MBP-1 (market by price, top-of-book)
 
 MBP-1 represents top-of-book quotes and trades. Some messages carry trade data.

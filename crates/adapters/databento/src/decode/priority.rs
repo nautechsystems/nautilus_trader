@@ -49,12 +49,20 @@ impl InstrumentOrders {
 
     fn fill(&mut self, order_id: u64, size: u32) {
         if self.orders.contains_key(&order_id) {
-            *self.fills.entry(order_id).or_insert(0) += size;
+            let filled = self.fills.entry(order_id).or_insert(0);
+            *filled = filled.saturating_add(size);
         }
     }
 
     /// Stores the modified order, returning its previous size if it lost its place in the queue.
-    fn modify(&mut self, order_id: u64, new: TrackedOrder) -> Option<u32> {
+    fn modify(&mut self, order_id: u64, mut new: TrackedOrder) -> Option<u32> {
+        // A modify can arrive without a side, so keep the one we know
+        if !matches!(new.side.to_ne_bytes()[0], b'B' | b'A')
+            && let Some(old) = self.orders.get(&order_id)
+        {
+            new.side = old.side;
+        }
+
         let loses = self.loses_place(order_id, &new);
         self.fills.remove(&order_id);
         let old = self.orders.insert(order_id, new)?;
@@ -118,7 +126,7 @@ impl QueuePriorityTracker {
             size: msg.size,
         };
 
-        match msg.action as u8 {
+        match msg.action.to_ne_bytes()[0] {
             b'A' | b'M' if msg.size == 0 => orders.cancel(msg.order_id),
             b'A' if is_order(msg) => orders.add(msg.order_id, order),
             b'C' => orders.cancel(msg.order_id),
@@ -156,12 +164,13 @@ fn can_split(msg: &dbn::MboMsg) -> bool {
     is_order(msg)
         && !msg.flags.is_snapshot()
         && msg.size != 0
-        && matches!(msg.side as u8, b'B' | b'A')
+        && matches!(msg.side.to_ne_bytes()[0], b'B' | b'A')
 }
 
 /// Splits a book update into a delete and an add, moving the order to the back of its level.
 ///
-/// Only the add keeps `F_LAST`, so the book is never read between the two.
+/// Only the add keeps `F_LAST`, so both belong to one event. They must be applied together, as the
+/// order is missing from the book between the two.
 pub(crate) fn split_update(
     update: OrderBookDelta,
     old_size: u32,
@@ -234,6 +243,17 @@ mod tests {
         book.fill(1, 3);
 
         assert_eq!(book.fills[&1], 5);
+    }
+
+    #[rstest]
+    fn test_fill_total_saturates() {
+        let mut book = InstrumentOrders::default();
+
+        book.add(1, order(b'B', 100, 5));
+        book.fill(1, u32::MAX);
+        book.fill(1, 1);
+
+        assert_eq!(book.fills[&1], u32::MAX);
     }
 
     #[rstest]
@@ -353,6 +373,21 @@ mod tests {
             None
         );
         assert_eq!(tracker.observe(&record(1, b'M', dbn::flags::LAST, 6)), None);
+    }
+
+    #[rstest]
+    fn test_observe_keeps_side_when_modify_has_none() {
+        let mut tracker = QueuePriorityTracker::default();
+
+        let mut no_side = record(1, b'M', dbn::flags::LAST, 5);
+        no_side.side = b'N' as c_char;
+
+        assert_eq!(tracker.observe(&record(1, b'A', dbn::flags::LAST, 5)), None);
+        assert_eq!(tracker.observe(&no_side), None);
+        assert_eq!(
+            tracker.observe(&record(1, b'M', dbn::flags::LAST, 8)),
+            Some(5)
+        );
     }
 
     #[rstest]
