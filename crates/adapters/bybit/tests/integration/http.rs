@@ -1454,47 +1454,77 @@ async fn start_test_server()
 #[case::orderbook_snapshot(RequiredInstrumentCachePath::OrderbookSnapshot)]
 #[case::bars(RequiredInstrumentCachePath::Bars)]
 #[tokio::test]
-async fn test_public_market_data_request_missing_cached_instrument_returns_lookup_error(
+async fn test_public_market_data_request_requires_exact_cached_instrument(
     #[case] path: RequiredInstrumentCachePath,
+    #[values("missing", "foreign_cache", "foreign_request", "wrong_product")] request_case: &str,
 ) {
-    let client = BybitHttpClient::new(
-        Some("http://127.0.0.1:9".to_string()),
-        1,
-        0,
-        1,
-        1,
-        5_000,
-        None,
-    )
-    .unwrap();
-    let instrument_id = InstrumentId::new(Symbol::from("BTCUSDT-LINEAR"), *BYBIT_VENUE);
+    let (addr, _state) = start_test_server().await.unwrap();
+    let client =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let bybit_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let foreign_id = InstrumentId::from("BTCUSDT-LINEAR.OTHER");
+
+    if request_case != "missing" {
+        let mut instruments = client
+            .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+            .await
+            .unwrap();
+
+        let InstrumentAny::CryptoPerpetual(instrument) = &mut instruments[0] else {
+            panic!("expected a perpetual fixture");
+        };
+
+        assert_eq!(instrument.id(), bybit_id);
+
+        if request_case != "wrong_product" {
+            instrument.id = foreign_id;
+        }
+
+        client.cache_instruments(&instruments);
+    }
+
+    let instrument_id = if request_case == "foreign_request" {
+        foreign_id
+    } else {
+        bybit_id
+    };
+
+    let product = if request_case == "wrong_product" {
+        BybitProductType::Spot
+    } else {
+        BybitProductType::Linear
+    };
 
     let result = match path {
         RequiredInstrumentCachePath::Trades => client
-            .request_trades(BybitProductType::Linear, instrument_id, None)
+            .request_trades(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::FundingRates => client
-            .request_funding_rates(BybitProductType::Linear, instrument_id, None, None, None)
+            .request_funding_rates(product, instrument_id, None, None, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::OrderbookSnapshot => client
-            .request_orderbook_snapshot(BybitProductType::Linear, instrument_id, None)
+            .request_orderbook_snapshot(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::Bars => {
-            let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+            let bar_type =
+                BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
             client
-                .request_bars(BybitProductType::Linear, bar_type, None, None, None, true)
+                .request_bars(product, bar_type, None, None, Some(1), true)
                 .await
                 .map(|_| ())
         }
     };
 
-    assert_eq!(
-        result.unwrap_err().to_string(),
+    let expected = if request_case == "wrong_product" {
+        "Bybit instrument BTCUSDT-LINEAR.BYBIT does not match requested category 'spot'".to_string()
+    } else {
         InstrumentLookupError::not_found(instrument_id).to_string()
-    );
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
 }
 
 #[rstest]

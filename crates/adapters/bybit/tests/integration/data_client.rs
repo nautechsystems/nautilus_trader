@@ -74,7 +74,7 @@ use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{AggressorSide, BookAction, BookType, MarketStatusAction, PositionSide, RecordFlag},
-    identifiers::{InstrumentId, OptionSeriesId, TradeId},
+    identifiers::{InstrumentId, OptionSeriesId, TradeId, Venue},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -829,19 +829,31 @@ fn assert_no_instrument_publication(
 }
 
 #[rstest]
-#[case::valid(Some("97000.125"), Some("97000.125"))]
-#[case::zero(Some("0"), None)]
-#[case::negative(Some("-1"), None)]
-#[case::empty(None, None)]
+#[case::valid(Some("97000.125"), None, Some("97000.125"))]
+#[case::wrong_before_match(Some("97000.125"), Some(json!("95000.25")), Some("97000.125"))]
+#[case::wrong_before_zero(Some("0"), Some(json!("95000.25")), None)]
+#[case::malformed_wrong_before_match(Some("97000.125"), Some(json!(false)), Some("97000.125"))]
+#[case::zero(Some("0"), None, None)]
+#[case::negative(Some("-1"), None, None)]
+#[case::empty(None, None, None)]
 #[tokio::test]
 async fn test_option_chain_reference_price_response(
     #[case] value: Option<&str>,
+    #[case] wrong_price: Option<Value>,
     #[case] expected: Option<&str>,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     let mut payload = option_ticker_response(0, value.unwrap_or("0"));
     if value.is_none() {
         payload["result"]["list"] = json!([]);
+    }
+
+    if let Some(wrong_price) = wrong_price {
+        let rows = payload["result"]["list"].as_array_mut().unwrap();
+        let mut wrong = rows[0].clone();
+        wrong["symbol"] = json!("BTC-28MAR25-95000-C");
+        wrong["underlyingPrice"] = wrong_price;
+        rows.insert(0, wrong);
     }
 
     *state.ticker_response.lock().await = Some(payload);
@@ -900,21 +912,97 @@ async fn test_option_chain_reference_price_response(
 }
 
 #[rstest]
-#[case::invalid(0, "not_a_number", "failed to parse Bybit option underlying price")]
+#[case::series_venue(
+    "BTC-28MAR25-90000-C-OPTION.BYBIT",
+    "OTHER",
+    "invalid Bybit option series venue"
+)]
+#[case::instrument_venue(
+    "BTC-28MAR25-90000-C-OPTION.OTHER",
+    "BYBIT",
+    "invalid Bybit option instrument venue"
+)]
+#[case::wrong_product(
+    "BTC-28MAR25-90000-C-LINEAR.BYBIT",
+    "BYBIT",
+    "invalid Bybit option symbol"
+)]
+#[case::missing_suffix(
+    "BTC-28MAR25-90000-C-USDT.BYBIT",
+    "BYBIT",
+    "invalid Bybit option symbol"
+)]
+#[case::empty_symbol("-OPTION.BYBIT", "BYBIT", "invalid Bybit option symbol")]
+#[tokio::test]
+async fn test_option_chain_reference_price_rejects_invalid_identity_before_admission(
+    #[case] instrument_id: &str,
+    #[case] series_venue: &str,
+    #[case] expected: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let series_id = OptionSeriesId::new_derived(
+        Venue::from(series_venue),
+        Ustr::from("BTC"),
+        Ustr::from("USDT"),
+        UnixNanos::from(1_743_120_000_000_000_000),
+    );
+
+    let request = RequestOptionChainReferencePrice::new(
+        series_id,
+        InstrumentId::from(instrument_id),
+        Some(*BYBIT_CLIENT_ID),
+        UUID4::new(),
+        UnixNanos::from(42),
+        None,
+    );
+
+    let result = client.request_option_chain_reference_price(request);
+    client.disconnect().await.unwrap();
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.starts_with(expected), "{error}");
+    assert!(state.ticker_queries.lock().await.is_empty());
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[case::invalid(
+    0,
+    "not_a_number",
+    None,
+    "failed to parse Bybit option underlying price"
+)]
 #[case::unrepresentable(
     0,
     "79228162514264337593543950335",
+    None,
     "failed to convert Bybit option underlying price"
 )]
-#[case::venue_error(10001, "97000.125", "10001")]
+#[case::venue_error(10001, "97000.125", None, "10001")]
+#[case::wrong_symbol(0, "97000.125", Some(("symbol", "BTC-28MAR25-95000-C")), "did not include requested symbol 'BTC-28MAR25-90000-C'")]
+#[case::wrong_category(0, "97000.125", Some(("category", "linear")), "category 'linear' does not match requested 'option'")]
 #[tokio::test]
 async fn test_option_chain_reference_price_failure_sends_no_response(
     #[case] ret_code: i64,
     #[case] value: &str,
+    #[case] mismatch: Option<(&str, &str)>,
     #[case] cause: &str,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
-    *state.ticker_response.lock().await = Some(option_ticker_response(ret_code, value));
+    let mut payload = option_ticker_response(ret_code, value);
+    match mismatch {
+        Some(("symbol", symbol)) => payload["result"]["list"][0]["symbol"] = json!(symbol),
+        Some((field, actual)) => payload["result"][field] = json!(actual),
+        None => (),
+    }
+
+    *state.ticker_response.lock().await = Some(payload);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
     let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
@@ -1337,6 +1425,16 @@ fn recent_trades_with_unparsed_row() -> Value {
     trades
 }
 
+fn recent_trades_with_wrong_symbol() -> Value {
+    let mut trades = load_test_data("http_get_trades_recent.json");
+    let list = trades["result"]["list"].as_array_mut().unwrap();
+    let mut wrong = list[0].clone();
+    wrong["execId"] = json!("foreign-trade");
+    wrong["symbol"] = json!("ETHUSDT");
+    list.insert(0, wrong);
+    trades
+}
+
 fn invalid_market_request() -> Value {
     json!({
         "retCode": 10001,
@@ -1381,18 +1479,37 @@ async fn test_request_trades_parse_failure_returns_error() {
 #[case::domain(
     recent_trades_with_unparsed_row(),
     "failed to parse Bybit recent trade 'bad-trade'",
-    "Failed to parse trade.price='not_a_price'"
+    "Failed to parse trade.price='not_a_price'",
+    true
 )]
 #[case::wire(
     recent_trades_with_missing_price(),
     "failed to parse Bybit recent trades",
-    "missing field `price`"
+    "missing field `price`",
+    true
+)]
+#[case::symbol(
+    recent_trades_with_wrong_symbol(),
+    "failed to parse Bybit recent trade 'foreign-trade'",
+    "symbol 'ETHUSDT' does not match requested 'BTCUSDT'",
+    true
+)]
+#[case::category(
+    {
+        let mut payload = load_test_data("http_get_trades_recent.json");
+        payload["result"]["category"] = json!("spot");
+        payload
+    },
+    "failed to request Bybit trades",
+    "category 'spot' does not match requested 'linear'",
+    false
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_trade_parse_failure_retains_valid_rows(
     #[case] payload: Value,
     #[case] context: &str,
     #[case] detail: &str,
+    #[case] expect_partial: bool,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     *state.trade_response.lock().await = Some((StatusCode::OK, payload));
@@ -1425,28 +1542,31 @@ async fn test_data_client_trade_parse_failure_retains_valid_rows(
     let reason = failure.reason;
     assert!(reason.contains(context), "{reason}");
     assert!(reason.contains(detail), "{reason}");
-
-    let Some(DataResponse::Trades(response)) = failure.response else {
-        panic!("expected partial trades response");
-    };
-
-    assert_eq!(response.correlation_id, request_id);
-    assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
-    assert_eq!(response.instrument_ids, [instrument_id]);
-    let timestamp = UnixNanos::from(1_709_891_679_000_000_000);
-    assert_eq!(
-        response.data.as_ref(),
-        [TradeTick::new(
-            instrument_id,
-            Price::from("27450.50"),
-            Quantity::from("0.005"),
-            AggressorSide::Buy,
-            TradeId::new("a905d5c3-1ed0-4f37-83e4-9c73a2fe2f01"),
-            timestamp,
-            timestamp,
-        )],
-    );
+    assert_eq!(failure.response.is_some(), expect_partial);
     assert!(rx.try_recv().is_err());
+
+    if let Some(response) = failure.response {
+        let DataResponse::Trades(response) = response else {
+            panic!("expected partial trades response");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
+        assert_eq!(response.instrument_ids, [instrument_id]);
+        let timestamp = UnixNanos::from(1_709_891_679_000_000_000);
+        assert_eq!(
+            response.data.as_ref(),
+            [TradeTick::new(
+                instrument_id,
+                Price::from("27450.50"),
+                Quantity::from("0.005"),
+                AggressorSide::Buy,
+                TradeId::new("a905d5c3-1ed0-4f37-83e4-9c73a2fe2f01"),
+                timestamp,
+                timestamp,
+            )],
+        );
+    }
 }
 
 fn submit_market_requests(client: &BybitDataClient) -> [(UUID4, anyhow::Result<()>); 7] {
@@ -2949,6 +3069,81 @@ async fn test_data_client_request_book_snapshot(
 
 #[rstest]
 #[tokio::test]
+async fn test_data_client_request_book_snapshot_rejects_wrong_symbol() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let mut snapshot = load_test_data("http_get_orderbook.json");
+    snapshot["result"]["s"] = json!("ETHUSDT");
+    state
+        .market_responses
+        .lock()
+        .await
+        .insert("/v5/market/orderbook", VecDeque::from([snapshot]));
+
+    let request_id = UUID4::new();
+    client
+        .request_book_snapshot(RequestBookSnapshot::new(
+            InstrumentId::from("BTCUSDT-LINEAR.BYBIT"),
+            None,
+            Some(*BYBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    let failure = recv_first_request_failed(&mut rx, request_id).await;
+    client.disconnect().await.unwrap();
+
+    assert!(failure.response.is_none());
+    assert!(
+        failure
+            .reason
+            .contains("symbol 'ETHUSDT' does not match requested 'BTCUSDT'"),
+        "{failure:?}"
+    );
+    assert_no_instrument_publication(&mut rx);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_funding_rates_rejects_wrong_category() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let client =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let instruments = client
+        .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    client.cache_instruments(&instruments);
+
+    let mut payload = load_test_data("http_get_funding_history.json");
+    payload["result"]["category"] = json!("inverse");
+    state
+        .market_responses
+        .lock()
+        .await
+        .insert("/v5/market/funding/history", VecDeque::from([payload]));
+
+    let error = client
+        .request_funding_rates(BybitProductType::Linear, instrument_id, None, None, Some(1))
+        .await
+        .expect_err("standalone funding must reject the mismatched category");
+
+    assert_eq!(
+        error.to_string(),
+        "Bybit market data response category 'inverse' does not match requested 'linear'"
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_data_client_request_funding_rates() {
     let (addr, _state) = start_test_server().await.unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -3432,12 +3627,15 @@ async fn test_data_client_live_bar_timestamp(#[case] on_close: bool, #[case] exp
 }
 
 #[rstest]
-#[case::page(None, "10001")]
-#[case::row(Some(json!("bad-close")), "kline.close")]
-#[case::undecodable_row(Some(json!(false)), "invalid type: boolean")]
+#[case::page(None, None, "10001")]
+#[case::row(Some(json!("bad-close")), None, "kline.close")]
+#[case::undecodable_row(Some(json!(false)), None, "invalid type: boolean")]
+#[case::wrong_symbol(None, Some(("symbol", "ETHUSDT")), "symbol 'ETHUSDT' does not match requested 'BTCUSDT'")]
+#[case::wrong_category(None, Some(("category", "spot")), "category 'spot' does not match requested 'linear'")]
 #[tokio::test]
 async fn test_data_client_bar_failure_retains_closed_bars(
     #[case] malformed_close: Option<Value>,
+    #[case] page_mismatch: Option<(&str, &str)>,
     #[case] cause: &str,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
@@ -3456,6 +3654,11 @@ async fn test_data_client_bar_failure_retains_closed_bars(
         invalid[4] = close;
         rows.push(invalid);
         VecDeque::from([first])
+    } else if let Some((field, value)) = page_mismatch {
+        let mut wrong = first.clone();
+        wrong["result"][field] = json!(value);
+        wrong["result"]["list"][0][0] = json!("1709891379000");
+        VecDeque::from([first, wrong, invalid_market_request()])
     } else {
         VecDeque::from([first, invalid_market_request()])
     };
@@ -3487,6 +3690,11 @@ async fn test_data_client_bar_failure_retains_closed_bars(
     client.disconnect().await.unwrap();
 
     assert!(failure.reason.contains(cause), "{failure:?}");
+    let remaining = state.market_responses.lock().await;
+    assert_eq!(
+        remaining["/v5/market/kline"].len(),
+        usize::from(page_mismatch.is_some())
+    );
 
     let Some(DataResponse::Bars(response)) = failure.response else {
         panic!("expected partial bars");
@@ -3516,46 +3724,64 @@ async fn test_data_client_bar_failure_retains_closed_bars(
 }
 
 #[rstest]
-#[case::page(None, "10001", false, Some(480))]
+#[case::page(&[], "10001", false, Some(480))]
 #[case::rate_before_valid_duplicate(
-    Some(("fundingRate", json!("malformed"))),
+    &[("fundingRate", json!("malformed"))],
     "funding.rate",
     false,
     Some(480)
 )]
 #[case::malformed_middle_rate(
-    Some(("fundingRate", json!("malformed"))),
+    &[("fundingRate", json!("malformed"))],
     "funding.rate",
     true,
     Some(480)
 )]
 #[case::undecodable_middle_rate(
-    Some(("fundingRate", json!(false))),
+    &[("fundingRate", json!(false))],
     "invalid type: boolean",
     true,
     Some(480)
 )]
 #[case::undecodable_middle_settlement(
-    Some(("symbol", Value::Null)),
+    &[("symbol", Value::Null)],
     "missing field `symbol`",
     true,
     None
 )]
+#[case::wrong_replacement_symbol(
+    &[("symbol", json!("ETHUSDT"))],
+    "symbol 'ETHUSDT' does not match requested 'BTCUSDT'",
+    true,
+    None
+)]
+#[case::wrong_symbol_malformed_timestamp(
+    &[("symbol", json!("ETHUSDT")), ("fundingRateTimestamp", json!(false))],
+    "symbol 'ETHUSDT' does not match requested 'BTCUSDT'",
+    false,
+    None
+)]
+#[case::wrong_later_category(
+    &[("category", json!("inverse"))],
+    "category 'inverse' does not match requested 'linear'",
+    false,
+    Some(480)
+)]
 #[case::timestamp(
-    Some(("fundingRateTimestamp", json!("malformed"))),
+    &[("fundingRateTimestamp", json!("malformed"))],
     "invalid funding rate timestamp",
     false,
     None
 )]
 #[case::timestamp_range(
-    Some(("fundingRateTimestamp", json!("-1"))),
+    &[("fundingRateTimestamp", json!("-1"))],
     "invalid funding rate timestamp",
     false,
     None
 )]
 #[tokio::test]
 async fn test_data_client_funding_failure_retains_valid_rates(
-    #[case] malformed_field: Option<(&str, Value)>,
+    #[case] edits: &[(&str, Value)],
     #[case] cause: &str,
     #[case] missing_settlement: bool,
     #[case] latest_interval: Option<u16>,
@@ -3569,25 +3795,34 @@ async fn test_data_client_funding_failure_retains_valid_rates(
     while rx.try_recv().is_ok() {}
 
     let mut first = load_test_data("http_get_funding_history.json");
-    let responses = if let Some((field, value)) = malformed_field {
-        let rows = first["result"]["list"].as_array_mut().unwrap();
-        let mut invalid = rows[0].clone();
-        if missing_settlement {
-            rows[0]["fundingRateTimestamp"] = json!("1709913600000");
+    let responses = match edits {
+        [] => VecDeque::from([first, invalid_market_request()]),
+        [("category", value)] => {
+            let mut wrong = first.clone();
+            wrong["result"]["category"] = value.clone();
+            wrong["result"]["list"][0]["fundingRateTimestamp"] = json!("1709827200000");
+            VecDeque::from([first, wrong, invalid_market_request()])
         }
+        edits => {
+            let rows = first["result"]["list"].as_array_mut().unwrap();
+            let mut invalid = rows[0].clone();
+            if missing_settlement {
+                rows[0]["fundingRateTimestamp"] = json!("1709913600000");
+            }
 
-        if value.is_null() {
-            invalid.as_object_mut().unwrap().remove(field);
-        } else {
-            invalid[field] = value;
+            for &(field, ref value) in edits {
+                if value.is_null() {
+                    invalid.as_object_mut().unwrap().remove(field);
+                } else {
+                    invalid[field] = value.clone();
+                }
+            }
+
+            rows.insert(0, invalid);
+            let mut empty = first.clone();
+            empty["result"]["list"] = json!([]);
+            VecDeque::from([first, empty])
         }
-
-        rows.insert(0, invalid);
-        let mut empty = first.clone();
-        empty["result"]["list"] = json!([]);
-        VecDeque::from([first, empty])
-    } else {
-        VecDeque::from([first, invalid_market_request()])
     };
 
     state
@@ -3617,6 +3852,11 @@ async fn test_data_client_funding_failure_retains_valid_rates(
     client.disconnect().await.unwrap();
 
     assert!(failure.reason.contains(cause), "{failure:?}");
+    let remaining = state.market_responses.lock().await;
+    assert_eq!(
+        remaining["/v5/market/funding/history"].len(),
+        usize::from(!edits.is_empty())
+    );
 
     let Some(DataResponse::FundingRates(response)) = failure.response else {
         panic!("expected partial funding rates");
@@ -3772,6 +4012,73 @@ async fn test_client_drop_retains_completed_history_pages(
 }
 
 #[rstest]
+#[case::bid("BID")]
+#[case::ask("ASK")]
+#[case::mid("MID")]
+#[case::mark("MARK")]
+#[case::index("INDEX")]
+#[tokio::test]
+async fn test_request_bars_rejects_unsupported_price_before_admission_and_http(
+    #[case] price_type: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+    let http =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = http
+        .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    http.cache_instruments(&instruments);
+
+    while rx.try_recv().is_ok() {}
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_release_tx, release) = tokio::sync::watch::channel(true);
+    *state.market_gate.lock().await = Some(MarketGate {
+        arrivals,
+        release,
+        query: None,
+    });
+
+    let bar_type =
+        BarType::from(format!("BTCUSDT-LINEAR.BYBIT-5-MINUTE-{price_type}-EXTERNAL").as_str());
+    let admission = client.request_bars(RequestBars::new(
+        bar_type,
+        None,
+        None,
+        NonZeroUsize::new(1),
+        Some(*BYBIT_CLIENT_ID),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    ));
+    let standalone = http
+        .request_bars(
+            BybitProductType::Linear,
+            bar_type,
+            None,
+            None,
+            Some(1),
+            true,
+        )
+        .await;
+    client.disconnect().await.unwrap();
+
+    let error = format!("Bybit historical candles do not support {price_type} bars");
+    assert_eq!(admission.unwrap_err().to_string(), error);
+    assert_eq!(standalone.unwrap_err().to_string(), error);
+    assert_eq!(
+        requests.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_no_instrument_publication(&mut rx);
+}
+
+#[rstest]
 #[case::open(false, 1_709_891_679_000_000_000)]
 #[case::close(true, 1_709_891_979_000_000_000)]
 #[tokio::test]
@@ -3808,11 +4115,18 @@ async fn test_data_client_request_bar_timestamp(#[case] on_close: bool, #[case] 
     client.disconnect().await.unwrap();
     assert_eq!(response.correlation_id, request_id);
     assert_eq!(response.bar_type, bar_type);
-    assert_eq!(response.data.len(), 1);
-    assert_eq!(response.data[0].ts_event, UnixNanos::from(expected));
     assert_eq!(
-        response.data[0].ts_init,
-        UnixNanos::from(1_709_891_979_000_000_000)
+        response.data.as_ref(),
+        &[Bar::new(
+            bar_type,
+            Price::from("27450"),
+            Price::from("27460"),
+            Price::from("27440"),
+            Price::from("27455"),
+            Quantity::from("123.45"),
+            UnixNanos::from(expected),
+            UnixNanos::from(1_709_891_979_000_000_000),
+        )]
     );
 }
 

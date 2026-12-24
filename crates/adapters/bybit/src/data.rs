@@ -64,9 +64,7 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::book::OrderBook,
-    types::Price,
 };
-use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -92,11 +90,7 @@ use crate::{
     },
     config::{BybitDataClientConfig, diagnostic_credential},
     data_types::register_bybit_custom_data,
-    http::{
-        client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
-        models::BybitTickerOption,
-        query::BybitTickersParams,
-    },
+    http::client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
     websocket::{
         client::BybitWebSocketClient,
         messages::{BybitWsMessage, BybitWsOrderbookDepthMsg},
@@ -2411,6 +2405,21 @@ impl DataClient for BybitDataClient {
     ) -> anyhow::Result<()> {
         let series_id = request.series_id;
         let instrument_id = request.instrument_id;
+        anyhow::ensure!(
+            series_id.venue == *BYBIT_VENUE,
+            "invalid Bybit option series venue for {series_id}"
+        );
+        anyhow::ensure!(
+            instrument_id.venue == *BYBIT_VENUE,
+            "invalid Bybit option instrument venue for {instrument_id}"
+        );
+        let raw_symbol = instrument_id
+            .symbol
+            .inner()
+            .as_str()
+            .strip_suffix(BybitProductType::Option.suffix())
+            .filter(|symbol| !symbol.is_empty())
+            .with_context(|| format!("invalid Bybit option symbol for {instrument_id}"))?;
         let http_client = self.http_client.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id());
@@ -2422,20 +2431,12 @@ impl DataClient for BybitDataClient {
             request_id,
             false,
             move |cancel, _| async move {
-                let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
-
-                let query = BybitTickersParams {
-                    category: BybitProductType::Option,
-                    symbol: Some(raw_symbol),
-                    base_coin: None,
-                    exp_date: None,
-                };
-
                 let price = cancel
-                    .run_until_cancelled(http_client.request_option_tickers_raw_with_params(&query))
+                    .run_until_cancelled(
+                        http_client.request_option_chain_reference_price(raw_symbol),
+                    )
                     .await
                     .context("Bybit option-chain reference price request cancelled")?
-                    .and_then(|tickers| option_chain_reference_price(&tickers))
                     .with_context(|| {
                         format!("Bybit option-chain reference price request failed for {series_id}")
                     })?;
@@ -2590,32 +2591,6 @@ fn collection_response<T>(
             response: (!rows.is_empty()).then(|| Box::new(response(rows))),
         }),
     }
-}
-
-fn option_chain_reference_price(tickers: &[BybitTickerOption]) -> anyhow::Result<Option<Price>> {
-    for ticker in tickers {
-        let decimal = ticker
-            .underlying_price
-            .parse::<Decimal>()
-            .with_context(|| {
-                format!(
-                    "failed to parse Bybit option underlying price '{}'",
-                    ticker.underlying_price
-                )
-            })?;
-
-        if decimal <= Decimal::ZERO {
-            continue;
-        }
-
-        let price = Price::from_decimal(decimal).with_context(|| {
-            format!("failed to convert Bybit option underlying price {decimal}")
-        })?;
-
-        return Ok(Some(price));
-    }
-
-    Ok(None)
 }
 
 impl BybitDataClient {

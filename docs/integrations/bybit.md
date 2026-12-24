@@ -107,8 +107,9 @@ Recent trade requests return a sample of up to 60 trades for Spot and 1,000 for 
 NautilusTrader applies any requested time bounds to that sample.
 [Bybit recent trades](https://bybit-exchange.github.io/docs/v5/market/recent-trade)
 
-Klines return aggregated candles over a time range for Spot, Linear, and Inverse.
-[Bybit klines](https://bybit-exchange.github.io/docs/v5/market/kline)
+Historical bar requests require the `LAST` price type. The adapter rejects unsupported price types
+before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
+returns aggregated candles over a time range for Spot, Linear, and Inverse.
 
 The data client completes an accepted request with its original ID. Failed instrument list,
 trade, bar, and funding rate requests can include validated rows in the failure response.

@@ -1052,11 +1052,12 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request bar/kline history for a given symbol.
+    /// Requests historical trade bars from Bybit klines for an instrument.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `bar_type` specifies a price type other than `LAST`.
     /// - The instrument is not found in cache.
     /// - The request fails.
     /// - Parsing fails.

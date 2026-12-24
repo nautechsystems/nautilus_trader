@@ -317,7 +317,7 @@ pub fn bybit_interval_to_bar_spec(interval: &str) -> Option<(usize, BarAggregati
 pub(crate) fn ensure_supported_historical_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
     let price_type = bar_type.spec().price_type;
     anyhow::ensure!(
-        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        price_type == PriceType::Last,
         "Bybit historical candles do not support {price_type} bars"
     );
     Ok(())

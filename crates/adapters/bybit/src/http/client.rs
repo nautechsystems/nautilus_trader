@@ -308,20 +308,24 @@ struct InstrumentPage<T> {
 }
 
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct MarketPage<T> {
-    list: MarketRows<T>,
-    #[serde(rename = "category")]
-    _category: BybitProductType,
+    category: BybitProductType,
+    list: T,
 }
 
 #[derive(Deserialize)]
 struct KlinePage {
+    category: BybitProductType,
+    symbol: Ustr,
     list: MarketRows<BybitKline>,
-    #[serde(rename = "category")]
-    _category: BybitProductType,
-    #[serde(rename = "symbol")]
-    _symbol: Ustr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OptionReferenceTicker {
+    symbol: Ustr,
+    #[serde(default)]
+    underlying_price: Value,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +334,8 @@ struct FundingPageRow {
     symbol: Ustr,
     #[serde(default)]
     funding_rate: Value,
-    funding_rate_timestamp: String,
+    #[serde(default)]
+    funding_rate_timestamp: Value,
 }
 
 impl From<BybitFunding> for FundingPageRow {
@@ -338,24 +343,23 @@ impl From<BybitFunding> for FundingPageRow {
         Self {
             symbol: row.symbol,
             funding_rate: Value::String(row.funding_rate),
-            funding_rate_timestamp: row.funding_rate_timestamp,
+            funding_rate_timestamp: Value::String(row.funding_rate_timestamp),
         }
     }
 }
 
 impl FundingPageRow {
     fn timestamp(&self, mode: CollectionMode<'_>) -> anyhow::Result<i64> {
+        let timestamp = self
+            .funding_rate_timestamp
+            .as_str()
+            .context("invalid funding rate timestamp: expected a string")?;
+
         if mode.is_data_request() {
-            parse_history_millis(&self.funding_rate_timestamp, "funding.timestamp").with_context(
-                || {
-                    format!(
-                        "invalid funding rate timestamp '{}'",
-                        self.funding_rate_timestamp
-                    )
-                },
-            )
+            parse_history_millis(timestamp, "funding.timestamp")
+                .with_context(|| format!("invalid funding rate timestamp '{timestamp}'"))
         } else {
-            self.funding_rate_timestamp.parse().map_err(Into::into)
+            timestamp.parse().map_err(Into::into)
         }
     }
 
@@ -368,7 +372,7 @@ impl FundingPageRow {
         Ok(BybitFunding {
             symbol: self.symbol,
             funding_rate,
-            funding_rate_timestamp: self.funding_rate_timestamp,
+            funding_rate_timestamp: serde_json::from_value(self.funding_rate_timestamp)?,
         })
     }
 }
@@ -385,6 +389,7 @@ impl FundingHistory {
         &mut self,
         rows: impl ExactSizeIterator<Item = FundingPageRow>,
         row_error: Option<BybitHttpError>,
+        symbol: &str,
         mode: CollectionMode<'_>,
     ) -> anyhow::Result<Option<i64>> {
         let mut settlements = Vec::with_capacity(rows.len());
@@ -392,6 +397,12 @@ impl FundingHistory {
         let mut error = row_error.map(anyhow::Error::from);
 
         for row in rows {
+            if let Err(e) = ensure_market_symbol(row.symbol, symbol) {
+                timestamps_complete = false;
+                error.get_or_insert(e);
+                continue;
+            }
+
             match row.timestamp(mode) {
                 Ok(ts) => {
                     let rate = match row.funding(mode) {
@@ -4737,6 +4748,57 @@ impl BybitHttpClient {
         Ok(response.result.list)
     }
 
+    pub(crate) async fn request_option_chain_reference_price(
+        &self,
+        symbol: &str,
+    ) -> anyhow::Result<Option<Price>> {
+        let params = BybitTickersParams {
+            category: BybitProductType::Option,
+            symbol: Some(symbol.to_string()),
+            base_coin: None,
+            exp_date: None,
+        };
+
+        let response: BybitResponse<MarketPage<Vec<OptionReferenceTicker>>> =
+            self.inner.get_tickers(&params).await?;
+        let page = response.result;
+        ensure_market_category(page.category, params.category)?;
+
+        let mut matched = false;
+
+        for ticker in &page.list {
+            if ticker.symbol.as_str() != symbol {
+                continue;
+            }
+
+            matched = true;
+            let price = ticker
+                .underlying_price
+                .as_str()
+                .context("invalid Bybit option underlying price: expected a string")?;
+
+            let decimal = price.parse::<Decimal>().with_context(|| {
+                format!("failed to parse Bybit option underlying price '{price}'")
+            })?;
+
+            if decimal <= Decimal::ZERO {
+                continue;
+            }
+
+            let price = Price::from_decimal(decimal).with_context(|| {
+                format!("failed to convert Bybit option underlying price {decimal}")
+            })?;
+
+            return Ok(Some(price));
+        }
+
+        anyhow::ensure!(
+            matched || page.list.is_empty(),
+            "Bybit option ticker response did not include requested symbol '{symbol}'"
+        );
+        Ok(None)
+    }
+
     /// Requests a sample of recent public trades for a symbol.
     ///
     /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
@@ -4779,7 +4841,7 @@ impl BybitHttpClient {
         mode: CollectionMode<'_>,
         trades: &mut Vec<TradeTick>,
     ) -> anyhow::Result<()> {
-        let instrument = self.instrument_from_cache_by_id(instrument_id)?;
+        let instrument = self.instrument_from_cache_by_id(instrument_id, product_type)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
         let mut params_builder = BybitTradesParamsBuilder::default();
@@ -4794,25 +4856,34 @@ impl BybitHttpClient {
 
         let rows = mode
             .fetch(async {
-                let response = if mode.is_data_request() {
+                let page = if mode.is_data_request() {
                     self.inner
-                        .get_market::<BybitResponse<MarketPage<_>>, _>(BYBIT_RECENT_TRADES, &params)
+                        .get_market::<BybitResponse<MarketPage<MarketRows<_>>>, _>(
+                            BYBIT_RECENT_TRADES,
+                            &params,
+                        )
                         .await
-                        .map(|response| response.result.list)
+                        .map(|response| response.result)
                 } else {
                     self.inner
                         .get_recent_trades(&params)
                         .await
-                        .map(|response| response.result.list.into())
+                        .map(|response| MarketPage {
+                            category: response.result.category,
+                            list: response.result.list.into(),
+                        })
                 };
 
-                match response {
-                    Ok(response) => Ok(response),
+                let page = match page {
+                    Ok(page) => page,
                     Err(e @ BybitHttpError::JsonError(_)) => {
-                        Err(BybitRecentTradeParseError::Payload(e).into())
+                        return Err(BybitRecentTradeParseError::Payload(e).into());
                     }
-                    Err(e) => Err(e.into()),
-                }
+                    Err(e) => return Err(e.into()),
+                };
+
+                ensure_market_category(page.category, params.category)?;
+                Ok(page.list)
             })
             .await?;
 
@@ -4820,7 +4891,10 @@ impl BybitHttpClient {
         let mut row_error = rows.error.map(BybitRecentTradeParseError::Payload);
 
         for trade in rows.data {
-            match parse_trade_tick(&trade, &instrument, None) {
+            let parsed = ensure_market_symbol(trade.symbol, &params.symbol)
+                .and_then(|()| parse_trade_tick(&trade, &instrument, None));
+
+            match parsed {
                 Ok(trade) => trades.push(trade),
                 Err(source) => {
                     let e = BybitRecentTradeParseError::Row {
@@ -4895,7 +4969,7 @@ impl BybitHttpClient {
         mode: CollectionMode<'_>,
         history: &mut FundingHistory,
     ) -> anyhow::Result<()> {
-        history.instrument = Some(self.instrument_from_cache_by_id(instrument_id)?);
+        history.instrument = Some(self.instrument_from_cache_by_id(instrument_id, product_type)?);
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
         let start_ms = start.map(|dt| dt.as_millisecond());
@@ -4916,15 +4990,27 @@ impl BybitHttpClient {
             let earliest = mode
                 .fetch(async {
                     if mode.is_data_request() {
-                        let response: BybitResponse<MarketPage<FundingPageRow>> = self
+                        let response: BybitResponse<MarketPage<MarketRows<FundingPageRow>>> = self
                             .inner
                             .get_market(BYBIT_FUNDING_HISTORY, &params)
                             .await?;
-                        let rows = response.result.list;
-                        history.collect_page(rows.data.into_iter(), rows.error, mode)
+                        let page = response.result;
+                        ensure_market_category(page.category, params.category)?;
+                        history.collect_page(
+                            page.list.data.into_iter(),
+                            page.list.error,
+                            &params.symbol,
+                            mode,
+                        )
                     } else {
-                        let rows = self.inner.get_funding_history(&params).await?.result.list;
-                        history.collect_page(rows.into_iter().map(FundingPageRow::from), None, mode)
+                        let page = self.inner.get_funding_history(&params).await?.result;
+                        ensure_market_category(page.category, params.category)?;
+                        history.collect_page(
+                            page.list.into_iter().map(FundingPageRow::from),
+                            None,
+                            &params.symbol,
+                            mode,
+                        )
                     }
                 })
                 .await?;
@@ -4976,7 +5062,7 @@ impl BybitHttpClient {
         instrument_id: InstrumentId,
         limit: Option<u32>,
     ) -> anyhow::Result<OrderBookDeltas> {
-        let instrument = self.instrument_from_cache_by_id(instrument_id)?;
+        let instrument = self.instrument_from_cache_by_id(instrument_id, product_type)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
         let mut params_builder = BybitOrderbookParamsBuilder::default();
@@ -5002,17 +5088,19 @@ impl BybitHttpClient {
 
         let params = params_builder.build().build_anyhow()?;
         let response = self.inner.get_orderbook(&params).await?;
+        ensure_market_symbol(response.result.s, &params.symbol)?;
 
         let deltas = parse_orderbook(&response.result, &instrument, None)?;
 
         Ok(deltas)
     }
 
-    /// Request bar/kline history for a given symbol.
+    /// Requests historical trade bars from Bybit klines for an instrument.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `bar_type` specifies a price type other than `LAST`.
     /// - The instrument is not found in cache.
     /// - The request fails.
     /// - Parsing fails.
@@ -5060,7 +5148,7 @@ impl BybitHttpClient {
         ensure_supported_historical_bar_price_type(bar_type)?;
 
         let instrument_id = bar_type.instrument_id();
-        let instrument = self.instrument_from_cache_by_id(instrument_id)?;
+        let instrument = self.instrument_from_cache_by_id(instrument_id, product_type)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
         // Convert Nautilus BarSpec to Bybit interval
@@ -5085,13 +5173,23 @@ impl BybitHttpClient {
         for _ in 0..=100 {
             let rows = mode
                 .fetch(async {
-                    if mode.is_data_request() {
+                    let page = if mode.is_data_request() {
                         let response: BybitResponse<KlinePage> =
                             self.inner.get_market(BYBIT_KLINE, &params).await?;
-                        Ok(response.result.list)
+                        response.result
                     } else {
-                        Ok(self.inner.get_klines(&params).await?.result.list.into())
-                    }
+                        let result = self.inner.get_klines(&params).await?.result;
+
+                        KlinePage {
+                            category: result.category,
+                            symbol: result.symbol,
+                            list: result.list.into(),
+                        }
+                    };
+
+                    ensure_market_category(page.category, params.category)?;
+                    ensure_market_symbol(page.symbol, &params.symbol)?;
+                    Ok(page.list)
                 })
                 .await?;
 
@@ -5132,9 +5230,18 @@ impl BybitHttpClient {
     fn instrument_from_cache_by_id(
         &self,
         instrument_id: InstrumentId,
+        product_type: BybitProductType,
     ) -> anyhow::Result<InstrumentAny> {
-        self.get_instrument(&instrument_id.symbol.inner())
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id).into())
+        let instrument = self
+            .get_instrument(&instrument_id.symbol.inner())
+            .filter(|cached| cached.id() == instrument_id && instrument_id.venue == *BYBIT_VENUE)
+            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+        anyhow::ensure!(
+            BybitProductType::from_suffix(instrument_id.symbol.as_str()) == Some(product_type),
+            "Bybit instrument {instrument_id} does not match requested category '{}'",
+            product_type.as_str(),
+        );
+        Ok(instrument)
     }
 
     /// Requests trading fee rates for the specified product type and optional filters.
@@ -6278,6 +6385,27 @@ enum BybitRecentTradeParseError {
     },
 }
 
+fn ensure_market_category(
+    actual: BybitProductType,
+    expected: BybitProductType,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        actual == expected,
+        "Bybit market data response category '{}' does not match requested '{}'",
+        actual.as_str(),
+        expected.as_str(),
+    );
+    Ok(())
+}
+
+fn ensure_market_symbol(actual: Ustr, expected: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        actual.as_str() == expected,
+        "Bybit market data response symbol '{actual}' does not match requested '{expected}'"
+    );
+    Ok(())
+}
+
 fn perp_status(status: MarketStatusAction, is_scheduled_perp: bool) -> MarketStatusAction {
     // A perp with a non-zero delivery time is scheduled for delisting
     if status == MarketStatusAction::Trading && is_scheduled_perp {
@@ -6408,6 +6536,7 @@ mod tests {
             .collect_page(
                 first.result.list.into_iter().map(FundingPageRow::from),
                 None,
+                "BTCUSDT",
                 mode,
             )
             .unwrap();
@@ -6416,6 +6545,7 @@ mod tests {
             Some(BybitHttpError::JsonError(
                 "missing field `symbol`".to_string(),
             )),
+            "BTCUSDT",
             mode,
         );
         let (rates, result) = history.finish(second.map(|_| ()), None);
