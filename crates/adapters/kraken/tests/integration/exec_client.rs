@@ -224,6 +224,10 @@ struct TestServerState {
     ws_fills_subscription_count: Arc<AtomicUsize>,
     /// The params of each executions subscribe the server received, without the token.
     ws_execution_subscriptions: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Errors `/0/private/GetWebSocketsToken` answers with, one per request, ahead of a token.
+    ws_token_errors: Arc<tokio::sync::Mutex<VecDeque<&'static str>>>,
+    /// Counts `/0/private/GetWebSocketsToken` requests.
+    ws_token_request_count: Arc<AtomicUsize>,
     /// When set, every executions subscribe asking for `snap_orders` gets this message on its
     /// socket before any later message, as Kraken answers with its open-orders snapshot first.
     ws_executions_snapshot: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -247,6 +251,7 @@ type HeldMessage = (String, tokio::sync::oneshot::Receiver<()>);
 const SPOT_OPEN_ORDERS_PATH: &str = "/0/private/OpenOrders";
 const SPOT_BALANCE_PATH: &str = "/0/private/Balance";
 const SPOT_CANCEL_ORDER_PATH: &str = "/0/private/CancelOrder";
+const SPOT_WS_TOKEN_PATH: &str = "/0/private/GetWebSocketsToken";
 
 /// Holds the next response to `path` until `released` fires, and pushes `message` to each
 /// connected WebSocket when the request arrives.
@@ -276,6 +281,9 @@ async fn wait_for_executions_subscriptions(state: &TestServerState, count: usize
 /// The `ws_message_tx` message that makes the server drop its WebSocket connections.
 const WS_DROP: &str = "drop";
 
+/// Outlasts the first wait before the client repeats a failed token request, at most 1.25 s.
+const TOKEN_RETRY_MARGIN: Duration = Duration::from_millis(1_600);
+
 /// Drops the client's WebSocket once it has subscribed to executions, and waits until it has
 /// subscribed again. The subscription it replays asks for the open-orders snapshot, which the mock
 /// answers with `snapshot` ahead of every message pushed after the wait.
@@ -284,6 +292,15 @@ async fn reconnect_with_snapshot(state: &TestServerState, snapshot: String) {
     *state.ws_executions_snapshot.lock().await = Some(snapshot);
     state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
     wait_for_executions_subscriptions(state, 2).await;
+}
+
+/// Drops the client's WebSocket once it has subscribed to executions, and waits until the token
+/// request it makes on the new connection has been answered with the first of `errors`.
+async fn reconnect_with_token_errors(state: &TestServerState, errors: &[&'static str]) {
+    wait_for_executions_subscriptions(state, 1).await;
+    state.ws_token_errors.lock().await.extend(errors);
+    state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+    wait_for_count(&state.ws_token_request_count, 2).await;
 }
 
 impl Default for TestServerState {
@@ -302,6 +319,8 @@ impl Default for TestServerState {
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             ws_fills_subscription_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            ws_token_errors: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            ws_token_request_count: Arc::new(AtomicUsize::new(0)),
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             ws_submit_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_amend_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -825,9 +844,14 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
             r#"{"error":[],"result":{"fees":{"XBTUSDT":{"fee":"0.2900"},"ETHUSDT":{"fee":"0.2900"},"AAPLZUSD.EQ":{"fee":"0.1900"}},"fees_maker":{"XBTUSDT":{"fee":"0.1700"},"ETHUSDT":{"fee":"0.1700"},"AAPLZUSD.EQ":{"fee":"0.0300"}}}}"#
                 .to_string(),
         ),
-        "/0/private/GetWebSocketsToken" => json_response(
-            r#"{"error":[],"result":{"token":"TEST-TOKEN","expires":900}}"#.to_string(),
-        ),
+        SPOT_WS_TOKEN_PATH => {
+            state.ws_token_request_count.fetch_add(1, Ordering::Relaxed);
+            let error = state.ws_token_errors.lock().await.pop_front();
+            json_response(match error {
+                Some(error) => json!({"error": [error], "result": {}}).to_string(),
+                None => r#"{"error":[],"result":{"token":"TEST-TOKEN","expires":900}}"#.to_string(),
+            })
+        }
         "/0/private/OpenOrders" => {
             let response = state.spot_open_orders_json.lock().await;
             json_response(
@@ -19199,12 +19223,9 @@ async fn test_spot_ws_reconnect_restates_kept_orders_from_snapshot() {
         "time_in_force": "GTC",
     })));
     recv_until(&mut rx, is_report).await;
+    wait_for_executions_subscriptions(&state, 1).await;
     state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
-    wait_until_async(
-        || async { state.ws_execution_subscriptions.lock().unwrap().len() >= 2 },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_executions_subscriptions(&state, 2).await;
 
     let snapshot = {
         let mut message: Value = serde_json::from_str(&external_btc_frame(json!({
@@ -19458,6 +19479,160 @@ fn test_spot_external_snapshot_preserves_iceberg_display_and_gtd_expiry() {
     );
     assert_eq!(order.display_qty(), Some(Quantity::from("1.50000000")));
     assert!(order.is_post_only());
+}
+
+/// A token request that fails after a reconnect does not end the executions stream: the client
+/// repeats the request and subscribes on the same connection once Kraken issues a token.
+#[rstest]
+#[case::unavailable("EService:Unavailable")]
+#[case::stale_nonce("EAPI:Invalid nonce")]
+#[tokio::test]
+async fn test_spot_ws_executions_resume_after_a_failed_token_request(#[case] error: &'static str) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &[error]).await;
+    wait_for_executions_subscriptions(&state, 2).await;
+    state
+        .ws_message_tx
+        .send(external_btc_frame(json!({
+            "exec_type": "pending_new",
+            "order_status": "pending_new",
+            "order_qty": 0.0002,
+            "limit_price": 70000.0,
+            "time_in_force": "GTC",
+        })))
+        .unwrap();
+    recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    assert_eq!(state.ws_connection_count.load(Ordering::Relaxed), 2);
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        state.ws_execution_subscriptions.lock().unwrap()[1]["snap_orders"],
+        json!(true),
+    );
+}
+
+/// While the client repeats a failed token request, its feed keeps running and orders go over
+/// REST. They return to the WebSocket with the token.
+#[rstest]
+#[tokio::test]
+async fn test_spot_orders_use_rest_until_a_repeated_token_request_succeeds() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = true);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &["EService:Unavailable"; 2]).await;
+    // The first failure has cleared the token by the time the client repeats the request
+    wait_for_count(&state.ws_token_request_count, 3).await;
+    state
+        .ws_message_tx
+        .send(external_btc_frame(json!({
+            "exec_type": "pending_new",
+            "order_status": "pending_new",
+            "order_qty": 0.0002,
+            "limit_price": 70000.0,
+            "time_in_force": "GTC",
+        })))
+        .unwrap();
+    recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+    assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 1);
+
+    let order = add_spot_limit_order_to_cache(&cache, ClientOrderId::new("spot-token-001"));
+    client.submit_order(submit_order_command(&order)).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+    assert!(state.ws_submit_requests.lock().unwrap().is_empty());
+
+    wait_for_executions_subscriptions(&state, 2).await;
+    let order = add_spot_limit_order_to_cache(&cache, ClientOrderId::new("spot-token-002"));
+    client.submit_order(submit_order_command(&order)).unwrap();
+    wait_until_async(
+        || async { state.ws_submit_requests.lock().unwrap().len() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
+}
+
+/// The client does not repeat a request Kraken refused for its API key, which Kraken asks clients
+/// not to retry, but asks once more on each new connection.
+#[rstest]
+#[case::key("EAPI:Invalid key")]
+#[case::signature("EAPI:Invalid signature")]
+#[tokio::test]
+async fn test_spot_ws_refused_api_key_waits_for_the_next_reconnect(#[case] error: &'static str) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &[error]).await;
+    tokio::time::sleep(TOKEN_RETRY_MARGIN).await;
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 2);
+
+    state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+    wait_for_executions_subscriptions(&state, 2).await;
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 3);
+}
+
+/// A connection lost while the client waits to repeat a token request, or while it repeats one,
+/// leaves the subscribe to the replay on the next connection, so Kraken gets it once.
+#[rstest]
+#[case::waiting(false)]
+#[case::requesting(true)]
+#[tokio::test]
+async fn test_spot_ws_reconnect_replaces_a_pending_token_request(#[case] requesting: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &["EService:Unavailable"]).await;
+    let (release, released) = tokio::sync::oneshot::channel();
+
+    if requesting {
+        let message = WS_DROP.to_string();
+        hold_response_for_message(&state, SPOT_WS_TOKEN_PATH, message, released).await;
+    } else {
+        state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+    }
+
+    wait_for_executions_subscriptions(&state, 2).await;
+    let _ = release.send(());
+    tokio::time::sleep(TOKEN_RETRY_MARGIN).await;
+
+    assert_eq!(state.ws_connection_count.load(Ordering::Relaxed), 3);
+    assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 2);
+}
+
+/// A stopped or disconnected client makes no further token request.
+#[rstest]
+#[case::stop(true)]
+#[case::disconnect(false)]
+#[tokio::test]
+async fn test_spot_ws_shutdown_ends_a_pending_token_request(#[case] stop: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &["EService:Unavailable"; 3]).await;
+
+    if stop {
+        client.stop().unwrap();
+    } else {
+        client.disconnect().await.unwrap();
+    }
+
+    tokio::time::sleep(TOKEN_RETRY_MARGIN).await;
+
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 2);
+    assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 1);
 }
 
 #[rstest]
