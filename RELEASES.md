@@ -151,6 +151,7 @@ Released on TBD (UTC).
 - Fixed incorrect scaling of order book quantities and quote midpoints at 17 and 18 decimal places
 - Fixed bid and ask rounding skipping valid prices on fixed and tiered tick grids
 - Fixed `BetPosition` realized PnL when reversing a position
+- Fixed `PositionChanged.unrealized_pnl` always being zero (#6027), thanks for reporting @snowchris
 - Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
 - Fixed restarted or replaced strategies reusing client order and order list IDs within the same second
 - Fixed order lists missing from the cache after loading orders from Redis or PostgreSQL

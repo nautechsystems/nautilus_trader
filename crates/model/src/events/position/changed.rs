@@ -73,7 +73,7 @@ pub struct PositionChanged {
     pub realized_return: f64,
     /// The realized PnL for the position (including commissions).
     pub realized_pnl: Option<Money>,
-    /// The unrealized PnL for the position (including commissions).
+    /// The unrealized PnL for the position at `last_px`.
     pub unrealized_pnl: Money,
     /// The unique identifier for the event.
     pub event_id: UUID4,
@@ -93,6 +93,14 @@ impl PositionChanged {
         event_id: UUID4,
         ts_init: UnixNanos,
     ) -> Self {
+        let unrealized_pnl = position.unrealized_pnl(fill.last_px).unwrap_or_else(|e| {
+            log::error!(
+                "Failed to calculate unrealized PnL for position {}: {e}",
+                position.id,
+            );
+            Money::zero(position.settlement_currency)
+        });
+
         Self {
             trader_id: position.trader_id,
             strategy_id: position.strategy_id,
@@ -112,7 +120,7 @@ impl PositionChanged {
             avg_px_close: position.avg_px_close,
             realized_return: position.realized_return,
             realized_pnl: position.realized_pnl,
-            unrealized_pnl: Money::zero(position.quote_currency),
+            unrealized_pnl,
             event_id,
             ts_opened: position.ts_opened,
             ts_event: fill.ts_event,
@@ -135,7 +143,10 @@ mod tests {
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
             VenueOrderId,
         },
-        instruments::{InstrumentAny, stubs::audusd_sim},
+        instruments::{
+            InstrumentAny,
+            stubs::{audusd_sim, btcusd_bybit},
+        },
         position::Position,
         types::{Currency, Money, Price, Quantity},
     };
@@ -226,14 +237,41 @@ mod tests {
         assert_eq!(position_changed.avg_px_close, position.avg_px_close);
         assert_eq!(position_changed.realized_return, position.realized_return);
         assert_eq!(position_changed.realized_pnl, position.realized_pnl);
-        assert_eq!(
-            position_changed.unrealized_pnl,
-            Money::new(0.0, position.quote_currency)
-        );
+        assert_eq!(position_changed.unrealized_pnl, Money::from("0.50 USD"));
         assert_eq!(position_changed.event_id, event_id);
         assert_eq!(position_changed.ts_opened, position.ts_opened);
         assert_eq!(position_changed.ts_event, change_fill.ts_event);
         assert_eq!(position_changed.ts_init, ts_init);
+    }
+
+    #[rstest]
+    fn test_position_changed_create_zeroes_unrealized_pnl_when_calculation_fails() {
+        let instrument = btcusd_bybit();
+        let opening_fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id)
+            .last_qty(Quantity::from("100000"))
+            .last_px(Price::from("10000.0"))
+            .position_id(PositionId::from("P-001"))
+            .build();
+        let position = Position::new(&InstrumentAny::CryptoPerpetual(instrument), opening_fill);
+        let non_positive_fill = OrderFilledSpec::builder()
+            .instrument_id(position.instrument_id)
+            .trade_id(TradeId::from("T-002"))
+            .last_px(Price::from("0.0"))
+            .position_id(position.id)
+            .build();
+
+        let position_changed = PositionChanged::create(
+            &position,
+            &non_positive_fill,
+            UUID4::default(),
+            UnixNanos::from(3_000_000_000),
+        );
+
+        assert_eq!(
+            position_changed.unrealized_pnl,
+            Money::zero(Currency::BTC())
+        );
     }
 
     #[rstest]
