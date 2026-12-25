@@ -1,6 +1,6 @@
 # NautilusTrader 2.0.0rc12
 
-Released on 25th December 2026 (UTC).
+Released on 26th December 2026 (UTC).
 
 ### Enhancements
 
