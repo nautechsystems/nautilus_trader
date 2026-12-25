@@ -13,18 +13,25 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::messages::data::SpreadQuoteParams;
+
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
-    Instrument, InstrumentAny, InstrumentId, Params, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
+    Instrument, InstrumentAny, InstrumentId, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
     SpreadQuoteHandler, SubscribeCommand, SubscribeQuotes, TypedHandler, UUID4, UnsubscribeQuotes,
     log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs, switchboard,
 };
 
 impl DataEngine {
-    pub(super) fn subscribe_spread_quotes(&mut self, cmd: &SubscribeQuotes, acquire: bool) {
+    pub(super) fn subscribe_spread_quotes(
+        &mut self,
+        cmd: &SubscribeQuotes,
+        acquire: bool,
+    ) -> anyhow::Result<()> {
         let instrument_id = cmd
             .single_instrument_id()
             .expect("spread quote routing has one instrument per member");
+        let params = SpreadQuoteParams::from_params(cmd.params.as_ref())?;
 
         if let Some(state) = self.spread_quote_states.get_mut(&instrument_id) {
             state.owners += usize::from(acquire);
@@ -33,28 +40,28 @@ impl DataEngine {
                 self.retry_source_subscription(source);
             }
 
-            return;
+            return Ok(());
         }
 
         let Some(instrument) = self.cache.borrow().instrument(&instrument_id).cloned() else {
             log::error!(
                 "Cannot create spread quote aggregator: no instrument found for {instrument_id}",
             );
-            return;
+            return Ok(());
         };
 
         let Some(legs) = spread_instrument_legs(&instrument) else {
             log::error!(
                 "Cannot create spread quote aggregator: invalid spread legs for {instrument_id}",
             );
-            return;
+            return Ok(());
         };
 
         if legs.len() <= 1 {
             log::error!(
                 "Cannot create spread quote aggregator: spread instrument {instrument_id} should have more than one leg",
             );
-            return;
+            return Ok(());
         }
 
         let cache = Rc::clone(&self.cache);
@@ -77,7 +84,7 @@ impl DataEngine {
             msgbus::publish_quote(topic, &quote);
         });
 
-        let aggregator = Rc::new(RefCell::new(SpreadQuoteAggregator::new(
+        let mut aggregator = SpreadQuoteAggregator::new(
             instrument_id,
             &legs,
             matches!(
@@ -89,22 +96,15 @@ impl DataEngine {
             handler,
             Rc::clone(&self.clock),
             false,
-            spread_quote_update_interval_seconds(cmd.params.as_ref()),
-            cmd.params
-                .as_ref()
-                .and_then(|params| params.get_u64("quote_build_delay"))
-                .unwrap_or(0),
-            cmd.params
-                .as_ref()
-                .and_then(|params| params.get_bool("disable_vega_pricing"))
-                .unwrap_or(false),
-            cmd.params
-                .as_ref()
-                .and_then(|params| params.get_u64("vega_pricing_timeout_seconds"))
-                .unwrap_or(60),
+            params.update_interval_seconds,
+            params.quote_build_delay,
+            params.disable_vega_pricing,
+            params.vega_pricing_timeout_seconds,
             None,
             None,
-        )));
+        );
+        aggregator.set_max_quote_age_ns(params.max_quote_age_ns);
+        let aggregator = Rc::new(RefCell::new(aggregator));
 
         let mut handlers = Vec::with_capacity(legs.len());
         for (leg_id, _) in &legs {
@@ -149,6 +149,8 @@ impl DataEngine {
         for source_command in source_commands {
             self.execute(DataCommand::Subscribe(source_command));
         }
+
+        Ok(())
     }
 
     pub(super) fn unsubscribe_spread_quotes(&mut self, cmd: &UnsubscribeQuotes) {
@@ -194,14 +196,6 @@ impl DataEngine {
         }
 
         Some(state.sources)
-    }
-}
-
-fn spread_quote_update_interval_seconds(params: Option<&Params>) -> Option<u64> {
-    match params.and_then(|params| params.get("update_interval_seconds")) {
-        Some(value) if value.is_null() => None,
-        Some(value) => value.as_u64().filter(|interval| *interval > 0),
-        None => Some(1),
     }
 }
 
