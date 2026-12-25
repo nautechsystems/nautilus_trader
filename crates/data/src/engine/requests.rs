@@ -50,6 +50,11 @@ pub(super) struct RequestBarAggregation {
     pub(super) skip_first_non_full_bar: Option<bool>,
     pub(super) time_zone: Option<TimeZone>,
     pub(super) time_bars_origin_offset: Option<SignedDuration>,
+    pub(super) requested_ns: UnixNanos,
+    /// The latest time the request history can reach, or `None` for the present.
+    pub(super) end_ns: Option<UnixNanos>,
+    /// Instruments with data missing at the end of the last window, which no client can fetch.
+    pub(super) unfetched: AHashSet<InstrumentId>,
 }
 
 impl RequestBarAggregation {
@@ -318,6 +323,9 @@ pub(super) fn request_bar_aggregation_from_params(
         skip_first_non_full_bar,
         time_zone: time_zone_from_params(Some(params))?,
         time_bars_origin_offset: origin_offset_from_params(Some(params))?,
+        requested_ns: UnixNanos::default(),
+        end_ns: None,
+        unfetched: AHashSet::new(),
     }))
 }
 
@@ -398,6 +406,30 @@ fn source_reaches_target(source: BarType, mut target: BarType, targets: &[BarTyp
     false
 }
 
+pub(super) fn validate_bar_type_cycles(bar_types: &[BarType]) -> anyhow::Result<()> {
+    let composites = || bar_types.iter().filter(|bar_type| bar_type.is_composite());
+
+    for bar_type in composites() {
+        let mut sources = AHashSet::from([bar_type.composite().standard()]);
+
+        // Each pass follows the sources at least one bar type further
+        for _ in bar_types {
+            for candidate in composites() {
+                if sources.contains(&candidate.standard()) {
+                    sources.insert(candidate.composite().standard());
+                }
+            }
+        }
+
+        anyhow::ensure!(
+            !sources.contains(&bar_type.standard()),
+            "Cannot request {bar_type}: its source bar types form a circle",
+        );
+    }
+
+    Ok(())
+}
+
 pub(super) fn remove_request_bar_aggregation_params(params: &mut IndexMap<String, Value>) {
     params.shift_remove(BAR_TYPES);
 }
@@ -455,6 +487,7 @@ fn parse_continuous_future(
     }
 
     validate_reference_bar_sources(&bar_types[1..], Some(primary_bar_type.standard()))?;
+    validate_bar_type_cycles(&bar_types)?;
 
     let reference = primary_bar_type.composite();
     let source = if reference.is_externally_aggregated() {
@@ -526,6 +559,9 @@ fn parse_continuous_future(
             skip_first_non_full_bar: None,
             time_zone: time_zone_from_params(Some(params))?,
             time_bars_origin_offset: origin_offset_from_params(Some(params))?,
+            requested_ns: UnixNanos::default(),
+            end_ns: None,
+            unfetched: AHashSet::new(),
         },
         transitions,
         adjustment_mode,
@@ -1110,6 +1146,22 @@ mod tests {
             format!(
                 "Cannot aggregate {downstream} from {source}: the specified source bar chain is disconnected"
             ),
+        );
+    }
+
+    #[rstest]
+    fn test_continuous_future_rejects_circular_bar_types() {
+        let primary = "ES.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL";
+        let first = "ES.GLBX-10-MINUTE-LAST-INTERNAL@15-MINUTE-INTERNAL";
+        let second = "ES.GLBX-15-MINUTE-LAST-INTERNAL@10-MINUTE-INTERNAL";
+        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
+        params.insert("bar_types".to_string(), json!([primary, first, second]));
+        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+            .unwrap_err();
+
+        assert_eq!(
+            e.to_string(),
+            format!("Cannot request {first}: its source bar types form a circle"),
         );
     }
 

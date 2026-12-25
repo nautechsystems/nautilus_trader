@@ -2198,6 +2198,10 @@ impl DataEngine {
             return;
         }
 
+        if envelope.failure_reason().is_none() {
+            self.complete_request_history(envelope.correlation_id());
+        }
+
         self.cleanup_request_bar_aggregators(envelope.correlation_id());
         self.deliver_response_envelope(envelope);
     }
@@ -2231,6 +2235,10 @@ impl DataEngine {
 
         if !self.handle_response_payload(&resp) {
             return;
+        }
+
+        if envelope.completed() && envelope.failure_reason().is_none() {
+            self.complete_request_history(resp.correlation_id());
         }
 
         self.process_request_bar_aggregation_response(&resp, envelope.completed());

@@ -262,6 +262,36 @@ Use time aggregation for internal `MARK` and `INDEX` bars.
   and list the composite target string in `params["bar_types"]`. Read the generated target bars
   from the cache. To warm the live aggregation, set `params["update_subscriptions"]` to `True` and
   issue the request before starting the live subscription.
+- **Live start after warmup** closes a time bar interval that holds warmup data and whose close has
+  passed. That bar is warmup data: it goes to the cache and to dependent bar types of the request, not
+  to live subscribers, with that close as `ts_init`. A dependent bar type that is already live also
+  receives it, unless it is a time bar which has already closed that interval. An interval that is
+  still open continues with live data.
+- **Partial bars:** `time_bars_skip_first_non_full_bar` drops the partial first bar of the warmup
+  data or, without warmup data, of the live data. It also drops the interval that `start()` opens
+  when warmup finishes, or a warmed-up bar type is subscribed, while the engine is stopped.
+- **History coverage** ends at the time of the request, or at its `end` if that is earlier, and
+  reaches any later item the response returns. A failed request reaches only the last item it
+  returns for each instrument.
+  A request that goes straight to the data client also covers a subscription made while it is in
+  flight, up to its `end`. With a registered catalog or a `time_range_generator`, the engine fetches
+  data no later than the request time, so coverage ends there, or with the last requested window
+  when `durations_seconds` run out first. With `point_data`, it ends at the last queried point.
+  In a catalog request without a client to fetch it, data missing at the end of the requested window
+  limits an instrument's coverage to the last item the request returns for it. A gap earlier in the
+  window does not. For a `time_range_generator` request, the last window decides.
+  A gap exists when coverage ends before live data starts. For a bar type that a request builds from
+  other bar types, live data starts with its own subscription, or earlier with a source that was
+  subscribed before it while the request is in flight.
+  - An interval that closes after coverage ends, and at or before the live start, is incomplete.
+    The engine discards it and logs a warning.
+  - An interval that closes after the live start is incomplete only if coverage ends before the
+    interval opens. The engine keeps it, unless `time_bars_skip_first_non_full_bar` is set. It
+    publishes the bar if the interval closes after the request completes. If it closes earlier, the
+    bar is warmup data: cached and not published.
+  - The data of an incomplete source interval still counts in the dependent bar types of the request
+    if the source discards it before going live. An interval which the source discards after that is
+    lost to them.
 - **Continuous futures** requests and subscriptions require external source bars for each contract.
 
 External subscriptions and requests depend on the data provider's supported prices.
@@ -455,7 +485,8 @@ config = DataEngineConfig(
   before applying the tick to the next interval.
 - **Backtests** deliver `RIGHT_OPEN` time bar callbacks before replaying or caching rows at the
   scheduled close when the active aggregator builds from ticks. A composite qualifies if its
-  active source chain starts with ticks and uses internal time bars throughout. If replay supplies
+  active source chain is internal throughout and reaches a time bar built from ticks, directly or
+  through tick, volume, value, or other internal bars. If replay supplies
   stored bars of a type in that chain at the scheduled close, its timer runs after the rows.
   Other timers at that timestamp, including strategy timers, also run after the rows. Keep all
   rows with the same `ts_init` in the same streaming batch.
@@ -523,6 +554,9 @@ Origin offsets apply to nominal local boundaries before DST resolution:
 - **Negative month offsets**: The offset counts back from the start of each month. An offset of
   -2 days opens the March bar on February 27, or February 28 in a leap year.
 
+Day, week, and year bars with a step above one count their periods from the date aggregation starts.
+A live subscription that continues a warmup keeps the warmup's periods.
+
 Build delay adds elapsed microseconds after each resolved boundary. Bar timestamps stay UTC UNIX nanoseconds,
 and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
 holidays, or early closes.
@@ -530,8 +564,11 @@ holidays, or early closes.
 #### Host clock interruptions
 
 **Keep the host clock synchronized** and avoid suspending it during live trading.
-A clock step or host resume can shift internal time bar closes until the process restarts.
-Timestamps can stay on the scheduled grid. Overdue calendar bars can carry off-grid timestamps.
+A clock step or host resume can shift fixed-interval time bar closes until the process restarts.
+Calendar bar timestamps stay on the scheduled grid. A later timer event, tick, or source bar closes
+intervening calendar intervals according to the empty-bar configuration. In a chain of internal bar types,
+a time bar's timer event first closes each overdue interval of its nearest time bar source at that
+interval's own close.
 
 1. **Pause trading.** Shut down the [live node](../live.md#live-node-lifecycle) gracefully. Verify
    clock synchronization.

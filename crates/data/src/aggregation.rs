@@ -24,6 +24,7 @@ use std::{
     fmt::Debug,
     ops::Add,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 use ahash::AHashMap;
@@ -31,11 +32,12 @@ use anyhow::Context;
 use jiff::{SignedDuration, civil::Date, tz::TimeZone};
 use nautilus_common::{
     clock::{Clock, VirtualClock},
-    timer::{TimeEvent, TimeEventCallback},
+    timer::{TimeEvent, TimeEventCallback, TimerSchedule},
 };
 use nautilus_core::{
     DurationNanos, UnixNanos,
     correctness::{self, FAILED},
+    datetime::try_datetime_to_unix_nanos,
 };
 use nautilus_model::{
     data::{
@@ -1671,6 +1673,9 @@ pub struct TimeBarAggregator {
     timer_active: Rc<Cell<bool>>,
     timer_callback: Option<Weak<dyn Fn(TimeEvent)>>,
     timer_source: Option<BarAggregatorWeak>,
+    warmup_source: Option<BarAggregatorWeak>,
+    warmup_dependents: Vec<BarAggregatorWeak>,
+    warmup_time_dependents: Vec<BarAggregatorWeak>,
     interval_ns: DurationNanos,
     last_close_ns: Option<UnixNanos>,
     next_close_ns: UnixNanos,
@@ -1678,8 +1683,12 @@ pub struct TimeBarAggregator {
     bar_build_delay: u64,
     time_bars_origin_offset: Option<SignedDuration>,
     calendar_origin: Option<Date>,
+    warmup_origin: Option<Date>,
     time_zone: TimeZone,
     skip_first_non_full_bar: bool,
+    skip_gap_bar: bool,
+    history_end_ns: Option<UnixNanos>,
+    live_start_ns: Option<UnixNanos>,
     pub historical_mode: bool,
     historical_events: Vec<TimeEvent>,
     historical_event_at_ts_init: Option<TimeEvent>,
@@ -1745,6 +1754,9 @@ impl TimeBarAggregator {
             timer_active: Rc::new(Cell::new(false)),
             timer_callback: None,
             timer_source: None,
+            warmup_source: None,
+            warmup_dependents: Vec::new(),
+            warmup_time_dependents: Vec::new(),
             interval_ns: get_bar_interval_ns(&bar_type),
             last_close_ns: None,
             core,
@@ -1753,8 +1765,12 @@ impl TimeBarAggregator {
             bar_build_delay,
             time_bars_origin_offset,
             calendar_origin: None,
+            warmup_origin: None,
             time_zone,
             skip_first_non_full_bar,
+            skip_gap_bar: skip_first_non_full_bar,
+            history_end_ns: None,
+            live_start_ns: None,
             historical_mode: false,
             historical_events: Vec::new(),
             historical_event_at_ts_init: None,
@@ -1790,10 +1806,18 @@ impl TimeBarAggregator {
         &mut self,
         aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
     ) {
+        // Read before the new callback resets the timer flag, a stopped timer tracks no close
+        let prior_pending = self.next_close();
         let callback = self.create_timer_callback(aggregator_rc);
 
         let now = self.clock.borrow().utc_now();
-        self.calendar_origin = Some(self.time_zone.to_datetime(now).date());
+        let today = self.time_zone.to_datetime(now).date();
+
+        if self.historical_mode {
+            self.warmup_origin = Some(today);
+        }
+        // A live timer which continues warmup stays on the warmup's grid
+        self.calendar_origin = Some(self.warmup_origin.unwrap_or(today));
         let (previous, open, close) = get_time_bar_bounds(
             now,
             &self.bar_type(),
@@ -1803,19 +1827,40 @@ impl TimeBarAggregator {
         );
         let delay = SignedDuration::from_micros(self.bar_build_delay as i64);
         let start_time = open + delay;
-        let fire_immediately = start_time == now;
         let start_time_ns = UnixNanos::from(start_time);
+        let uses_calendar_timer = self.uses_calendar_timer();
+        let starts_on_close = start_time == now;
+        // Warmup can process the close at the start time before the live timer starts, or with a
+        // build delay leave it pending just ahead
+        let fire_immediately = if starts_on_close {
+            self.last_close_ns != Some(start_time_ns)
+        } else {
+            start_time > now && prior_pending == Some(start_time_ns)
+        };
         let first_close_ns = if fire_immediately {
             start_time_ns
         } else {
             UnixNanos::from(close + delay)
         };
 
-        let uses_calendar_timer = self.uses_calendar_timer();
         if uses_calendar_timer {
             self.clock
                 .borrow_mut()
-                .set_time_alert_ns(&self.timer_name, first_close_ns, Some(callback), Some(true))
+                .set_timer_schedule(
+                    &self.timer_name,
+                    Arc::new(TimeBarCloseSchedule {
+                        bar_type: self.bar_type(),
+                        origin_offset: self.time_bars_origin_offset,
+                        time_zone: self.time_zone.clone(),
+                        calendar_origin: self.calendar_origin,
+                        delay,
+                        start_time_ns,
+                    }),
+                    None,
+                    Some(callback),
+                    Some(true),
+                    Some(fire_immediately),
+                )
                 .expect(FAILED);
 
             self.stored_open_ns = if fire_immediately {
@@ -1840,8 +1885,21 @@ impl TimeBarAggregator {
             self.stored_open_ns = first_close_ns.saturating_sub(self.interval_ns);
         }
 
-        if self.skip_first_non_full_bar {
-            self.first_close_ns = first_close_ns;
+        // An interval already being tracked is no more partial than when tracking began, and
+        // request history also tracks the later intervals it had no data to advance into
+        let is_tracked = prior_pending.is_some_and(|pending| {
+            pending == first_close_ns
+                || (pending < first_close_ns
+                    && !self.historical_mode
+                    && self.history_end_ns.is_some())
+        });
+
+        if self.skip_first_non_full_bar && !is_tracked {
+            self.first_close_ns = if starts_on_close {
+                start_time_ns
+            } else {
+                first_close_ns
+            };
         }
 
         self.remember_timer_callback();
@@ -1945,6 +2003,46 @@ impl TimeBarAggregator {
         self.timer_source = Some(source);
     }
 
+    /// Records that request history reaches `end`.
+    pub(crate) fn extend_history(&mut self, end: UnixNanos) {
+        self.history_end_ns = self.history_end_ns.max(Some(end));
+    }
+
+    /// Records the time from which live data continues the request history.
+    pub(crate) fn set_live_start(&mut self, start: UnixNanos) {
+        self.live_start_ns = Some(start);
+    }
+
+    pub(crate) const fn live_start(&self) -> Option<UnixNanos> {
+        self.live_start_ns
+    }
+
+    /// Records the aggregator whose historical bars feed this one.
+    pub(crate) fn set_warmup_source(&mut self, source: BarAggregatorWeak) {
+        self.warmup_source = Some(source);
+    }
+
+    pub(crate) fn warmup_source(&self) -> Option<Rc<RefCell<Box<dyn BarAggregator>>>> {
+        self.warmup_source.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Records the aggregators which this one feeds with historical bars, and the time bar
+    /// aggregators which name this one as their warmup source.
+    pub(crate) fn set_warmup_dependents(
+        &mut self,
+        dependents: Vec<BarAggregatorWeak>,
+        time_dependents: Vec<BarAggregatorWeak>,
+    ) {
+        self.warmup_dependents = dependents;
+        self.warmup_time_dependents = time_dependents;
+    }
+
+    /// Skips the first bar again when partial bars are skipped, for a timer which starts partway
+    /// through an interval.
+    pub(crate) fn restore_skip_first_bar(&mut self) {
+        self.skip_first_non_full_bar = self.skip_gap_bar;
+    }
+
     fn dispatch_timer(aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>, event: &TimeEvent) {
         let source = {
             let aggregator = aggregator.borrow();
@@ -1965,22 +2063,30 @@ impl TimeBarAggregator {
         };
 
         if let Some(source) = source {
-            let source_due =
-                source
-                    .borrow()
-                    .as_any()
-                    .downcast_ref::<Self>()
-                    .is_some_and(|source| {
-                        !source.historical_mode && source.next_close_ns == event.ts_event
-                    });
-
-            // Release the target borrow before the source publishes back into it
-            if source_due {
-                Self::dispatch_timer(&source, event);
+            // A live timer can skip deadlines, so the source can be several intervals behind.
+            // Release the target borrow before the source publishes back into it.
+            while let Some(close) = Self::overdue_close(&source, event.ts_event) {
+                let event = TimeEvent::new(event.name, event.event_id, close, event.ts_init);
+                Self::dispatch_timer(&source, &event);
             }
         }
 
         aggregator.borrow_mut().build_bar(event);
+    }
+
+    fn overdue_close(
+        aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
+        until: UnixNanos,
+    ) -> Option<UnixNanos> {
+        let aggregator = aggregator.borrow();
+        let aggregator = aggregator.as_any().downcast_ref::<Self>()?;
+        let close = aggregator.next_close()?;
+
+        // A close that dispatch would reject must not be returned, or the caller never finishes
+        let is_open = close > aggregator.stored_open_ns
+            && aggregator.last_close_ns.is_none_or(|last| close > last);
+
+        (!aggregator.historical_mode && is_open && close <= until).then_some(close)
     }
 
     /// Stops the time bar aggregator.
@@ -1991,10 +2097,7 @@ impl TimeBarAggregator {
 
     fn build_and_send(&mut self, ts_event: UnixNanos, ts_init: UnixNanos) {
         if self.skip_first_non_full_bar && ts_init <= self.first_close_ns {
-            // Carry the skipped close so a following empty interval can build a flat bar
-            let builder = &mut self.core.builder;
-            builder.last_close = builder.close.or(builder.last_close);
-            builder.reset();
+            self.discard_interval();
         } else {
             // Clear for the transition from historical to live data; subsequent
             // bars always emit regardless of timestamp.
@@ -2003,12 +2106,52 @@ impl TimeBarAggregator {
         }
     }
 
+    fn discard_interval(&mut self) {
+        // Carry the discarded close so a following empty interval can build a flat bar
+        let builder = &mut self.core.builder;
+        builder.last_close = builder.close.or(builder.last_close);
+        builder.reset();
+    }
+
+    // Whether the interval closing at `close` is incomplete for want of data between the request
+    // history and live data. One which closes by the live start is, when the history stops short of
+    // the close. One which live data reaches is, when partial bars are skipped and the history ends
+    // before the interval opens
+    fn misses_data(&self, close: UnixNanos) -> bool {
+        let (Some(history_end), Some(live_start)) = (self.history_end_ns, self.live_start_ns)
+        else {
+            return false;
+        };
+
+        history_end < live_start
+            && self.stored_open_ns < live_start
+            && if close <= live_start {
+                history_end < close
+            } else {
+                self.skip_gap_bar && history_end < self.stored_open_ns
+            }
+    }
+
     fn close_interval(&mut self, close: UnixNanos) {
-        // Skip the bar before the first update, or when there were no updates and empty bars
-        // are disabled, but still open the next interval and schedule its calendar alert
-        if self.core.builder.initialized
+        if self.misses_data(close) {
+            if self.core.builder.count > 0 {
+                log::warn!(
+                    "Discarding incomplete {} bar closing at {}: history ends before live data starts",
+                    self.bar_type(),
+                    close.to_rfc3339(),
+                );
+            }
+
+            if self.historical_mode {
+                self.feed_warmup_dependents(close);
+            }
+
+            self.discard_interval();
+        } else if self.core.builder.initialized
             && (self.build_with_no_updates || self.core.builder.count > 0)
         {
+            // Skip the bar before the first update, or when there were no updates and empty
+            // bars are disabled, but still open the next interval
             let ts_event = self.bar_timestamp(close);
             self.build_and_send(ts_event, close);
         }
@@ -2018,30 +2161,47 @@ impl TimeBarAggregator {
         self.stored_open_ns = close;
 
         if self.uses_calendar_timer() {
-            if !self.timer_active.get() {
-                return;
-            }
-
             let delay = SignedDuration::from_micros(self.bar_build_delay as i64);
-            let boundary = close.to_datetime_utc() - delay;
-            let next = get_time_bar_bounds(
-                boundary,
+
+            if let Some(next) = next_calendar_close(
+                close,
                 &self.bar_type(),
                 self.time_bars_origin_offset,
                 &self.time_zone,
                 self.calendar_origin,
-            )
-            .2 + delay;
-            let next = UnixNanos::from(next);
-            let callback = self.create_timer_callback(None);
-            self.clock
-                .borrow_mut()
-                .set_time_alert_ns(&self.timer_name, next, Some(callback), Some(true))
-                .expect(FAILED);
-            self.remember_timer_callback();
-            self.next_close_ns = next;
+                delay,
+            ) {
+                self.next_close_ns = next;
+            } else {
+                self.timer_active.set(false);
+            }
         } else {
             self.next_close_ns = close.saturating_add(self.interval_ns);
+        }
+    }
+
+    // The data of an incomplete interval still counts in dependents, while its bar reaches neither
+    // the cache nor the message bus
+    fn feed_warmup_dependents(&self, close: UnixNanos) {
+        let Some(prices) = self.core.builder.bar_prices() else {
+            return;
+        };
+
+        // A dependent which has not subscribed goes live no earlier than its source, and needs
+        // that time before this data can close one of its intervals
+        for dependent in self.warmup_time_dependents.iter().filter_map(Weak::upgrade) {
+            if let Some(dependent) = dependent.borrow_mut().as_any_mut().downcast_mut::<Self>() {
+                dependent.live_start_ns = dependent.live_start_ns.or(self.live_start_ns);
+            }
+        }
+
+        let bar = self
+            .core
+            .builder
+            .bar(prices, self.bar_timestamp(close), close);
+
+        for dependent in self.warmup_dependents.iter().filter_map(Weak::upgrade) {
+            dependent.borrow_mut().handle_bar(bar);
         }
     }
 
@@ -2064,7 +2224,7 @@ impl TimeBarAggregator {
         };
 
         !self.is_left_open
-            && self.next_close() == Some(close)
+            && self.pending_close() == close
             && self
                 .timer_callback
                 .as_ref()
@@ -2093,18 +2253,7 @@ impl TimeBarAggregator {
     }
 
     pub(crate) fn next_close(&self) -> Option<UnixNanos> {
-        self.timer_active.get().then(|| {
-            if self.uses_calendar_timer() {
-                return self
-                    .clock
-                    .try_borrow()
-                    .ok()
-                    .and_then(|clock| clock.next_time_ns(&self.timer_name))
-                    .unwrap_or(self.next_close_ns);
-            }
-
-            self.pending_close()
-        })
+        self.timer_active.get().then(|| self.pending_close())
     }
 
     fn pending_close(&self) -> UnixNanos {
@@ -2192,29 +2341,20 @@ impl TimeBarAggregator {
             self.flush_pending_historical_bar();
         }
 
-        // Advance this aggregator's independent clock and collect timer events. Month and year
-        // alerts re-arm from each built event, so repeat until none fall at or before `ts_init`
-        // and only then move the clock, otherwise a re-armed alert is clamped to `ts_init`.
-        loop {
-            let events = {
-                let mut clock_borrow = self.clock.borrow_mut();
-                let test_clock = clock_borrow
-                    .as_any_mut()
-                    .downcast_mut::<VirtualClock>()
-                    .expect("Expected VirtualClock in historical mode");
-                test_clock.advance_time(ts_init, false)
-            };
+        let events = {
+            let mut clock_borrow = self.clock.borrow_mut();
+            let test_clock = clock_borrow
+                .as_any_mut()
+                .downcast_mut::<VirtualClock>()
+                .expect("Expected VirtualClock in historical mode");
+            test_clock.advance_time(ts_init, false)
+        };
 
-            if events.is_empty() {
-                break;
-            }
-
-            for event in events {
-                if include_close && event.ts_event == ts_init {
-                    self.historical_event_at_ts_init = Some(event);
-                } else {
-                    self.close_interval(event.ts_event);
-                }
+        for event in events {
+            if include_close && event.ts_event == ts_init {
+                self.historical_event_at_ts_init = Some(event);
+            } else {
+                self.close_interval(event.ts_event);
             }
         }
 
@@ -2226,12 +2366,26 @@ impl TimeBarAggregator {
         test_clock.set_time(ts_init);
     }
 
-    /// Flushes the deferred historical close, if any.
+    /// Flushes the deferred historical close, if any, and returns whether there was one.
     ///
     /// Call once no more updates can arrive at its timestamp.
-    pub(crate) fn flush_pending_historical_bar(&mut self) {
-        if let Some(event) = self.historical_event_at_ts_init.take() {
-            self.close_interval(event.ts_event);
+    pub(crate) fn flush_pending_historical_bar(&mut self) -> bool {
+        let Some(event) = self.historical_event_at_ts_init.take() else {
+            return false;
+        };
+
+        self.close_interval(event.ts_event);
+        true
+    }
+
+    /// Closes the interval warmup left open, if it holds data and its close is before `now`.
+    pub(crate) fn close_warmup_interval(&mut self, now: UnixNanos) {
+        // The sources closed ahead of this aggregator, so a deferred close is complete
+        self.flush_pending_historical_bar();
+        let close = self.pending_close();
+
+        if self.historical_mode && self.core.builder.count > 0 && close < now {
+            self.close_interval(close);
         }
     }
 
@@ -2296,8 +2450,15 @@ impl BarAggregator for TimeBarAggregator {
         // Completed source bars belong to the interval ending at their init timestamp
         let accepted = if self.historical_mode {
             self.advance_historical_time(ts_init, true)
+        } else if self.timer_source.is_some() {
+            self.advance_live_time(ts_init, true)
         } else {
-            self.timer_source.is_none() || self.advance_live_time(ts_init, true)
+            // An external source bar can arrive after a skipped calendar deadline, and one stamped
+            // at or before the last close still counts towards the current interval
+            if self.uses_calendar_timer() {
+                self.advance_live_time(ts_init, true);
+            }
+            true
         };
 
         if !accepted || !self.core.builder.accepts_bar_precision(&bar, volume) {
@@ -2306,8 +2467,9 @@ impl BarAggregator for TimeBarAggregator {
 
         self.core.builder.update_bar(bar, volume, ts_init);
 
-        // A completed source interval needs no later update to confirm its close
-        if self.historical_mode {
+        // A completed source interval needs no later update to confirm its close, while other
+        // source bar types can complete several bars at one timestamp
+        if self.historical_mode && bar.bar_type.spec().is_time_aggregated() {
             self.flush_pending_historical_bar();
         }
     }
@@ -2341,6 +2503,11 @@ impl BarAggregator for TimeBarAggregator {
     }
 
     fn build_bar(&mut self, event: &TimeEvent) {
+        // A live schedule can skip deadlines while the timer worker is stalled
+        if self.uses_calendar_timer() && !self.advance_live_time(event.ts_event, true) {
+            return;
+        }
+
         self.close_interval(event.ts_event);
     }
 
@@ -2363,6 +2530,52 @@ impl BarAggregator for TimeBarAggregator {
     fn is_historical(&self) -> bool {
         self.historical_mode
     }
+}
+
+#[derive(Debug)]
+struct TimeBarCloseSchedule {
+    bar_type: BarType,
+    origin_offset: Option<SignedDuration>,
+    time_zone: TimeZone,
+    calendar_origin: Option<Date>,
+    delay: SignedDuration,
+    start_time_ns: UnixNanos,
+}
+
+impl TimerSchedule for TimeBarCloseSchedule {
+    fn start_time_ns(&self) -> UnixNanos {
+        self.start_time_ns
+    }
+
+    fn next_after(&self, time_ns: UnixNanos, _index: &mut u64) -> Option<UnixNanos> {
+        next_calendar_close(
+            time_ns,
+            &self.bar_type,
+            self.origin_offset,
+            &self.time_zone,
+            self.calendar_origin,
+            self.delay,
+        )
+    }
+}
+
+fn next_calendar_close(
+    time_ns: UnixNanos,
+    bar_type: &BarType,
+    origin_offset: Option<SignedDuration>,
+    time_zone: &TimeZone,
+    calendar_origin: Option<Date>,
+    delay: SignedDuration,
+) -> Option<UnixNanos> {
+    let boundary = time_ns.to_datetime_utc().checked_sub(delay).ok()?;
+    let (_, _, close) = get_time_bar_bounds(
+        boundary,
+        bar_type,
+        origin_offset,
+        time_zone,
+        calendar_origin,
+    );
+    try_datetime_to_unix_nanos(close.checked_add(delay).ok()?).ok()
 }
 
 fn bar_quote_values(bar_type: BarType, quote: &QuoteTick) -> Option<(Price, Quantity)> {
@@ -3407,7 +3620,7 @@ mod tests {
     #[case::multi_day_large_origin((2, BarAggregation::Day), "America/New_York", 129_600, 0, ["2026-10-30T16:00:00Z", "2026-11-05T17:00:00Z"], ["2026-10-31T16:00:00Z", "2026-11-02T17:00:00Z", "2026-11-04T17:00:00Z"])]
     #[case::multi_week_large_origin((2, BarAggregation::Week), "America/New_York", 907_200, 0, ["2026-10-30T16:00:00Z", "2026-12-04T17:00:00Z"], ["2026-11-05T17:00:00Z", "2026-11-19T17:00:00Z", "2026-12-03T17:00:00Z"])]
     #[case::multi_year_large_origin((2, BarAggregation::Year), "UTC", 43_200_000, 0, ["2026-01-01T12:00:00Z", "2031-06-01T12:00:00Z"], ["2027-05-16T00:00:00Z", "2029-05-15T00:00:00Z", "2031-05-16T00:00:00Z"])]
-    fn test_time_bar_calendar_rearming_preserves_origin_and_delay(
+    fn test_time_bar_calendar_preserves_origin_and_delay(
         equity_aapl: Equity,
         #[case] interval: (usize, BarAggregation),
         #[case] zone: &str,
@@ -3596,7 +3809,7 @@ mod tests {
     #[case::week(BarAggregation::Week, "2026-11-02T05:00:00Z", "2026-11-09T05:00:00Z")]
     #[case::month(BarAggregation::Month, "2026-11-01T04:00:00Z", "2026-12-01T05:00:00Z")]
     #[case::year(BarAggregation::Year, "2027-01-01T05:00:00Z", "2028-01-01T05:00:00Z")]
-    fn test_time_bar_stopped_calendar_timer_does_not_rearm_queued_event(
+    fn test_time_bar_stopped_calendar_timer_ignores_queued_event(
         equity_aapl: Equity,
         #[case] aggregation: BarAggregation,
         #[case] first: &str,
@@ -6874,10 +7087,994 @@ mod tests {
     }
 
     #[rstest]
-    fn test_time_bar_boundary_tick_uses_pending_calendar_close(
+    fn test_time_bar_calendar_schedule_exhausts_at_unix_nanos_limit(equity_aapl: Equity) {
+        let utc_nanos = |time: &str| UnixNanos::from(time.parse::<jiff::Timestamp>().unwrap());
+        let start = utc_nanos("2554-06-15T00:00:00Z");
+        let open = utc_nanos("2554-06-01T00:00:00Z");
+        let last = utc_nanos("2554-07-01T00:00:00Z");
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let spec = BarSpecification::new(1, BarAggregation::Month, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(start);
+        let (rc, bars) =
+            start_time_bar_aggregator(&instrument, spec, &clock, true, BarIntervalType::LeftOpen);
+        let bar_type = rc.borrow().bar_type();
+        let price = Price::from("100.00");
+        let size = Quantity::from(1);
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{bar_type}");
+        rc.borrow_mut().update(price, size, start);
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(last));
+
+        advance_and_fire(&clock, last);
+
+        assert_eq!(
+            *bars.lock(),
+            [Bar::new(
+                bar_type, price, price, price, price, size, open, last
+            )]
+        );
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), None);
+        assert_eq!(
+            rc.borrow()
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .unwrap()
+                .next_close(),
+            None
+        );
+    }
+
+    #[rstest]
+    fn test_time_bar_calendar_chain_closes_source_before_year(equity_aapl: Equity) {
+        let utc_nanos = |time: &str| UnixNanos::from(time.parse::<jiff::Timestamp>().unwrap());
+        let start = utc_nanos("2024-12-15T00:00:00Z");
+        let close = utc_nanos("2025-01-01T00:00:00Z");
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(start);
+        let (year, years) = start_time_bar_aggregator(
+            &instrument,
+            BarSpecification::new(1, BarAggregation::Year, PriceType::Last),
+            &clock,
+            true,
+            BarIntervalType::LeftOpen,
+        );
+        let year_type = year.borrow().bar_type();
+        let month_type = BarType::new(
+            instrument.id(),
+            BarSpecification::new(1, BarAggregation::Month, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let target = Rc::clone(&year);
+        let (months, mut record) = recording_handler();
+        let month = TimeBarAggregator::new(
+            month_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            move |bar| {
+                record(bar);
+                target.borrow_mut().update_bar(bar, bar.volume, bar.ts_init);
+            },
+            true,
+            false,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            0,
+            false,
+        );
+        let month: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(month)));
+        month.borrow_mut().start_timer(Some(Rc::clone(&month)));
+        {
+            let mut year = year.borrow_mut();
+            let year = year
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+                .unwrap();
+            year.set_subscription_source(false);
+            year.set_timer_source(Rc::downgrade(&month));
+        }
+
+        let price = Price::from("100.00");
+        let size = Quantity::from(2);
+        month.borrow_mut().update(price, size, start);
+        let events = clock.borrow_mut().advance_time(close, true);
+        let mut handlers = clock.borrow().match_handlers(events);
+        let year_timer = format!("{TIME_BAR_TIMER_PREFIX}{year_type}");
+        handlers.sort_by_key(|handler| handler.event.name.as_str() != year_timer);
+        let [year_handler, month_handler]: [_; 2] = handlers.try_into().unwrap();
+        assert_eq!(year_handler.event.name.as_str(), year_timer);
+        year_handler.run();
+        month_handler.run();
+
+        assert_eq!(
+            *months.lock(),
+            [Bar::new(
+                month_type,
+                price,
+                price,
+                price,
+                price,
+                size,
+                utc_nanos("2024-12-01T00:00:00Z"),
+                close
+            )]
+        );
+        assert_eq!(
+            *years.lock(),
+            [Bar::new(
+                year_type,
+                price,
+                price,
+                price,
+                price,
+                size,
+                utc_nanos("2024-01-01T00:00:00Z"),
+                close
+            )]
+        );
+    }
+
+    // Starts a chain listed source first, each publishing its bars into the next
+    #[expect(clippy::type_complexity)]
+    fn start_time_bar_chain(
+        instrument: &InstrumentAny,
+        specs: &[(usize, BarAggregation)],
+        clock: &Rc<RefCell<VirtualClock>>,
+    ) -> Vec<(Rc<RefCell<Box<dyn BarAggregator>>>, Arc<Mutex<Vec<Bar>>>)> {
+        let mut chain: Vec<(Rc<RefCell<Box<dyn BarAggregator>>>, Arc<Mutex<Vec<Bar>>>)> =
+            Vec::new();
+
+        for (step, aggregation) in specs.iter().rev() {
+            let target = chain.last().map(|(target, _)| Rc::clone(target));
+            let (bars, mut record) = recording_handler();
+            let aggregator = TimeBarAggregator::new(
+                BarType::new(
+                    instrument.id(),
+                    BarSpecification::new(*step, *aggregation, PriceType::Last),
+                    AggregationSource::Internal,
+                ),
+                instrument.price_precision(),
+                instrument.size_precision(),
+                Rc::clone(clock) as Rc<RefCell<dyn Clock>>,
+                move |bar: Bar| {
+                    record(bar);
+
+                    if let Some(target) = &target {
+                        target.borrow_mut().update_bar(bar, bar.volume, bar.ts_init);
+                    }
+                },
+                true,
+                true,
+                BarIntervalType::LeftOpen,
+                None,
+                TimeZone::UTC,
+                0,
+                false,
+            );
+            let rc: Rc<RefCell<Box<dyn BarAggregator>>> =
+                Rc::new(RefCell::new(Box::new(aggregator)));
+            rc.borrow_mut().set_aggregator_weak(Rc::downgrade(&rc));
+            chain.push((rc, bars));
+        }
+        chain.reverse();
+
+        for pair in chain.windows(2) {
+            let mut target = pair[1].0.borrow_mut();
+            let target = target
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+                .unwrap();
+            target.set_subscription_source(false);
+            target.set_timer_source(Rc::downgrade(&pair[0].0));
+        }
+
+        for (aggregator, _) in &chain {
+            aggregator.borrow_mut().start_timer(None);
+        }
+
+        chain
+    }
+
+    #[rstest]
+    #[case::fixed_three_levels(
+        &[(1, BarAggregation::Second), (2, BarAggregation::Second), (4, BarAggregation::Second)],
+        "2024-01-01T00:00:00.5Z",
+        "2024-01-01T00:00:04Z",
+        &[
+            &[
+                ("2024-01-01T00:00:01Z", 2),
+                ("2024-01-01T00:00:02Z", 0),
+                ("2024-01-01T00:00:03Z", 0),
+                ("2024-01-01T00:00:04Z", 0),
+            ][..],
+            &[("2024-01-01T00:00:02Z", 2), ("2024-01-01T00:00:04Z", 0)],
+            &[("2024-01-01T00:00:04Z", 2)],
+        ],
+        &["2024-01-01T00:00:05Z", "2024-01-01T00:00:06Z", "2024-01-01T00:00:08Z"]
+    )]
+    #[case::weeks_under_months(
+        &[(1, BarAggregation::Week), (1, BarAggregation::Month)],
+        "2024-01-16T00:00:00Z",
+        "2024-02-01T00:00:00Z",
+        &[
+            &[("2024-01-22T00:00:00Z", 2), ("2024-01-29T00:00:00Z", 0)][..],
+            &[("2024-02-01T00:00:00Z", 2)],
+        ],
+        &["2024-02-05T00:00:00Z", "2024-03-01T00:00:00Z"]
+    )]
+    #[case::months_under_skipped_two_months(
+        &[(1, BarAggregation::Month), (2, BarAggregation::Month)],
+        "2024-01-15T00:00:00Z",
+        "2024-05-01T00:00:00Z",
+        &[
+            &[
+                ("2024-02-01T00:00:00Z", 2),
+                ("2024-03-01T00:00:00Z", 0),
+                ("2024-04-01T00:00:00Z", 0),
+                ("2024-05-01T00:00:00Z", 0),
+            ][..],
+            &[("2024-03-01T00:00:00Z", 2), ("2024-05-01T00:00:00Z", 0)],
+        ],
+        &["2024-06-01T00:00:00Z", "2024-07-01T00:00:00Z"]
+    )]
+    #[case::months_under_year(
+        &[(1, BarAggregation::Month), (1, BarAggregation::Year)],
+        "2024-10-15T00:00:00Z",
+        "2025-01-01T00:00:00Z",
+        &[
+            &[
+                ("2024-11-01T00:00:00Z", 2),
+                ("2024-12-01T00:00:00Z", 0),
+                ("2025-01-01T00:00:00Z", 0),
+            ][..],
+            &[("2025-01-01T00:00:00Z", 2)],
+        ],
+        &["2025-02-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+    )]
+    fn test_time_bar_chain_closes_overdue_source_intervals(
         equity_aapl: Equity,
-        #[values(0, 1)] alert_delay: u64,
+        #[case] specs: &[(usize, BarAggregation)],
+        #[case] start: &str,
+        #[case] event: &str,
+        #[case] expected: &[&[(&str, u64)]],
+        #[case] next_closes: &[&str],
     ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(utc_nanos(start));
+        let chain = start_time_bar_chain(&instrument, specs, &clock);
+        let price = Price::from("100.00");
+        chain[0]
+            .0
+            .borrow_mut()
+            .update(price, Quantity::from(2), utc_nanos(start));
+        let event = utc_nanos(event);
+        let events = clock.borrow_mut().advance_time(event, true);
+        let mut handlers = clock.borrow().match_handlers(events);
+        let target_timer = format!(
+            "{TIME_BAR_TIMER_PREFIX}{}",
+            chain[chain.len() - 1].0.borrow().bar_type()
+        );
+        let position = handlers
+            .iter()
+            .position(|handler| {
+                handler.event.ts_event == event && handler.event.name.as_str() == target_timer
+            })
+            .unwrap();
+        let expected: Vec<Vec<Bar>> = chain
+            .iter()
+            .zip(expected)
+            .map(|((aggregator, _), bars)| {
+                let bar_type = aggregator.borrow().bar_type();
+                bars.iter()
+                    .map(|(ts, volume)| {
+                        let ts = utc_nanos(ts);
+                        let volume = Quantity::from(*volume);
+                        Bar::new(bar_type, price, price, price, price, volume, ts, ts)
+                    })
+                    .collect()
+            })
+            .collect();
+        let published =
+            || -> Vec<Vec<Bar>> { chain.iter().map(|(_, bars)| bars.lock().clone()).collect() };
+
+        handlers.remove(position).run();
+
+        assert_eq!(published(), expected);
+
+        for handler in handlers {
+            handler.run();
+        }
+
+        assert_eq!(published(), expected);
+        let pending: Vec<_> = chain
+            .iter()
+            .map(|(aggregator, _)| {
+                aggregator
+                    .borrow()
+                    .as_any()
+                    .downcast_ref::<TimeBarAggregator>()
+                    .unwrap()
+                    .next_close()
+            })
+            .collect();
+        let next_closes: Vec<_> = next_closes.iter().map(|ts| Some(utc_nanos(ts))).collect();
+        assert_eq!(pending, next_closes);
+    }
+
+    #[rstest]
+    fn test_time_bar_forming_keeps_pending_calendar_close(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let spec = BarSpecification::new(1, BarAggregation::Month, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(UnixNanos::from(JAN_15_2024));
+        let (rc, bars) =
+            start_time_bar_aggregator(&instrument, spec, &clock, true, BarIntervalType::LeftOpen);
+        let bar_type = rc.borrow().bar_type();
+        let open = UnixNanos::from("2024-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap());
+        let close = UnixNanos::from(FEB_01_2024);
+        let next_close = UnixNanos::from(MAR_01_2024);
+        let price = Price::from("100.00");
+        let last = Price::from("101.00");
+        let size = Quantity::from(1);
+        rc.borrow_mut()
+            .update(price, size, UnixNanos::from(JAN_20_2024));
+        let events = clock.borrow_mut().advance_time(close, true);
+        let [timer]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{bar_type}");
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(next_close));
+
+        rc.borrow_mut().update(last, size, close);
+        let expected = Bar::new(
+            bar_type,
+            price,
+            last,
+            price,
+            last,
+            Quantity::from(2),
+            open,
+            close,
+        );
+        {
+            let aggregator = rc.borrow();
+            let aggregator = aggregator
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .unwrap();
+            assert_eq!(aggregator.next_close(), Some(close));
+            assert_eq!(aggregator.bar_forming(), Some(expected));
+        }
+        timer.run();
+        assert_eq!(*bars.lock(), [expected]);
+    }
+
+    #[rstest]
+    fn test_time_bar_calendar_callback_catches_up_skipped_close(equity_aapl: Equity) {
+        let utc_nanos = |time: &str| UnixNanos::from(time.parse::<jiff::Timestamp>().unwrap());
+        let start = utc_nanos("2026-10-30T16:00:00Z");
+        let boundaries = [
+            utc_nanos("2026-10-30T04:00:00Z"),
+            utc_nanos("2026-10-31T04:00:00Z"),
+            utc_nanos("2026-11-01T04:00:00Z"),
+            utc_nanos("2026-11-02T05:00:00Z"),
+        ];
+        let bar_type = BarType::new(
+            equity_aapl.id(),
+            BarSpecification::new(1, BarAggregation::Day, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(start);
+        let (bars, record) = recording_handler();
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision(),
+            equity_aapl.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            true,
+            false,
+            BarIntervalType::LeftOpen,
+            None,
+            nautilus_core::datetime::get_timezone("America/New_York").unwrap(),
+            0,
+            false,
+        );
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        let open = Price::from("100.00");
+        let high = Price::from("103.00");
+        let low = Price::from("99.00");
+        let close = Price::from("101.00");
+        for (i, price) in [open, high, low, close].into_iter().enumerate() {
+            rc.borrow_mut().update(
+                price,
+                Quantity::from(2),
+                start + DurationNanos::from_secs(i as u64),
+            );
+        }
+
+        let events = clock.borrow_mut().advance_time(boundaries[3], true);
+        let [first, _, third]: [_; 3] = clock.borrow().match_handlers(events).try_into().unwrap();
+        first.run();
+        third.run();
+
+        let expected = [
+            Bar::new(
+                bar_type,
+                open,
+                high,
+                low,
+                close,
+                Quantity::from(8),
+                boundaries[0],
+                boundaries[1],
+            ),
+            Bar::new(
+                bar_type,
+                close,
+                close,
+                close,
+                close,
+                Quantity::from(0),
+                boundaries[1],
+                boundaries[2],
+            ),
+            Bar::new(
+                bar_type,
+                close,
+                close,
+                close,
+                close,
+                Quantity::from(0),
+                boundaries[2],
+                boundaries[3],
+            ),
+        ];
+        assert_eq!(*bars.lock(), expected);
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{bar_type}");
+        assert_eq!(
+            clock.borrow().next_time_ns(&timer_name),
+            Some(utc_nanos("2026-11-03T05:00:00Z"))
+        );
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn month_from_external_days(
+        clock: Rc<RefCell<dyn Clock>>,
+        build_with_no_updates: bool,
+        skip_first_non_full_bar: bool,
+    ) -> (Rc<RefCell<Box<dyn BarAggregator>>>, Arc<Mutex<Vec<Bar>>>) {
+        aggregator_from_external_days(
+            "AAPL.XNAS-1-MONTH-LAST-INTERNAL",
+            clock,
+            build_with_no_updates,
+            skip_first_non_full_bar,
+            0,
+        )
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn aggregator_from_external_days(
+        target: &str,
+        clock: Rc<RefCell<dyn Clock>>,
+        build_with_no_updates: bool,
+        skip_first_non_full_bar: bool,
+        bar_build_delay: u64,
+    ) -> (Rc<RefCell<Box<dyn BarAggregator>>>, Arc<Mutex<Vec<Bar>>>) {
+        let (bars, record) = recording_handler();
+        let aggregator = TimeBarAggregator::new(
+            BarType::from(format!("{target}@1-DAY-EXTERNAL").as_str()),
+            2,
+            0,
+            clock,
+            record,
+            build_with_no_updates,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            bar_build_delay,
+            skip_first_non_full_bar,
+        );
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+        rc.borrow_mut().set_aggregator_weak(Rc::downgrade(&rc));
+        (rc, bars)
+    }
+
+    fn update_external_day(
+        aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
+        price: &str,
+        ts: UnixNanos,
+    ) {
+        let bar_type = BarType::from("AAPL.XNAS-1-DAY-LAST-EXTERNAL");
+        let price = Price::from(price);
+        let volume = Quantity::from(2);
+        let bar = Bar::new(bar_type, price, price, price, price, volume, ts, ts);
+        aggregator.borrow_mut().update_bar(bar, volume, ts);
+    }
+
+    fn external_month(open: &str, close: &str, volume: u64, ts: UnixNanos) -> Bar {
+        external_days_bar("AAPL.XNAS-1-MONTH-LAST-INTERNAL", open, close, volume, ts)
+    }
+
+    fn external_days_bar(target: &str, open: &str, close: &str, volume: u64, ts: UnixNanos) -> Bar {
+        let open = Price::from(open);
+        let close = Price::from(close);
+        Bar::new(
+            BarType::from(target),
+            open,
+            close,
+            open,
+            close,
+            Quantity::from(volume),
+            ts,
+            ts,
+        )
+    }
+
+    #[rstest]
+    fn test_time_bar_calendar_live_start_continues_after_warmup_close(
+        #[values(false, true)] build_with_no_updates: bool,
+        #[values(false, true)] skip_first_non_full_bar: bool,
+    ) {
+        let close = UnixNanos::from(FEB_01_2024);
+        let next_close = UnixNanos::from(MAR_01_2024);
+        let (rc, bars) = month_from_external_days(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            build_with_no_updates,
+            skip_first_non_full_bar,
+        );
+        let set_historical = |value: bool| {
+            rc.borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+                .unwrap()
+                .historical_mode = value;
+        };
+        set_historical(true);
+        update_external_day(&rc, "100.00", UnixNanos::from(JAN_20_2024));
+        update_external_day(&rc, "101.00", close);
+        set_historical(false);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(close);
+        rc.borrow_mut()
+            .set_clock(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        advance_and_fire(&clock, close);
+        let started_close = rc
+            .borrow()
+            .as_any()
+            .downcast_ref::<TimeBarAggregator>()
+            .unwrap()
+            .next_close();
+        update_external_day(&rc, "102.00", close + DurationNanos::from_days(1));
+        update_external_day(&rc, "103.00", next_close);
+        advance_and_fire(&clock, next_close);
+
+        let mut expected = vec![external_month("102.00", "103.00", 4, next_close)];
+
+        if !skip_first_non_full_bar {
+            expected.insert(0, external_month("100.00", "101.00", 4, close));
+        }
+        assert_eq!(started_close, Some(next_close));
+        assert_eq!(*bars.lock(), expected);
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{}", rc.borrow().bar_type());
+        assert_eq!(
+            clock.borrow().next_time_ns(&timer_name),
+            Some(UnixNanos::from(APR_01_2024))
+        );
+    }
+
+    #[rstest]
+    fn test_time_bar_calendar_external_source_after_overdue_close(
+        #[values(false, true)] build_with_no_updates: bool,
+        #[values(false, true)] callback_runs_late: bool,
+    ) {
+        let close = UnixNanos::from(FEB_01_2024);
+        let next_close = UnixNanos::from(MAR_01_2024);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(UnixNanos::from(JAN_15_2024));
+        let (rc, bars) = month_from_external_days(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            build_with_no_updates,
+            false,
+        );
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        update_external_day(&rc, "100.00", UnixNanos::from(JAN_20_2024));
+        update_external_day(&rc, "101.00", close);
+
+        let events = clock.borrow_mut().advance_time(close, true);
+        let [overdue]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
+        update_external_day(&rc, "102.00", close + DurationNanos::from_days(1));
+
+        if callback_runs_late {
+            overdue.run();
+        }
+
+        update_external_day(&rc, "103.00", next_close);
+        advance_and_fire(&clock, next_close);
+
+        assert_eq!(
+            *bars.lock(),
+            [
+                external_month("100.00", "101.00", 4, close),
+                external_month("102.00", "103.00", 4, next_close),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_time_bar_calendar_keeps_external_source_received_after_close() {
+        let close = UnixNanos::from(FEB_01_2024);
+        let next_close = UnixNanos::from(MAR_01_2024);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(UnixNanos::from(JAN_15_2024));
+        let (rc, bars) =
+            month_from_external_days(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>, true, false);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        update_external_day(&rc, "100.00", UnixNanos::from(JAN_20_2024));
+        advance_and_fire(&clock, close);
+        update_external_day(&rc, "101.00", close);
+        update_external_day(&rc, "102.00", next_close);
+        advance_and_fire(&clock, next_close);
+
+        assert_eq!(
+            *bars.lock(),
+            [
+                external_month("100.00", "100.00", 2, close),
+                external_month("101.00", "102.00", 4, next_close),
+            ]
+        );
+    }
+
+    // Replays `warmup` on a private historical clock, then starts the live timer at `start`
+    fn start_live_after_warmup(
+        aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
+        warmup: &[(&str, UnixNanos)],
+        start: UnixNanos,
+    ) -> Rc<RefCell<VirtualClock>> {
+        let set_historical = |value: bool| {
+            aggregator
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+                .unwrap()
+                .historical_mode = value;
+        };
+        set_historical(true);
+
+        for (price, ts) in warmup {
+            update_external_day(aggregator, price, *ts);
+        }
+        set_historical(false);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(start);
+        aggregator
+            .borrow_mut()
+            .set_clock(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>);
+        aggregator
+            .borrow_mut()
+            .start_timer(Some(Rc::clone(aggregator)));
+        clock
+    }
+
+    fn utc_nanos(time: &str) -> UnixNanos {
+        UnixNanos::from(time.parse::<jiff::Timestamp>().unwrap())
+    }
+
+    const MONTH: &str = "AAPL.XNAS-1-MONTH-LAST-INTERNAL";
+    const WEEK: &str = "AAPL.XNAS-1-WEEK-LAST-INTERNAL";
+
+    #[rstest]
+    #[case::month(
+        MONTH,
+        "2024-01-20T00:00:00Z",
+        "2024-01-31T00:00:00Z",
+        "2024-02-01T00:00:00Z"
+    )]
+    #[case::week(
+        WEEK,
+        "2024-01-17T00:00:00Z",
+        "2024-01-20T00:00:00Z",
+        "2024-01-22T00:00:00Z"
+    )]
+    fn test_time_bar_live_start_on_pending_close_waits_for_timer(
+        #[case] target: &str,
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] close: &str,
+    ) {
+        let close = utc_nanos(close);
+        let (rc, bars) = aggregator_from_external_days(
+            target,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            true,
+            false,
+            0,
+        );
+
+        let clock = start_live_after_warmup(
+            &rc,
+            &[("100.00", utc_nanos(first)), ("101.00", utc_nanos(second))],
+            close,
+        );
+        assert_eq!(*bars.lock(), []);
+        update_external_day(&rc, "102.00", close);
+        advance_and_fire(&clock, close);
+
+        assert_eq!(
+            *bars.lock(),
+            [external_days_bar(target, "100.00", "102.00", 6, close)]
+        );
+    }
+
+    #[rstest]
+    #[case::month_before_delayed_close(
+        MONTH,
+        "2024-01-20T00:00:00Z",
+        "2024-02-01T00:00:00Z",
+        "2024-02-01T00:00:00.5Z",
+        "2024-02-01T00:00:01Z",
+        "2024-02-10T00:00:00Z",
+        "2024-03-01T00:00:01Z"
+    )]
+    #[case::week_before_delayed_close(
+        WEEK,
+        "2024-01-17T00:00:00Z",
+        "2024-01-22T00:00:00Z",
+        "2024-01-22T00:00:00.5Z",
+        "2024-01-22T00:00:01Z",
+        "2024-01-24T00:00:00Z",
+        "2024-01-29T00:00:01Z"
+    )]
+    fn test_time_bar_live_start_fires_delayed_close_pending_after_warmup(
+        #[case] target: &str,
+        #[case] first_ts: &str,
+        #[case] second_ts: &str,
+        #[case] start: &str,
+        #[case] close: &str,
+        #[case] live: &str,
+        #[case] next_close: &str,
+    ) {
+        let (start, close) = (utc_nanos(start), utc_nanos(close));
+        let next_close = utc_nanos(next_close);
+        let (rc, bars) = aggregator_from_external_days(
+            target,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            true,
+            false,
+            1_000_000,
+        );
+
+        let clock = start_live_after_warmup(
+            &rc,
+            &[
+                ("100.00", utc_nanos(first_ts)),
+                ("101.00", utc_nanos(second_ts)),
+            ],
+            start,
+        );
+        let first = external_days_bar(target, "100.00", "101.00", 4, close);
+
+        assert_eq!(*bars.lock(), []);
+        advance_and_fire(&clock, close);
+        assert_eq!(*bars.lock(), [first]);
+        update_external_day(&rc, "102.00", utc_nanos(live));
+        advance_and_fire(&clock, next_close);
+
+        let second = external_days_bar(target, "102.00", "102.00", 2, next_close);
+        assert_eq!(*bars.lock(), [first, second]);
+    }
+
+    #[rstest]
+    #[case::month(
+        MONTH,
+        "2024-01-20T00:00:00Z",
+        "2024-02-01T00:00:00Z",
+        "2024-03-01T00:00:00Z"
+    )]
+    #[case::week(
+        WEEK,
+        "2024-01-17T00:00:00Z",
+        "2024-01-22T00:00:00Z",
+        "2024-01-29T00:00:00Z"
+    )]
+    fn test_time_bar_live_start_on_processed_close_publishes_once(
+        #[case] target: &str,
+        #[case] first_ts: &str,
+        #[case] close: &str,
+        #[case] next_close: &str,
+        #[values(0, 1_000_000)] bar_build_delay: u64,
+    ) {
+        let delay = DurationNanos::from_micros(bar_build_delay);
+        let close = utc_nanos(close) + delay;
+        let next_close = utc_nanos(next_close) + delay;
+        let (rc, bars) = aggregator_from_external_days(
+            target,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            true,
+            false,
+            bar_build_delay,
+        );
+
+        let clock = start_live_after_warmup(
+            &rc,
+            &[("100.00", utc_nanos(first_ts)), ("101.00", close)],
+            close,
+        );
+        advance_and_fire(&clock, close);
+
+        assert_eq!(
+            *bars.lock(),
+            [external_days_bar(target, "100.00", "101.00", 4, close)]
+        );
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{target}");
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(next_close));
+    }
+
+    #[rstest]
+    #[case::month(
+        MONTH,
+        ["2024-01-20T00:00:00Z", "2024-02-01T00:00:00Z"],
+        "2024-02-01T00:00:05Z",
+        "2024-02-10T00:00:00Z",
+        "2024-03-01T00:00:00Z"
+    )]
+    #[case::week(
+        WEEK,
+        ["2024-01-17T00:00:00Z", "2024-01-22T00:00:00Z"],
+        "2024-01-22T00:00:05Z",
+        "2024-01-24T00:00:00Z",
+        "2024-01-29T00:00:00Z"
+    )]
+    fn test_time_bar_live_start_skips_only_partial_interval(
+        #[case] target: &str,
+        #[case] warmup: [&str; 2],
+        #[case] start: &str,
+        #[case] live: &str,
+        #[case] next_close: &str,
+    ) {
+        let next_close = utc_nanos(next_close);
+        let (rc, bars) = aggregator_from_external_days(
+            target,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            true,
+            true,
+            0,
+        );
+
+        let clock = start_live_after_warmup(
+            &rc,
+            &[
+                ("100.00", utc_nanos(warmup[0])),
+                ("101.00", utc_nanos(warmup[1])),
+            ],
+            utc_nanos(start),
+        );
+        update_external_day(&rc, "102.00", utc_nanos(live));
+        advance_and_fire(&clock, next_close);
+
+        assert_eq!(
+            *bars.lock(),
+            [external_days_bar(target, "102.00", "102.00", 2, next_close)]
+        );
+    }
+
+    #[rstest]
+    fn test_time_bar_live_start_after_gap_skips_new_partial_interval() {
+        let next_close = utc_nanos("2024-04-01T00:00:00Z");
+        let following_close = utc_nanos("2024-05-01T00:00:00Z");
+        let (rc, bars) =
+            month_from_external_days(Rc::new(RefCell::new(VirtualClock::new())), true, true);
+
+        let clock = start_live_after_warmup(
+            &rc,
+            &[
+                ("100.00", utc_nanos("2024-01-20T00:00:00Z")),
+                ("101.00", utc_nanos("2024-01-31T00:00:00Z")),
+            ],
+            utc_nanos("2024-03-10T00:00:00Z"),
+        );
+        update_external_day(&rc, "102.00", utc_nanos("2024-03-11T00:00:00Z"));
+        advance_and_fire(&clock, next_close);
+        update_external_day(&rc, "103.00", utc_nanos("2024-04-10T00:00:00Z"));
+        advance_and_fire(&clock, following_close);
+
+        assert_eq!(
+            *bars.lock(),
+            [external_month("103.00", "103.00", 2, following_close)]
+        );
+    }
+
+    // The live start is one day, week, or year into the warmup's two-period bar
+    #[rstest]
+    #[case::days_local(
+        "2-DAY",
+        "America/New_York",
+        ["2024-01-15T15:00:00Z", "2024-01-16T15:00:00Z"],
+        ["2024-01-17T05:00:00Z", "2024-01-18T05:00:00Z"]
+    )]
+    #[case::days_utc(
+        "2-DAY",
+        "UTC",
+        ["2024-01-15T15:00:00Z", "2024-01-16T15:00:00Z"],
+        ["2024-01-17T00:00:00Z", "2024-01-18T00:00:00Z"]
+    )]
+    #[case::weeks_local(
+        "2-WEEK",
+        "America/New_York",
+        ["2024-01-15T15:00:00Z", "2024-01-22T15:00:00Z"],
+        ["2024-01-29T05:00:00Z", "2024-02-05T05:00:00Z"]
+    )]
+    #[case::years(
+        "2-YEAR",
+        "UTC",
+        ["2024-06-01T00:00:00Z", "2025-06-01T00:00:00Z"],
+        ["2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z"]
+    )]
+    fn test_time_bar_live_start_keeps_warmup_calendar_grid(
+        equity_aapl: Equity,
+        #[case] step: &str,
+        #[case] zone: &str,
+        #[case] times: [&str; 2],
+        #[case] closes: [&str; 2],
+        #[values(true, false)] has_warmup: bool,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_type = BarType::from(format!("{}-{step}-LAST-INTERNAL", instrument.id()).as_str());
+        let [warmup, start] = times.map(utc_nanos);
+        // A fresh start keeps the grid of its own start date
+        let close = utc_nanos(closes[usize::from(!has_warmup)]);
+        let (bars, record) = recording_handler();
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            |_: Bar| {},
+            true,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            nautilus_core::datetime::get_timezone(zone).unwrap(),
+            0,
+            false,
+        );
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+        rc.borrow_mut().set_aggregator_weak(Rc::downgrade(&rc));
+        let price = Price::from("100.00");
+        let size = Quantity::from(2);
+
+        if has_warmup {
+            rc.borrow_mut()
+                .set_historical_mode(true, Box::new(|_: Bar| {}));
+            rc.borrow_mut().update(price, size, warmup);
+        }
+        rc.borrow_mut().set_historical_mode(false, Box::new(record));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(start);
+        rc.borrow_mut()
+            .set_clock(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        rc.borrow_mut().update(price, size, start);
+        advance_and_fire(&clock, close);
+
+        let volume = Quantity::from(if has_warmup { 4 } else { 2 });
+        assert_eq!(
+            *bars.lock(),
+            [Bar::new(
+                bar_type, price, price, price, price, volume, close, close
+            )]
+        );
+    }
+
+    #[rstest]
+    fn test_time_bar_boundary_tick_rejects_obsolete_calendar_callback(equity_aapl: Equity) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let spec = BarSpecification::new(1, BarAggregation::Month, PriceType::Last);
         let bar_type = BarType::new(instrument.id(), spec, AggregationSource::Internal);
@@ -6906,23 +8103,31 @@ mod tests {
 
         let boxed: Box<dyn BarAggregator> = Box::new(aggregator);
         let rc = Rc::new(RefCell::new(boxed));
+        rc.borrow_mut().set_is_running(true);
         rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
         let first = Price::from("100.00");
         let boundary = Price::from("101.00");
         let size = Quantity::from(1);
         rc.borrow_mut().update(first, size, start);
         let events = clock.borrow_mut().advance_time(close, true);
-        let [mut timer]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
-        timer.event.ts_event = close + DurationNanos::new(alert_delay);
+        let [timer]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
         let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{bar_type}");
 
-        // Simulate a timer worker exposing its successor before the queued close runs
-        clock
-            .borrow_mut()
-            .set_time_alert_ns(&timer_name, next_close, None, None)
-            .unwrap();
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(next_close));
+        assert!(
+            rc.borrow()
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .unwrap()
+                .closes_before_data(close, &timer.callback, &|_| false)
+        );
+
         rc.borrow_mut().update(boundary, size, close);
+        let first_bar = Bar::new(bar_type, first, first, first, first, size, close, close);
+        assert_eq!(*bars.lock(), [first_bar]);
         timer.run();
+        assert_eq!(*bars.lock(), [first_bar]);
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(next_close));
         advance_and_fire(&clock, next_close);
 
         let expected = [
@@ -11249,7 +12454,7 @@ mod tests {
     const APR_01_2024: u64 = 1_711_929_600_000_000_000;
 
     #[rstest]
-    fn test_time_bar_month_alert_rescheduled_after_month_without_updates(equity_aapl: Equity) {
+    fn test_time_bar_month_timer_continues_without_updates(equity_aapl: Equity) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let bar_spec = BarSpecification::new(1, BarAggregation::Month, PriceType::Last);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -11274,7 +12479,7 @@ mod tests {
         // February has no updates, so no bar is built at March 1
         advance_and_fire(&clock, UnixNanos::from(MAR_01_2024));
         assert_eq!(handler.lock().len(), 1);
-        let next_alert = clock.borrow().next_time_ns(&timer_name);
+        let next_close = clock.borrow().next_time_ns(&timer_name);
 
         rc.borrow_mut().update(
             Price::from("101.00"),
@@ -11288,11 +12493,11 @@ mod tests {
         assert_eq!(bars[1].close, Price::from("101.00"));
         assert_eq!(bars[1].ts_event, UnixNanos::from(MAR_01_2024));
         assert_eq!(bars[1].ts_init, UnixNanos::from(APR_01_2024));
-        assert_eq!(next_alert, Some(UnixNanos::from(APR_01_2024)));
+        assert_eq!(next_close, Some(UnixNanos::from(APR_01_2024)));
     }
 
     #[rstest]
-    fn test_time_bar_month_alert_rescheduled_when_first_month_has_no_data(equity_aapl: Equity) {
+    fn test_time_bar_month_timer_continues_without_initial_data(equity_aapl: Equity) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let bar_spec = BarSpecification::new(1, BarAggregation::Month, PriceType::Last);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -11306,10 +12511,10 @@ mod tests {
         );
         let timer_name = format!("TIME_BAR_{}", rc.borrow().bar_type());
 
-        // No data before the first alert, so the builder is not initialized
+        // No data before the first close, so the builder is not initialized
         advance_and_fire(&clock, UnixNanos::from(FEB_01_2024));
         assert_eq!(handler.lock().len(), 0);
-        let next_alert = clock.borrow().next_time_ns(&timer_name);
+        let next_close = clock.borrow().next_time_ns(&timer_name);
 
         rc.borrow_mut().update(
             Price::from("100.00"),
@@ -11323,7 +12528,7 @@ mod tests {
         assert_eq!(bars[0].close, Price::from("100.00"));
         assert_eq!(bars[0].ts_event, UnixNanos::from(FEB_01_2024));
         assert_eq!(bars[0].ts_init, UnixNanos::from(MAR_01_2024));
-        assert_eq!(next_alert, Some(UnixNanos::from(MAR_01_2024)));
+        assert_eq!(next_close, Some(UnixNanos::from(MAR_01_2024)));
     }
 
     #[rstest]
@@ -11428,6 +12633,119 @@ mod tests {
         assert_eq!(bars[1].ts_init, secs(180));
     }
 
+    #[rstest]
+    #[case::utc_day(
+        BarAggregation::Day, "UTC", "2024-01-15T12:00:00Z",
+        ["2024-01-15T00:00:00Z", "2024-01-16T00:00:00Z", "2024-01-17T00:00:00Z", "2024-01-18T00:00:00Z"],
+        "2024-01-19T00:00:00Z",
+    )]
+    #[case::utc_month(
+        BarAggregation::Month, "UTC", "2024-01-15T12:00:00Z",
+        ["2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", "2024-03-01T00:00:00Z", "2024-04-01T00:00:00Z"],
+        "2024-05-01T00:00:00Z",
+    )]
+    #[case::utc_year(
+        BarAggregation::Year, "UTC", "2024-01-15T12:00:00Z",
+        ["2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z"],
+        "2028-01-01T00:00:00Z",
+    )]
+    #[case::new_york_day_across_fall_back(
+        BarAggregation::Day, "America/New_York", "2026-10-30T16:00:00Z",
+        ["2026-10-30T04:00:00Z", "2026-10-31T04:00:00Z", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z"],
+        "2026-11-03T05:00:00Z",
+    )]
+    #[case::new_york_month_across_fall_back(
+        BarAggregation::Month, "America/New_York", "2026-10-15T16:00:00Z",
+        ["2026-10-01T04:00:00Z", "2026-11-01T04:00:00Z", "2026-12-01T05:00:00Z", "2027-01-01T05:00:00Z"],
+        "2027-02-01T05:00:00Z",
+    )]
+    fn test_time_bar_calendar_periods_all_close_in_one_advance(
+        equity_aapl: Equity,
+        #[case] aggregation: BarAggregation,
+        #[case] zone: &str,
+        #[case] now: &str,
+        #[case] boundaries: [&str; 4],
+        #[case] expected_next_close: &str,
+    ) {
+        let utc_nanos = |time: &str| UnixNanos::from(time.parse::<jiff::Timestamp>().unwrap());
+        let bar_type = BarType::new(
+            equity_aapl.id(),
+            BarSpecification::new(1, aggregation, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(utc_nanos(now));
+        let (bars, record) = recording_handler();
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision(),
+            equity_aapl.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            true,
+            false,
+            BarIntervalType::LeftOpen,
+            None,
+            nautilus_core::datetime::get_timezone(zone).unwrap(),
+            0,
+            false,
+        );
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{bar_type}");
+
+        for (i, price) in ["100.00", "103.00", "99.00", "101.00"]
+            .into_iter()
+            .enumerate()
+        {
+            rc.borrow_mut().update(
+                Price::from(price),
+                Quantity::from(2),
+                utc_nanos(now) + DurationNanos::from_secs(i as u64),
+            );
+        }
+        advance_and_fire(&clock, utc_nanos(boundaries[3]));
+
+        let close = Price::from("101.00");
+        let expected = [
+            Bar::new(
+                bar_type,
+                Price::from("100.00"),
+                Price::from("103.00"),
+                Price::from("99.00"),
+                close,
+                Quantity::from(8),
+                utc_nanos(boundaries[0]),
+                utc_nanos(boundaries[1]),
+            ),
+            Bar::new(
+                bar_type,
+                close,
+                close,
+                close,
+                close,
+                Quantity::zero(equity_aapl.size_precision()),
+                utc_nanos(boundaries[1]),
+                utc_nanos(boundaries[2]),
+            ),
+            Bar::new(
+                bar_type,
+                close,
+                close,
+                close,
+                close,
+                Quantity::zero(equity_aapl.size_precision()),
+                utc_nanos(boundaries[2]),
+                utc_nanos(boundaries[3]),
+            ),
+        ];
+        assert_eq!(*bars.lock(), expected);
+        assert_eq!(
+            clock.borrow().next_time_ns(&timer_name),
+            Some(utc_nanos(expected_next_close))
+        );
+    }
+
     // Starts the timer with timestamp_on_close=false so ts_event is the bar open
     #[expect(clippy::type_complexity)]
     fn start_time_bar_aggregator(
@@ -11461,7 +12779,6 @@ mod tests {
 
     fn advance_and_fire(clock: &Rc<RefCell<VirtualClock>>, to: UnixNanos) {
         let events = clock.borrow_mut().advance_time(to, true);
-        // Release the clock borrow before month/year handlers reschedule their alerts
         let handlers = clock.borrow().match_handlers(events);
         for handler in handlers {
             handler.run();

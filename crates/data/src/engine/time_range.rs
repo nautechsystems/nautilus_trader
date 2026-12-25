@@ -56,6 +56,8 @@ struct DefaultTimeRangeGenerator {
     iteration_index: usize,
     duration_index: usize,
     last_duration_ns: DurationNanos,
+    // The end of the last window yielded, which for `point_data` is the one point it queries
+    last_window_end_ns: UnixNanos,
     stopped: bool,
 }
 
@@ -88,6 +90,7 @@ impl DataEngine {
         req: RequestCommand,
     ) -> anyhow::Result<()> {
         let request_id = *req.request_id();
+        self.cap_request_history(&request_id);
         let (start_dt, end_dt, start_ns, end_ns) = self.bound_time_range_pipeline_dates(&req)?;
         let ts_init = self.clock.borrow().timestamp_ns();
         let parent =
@@ -332,6 +335,8 @@ impl DataEngine {
             return;
         };
 
+        self.record_response_history(&state, resp);
+
         match resp {
             DataResponse::Quotes(r) => {
                 for quote in r.data.iter() {
@@ -358,6 +363,14 @@ impl DataEngine {
         };
         self.time_range_pipeline_parent_request_id
             .retain(|_, p_id| *p_id != parent_id);
+
+        // The durations can run out before the end, which leaves the rest unrequested
+        if let Some(aggregation) = self.request_bar_aggregations.get_mut(&parent_id) {
+            aggregation.end_ns = aggregation
+                .end_ns
+                .min(Some(state.generator.last_window_end_ns));
+        }
+
         if matches!(state.parent, RequestCommand::Join(_)) && state.last_response.is_none() {
             self.process_response_envelope(DataResponseEnvelope::terminal(parent_id, None));
             return;
@@ -402,6 +415,7 @@ impl DefaultTimeRangeGenerator {
             iteration_index: 0,
             duration_index: 0,
             last_duration_ns: DurationNanos::ZERO,
+            last_window_end_ns: start_ns,
             stopped: false,
         })
     }
@@ -461,6 +475,8 @@ impl DefaultTimeRangeGenerator {
             request_end_ns
         };
 
+        self.last_window_end_ns = end_ns;
+
         Some(TimeRangeWindow {
             start_ns: request_start_ns,
             end_ns,
@@ -472,7 +488,7 @@ impl DefaultTimeRangeGenerator {
     }
 }
 
-fn time_range_request_dates(
+pub(super) fn time_range_request_dates(
     req: &RequestCommand,
 ) -> (Option<jiff::Timestamp>, Option<jiff::Timestamp>) {
     match req {
