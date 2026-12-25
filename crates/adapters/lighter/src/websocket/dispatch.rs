@@ -2929,12 +2929,12 @@ impl WsDispatchState {
     /// `OrderAccepted` for a locally submitted order before the typed
     /// WebSocket path receives a cancel, fill, or open frame. Marking here
     /// keeps that later typed path from synthesizing a second `OrderAccepted`.
+    /// A `PendingCancel` report is excluded because reconciliation emits nothing for it.
     pub(crate) fn seed_accepted_from_report(&self, report: &OrderStatusReport) {
         if !matches!(
             report.order_status,
             OrderStatus::Submitted
                 | OrderStatus::PendingUpdate
-                | OrderStatus::PendingCancel
                 | OrderStatus::Accepted
                 | OrderStatus::Triggered
                 | OrderStatus::PartiallyFilled
@@ -5508,7 +5508,6 @@ mod tests {
     #[rstest]
     #[case::submitted(OrderStatus::Submitted)]
     #[case::pending_update(OrderStatus::PendingUpdate)]
-    #[case::pending_cancel(OrderStatus::PendingCancel)]
     #[case::accepted(OrderStatus::Accepted)]
     #[case::triggered(OrderStatus::Triggered)]
     #[case::partially_filled(OrderStatus::PartiallyFilled)]

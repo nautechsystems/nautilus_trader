@@ -2116,6 +2116,9 @@ impl ExecutionClient for LighterExecutionClient {
             })
             .inspect_err(|e| self.deny_cancel_commands(std::slice::from_ref(&cmd), e))?;
 
+        // Planning first keeps a group sent between these calls from losing one leg
+        let plan = self.prepare_cancel_order_plan(&cmd);
+
         if let Some(plans) = self.prepare_oco_cancel_plans(&cmd) {
             let context = self.fanout_dispatch_context(credential).inspect_err(|e| {
                 self.deny_cancel_commands(std::slice::from_ref(&cmd), e);
@@ -2146,27 +2149,40 @@ impl ExecutionClient for LighterExecutionClient {
             return Ok(());
         }
 
-        self.dispatch_signed_cancel_order(&cmd, credential);
+        self.dispatch_signed_cancel_order(&cmd, plan, credential);
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        // Keep cancel-all scoped to the orders selected from the strategy cache
-        let cancels: Vec<_> = self
-            .core
-            .cache()
-            .orders_open(
-                None,
-                Some(&cmd.instrument_id),
-                None,
-                Some(&self.core.account_id),
-                cmd.order_side,
-            )
+        let cache = self.core.cache();
+        let account_id = Some(&self.core.account_id);
+        let instrument_id = Some(&cmd.instrument_id);
+
+        let submitted_local = cache
+            .orders_active_local(None, instrument_id, None, None, cmd.order_side)
             .into_iter()
+            .filter(|order| {
+                self.dispatch
+                    .order_identities
+                    .contains_key(&order.client_order_id())
+            });
+
+        let mut seen = AHashSet::new();
+
+        // Keep cancel-all scoped to the orders selected from the strategy cache.
+        // The venue can receive an order before the cache applies `OrderSubmitted` or `OrderAccepted`.
+        let cancels: Vec<_> = cache
+            .orders_open(None, instrument_id, None, account_id, cmd.order_side)
+            .into_iter()
+            .chain(cache.orders_inflight(None, instrument_id, None, account_id, cmd.order_side))
+            .chain(submitted_local)
+            .filter(|order| seen.insert(order.client_order_id()))
             .map(|order| {
                 cancel_order_from_cancel_all(&cmd, order.client_order_id(), order.strategy_id())
             })
             .collect();
+
+        drop(cache);
 
         if cancels.is_empty() {
             return Ok(());

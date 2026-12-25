@@ -229,6 +229,9 @@ Released on TBD (UTC).
 - Fixed Lighter duplicate fills and lost venue trade IDs and fees for orders filled during mass-status collection
 - Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
 - Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
+- Fixed Lighter cancels and cancel-all not reaching orders before `OrderAccepted`, including during taker delays
+- Fixed Lighter order books staying silent for a second consumer after the venue rejected the first subscribe
+- Fixed Lighter WebSocket subscribe calls hanging at the venue subscription limit
 - Fixed OKX rejected reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed OKX algo orders binding to invalid or mismatched submit acknowledgments
 - Fixed OKX startup reporting flat positions for instrument types the client did not query

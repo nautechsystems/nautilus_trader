@@ -758,15 +758,15 @@ impl LighterWebSocketClient {
             .subscribe_order_book_stream(market_index, &session)
             .await
         {
-            let _ = self
-                .send_cmd_on_session(
-                    HandlerCommand::SetBookDeltasSub {
-                        market_index,
-                        subscribed: false,
-                    },
-                    &session,
-                )
-                .await;
+            self.release_book_consumer(
+                HandlerCommand::SetBookDeltasSub {
+                    market_index,
+                    subscribed: false,
+                },
+                market_index,
+                &session,
+            )
+            .await;
 
             return Err(e);
         }
@@ -818,15 +818,15 @@ impl LighterWebSocketClient {
             .subscribe_order_book_stream(market_index, &session)
             .await
         {
-            let _ = self
-                .send_cmd_on_session(
-                    HandlerCommand::SetDepthSub {
-                        market_index,
-                        subscribed: false,
-                    },
-                    &session,
-                )
-                .await;
+            self.release_book_consumer(
+                HandlerCommand::SetDepthSub {
+                    market_index,
+                    subscribed: false,
+                },
+                market_index,
+                &session,
+            )
+            .await;
 
             return Err(e);
         }
@@ -1395,6 +1395,24 @@ impl LighterWebSocketClient {
             Some(session),
         )
         .await
+    }
+
+    async fn release_book_consumer(
+        &self,
+        release: HandlerCommand,
+        market_index: i64,
+        session: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    ) {
+        // The handler ignores the subscribe when no other consumer needs the refused book
+        let subscribe = HandlerCommand::Subscribe {
+            channel: LighterWsChannel::OrderBook(market_index),
+            auth: None,
+            response_tx: None,
+        };
+
+        for command in [release, subscribe] {
+            let _ = self.send_cmd_on_session(command, session).await;
+        }
     }
 
     async fn unsubscribe_order_book_stream(&self, market_index: i64) -> Result<(), LighterWsError> {
@@ -2010,6 +2028,71 @@ mod tests {
         assert_eq!(args.channel, channel);
         assert!(args.auth.is_none());
         assert_eq!(args.generation, 1);
+    }
+
+    #[rstest]
+    #[case::deltas(false)]
+    #[case::depth(true)]
+    #[tokio::test]
+    async fn refused_book_consumer_is_cleared_before_resubscribe(#[case] depth: bool) {
+        let client = LighterWebSocketClient::new(
+            Some("wss://example/test".to_string()),
+            LighterEnvironment::Testnet,
+            registry_with(0, "ETH", LighterProductType::Perp),
+            TransportBackend::default(),
+            30,
+            Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
+            None,
+        );
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = cmd_tx;
+        let subscriber = client.clone();
+        let instrument_id = InstrumentId::from("ETH-PERP.LIGHTER");
+
+        let subscribe = tokio::spawn(async move {
+            if depth {
+                subscriber.subscribe_book_depth(instrument_id).await
+            } else {
+                subscriber.subscribe_book(instrument_id).await
+            }
+        });
+
+        let _registered = cmd_rx.recv().await.unwrap();
+
+        let Some(HandlerCommand::Subscribe {
+            response_tx: Some(response_tx),
+            ..
+        }) = cmd_rx.recv().await
+        else {
+            panic!("expected subscribe command with venue result sender");
+        };
+
+        response_tx.send(Err("refused".to_string())).unwrap();
+        let error = subscribe.await.unwrap().unwrap_err();
+        let cleared = cmd_rx.try_recv().unwrap();
+        let resubscribe = cmd_rx.try_recv().unwrap();
+
+        assert_eq!(error.to_string(), "client error: refused");
+        assert!(match cleared {
+            HandlerCommand::SetDepthSub {
+                market_index: 0,
+                subscribed: false,
+            } => depth,
+            HandlerCommand::SetBookDeltasSub {
+                market_index: 0,
+                subscribed: false,
+            } => !depth,
+            _ => false,
+        });
+        assert!(matches!(
+            resubscribe,
+            HandlerCommand::Subscribe {
+                channel: LighterWsChannel::OrderBook(0),
+                auth: None,
+                response_tx: None,
+            }
+        ));
     }
 
     #[rstest]

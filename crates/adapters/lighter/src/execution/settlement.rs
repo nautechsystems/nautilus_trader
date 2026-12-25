@@ -48,7 +48,7 @@ use nautilus_model::{
     orders::Order,
     position::{Position, PositionReplayEvent},
     reports::{FillReport, OrderStatusReport},
-    types::{Price, Quantity},
+    types::Price,
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -790,7 +790,6 @@ impl SettlementEvidence {
         for fill in missing_fills {
             let mut accepted = order_reports[&fill.venue_order_id].clone();
             accepted.order_status = OrderStatus::Accepted;
-            accepted.filled_qty = Quantity::zero(accepted.filled_qty.precision);
             accepted.ts_last = accepted.ts_accepted;
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(accepted),
@@ -1240,7 +1239,7 @@ mod tests {
         instruments::stubs::binary_option,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         reports::{ExecutionMassStatus, PositionStatusReport},
-        types::{AccountBalance, Currency, Money},
+        types::{AccountBalance, Currency, Money, Quantity},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -3028,13 +3027,31 @@ mod tests {
         let mut orders = Vec::new();
         let mut trades = Vec::new();
 
-        for (id, sell, price, ts) in [
-            (101, false, "0.200", start + 1_000),
-            (102, true, "0.400", start + 2_000),
-            (103, false, "0.600", start + 3_000),
+        for (id, sell, price, ts, fills) in [
+            (
+                101,
+                false,
+                "0.200",
+                start + 1_000,
+                &[(101, "1.000", "0.000")][..],
+            ),
+            (
+                102,
+                true,
+                "0.400",
+                start + 2_000,
+                &[(102, "1.000", "1.000")],
+            ),
+            (
+                103,
+                false,
+                "0.600",
+                start + 3_000,
+                &[(103, "0.400", "0.000"), (104, "0.600", "0.400")],
+            ),
         ]
         .into_iter()
-        .filter(|(id, _, _, _)| complete || *id == 103)
+        .filter(|(id, ..)| complete || *id == 103)
         {
             let mut order = order_fixture["orders"][0].clone();
             order["order_index"] = json!(id);
@@ -3057,25 +3074,28 @@ mod tests {
             order["updated_at"] = json!(ts);
             orders.push(order);
 
-            let mut trade = trade_fixture["trades"][0].clone();
-            trade["trade_id"] = json!(id);
-            trade["trade_id_str"] = json!(id.to_string());
-            trade["market_id"] = json!(market_id);
-            trade["market_symbol"] = json!("EXAMPLE-A");
-            trade["timestamp"] = json!(ts);
-            trade["size"] = json!("1.000");
-            trade["price"] = json!(price);
-            trade["usd_amount"] = json!(price);
-            trade["is_maker_ask"] = json!(sell);
-            trade["taker_fee"] = json!(0);
-            trade["maker_position_size_before"] = json!(if sell { "1.000" } else { "0.000" });
-            trade["ask_account_id"] = json!(if sell { TEST_ACCOUNT_INDEX_I64 } else { 20 });
-            trade["bid_account_id"] = json!(if sell { 20 } else { TEST_ACCOUNT_INDEX_I64 });
-            trade["ask_client_id_str"] = json!("0");
-            trade["bid_client_id_str"] = json!("0");
-            trade[if sell { "ask_id" } else { "bid_id" }] = json!(id);
-            trade[if sell { "ask_id_str" } else { "bid_id_str" }] = json!(id.to_string());
-            trades.push(trade);
+            for (trade_id, size, position_before) in fills {
+                let mut trade = trade_fixture["trades"][0].clone();
+                trade["trade_id"] = json!(trade_id);
+                trade["trade_id_str"] = json!(trade_id.to_string());
+                trade["market_id"] = json!(market_id);
+                trade["market_symbol"] = json!("EXAMPLE-A");
+                trade["timestamp"] = json!(ts);
+                trade["size"] = json!(size);
+                trade["price"] = json!(price);
+                trade["usd_amount"] =
+                    json!(price.parse::<Decimal>().unwrap() * size.parse::<Decimal>().unwrap());
+                trade["is_maker_ask"] = json!(sell);
+                trade["taker_fee"] = json!(0);
+                trade["maker_position_size_before"] = json!(position_before);
+                trade["ask_account_id"] = json!(if sell { TEST_ACCOUNT_INDEX_I64 } else { 20 });
+                trade["bid_account_id"] = json!(if sell { 20 } else { TEST_ACCOUNT_INDEX_I64 });
+                trade["ask_client_id_str"] = json!("0");
+                trade["bid_client_id_str"] = json!("0");
+                trade[if sell { "ask_id" } else { "bid_id" }] = json!(id);
+                trade[if sell { "ask_id_str" } else { "bid_id_str" }] = json!(id.to_string());
+                trades.push(trade);
+            }
         }
 
         let mut payout = trade_fixture["trades"][1].clone();
@@ -3149,9 +3169,9 @@ mod tests {
         };
 
         let expected_trade_ids = if complete {
-            &["101", "102", "103"][..]
+            &["101", "102", "103", "104"][..]
         } else {
-            &["103"][..]
+            &["103", "104"][..]
         };
 
         assert_eq!(
@@ -3200,12 +3220,43 @@ mod tests {
             None,
         );
 
+        let mut replayed_qtys = Vec::new();
+
         while let Ok(event) = execution_rx.try_recv() {
             if let ExecutionEvent::Report(report) = event {
+                if let ExecutionReport::OrderWithFills(order, fills) = &report {
+                    replayed_qtys.push((order.filled_qty, fills[0].last_qty));
+                }
+
                 engine.reconcile_execution_report(&report);
             }
         }
 
+        let applied_trade_ids: BTreeSet<_> = cache
+            .borrow()
+            .orders(None, Some(&id), None, None, None)
+            .iter()
+            .flat_map(|order| order.trade_ids().into_iter().copied().collect::<Vec<_>>())
+            .collect();
+
+        assert_eq!(
+            replayed_qtys,
+            [
+                ("1.000", "1.000"),
+                ("1.000", "1.000"),
+                ("1.000", "0.400"),
+                ("1.000", "0.600"),
+            ]
+            .map(|(filled_qty, last_qty)| (Quantity::from(filled_qty), Quantity::from(last_qty)))
+        );
+        assert_eq!(
+            applied_trade_ids,
+            expected_trade_ids
+                .iter()
+                .copied()
+                .map(TradeId::from)
+                .collect(),
+        );
         assert!(pending.is_applied(&cache.borrow(), client.core.account_id));
         assert_eq!(pending.payout, Decimal::ONE);
         let settled = settle_instrument_close(&mut cache.borrow_mut(), pending.close).unwrap();
