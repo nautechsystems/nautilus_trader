@@ -272,6 +272,7 @@ Released on TBD (UTC).
 - Added sequence-based comparisons to the Polymarket live book stress harness
 - Improved adapter loopback test stability under paused time (#5998), thanks @faysou
 - Refined live execution in-flight command tracking, external order handling, and fill adjustment
+- Refined `LiveNode` position fill reconciliation, startup abort draining, and report client order ID lookup
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
 - Optimized order book snapshot export, market-by-order deletion, and price grouping

@@ -114,8 +114,6 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, datetime::secs_to_nanos_unchecked};
 use nautilus_execution::client::ExecutionClientAdapter;
-#[cfg(test)]
-use nautilus_model::reports::OrderStatusReport;
 use nautilus_model::{
     events::OrderEventAny,
     identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
@@ -302,14 +300,7 @@ impl LiveNode {
         let kernel = NautilusKernel::new(name, config.clone())?;
         Self::register_configured_controller(&kernel, &config)?;
 
-        let exec_manager_config =
-            ExecutionManagerConfig::from(&config.exec_engine).with_trader_id(config.trader_id);
-
-        let exec_manager = ExecutionManager::new(
-            kernel.clock.clone(),
-            kernel.cache.clone(),
-            exec_manager_config,
-        )?;
+        let exec_manager = Self::create_exec_manager(&kernel, &config)?;
 
         let node = Self::from_parts(
             kernel,
@@ -352,6 +343,22 @@ impl LiveNode {
                 controller.controller_path
             );
         }
+    }
+
+    fn create_exec_manager(
+        kernel: &NautilusKernel,
+        config: &LiveNodeConfig,
+    ) -> anyhow::Result<ExecutionManager> {
+        let exec_manager_config =
+            ExecutionManagerConfig::from(&config.exec_engine).with_trader_id(config.trader_id);
+
+        let exec_manager = ExecutionManager::new(
+            kernel.clock.clone(),
+            kernel.cache.clone(),
+            exec_manager_config,
+        )?;
+
+        Ok(exec_manager)
     }
 
     pub(crate) fn acquire_process() -> anyhow::Result<Rc<ProcessOwner>> {
@@ -1378,19 +1385,8 @@ impl LiveNode {
         let inflight_interval =
             Duration::from_millis(u64::from(exec_config.inflight_check_interval_ms));
 
-        let open_interval = exec_config
-            .open_check_interval_secs
-            .filter(|&s| s > 0.0)
-            .map_or(Duration::ZERO, |secs| {
-                Duration::from_nanos(secs_to_nanos_unchecked(secs))
-            });
-
-        let position_interval = exec_config
-            .position_check_interval_secs
-            .filter(|&s| s > 0.0)
-            .map_or(Duration::ZERO, |secs| {
-                Duration::from_nanos(secs_to_nanos_unchecked(secs))
-            });
+        let open_interval = check_interval_from_secs(exec_config.open_check_interval_secs);
+        let position_interval = check_interval_from_secs(exec_config.position_check_interval_secs);
 
         let has_clients = !self
             .kernel
@@ -1408,7 +1404,7 @@ impl LiveNode {
         // startup reconciliation has already completed above, and this delay offsets
         // the first periodic tick to let the system stabilize before continuous checks
         // begin.
-        let startup_delay = if self.config.exec_engine.reconciliation {
+        let startup_delay = if exec_config.reconciliation {
             Duration::from_secs_f64(exec_config.reconciliation_startup_delay_secs)
         } else {
             Duration::ZERO
@@ -2446,7 +2442,7 @@ impl LiveNode {
         let mut settle_callbacks = true;
 
         loop {
-            tokio::select! {
+            let event = tokio::select! {
                 biased;
 
                 () = wait_for_shutdown_deadline(deadline) => break,
@@ -2454,28 +2450,22 @@ impl LiveNode {
                     settle_callbacks = drain_callbacks().await?;
                     continue;
                 }
-                Some(message) = receivers.time_evt.recv() => {
-                    let _ = AsyncRunner::handle_time_event(message);
-                }
-                Some(event) = receivers.system_evt.recv() => {
-                    event.dispatch(|event| self.process_system_event(event));
-                }
+                Some(message) = receivers.time_evt.recv() => PendingRunnerEvent::TimeEvent(message),
+                Some(event) = receivers.system_evt.recv() => PendingRunnerEvent::SystemEvent(event),
                 Some(command) = receivers.system_cmd.recv() => {
-                    command.dispatch(|command| self.process_system_command(command));
+                    PendingRunnerEvent::SystemCommand(command)
                 }
-                Some(event) = receivers.exec_evt.recv() => {
-                    event.dispatch(|event| self.process_exec_event(event));
-                }
+                Some(event) = receivers.exec_evt.recv() => PendingRunnerEvent::ExecEvent(event),
                 Some(command) = receivers.exec_cmd.recv() => {
-                    self.process_exec_command(command);
+                    PendingRunnerEvent::ExecCommand(command)
                 }
-                Some(event) = receivers.data_evt.recv() => {
-                    AsyncRunner::dispatch_data_event(event);
-                }
+                Some(event) = receivers.data_evt.recv() => PendingRunnerEvent::DataEvent(event),
                 Some(command) = receivers.data_cmd.recv() => {
-                    AsyncRunner::handle_data_command(command);
+                    PendingRunnerEvent::DataCommand(command)
                 }
-            }
+            };
+
+            self.process_runner_event(event);
             processed += 1;
             settle_callbacks = true;
         }
@@ -2790,26 +2780,31 @@ impl LiveNode {
     fn order_report_client_order_id(&self, report: &ExecutionReport) -> Option<ClientOrderId> {
         let cache = self.kernel.cache.borrow();
 
-        match report {
+        let (client_order_id, venue_order_id, account_id, instrument_id) = match report {
             ExecutionReport::Order(order_report)
-            | ExecutionReport::OrderWithFills(order_report, _) => cache
-                .runtime_report_client_order_id(
-                    order_report.client_order_id,
-                    order_report.venue_order_id,
-                    order_report.account_id,
-                    order_report.instrument_id,
-                )
-                .or_else(|| cache.client_order_id(&order_report.venue_order_id).copied()),
-            ExecutionReport::Fill(fill_report) => cache
-                .runtime_report_client_order_id(
-                    fill_report.client_order_id,
-                    fill_report.venue_order_id,
-                    fill_report.account_id,
-                    fill_report.instrument_id,
-                )
-                .or_else(|| cache.client_order_id(&fill_report.venue_order_id).copied()),
-            _ => None,
-        }
+            | ExecutionReport::OrderWithFills(order_report, _) => (
+                order_report.client_order_id,
+                order_report.venue_order_id,
+                order_report.account_id,
+                order_report.instrument_id,
+            ),
+            ExecutionReport::Fill(fill_report) => (
+                fill_report.client_order_id,
+                fill_report.venue_order_id,
+                fill_report.account_id,
+                fill_report.instrument_id,
+            ),
+            _ => return None,
+        };
+
+        cache
+            .runtime_report_client_order_id(
+                client_order_id,
+                venue_order_id,
+                account_id,
+                instrument_id,
+            )
+            .or_else(|| cache.client_order_id(&venue_order_id).copied())
     }
 
     fn observe_exec_command_before_dispatch(&mut self, cmd: &TradingCommand) {
@@ -3157,10 +3152,6 @@ impl LiveNode {
             .borrow_mut()
             .add_exec_algorithm(exec_algorithm)
     }
-
-    // Runs reconciliation sub-checks, each gated by its own interval.
-    // Continuous checks only schedule venue work; they do not await venue I/O
-    // in the event loop.
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3183,6 +3174,14 @@ impl Drop for ProcessOwner {
     fn drop(&mut self) {
         NODE_PROCESS_OWNED.store(false, Ordering::Release);
     }
+}
+
+fn check_interval_from_secs(interval_secs: Option<f64>) -> Duration {
+    interval_secs
+        .filter(|&secs| secs > 0.0)
+        .map_or(Duration::ZERO, |secs| {
+            Duration::from_nanos(secs_to_nanos_unchecked(secs))
+        })
 }
 
 async fn drain_runner_callbacks(
@@ -3757,7 +3756,7 @@ mod tests {
             Order, OrderAny, OrderList, OrderTestBuilder,
             stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
         },
-        reports::{FillReport, PositionStatusReport},
+        reports::{FillReport, OrderStatusReport, PositionStatusReport},
         types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
     };
     use nautilus_trading::{
@@ -10094,6 +10093,122 @@ mod tests {
             advance_clock(Duration::from_secs(5)).await;
             assert_eq!(node.exec_manager.check_open_order_queries().len(), 1);
         }
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_fill_report_confirms_tracked_submission() {
+        let (mut node, order, instrument) =
+            venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved);
+        let client_order_id = order.client_order_id();
+        advance_clock(Duration::from_millis(101)).await;
+        assert_eq!(node.exec_manager.check_inflight_orders().queries.len(), 1);
+
+        let fill_report = FillReport::new(
+            AccountId::from("TEST-001"),
+            instrument.id(),
+            VenueOrderId::from("V-VENUE-EVIDENCE"),
+            TradeId::from("T-VENUE-EVIDENCE"),
+            order.order_side(),
+            order.quantity(),
+            Price::from("100.00"),
+            Money::from("0 USDT"),
+            LiquiditySide::Taker,
+            Some(client_order_id),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
+            fill_report,
+        ))));
+
+        assert_eq!(
+            node.kernel
+                .cache
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            node.exec_manager.recon_check_retry_count(&client_order_id),
+            0
+        );
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_terminal_report_without_client_order_id_clears_command_tracking() {
+        let (mut node, order, _) = venue_evidence_node(SubmissionRecoveryPolicy::ResolveLocally);
+        let client_order_id = order.client_order_id();
+        let account_id = AccountId::from("TEST-001");
+        let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
+        node.process_exec_event(ExecutionEvent::Order(TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        )));
+        node.process_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
+            OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .account_id(account_id)
+                .build(),
+        )));
+        node.exec_manager
+            .register_inflight(client_order_id, UUID4::new());
+        advance_clock(Duration::from_millis(101)).await;
+        assert_eq!(node.exec_manager.check_inflight_orders().queries.len(), 1);
+
+        let report = OrderStatusReport::new(
+            account_id,
+            order.instrument_id(),
+            None,
+            venue_order_id,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            OrderStatus::Filled,
+            order.quantity(),
+            order.quantity(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+        .with_price(order.price().unwrap())
+        .with_avg_px(dec!(100.00));
+        node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+            report,
+        ))));
+
+        assert_eq!(
+            node.kernel
+                .cache
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            node.exec_manager.recon_check_retry_count(&client_order_id),
+            0
+        );
     }
 
     #[rstest]
