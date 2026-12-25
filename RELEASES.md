@@ -269,6 +269,7 @@ Released on TBD (UTC).
 - Fixed Polymarket position operations staying blocked after a Deposit Wallet batch expires (#5967), thanks @imbolc
 - Fixed Polymarket books staying locked when a level changes sides at the same price (#5997), thanks @SoYuCry
 - Fixed Polymarket split, merge, and redeem failing for directional threshold markets (#6012), thanks @Welith
+- Fixed Polymarket startup, order checks, and amendments failing with HTTP 500 on wide trade history requests
 
 ### Internal Improvements
 

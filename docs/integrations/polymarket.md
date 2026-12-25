@@ -2145,6 +2145,24 @@ Mass status caps REST matched quantity using fills already applied in core and a
 pending settlement from creating an inferred fill, with or without a lookback window. Applied fills
 outside the lookback window still contribute to the cap.
 
+#### Trade history scope
+
+The scope of a trade history request sets which wallets it covers:
+
+- **One trade or instrument**: Covers every wallet that shares the API key. A request for one order uses
+  the order's instrument when it is known.
+- **All instruments**, as in a mass status: Covers only the configured `funder` wallet, or the signing
+  address when `funder` is unset. It leaves out trades from other wallets that share the API key.
+
+Open orders cover every wallet on the API key, so reconciliation treats another wallet's orders as follows:
+
+- **Mass status**: Also requests trades for the markets of that wallet's partly filled open orders, over the
+  same window, so those orders keep their fills.
+- **Periodic open-order checks**: Do not detect a missed fill while that wallet's order stays open.
+
+That wallet's other trades and its positions stay out of the mass status. A trade that fills both an open
+and a closed order of that wallet includes both fills.
+
 #### Window bounds and match times
 
 - **Bounds**: Fill report time ranges include both bounds. Mass status with a lookback keeps trades
@@ -2266,6 +2284,12 @@ reconciliation does not apply that order's quantity or commission again.
 Runtime order checks fetch confirmed trade history when the venue's matched quantity exceeds the
 local order's applied fill quantity. Unpaired fill reports retain the normal fill-only path.
 
+If an initial trade history request for a mass status fails, startup stops with the error before applying
+that mass status. The adapter never treats the failure as an empty history. On an HTTP 5xx error, set
+`reconciliation_lookback_mins` on the node's `LiveExecutionEngineConfig`, or reduce it if already set, to
+request less history. The setting applies to every execution client on the node, and a bounded window has
+its own [completeness checks](#completeness-checks).
+
 A commission construction error fails the complete REST report request. Startup returns the error without
 applying a mass status. Periodic and targeted reconciliation defer the affected work. The adapter does not
 drop the failed fill because an order or position report could then recreate its quantity without the
@@ -2274,10 +2298,10 @@ Polymarket commission.
 ### Single-order recovery from trades
 
 `/data/order/{id}` can return live or terminal orders. When it returns no order for a known ID,
-`generate_order_status_report` falls back to `/data/trades` and filters the returned trades by the venue order
-ID. This recovers a cached order whose terminal WebSocket update was missed. In full-history mode, it
-prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false rejection would discard
-fills that already happened at the venue.
+`generate_order_status_report` falls back to `/data/trades` for the order's market and filters the returned
+trades by the venue order ID. This recovers a cached order whose terminal WebSocket update was missed. In
+full-history mode, it prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false
+rejection would discard fills that already happened at the venue.
 
 Only `CONFIRMED` trades contribute to recovered fills. Pending and failed settlement states do
 not. A fill or void still waiting for the engine does not contribute, even when REST reports that

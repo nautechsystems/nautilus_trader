@@ -55,7 +55,8 @@ use super::{
         filter_unsupported_positions, instrument_id_from_market_token,
         normalize_terminal_order_report_quantity, order_status_recovery_status,
         order_status_scope_awaits_application, position_in_report_scope, trade_touches_venue_order,
-        venue_leg_filled_before_and_quantity, without_order_status_pending_trades,
+        trades_params_for_scope, venue_leg_filled_before_and_quantity,
+        without_order_status_pending_trades,
     },
     responses::confirm_modify_replacement,
     settlement::{SettlementRegistry, registry::CollectedFillReports},
@@ -589,11 +590,14 @@ impl PolymarketExecutionClient {
             }
 
             let confirmed_filled = if report.filled_qty > cached_filled {
+                let params =
+                    trades_params_for_scope(&user_address, Some(instrument_id), None, None)?;
+
                 fetch_confirmed_fill_reports(
                     &http_client,
                     &ctx,
                     &token_instruments,
-                    GetTradesParams::default(),
+                    params,
                     FillReportScope::new(Some(instrument_id), Some(venue_order_id))
                         .with_expected_order_side(report.order_side),
                     clock.get_time_ns(),
@@ -857,11 +861,8 @@ impl PolymarketExecutionClient {
         });
 
         let confirmed_fills = if needs_confirmed_fills {
-            match self
-                .http_client
-                .get_trades(GetTradesParams::default())
-                .await
-            {
+            let params = trades_params_for_scope(ctx.user_address, cmd.instrument_id, None, None)?;
+            match self.http_client.get_trades(params).await {
                 Ok(trades) => {
                     let trades = without_order_status_pending_trades(&ctx.settlement, trades);
                     let (fills, _) = build_fill_reports_from_trades(
@@ -1102,11 +1103,14 @@ impl PolymarketReportClient {
             .is_none_or(|report| report.filled_qty > cached_filled);
 
         let trades = if needs_trades {
-            match self
-                .http_client
-                .get_trades(GetTradesParams::default())
-                .await
-            {
+            let params = trades_params_for_scope(
+                &self.user_address,
+                Some(request.instrument_id),
+                None,
+                None,
+            )?;
+
+            match self.http_client.get_trades(params).await {
                 Ok(trades) => trades,
                 Err(e) if report.is_some() => {
                     log::warn!("Failed to fetch confirmed fills for order status report: {e}");
@@ -1270,11 +1274,10 @@ impl PolymarketReportClient {
                 });
 
         let fills = if needs_fills {
-            match self
-                .http_client
-                .get_trades(GetTradesParams::default())
-                .await
-            {
+            let params =
+                trades_params_for_scope(&self.user_address, cmd.instrument_id, None, None)?;
+
+            match self.http_client.get_trades(params).await {
                 Ok(trades) => {
                     let trades = without_order_status_pending_trades(&self.settlement, trades);
                     collect_fill_reports_from_trades(
@@ -1305,11 +1308,11 @@ impl PolymarketReportClient {
         cmd: &GenerateFillReports,
         scope: FillReportScope,
     ) -> anyhow::Result<CollectedFillReports> {
+        let params =
+            trades_params_for_scope(&self.user_address, scope.instrument_id, cmd.start, cmd.end)?;
         let trades = self
             .http_client
-            .get_trades(super::reconciliation::trades_params_for_window(
-                cmd.start, cmd.end,
-            ))
+            .get_trades(params)
             .await
             .context("failed to fetch trades")?;
 
@@ -2154,10 +2157,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut binary = binary_option();
+        binary.id = InstrumentId::from(format!("{}.POLYMARKET", binary.raw_symbol).as_str());
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
-            .add_instrument(InstrumentAny::BinaryOption(binary_option()))
+            .add_instrument(InstrumentAny::BinaryOption(binary))
             .unwrap();
 
         let core = ExecutionClientCore::new(

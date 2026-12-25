@@ -65,9 +65,11 @@ use crate::{
     http::{
         clob::PolymarketClobHttpClient,
         data_api::PolymarketDataApiHttpClient,
+        error::Error,
         models::{DataApiPosition, PolymarketOpenOrder, PolymarketTradeReport},
         query::{GetOrdersParams, GetTradesParams},
     },
+    providers::extract_condition_id,
 };
 
 pub(crate) fn venue_leg_filled_before_and_quantity(
@@ -185,7 +187,7 @@ impl FillContext<'_> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FillReportScope {
-    instrument_id: Option<InstrumentId>,
+    pub(crate) instrument_id: Option<InstrumentId>,
     venue_order_id: Option<VenueOrderId>,
     expected_order_side: Option<OrderSide>,
 }
@@ -1406,10 +1408,18 @@ pub(crate) async fn generate_mass_status(
         build_order_reports_from_orders(&orders, instruments, ctx, None, ts_init, load_ids)?;
 
     let window_end = lookback_start.map(|_| ts_init);
-    let mut trades = http_client
-        .get_trades(trades_params_for_window(lookback_start, window_end))
-        .await
-        .context("failed to fetch trades for mass status")?;
+    let params = trades_params_for_scope(ctx.user_address, None, lookback_start, window_end)?;
+    let trades = fetch_mass_status_trades(http_client, params).await?;
+    let mut trades = include_other_wallet_open_order_trades(
+        http_client,
+        &orders,
+        &order_reports,
+        trades,
+        ctx,
+        lookback_start,
+        window_end,
+    )
+    .await?;
 
     // CLOB `before` covers the whole final second, whose later trades can postdate the orders read
     if let Some(end) = window_end {
@@ -1596,6 +1606,98 @@ pub(crate) async fn generate_mass_status(
     }
 
     Ok(Some(mass_status))
+}
+
+async fn fetch_mass_status_trades(
+    http_client: &PolymarketClobHttpClient,
+    params: GetTradesParams,
+) -> anyhow::Result<Vec<PolymarketTradeReport>> {
+    http_client.get_trades(params).await.map_err(|e| {
+        let context = if matches!(e, Error::Http { status: 500.., .. }) {
+            "failed to fetch trades for mass status; set or reduce reconciliation_lookback_mins to \
+             request less history"
+        } else {
+            "failed to fetch trades for mass status"
+        };
+
+        anyhow::Error::new(e).context(context)
+    })
+}
+
+// Open orders cover the whole API key, but an account-wide trades request covers one wallet
+async fn include_other_wallet_open_order_trades(
+    http_client: &PolymarketClobHttpClient,
+    orders: &[PolymarketOpenOrder],
+    reports: &[OrderStatusReport],
+    mut trades: Vec<PolymarketTradeReport>,
+    ctx: &FillContext<'_>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> anyhow::Result<Vec<PolymarketTradeReport>> {
+    let reported: AHashSet<_> = reports
+        .iter()
+        .map(|report| report.venue_order_id.as_str())
+        .collect();
+    let mut by_market: AHashMap<_, AHashSet<_>> = AHashMap::new();
+
+    for order in orders {
+        let has_fills = !order.size_matched.is_zero()
+            || order
+                .associate_trades
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
+
+        if has_fills
+            && !order.maker_address.eq_ignore_ascii_case(ctx.user_address)
+            && reported.contains(order.id.as_str())
+        {
+            by_market
+                .entry(order.market)
+                .or_default()
+                .insert(order.id.as_str());
+        }
+    }
+
+    if by_market.is_empty() {
+        return Ok(trades);
+    }
+
+    let mut previous: AHashMap<&str, Vec<&PolymarketTradeReport>> = AHashMap::new();
+    for trade in &trades {
+        previous.entry(&trade.id).or_default().push(trade);
+    }
+
+    let mut latest = Vec::new();
+
+    for (market, order_ids) in by_market {
+        let mut params = trades_params_for_window(start, end);
+        params.market = Some(market.to_string());
+        let market_trades = fetch_mass_status_trades(http_client, params).await?;
+        validate_older_trade_copies(&market_trades, &previous)?;
+        let linked_trades: AHashSet<_> = market_trades
+            .iter()
+            .filter(|trade| trade_order_ids(trade).any(|id| order_ids.contains(id)))
+            .map(|trade| trade.id.as_str())
+            .collect();
+        let mut selected = AHashMap::new();
+        for trade in market_trades
+            .iter()
+            .filter(|trade| linked_trades.contains(trade.id.as_str()))
+        {
+            admit_selected_trade(&mut selected, trade)?;
+        }
+
+        latest.extend(market_trades.into_iter().filter(|trade| {
+            previous.contains_key(trade.id.as_str())
+                || trade_order_ids(trade).any(|id| order_ids.contains(id))
+        }));
+    }
+
+    // A trade can settle between the wallet and market requests
+    let latest_ids: AHashSet<_> = latest.iter().map(|trade| trade.id.as_str()).collect();
+    trades.retain(|trade| !latest_ids.contains(trade.id.as_str()));
+    trades.extend(latest);
+    Ok(trades)
 }
 
 pub(crate) async fn wallet_instrument_ids(
@@ -2617,6 +2719,25 @@ fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)>
     }
 
     (qty > Decimal::ZERO).then(|| (qty, value / qty))
+}
+
+pub(crate) fn trades_params_for_scope(
+    user_address: &str,
+    instrument_id: Option<InstrumentId>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> anyhow::Result<GetTradesParams> {
+    let mut params = trades_params_for_window(start, end);
+
+    // The venue fails wide reads without a wallet filter, but that filter drops trades from other
+    // wallets that share the API key
+    if let Some(instrument_id) = instrument_id {
+        params.market = Some(extract_condition_id(&instrument_id)?);
+    } else {
+        params.maker_address = Some(user_address.to_string());
+    }
+
+    Ok(params)
 }
 
 pub(crate) fn trades_params_for_window(

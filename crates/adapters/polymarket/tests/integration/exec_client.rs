@@ -1877,7 +1877,7 @@ async fn test_generate_fill_reports_explicit_target_ignores_load_ids_scope(
         "data": [load_json("http_trade_report.json")],
         "next_cursor": "LTE=",
     }));
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     let mut config = create_test_exec_config(addr);
     config.instrument_config = Some(PolymarketInstrumentProviderConfig {
@@ -1911,6 +1911,7 @@ async fn test_generate_fill_reports_explicit_target_ignores_load_ids_scope(
 
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].instrument_id, instrument_id);
+    assert_market_trades_query(&state).await;
 }
 
 // A resting BUY whose earlier crossing fill beat its limit has fills above its signed size while
@@ -2382,9 +2383,7 @@ async fn test_generate_order_status_reports_recovers_confirmed_rest_fill(
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].order_status, OrderStatus::Filled);
     assert_eq!(reports[0].filled_qty, Quantity::from("10.0000"));
-    let query = state.last_query.lock().await;
-    assert!(!query.contains_key("after"));
-    assert!(!query.contains_key("before"));
+    assert_market_trades_query(&state).await;
 }
 
 #[rstest]
@@ -2526,6 +2525,10 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
     let state = TestServerState::default();
     state.trades_filter_after.store(true, Ordering::Release);
     let mut order = load_json("http_open_orders_page.json")["data"][0].clone();
+    if !session {
+        order["maker_address"] = json!(TEST_SIGNER_ADDRESS);
+    }
+
     order["original_size"] = json!("8.000000");
     order["size_matched"] = json!("4.000000");
     order["side"] = json!(side.to_string());
@@ -2596,8 +2599,16 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
         .unwrap()
         .unwrap();
     let queries = state.trade_queries.lock().await.clone();
+
+    let wallet = if session {
+        order["maker_address"].as_str().unwrap()
+    } else {
+        TEST_SIGNER_ADDRESS
+    };
+
     assert_eq!(queries.len(), if pre_window { 2 } else { 1 });
     assert!(queries[0].contains_key("after"));
+    assert_eq!(queries[0]["maker_address"], wallet);
 
     if pre_window && has_associations {
         assert_eq!(
@@ -2607,6 +2618,7 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
         assert!(!queries[1].contains_key("after"));
         assert!(!queries[1].contains_key("before"));
     } else if pre_window {
+        assert!(!queries[1].contains_key("maker_address"));
         assert_eq!(queries[1]["market"], TEST_CONDITION_ID);
         assert_eq!(queries[1]["after"], (now - 10801).to_string());
         assert_eq!(
@@ -2968,6 +2980,7 @@ async fn test_generate_mass_status_recovers_distinct_maker_legs_once(#[case] bou
     let state = TestServerState::default();
     state.trades_filter_after.store(true, Ordering::Release);
     let mut first = load_json("http_open_orders_page.json")["data"][0].clone();
+    first["maker_address"] = json!(TEST_SIGNER_ADDRESS);
     first["size_matched"] = json!("4.0000");
     first["associate_trades"] = json!(["trade-recovery"]);
     let first_id = first["id"].as_str().unwrap().to_string();
@@ -3055,6 +3068,7 @@ async fn test_generate_mass_status_preserves_cached_closed_lifecycle(
     let state = TestServerState::default();
     state.trades_filter_after.store(true, Ordering::Release);
     let mut order = load_json("http_open_orders_page.json")["data"][0].clone();
+    order["maker_address"] = json!(TEST_SIGNER_ADDRESS);
     order["original_size"] = json!("8.000000");
     order["size_matched"] = json!("6.000000");
     order["created_at"] = json!(now - 10800);
@@ -3498,6 +3512,7 @@ async fn test_generate_mass_status_associated_unsettled_trade_does_not_book_wall
     let state = TestServerState::default();
     state.trades_filter_after.store(true, Ordering::Release);
     let mut order = load_json("http_open_orders_page.json")["data"][0].clone();
+    order["maker_address"] = json!(TEST_SIGNER_ADDRESS);
     order["size_matched"] = json!(if zero_matched { "0.0000" } else { "4.0000" });
     order["associate_trades"] = json!(["trade-recovery"]);
     let venue_order_id = order["id"].as_str().unwrap().to_string();
@@ -3700,6 +3715,268 @@ async fn test_generate_mass_status_lookback_sets_report_window() {
 }
 
 #[rstest]
+#[case::unbounded_server_error(
+    None,
+    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    "failed to fetch trades for mass status; set or reduce reconciliation_lookback_mins to request \
+     less history: HTTP error 500: Internal Server Error"
+)]
+#[case::bounded_server_error(
+    Some(60),
+    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    "failed to fetch trades for mass status; set or reduce reconciliation_lookback_mins to request \
+     less history: HTTP error 500: Internal Server Error"
+)]
+#[case::client_error(
+    None,
+    axum::http::StatusCode::BAD_REQUEST,
+    "failed to fetch trades for mass status: HTTP error 400: Bad Request"
+)]
+#[tokio::test]
+async fn test_generate_mass_status_reports_failed_trades_request(
+    #[case] lookback_mins: Option<u64>,
+    #[case] status: axum::http::StatusCode,
+    #[case] expected: &str,
+) {
+    let state = TestServerState::default();
+    *state.orders_response_override.lock().await = Some(json!({"data": [], "next_cursor": "LTE="}));
+    *state.trades_response_status.lock().await = status;
+    let addr = start_mock_server(state.clone()).await;
+    let (client, _rx, _cache) = create_test_execution_client(addr);
+
+    let error = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap_err();
+
+    let queries = state.trade_queries.lock().await;
+    assert_eq!(format!("{error:#}"), expected);
+    assert_eq!(queries[0]["maker_address"], TEST_SIGNER_ADDRESS);
+}
+
+const OTHER_WALLET_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+const SECOND_ORDER_ID: &str = "0xbbbb000000000000000000000000000000000000000000000000000000000002";
+
+// Returns the open orders of an API key with a partly filled order in the configured wallet and a
+// second order, plus the trades that the wallet and market requests return
+fn api_key_history(second_maker: &str) -> (Value, Value, Value) {
+    let match_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 30;
+    let mut first = load_json("http_open_orders_page.json")["data"][0].clone();
+    first["maker_address"] = json!(TEST_SIGNER_ADDRESS);
+    first["size_matched"] = json!("4.0000");
+    let mut second = first.clone();
+    second["id"] = json!(SECOND_ORDER_ID);
+    second["maker_address"] = json!(second_maker);
+    second["size_matched"] = json!("3.0000");
+
+    let mut wallet_trades =
+        recovery_trades_response(first["id"].as_str().unwrap(), "4.0000", "0.5000");
+    wallet_trades["data"][0]["match_time"] = json!(match_time.to_string());
+    let mut market_trades = wallet_trades.clone();
+
+    for (id, order_id, size) in [
+        ("trade-second", SECOND_ORDER_ID, "3.0000"),
+        ("trade-closed", "0xcccc", "2.0000"),
+    ] {
+        let mut trade = wallet_trades["data"][0].clone();
+        trade["id"] = json!(id);
+        trade["taker_order_id"] = json!(order_id);
+        trade["maker_address"] = json!(second_maker);
+        trade["size"] = json!(size);
+        trade["price"] = json!("0.4000");
+        market_trades["data"].as_array_mut().unwrap().push(trade);
+    }
+
+    let orders = json!({"data": [first, second], "next_cursor": "LTE="});
+    (orders, wallet_trades, market_trades)
+}
+
+async fn generate_api_key_mass_status(
+    state: &TestServerState,
+    lookback_mins: Option<u64>,
+    (orders, wallet_trades, market_trades): (Value, Value, Value),
+    market_status: axum::http::StatusCode,
+) -> anyhow::Result<Option<ExecutionMassStatus>> {
+    *state.orders_response_override.lock().await = Some(orders);
+    *state.trades_response_override.lock().await = Some(wallet_trades);
+    state.trades_response_by_market.lock().await.insert(
+        TEST_CONDITION_ID.to_string(),
+        (market_status, market_trades),
+    );
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    client.on_instrument(cache.borrow().instrument(&instrument_id).unwrap().clone());
+    client.generate_mass_status(lookback_mins).await
+}
+
+#[rstest]
+#[case::full_history(None, "CONFIRMED", "3.0000", json!([]), OrderStatus::PartiallyFilled)]
+#[case::bounded(Some(60), "CONFIRMED", "3.0000", json!([]), OrderStatus::PartiallyFilled)]
+#[case::settles_between_requests(
+    None,
+    "MINED",
+    "3.0000",
+    json!([]),
+    OrderStatus::PartiallyFilled
+)]
+#[case::matched_size_lags(
+    None,
+    "CONFIRMED",
+    "0.0000",
+    json!(["trade-second"]),
+    OrderStatus::Accepted
+)]
+#[tokio::test]
+async fn test_generate_mass_status_includes_other_wallet_open_order_fills(
+    #[case] lookback_mins: Option<u64>,
+    #[case] wallet_trade_status: &str,
+    #[case] size_matched: &str,
+    #[case] associate_trades: Value,
+    #[case] expected_status: OrderStatus,
+) {
+    let state = TestServerState::default();
+    let mut history = api_key_history(OTHER_WALLET_ADDRESS);
+    history.0["data"][1]["size_matched"] = json!(size_matched);
+    history.0["data"][1]["associate_trades"] = associate_trades;
+    history.1["data"][0]["status"] = json!(wallet_trade_status);
+    let first_id = VenueOrderId::from(history.0["data"][0]["id"].as_str().unwrap());
+    let second_id = VenueOrderId::from(SECOND_ORDER_ID);
+
+    let mass_status =
+        generate_api_key_mass_status(&state, lookback_mins, history, axum::http::StatusCode::OK)
+            .await
+            .unwrap()
+            .unwrap();
+
+    let queries = state.trade_queries.lock().await;
+    let mut market_query = queries[0].clone();
+    let wallet = market_query.remove("maker_address");
+    market_query.insert("market".to_string(), TEST_CONDITION_ID.to_string());
+    let orders = mass_status.order_reports();
+
+    let fills: Vec<_> = mass_status
+        .fill_reports()
+        .into_values()
+        .flatten()
+        .map(|fill| {
+            (
+                fill.venue_order_id,
+                fill.trade_id,
+                fill.last_qty,
+                fill.last_px,
+            )
+        })
+        .collect();
+
+    assert_eq!(wallet.as_deref(), Some(TEST_SIGNER_ADDRESS));
+    assert_eq!(market_query.contains_key("after"), lookback_mins.is_some());
+    assert_eq!(queries[1..], [market_query]);
+    assert_eq!(orders[&first_id].filled_qty, Quantity::from("4.0000"));
+    assert_eq!(orders[&second_id].order_status, expected_status);
+    assert_eq!(orders[&second_id].filled_qty, Quantity::from(size_matched));
+    assert_eq!(
+        fills,
+        [
+            (
+                first_id,
+                TradeId::from("trade-recovery"),
+                Quantity::from("4.0000"),
+                Price::from("0.5000"),
+            ),
+            (
+                second_id,
+                TradeId::from("trade-second"),
+                Quantity::from("3.0000"),
+                Price::from("0.4000"),
+            ),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_sends_one_trades_request_for_one_wallet() {
+    let state = TestServerState::default();
+    let history = api_key_history(TEST_SIGNER_ADDRESS);
+
+    generate_api_key_mass_status(&state, None, history, axum::http::StatusCode::OK)
+        .await
+        .unwrap();
+
+    assert_eq!(state.trade_queries.lock().await.len(), 1);
+}
+
+#[rstest]
+#[case::request_fails(
+    None,
+    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    "4.0000",
+    "CONFIRMED",
+    "trade-closed",
+    "failed to fetch trades for mass status; set or reduce reconciliation_lookback_mins to request \
+     less history: HTTP error 500"
+)]
+#[case::copies_conflict(
+    None,
+    axum::http::StatusCode::OK,
+    "4.5000",
+    "CONFIRMED",
+    "trade-closed",
+    "historical trade trade-recovery conflicts with earlier trade evidence"
+)]
+#[case::unlinked_copy_conflicts(
+    None,
+    axum::http::StatusCode::OK,
+    "4.0000",
+    "CONFIRMED",
+    "trade-second",
+    "provider trade trade-second repeats with contradictory evidence"
+)]
+#[case::unlinked_copy_conflicts_bounded(
+    Some(60),
+    axum::http::StatusCode::OK,
+    "4.0000",
+    "CONFIRMED",
+    "trade-second",
+    "provider trade trade-second repeats with contradictory evidence"
+)]
+#[case::unlinked_copy_conflicts_with_pending(
+    None,
+    axum::http::StatusCode::OK,
+    "4.0000",
+    "MINED",
+    "trade-second",
+    "provider trade trade-second repeats with contradictory evidence"
+)]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_invalid_other_wallet_trades(
+    #[case] lookback_mins: Option<u64>,
+    #[case] market_status: axum::http::StatusCode,
+    #[case] wallet_trade_size: &str,
+    #[case] second_trade_status: &str,
+    #[case] closed_trade_id: &str,
+    #[case] expected: &str,
+) {
+    let state = TestServerState::default();
+    let mut history = api_key_history(OTHER_WALLET_ADDRESS);
+    history.2["data"][0]["size"] = json!(wallet_trade_size);
+    history.2["data"][1]["status"] = json!(second_trade_status);
+    history.2["data"][2]["id"] = json!(closed_trade_id);
+
+    let error = generate_api_key_mass_status(&state, lookback_mins, history, market_status)
+        .await
+        .unwrap_err();
+
+    assert!(format!("{error:#}").starts_with(expected), "{error:#}");
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_generate_mass_status_lookback_drops_trades_matched_after_ts_init() {
     let state = TestServerState::default();
@@ -3744,6 +4021,7 @@ async fn test_generate_mass_status_lookback_drops_trades_matched_after_ts_init()
 async fn test_generate_mass_status_handles_older_market_evidence(#[case] scenario: &str) {
     let state = TestServerState::default();
     let mut order = load_json("http_open_orders_page.json")["data"][0].clone();
+    order["maker_address"] = json!(TEST_SIGNER_ADDRESS);
     order["size_matched"] = json!("4.0000");
     let venue_order_id = order["id"].as_str().unwrap().to_string();
     let mut confirmed = recovery_trades_response(&venue_order_id, "4.0000", "0.5000");
@@ -7341,7 +7619,7 @@ async fn test_generate_fill_reports_rejects_known_target_instrument_without_comm
         "data": [trade],
         "next_cursor": "LTE=",
     }));
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
 
     let known_instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
@@ -7400,6 +7678,7 @@ async fn test_generate_fill_reports_rejects_known_target_instrument_without_comm
         .expect_err("known target instrument must constrain venue-only fill reports");
 
     assert!(error.to_string().contains("requested instrument"));
+    assert_market_trades_query(&state).await;
 }
 
 #[rstest]
@@ -10040,7 +10319,7 @@ async fn test_generate_order_status_report_recovers_canceled_when_no_trades(
     // gracefully instead of dropping it via the not-found-at-venue path.
     let state = TestServerState::default();
     *state.single_order_response.lock().await = Some(Value::Null);
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
@@ -10107,6 +10386,7 @@ async fn test_generate_order_status_report_recovers_canceled_when_no_trades(
         report.cancel_reason.as_deref(),
         Some("ORDER_NOT_FOUND_AT_VENUE"),
     );
+    assert_market_trades_query(&state).await;
 }
 
 #[rstest]
@@ -10210,6 +10490,14 @@ async fn test_generate_order_status_report_returns_none_without_cached_order() {
 
     let result = client.generate_order_status_report(&cmd).await.unwrap();
     assert!(result.is_none());
+}
+
+async fn assert_market_trades_query(state: &TestServerState) {
+    let expected = std::collections::HashMap::from([
+        ("market".to_string(), "TEST".to_string()),
+        ("next_cursor".to_string(), "MA==".to_string()),
+    ]);
+    assert_eq!(state.trade_queries.lock().await.last(), Some(&expected));
 }
 
 fn recovery_trades_response(venue_order_id: &str, size: &str, price: &str) -> Value {
@@ -10805,6 +11093,7 @@ async fn test_modify_order_cancel_replace_uses_final_fills_and_rotates_venue_id(
         *state.open_order_ids.lock().await,
         HashSet::from([new_venue_order_id.to_string()])
     );
+    assert_market_trades_query(&state).await;
     assert_no_execution_event(&mut rx).await;
 
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -24709,7 +24998,7 @@ async fn test_query_order_scopes_confirmed_rest_fills_by_venue_order() {
             "10.0000",
             "0.5000",
         ));
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
@@ -24760,6 +25049,8 @@ async fn test_query_order_scopes_confirmed_rest_fills_by_venue_order() {
         }
         other => panic!("Expected Order report, was {other:?}"),
     }
+
+    assert_market_trades_query(&state).await;
 }
 
 #[rstest]

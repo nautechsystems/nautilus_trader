@@ -69,6 +69,7 @@ use crate::{
         error::{Error as HttpError, sanitize_error_text},
         query::{CancelResponse, GetTradesParams},
     },
+    providers::extract_condition_id,
     signing::eip712::OrderSigningContext,
 };
 
@@ -843,11 +844,12 @@ impl PolymarketExecutionClient {
                 .map_err(anyhow::Error::from)?;
                 PolymarketOrderBuilder::validate_limit_expiration(&order, self.clock.get_time_ns())
                     .map_err(anyhow::Error::from)?;
-                Ok(context)
+                let market = extract_condition_id(&order.instrument_id())?;
+                Ok((context, market))
             });
 
-        let signing_context = match validation {
-            Ok(context) => context,
+        let (signing_context, market) = match validation {
+            Ok(validated) => validated,
             Err(reason) => {
                 reject(&reason.to_string());
                 return;
@@ -1096,7 +1098,12 @@ impl PolymarketExecutionClient {
                 }
             };
 
-            let trades = match http_client.get_trades(GetTradesParams::default()).await {
+            let params = GetTradesParams {
+                market: Some(market),
+                ..Default::default()
+            };
+
+            let trades = match http_client.get_trades(params).await {
                 Ok(trades) => trades,
                 Err(e) => {
                     reject_modify(
