@@ -1001,14 +1001,14 @@ pub(super) fn next_price_on_increment(
 
 fn fixed_next_bid_price(tick: Price, value: f64, n: i32, precision: u8) -> Option<Price> {
     let tick_raw = fixed_tick_raw(tick, precision)?;
-    let value_raw = value_to_raw(OrderSide::Buy, value, precision)?;
+    let value_raw = price_limit_raw(OrderSide::Buy, value, precision)?;
     let raw = next_price_on_raw_grid(OrderSide::Buy, value_raw, tick_raw, n)?;
     price_from_raw_checked(raw, precision)
 }
 
 fn fixed_next_ask_price(tick: Price, value: f64, n: i32, precision: u8) -> Option<Price> {
     let tick_raw = fixed_tick_raw(tick, precision)?;
-    let value_raw = value_to_raw(OrderSide::Sell, value, precision)?;
+    let value_raw = price_limit_raw(OrderSide::Sell, value, precision)?;
     let raw = next_price_on_raw_grid(OrderSide::Sell, value_raw, tick_raw, n)?;
     price_from_raw_checked(raw, precision)
 }
@@ -1079,8 +1079,20 @@ fn fixed_tick_raw(tick: Price, precision: u8) -> Option<PriceRaw> {
     Some(tick.raw())
 }
 
-fn value_to_raw(side: OrderSide, value: f64, precision: u8) -> Option<PriceRaw> {
-    if !value.is_finite() || !(PRICE_MIN..=PRICE_MAX).contains(&value) {
+/// Converts a floating-point limit price to a raw price for directed rounding.
+///
+/// Rounding the result down for a buy or up for a sell gives the same price as rounding the exact
+/// `value`, on any grid whose prices are representable at `precision`. The nearest double to a
+/// price at `precision` counts as that price.
+///
+/// Returns `None` if `value` is not finite or is outside the representable price range, or if
+/// `precision` exceeds [`FIXED_PRECISION`].
+#[must_use]
+pub fn price_limit_raw(side: OrderSide, value: f64, precision: u8) -> Option<PriceRaw> {
+    if precision > FIXED_PRECISION
+        || !value.is_finite()
+        || !(PRICE_MIN..=PRICE_MAX).contains(&value)
+    {
         return None;
     }
 
@@ -1202,6 +1214,17 @@ mod tests {
             assert_eq!(price, expected);
             assert_eq!(price.precision, FIXED_PRECISION);
         }
+    }
+
+    #[rstest]
+    #[case::nan(f64::NAN, 2)]
+    #[case::infinite(f64::INFINITY, 2)]
+    #[case::above_range(PRICE_MAX.next_up(), 2)]
+    #[case::below_range(PRICE_MIN.next_down(), 2)]
+    #[case::precision(1.0, FIXED_PRECISION + 1)]
+    fn price_limit_raw_rejects_invalid_input(#[case] value: f64, #[case] precision: u8) {
+        assert_eq!(price_limit_raw(OrderSide::Buy, value, precision), None);
+        assert_eq!(price_limit_raw(OrderSide::Sell, value, precision), None);
     }
 
     #[rstest]
