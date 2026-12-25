@@ -35,6 +35,7 @@ use nautilus_common::{
 use nautilus_core::{
     DurationNanos, UnixNanos,
     correctness::{self, FAILED},
+    datetime::NANOSECONDS_IN_MICROSECOND,
 };
 use nautilus_model::{
     data::{
@@ -1937,13 +1938,22 @@ impl TimeBarAggregator {
     }
 
     /// Resets any partial bar from an expired interval and advances `last_close_ns` up to
-    /// `stored_open_ns`, clamped at `now` so live updates inside a build-delay window are retained.
+    /// `stored_open_ns`, or to the nominal open when `now` is inside the build-delay window so
+    /// updates stamped after that open are retained.
     fn discard_expired_bar(&mut self, now: UnixNanos) {
         if self.core.builder.count > 0 {
             self.reset_builder_carrying_close();
         }
 
-        let boundary = self.stored_open_ns.min(now);
+        let boundary = if now < self.stored_open_ns {
+            let delay_ns = self
+                .bar_build_delay
+                .saturating_mul(NANOSECONDS_IN_MICROSECOND);
+            self.stored_open_ns
+                .saturating_sub(DurationNanos::new(delay_ns))
+        } else {
+            self.stored_open_ns
+        };
         self.last_close_ns = Some(
             self.last_close_ns
                 .map_or(boundary, |close| close.max(boundary)),
@@ -1966,6 +1976,41 @@ impl TimeBarAggregator {
             self.next_close_ns = schedule.first_close_ns;
             self.discard_expired_bar(UnixNanos::from(now));
         }
+    }
+
+    /// Moves a stopped aggregator to the interval of an update at `ts_init`, discarding any
+    /// partial bar from an interval that closed before it so the update survives a restart.
+    fn discard_expired_bar_while_stopped(&mut self, ts_init: UnixNanos, include_close: bool) {
+        if self.timer_active.get() {
+            return;
+        }
+
+        let Some(previous_close_ns) = self.previous_interval_close() else {
+            return;
+        };
+
+        // No timer closes the interval after the build delay, so it ends at its nominal close
+        let delay_ns = self
+            .bar_build_delay
+            .saturating_mul(NANOSECONDS_IN_MICROSECOND);
+        let nominal_close_ns = previous_close_ns.saturating_sub(DurationNanos::new(delay_ns));
+        let cutoff = ts_init.saturating_sub(DurationNanos::new(u64::from(include_close)));
+        if nominal_close_ns > cutoff {
+            return;
+        }
+
+        let delay = SignedDuration::from_micros(self.bar_build_delay as i64);
+        let (_, open, close) = get_time_bar_bounds(
+            cutoff.to_datetime_utc(),
+            &self.bar_type(),
+            self.time_bars_origin_offset,
+            &self.time_zone,
+            self.calendar_origin,
+        );
+
+        self.stored_open_ns = UnixNanos::from(open + delay);
+        self.next_close_ns = UnixNanos::from(close + delay);
+        self.discard_expired_bar(ts_init);
     }
 
     fn create_timer_callback(
@@ -2229,6 +2274,7 @@ impl TimeBarAggregator {
         }
 
         if !self.timer_active.get() {
+            self.discard_expired_bar_while_stopped(ts_init, include_close);
             return true;
         }
 
@@ -2393,7 +2439,11 @@ impl BarAggregator for TimeBarAggregator {
             self.advance_live_time(ts_init, true)
         } else {
             // Only the discarded interval is guarded, other late source bars stay accepted
-            self.discarded_until_ns.is_none_or(|close| ts_init > close)
+            let accepted = self.discarded_until_ns.is_none_or(|close| ts_init > close);
+            if accepted {
+                self.discard_expired_bar_while_stopped(ts_init, true);
+            }
+            accepted
         };
 
         if !accepted || !self.core.builder.accepts_bar_precision(&bar, volume) {
@@ -10558,6 +10608,27 @@ mod tests {
         "103.00",
         10
     )]
+    #[case::tick_before_start_in_delay_window(
+        "2024-01-01T16:00:02Z",
+        Some("2024-01-01T16:00:01Z"),
+        false,
+        "103.00",
+        10
+    )]
+    #[case::tick_at_start_in_delay_window(
+        "2024-01-01T16:00:02Z",
+        Some("2024-01-01T16:00:02Z"),
+        false,
+        "103.00",
+        10
+    )]
+    #[case::tick_at_nominal_open_in_delay_window(
+        "2024-01-01T16:00:02Z",
+        Some("2024-01-01T16:00:00Z"),
+        false,
+        "104.00",
+        7
+    )]
     fn test_time_bar_start_timer_with_build_delay_discards_expired_interval(
         equity_aapl: Equity,
         #[case] live_now: &str,
@@ -10597,8 +10668,8 @@ mod tests {
             .update(Price::from("100.00"), Quantity::from(100), hist_ns);
 
         // When starting inside [open, open + delay), scheduling aligns to the next interval
-        // (16:00:05, 16:05:05], so prior partial state is discarded while live ticks after `now`
-        // remain accepted.
+        // (16:00:05, 16:05:05], so prior partial state is discarded while live ticks after the
+        // nominal 16:00 open remain accepted.
         let now = UnixNanos::from(live_now.parse::<Timestamp>().unwrap());
         let live_ts = UnixNanos::from("2024-01-01T16:03:00Z".parse::<Timestamp>().unwrap());
         let close = UnixNanos::from("2024-01-01T16:05:05Z".parse::<Timestamp>().unwrap());
@@ -10679,6 +10750,218 @@ mod tests {
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].open, Price::from("104.00"));
         assert_eq!(bars[0].volume, Quantity::from(7));
+    }
+
+    #[rstest]
+    #[case::trade_only(false, false)]
+    #[case::trade_after_stale_partial_bar(true, false)]
+    #[case::source_bar_only(false, true)]
+    #[case::source_bar_after_stale_partial_bar(true, true)]
+    fn test_time_bar_update_while_stopped_survives_restart_in_same_interval(
+        equity_aapl: Equity,
+        #[case] stale_partial_bar: bool,
+        #[case] source_bar: bool,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let t_stop = UnixNanos::from("2024-01-01T15:56:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_stop);
+
+        let (rc, handler) = start_time_bar_aggregator(
+            &instrument,
+            bar_spec,
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+
+        if stale_partial_bar {
+            rc.borrow_mut()
+                .update(Price::from("100.00"), Quantity::from(100), t_stop);
+        }
+        rc.borrow_mut().stop();
+
+        // Received while stopped, after the 16:00 close and inside (16:00, 16:05]
+        let t_stopped = UnixNanos::from("2024-01-01T16:01:00Z".parse::<Timestamp>().unwrap());
+
+        if source_bar {
+            let source_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
+            let source_type =
+                BarType::new(instrument.id(), source_spec, AggregationSource::External);
+            let bar = Bar::new(
+                source_type,
+                Price::from("103.00"),
+                Price::from("103.00"),
+                Price::from("103.00"),
+                Price::from("103.00"),
+                Quantity::from(3),
+                t_stopped,
+                t_stopped,
+            );
+            rc.borrow_mut().update_bar(bar, bar.volume, bar.ts_init);
+        } else {
+            rc.borrow_mut()
+                .update(Price::from("103.00"), Quantity::from(3), t_stopped);
+        }
+
+        let t_restart = UnixNanos::from("2024-01-01T16:02:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_restart);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        let t_live = UnixNanos::from("2024-01-01T16:03:00Z".parse::<Timestamp>().unwrap());
+        let t_close = UnixNanos::from("2024-01-01T16:05:00Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("104.00"), Quantity::from(7), t_live);
+        advance_and_fire(&clock, t_close);
+
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].open, Price::from("103.00"));
+        assert_eq!(bars[0].close, Price::from("104.00"));
+        assert_eq!(bars[0].volume, Quantity::from(10));
+    }
+
+    #[rstest]
+    fn test_time_bar_update_while_stopped_expires_before_later_restart(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let t_stop = UnixNanos::from("2024-01-01T15:56:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_stop);
+
+        let (rc, handler) = start_time_bar_aggregator(
+            &instrument,
+            bar_spec,
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+        rc.borrow_mut().stop();
+
+        // Received while stopped in (16:00, 16:05], which closes before the 16:07 restart
+        let t_stopped = UnixNanos::from("2024-01-01T16:01:00Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("103.00"), Quantity::from(3), t_stopped);
+
+        let t_restart = UnixNanos::from("2024-01-01T16:07:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_restart);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        let t_live = UnixNanos::from("2024-01-01T16:08:00Z".parse::<Timestamp>().unwrap());
+        let t_close = UnixNanos::from("2024-01-01T16:10:00Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("104.00"), Quantity::from(7), t_live);
+        advance_and_fire(&clock, t_close);
+
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].open, Price::from("104.00"));
+        assert_eq!(bars[0].volume, Quantity::from(7));
+    }
+
+    #[rstest]
+    fn test_time_bar_update_while_stopped_keeps_multi_day_grid(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(2, BarAggregation::Day, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let t_stop = UnixNanos::from("2026-01-01T12:00:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_stop);
+
+        // The grid anchored at the start date is (Jan 1, Jan 3], (Jan 3, Jan 5], ...
+        let (rc, handler) = start_time_bar_aggregator(
+            &instrument,
+            bar_spec,
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+        rc.borrow_mut().stop();
+
+        // Received while stopped in (Jan 3, Jan 5], which closes before the Jan 5 restart
+        let t_stopped = UnixNanos::from("2026-01-04T12:00:00Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("103.00"), Quantity::from(3), t_stopped);
+
+        let t_restart = UnixNanos::from("2026-01-05T12:00:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_restart);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        let t_live = UnixNanos::from("2026-01-06T12:00:00Z".parse::<Timestamp>().unwrap());
+        let t_close = UnixNanos::from("2026-01-07T00:00:00Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("104.00"), Quantity::from(7), t_live);
+        advance_and_fire(&clock, t_close);
+
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].open, Price::from("104.00"));
+        assert_eq!(bars[0].volume, Quantity::from(7));
+    }
+
+    #[rstest]
+    #[case::restart_in_delay_window(false, "2024-01-01T16:00:02Z")]
+    #[case::restart_in_delay_window_after_stale_partial_bar(true, "2024-01-01T16:00:02Z")]
+    #[case::restart_after_delay_window(false, "2024-01-01T16:02:00Z")]
+    #[case::restart_after_delay_window_after_stale_partial_bar(true, "2024-01-01T16:02:00Z")]
+    fn test_time_bar_update_while_stopped_in_build_delay_window_survives_restart(
+        equity_aapl: Equity,
+        #[case] stale_partial_bar: bool,
+        #[case] restart: &str,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+        let bar_type = BarType::new(instrument.id(), bar_spec, AggregationSource::Internal);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let t_stop = UnixNanos::from("2024-01-01T15:56:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_stop);
+
+        let (handler, record) = recording_handler();
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            false,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            5_000_000, // 5 seconds build delay
+            false,
+        );
+        let boxed: Box<dyn BarAggregator> = Box::new(aggregator);
+        let rc = Rc::new(RefCell::new(boxed));
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        if stale_partial_bar {
+            rc.borrow_mut()
+                .update(Price::from("100.00"), Quantity::from(100), t_stop);
+        }
+        rc.borrow_mut().stop();
+
+        // Received while stopped, after the nominal 16:00 close but before the delayed 16:00:05
+        let t_stopped = UnixNanos::from("2024-01-01T16:00:01Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("103.00"), Quantity::from(3), t_stopped);
+
+        let t_restart = UnixNanos::from(restart.parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(t_restart);
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        let t_live = UnixNanos::from("2024-01-01T16:03:00Z".parse::<Timestamp>().unwrap());
+        let t_close = UnixNanos::from("2024-01-01T16:05:05Z".parse::<Timestamp>().unwrap());
+        rc.borrow_mut()
+            .update(Price::from("104.00"), Quantity::from(7), t_live);
+        advance_and_fire(&clock, t_close);
+
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].ts_init, t_close);
+        assert_eq!(bars[0].open, Price::from("103.00"));
+        assert_eq!(bars[0].close, Price::from("104.00"));
+        assert_eq!(bars[0].volume, Quantity::from(10));
     }
 
     #[rstest]
