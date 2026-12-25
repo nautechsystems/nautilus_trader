@@ -71,6 +71,7 @@ impl HistoryRange {
                     | "update_subscriptions"
                     | "skip_first_non_full_bar"
                     | "time_zone"
+                    | "origin_offset"
                     | "durations_seconds"
                     | "point_data"
                     | "data_count"

@@ -442,6 +442,7 @@ impl DataEngine {
             None,
             None,
             request.request_bar_aggregation.time_zone.clone(),
+            request.request_bar_aggregation.time_bars_origin_offset,
         )?;
 
         if self

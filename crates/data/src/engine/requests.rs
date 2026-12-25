@@ -18,7 +18,7 @@ use std::{cmp, str::FromStr};
 use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
-use jiff::tz::TimeZone;
+use jiff::{SignedDuration, tz::TimeZone};
 use nautilus_common::messages::data::{DataResponse, RequestBars, RequestCommand, SubscribeBars};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
@@ -49,6 +49,7 @@ pub(super) struct RequestBarAggregation {
     pub(super) disable_build_with_no_updates: bool,
     pub(super) skip_first_non_full_bar: Option<bool>,
     pub(super) time_zone: Option<TimeZone>,
+    pub(super) time_bars_origin_offset: Option<SignedDuration>,
 }
 
 impl RequestBarAggregation {
@@ -316,6 +317,7 @@ pub(super) fn request_bar_aggregation_from_params(
         disable_build_with_no_updates: false,
         skip_first_non_full_bar,
         time_zone: time_zone_from_params(Some(params))?,
+        time_bars_origin_offset: origin_offset_from_params(Some(params))?,
     }))
 }
 
@@ -330,6 +332,19 @@ pub(super) fn time_zone_from_params(params: Option<&Params>) -> anyhow::Result<O
     Ok(Some(get_timezone(name).with_context(|| {
         format!("invalid `time_zone` parameter {name:?}")
     })?))
+}
+
+pub(super) fn origin_offset_from_params(
+    params: Option<&Params>,
+) -> anyhow::Result<Option<SignedDuration>> {
+    let Some(value) = params.and_then(|params| params.get("origin_offset")) else {
+        return Ok(None);
+    };
+
+    let nanos = value.as_i64().context(
+        "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds",
+    )?;
+    Ok(Some(SignedDuration::from_nanos(nanos)))
 }
 
 pub(super) fn validate_reference_bar_sources(
@@ -510,6 +525,7 @@ fn parse_continuous_future(
             disable_build_with_no_updates: true,
             skip_first_non_full_bar: None,
             time_zone: time_zone_from_params(Some(params))?,
+            time_bars_origin_offset: origin_offset_from_params(Some(params))?,
         },
         transitions,
         adjustment_mode,
