@@ -710,9 +710,10 @@ execution client routes spread orders by spread instrument ID, for example
 `ETH-USD-SWAP_ETH-USD-261225.OKX`, through the HTTP `/api/v5/sprd/*` endpoints.
 
 The adapter uses OKX's spread REST endpoints for submit, cancel, mass cancel, order
-status, and trade reports. It subscribes to the OKX business WebSocket
+status, and trade reports. With `load_spreads=True`, the execution client subscribes to the business WebSocket
 [`sprd-orders` channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel)
-for live spread order updates.
+and includes spreads in order status and fill report requests that omit the instrument ID. Startup
+reconciliation uses these requests. See [Execution client](#execution-client) for configuration.
 
 OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails closed and discards the whole
 update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
@@ -1996,8 +1997,8 @@ Supported data client `instrument_types` values are `SPOT`, `MARGIN`, `SWAP`,
 `FUTURES`, `OPTION`, and `EVENTS`. See [Options trading](#options-trading) before selecting
 `OPTION`.
 
-Spread instruments use `load_spreads` instead of `instrument_types` because OKX serves them from
-`/api/v5/sprd/spreads`.
+With `load_spreads=True`, the data client discovers live spreads at connect and during instrument
+refresh. OKX serves them from `/api/v5/sprd/spreads`, separately from the products in `instrument_types`.
 
 ### Execution client
 
@@ -2008,7 +2009,7 @@ The OKX execution client provides the following Python configuration options.
 | `instrument_types`                 | `[OKXInstrumentType.SPOT]` | Tradable OKX instrument types.                                                           |
 | `instrument_families`              | `None`                     | Required for options; derivative families or event series IDs.                           |
 | `contract_types`                   | `None`                     | Discovery filter: `LINEAR` or `INVERSE`.                                                 |
-| `load_spreads`                     | `False`                    | Loads live spread instruments.                                                           |
+| `load_spreads`                     | `False`                    | Subscribes to spread orders and adds spreads to unscoped order and fill reports.         |
 | `account_id`                       | Required                   | Nautilus account ID for the client.                                                      |
 | `oms_type`                         | `None`                     | Optional OMS override for the client.                                                    |
 | `base_url_http`                    | `None`                     | Override for the OKX trading REST endpoint.                                              |
@@ -2038,8 +2039,13 @@ Supported execution client `instrument_types` values are `SPOT`, `MARGIN`, `SWAP
 `FUTURES`, `OPTION`, and `EVENTS`. See [Options trading](#options-trading) before selecting
 `OPTION`.
 
-Spread instruments use OKX spread IDs instead of `instrument_types`. Load them with `load_spreads=True` on the
-data and execution clients before trading them.
+When trading spreads, set `load_spreads=True` on both the [data client](#data-client) and the execution
+client. See [Spread orders](#spread-orders) for the execution subscription and report coverage.
+
+An explicit spread instrument ID selects the spread endpoints for targeted orders, order status
+queries, and fill report queries with either execution setting. When the execution client's cache
+lacks the spread definition, targeted bulk order status queries skip closed orders.
+With `load_spreads=False`, they also skip active orders for that spread.
 
 See [USD to USDC spot migration](#usd-to-usdc-spot-migration) for `spot_trade_quote_ccy`.
 
