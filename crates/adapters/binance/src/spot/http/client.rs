@@ -64,7 +64,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     http::{
-        HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
+        HttpClient, HttpRedirectPolicy, HttpResponse, Method, Url, create_standard_nautilus_headers,
     },
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
@@ -101,7 +101,8 @@ use crate::{
     common::{
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_NAUTILUS_SPOT_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
-            BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_RATE_LIMITS, BINANCE_VENUE,
+            BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_DEPTH_MAX, BINANCE_SPOT_RATE_LIMITS,
+            BINANCE_US_SPOT_DEPTH_MAX, BINANCE_US_SPOT_HTTP_URL, BINANCE_VENUE,
             BinanceRateLimitQuota,
         },
         credential::SigningCredential,
@@ -379,6 +380,7 @@ pub struct BinanceRawSpotHttpClient {
     recv_window: Option<u64>,
     order_rate_keys: Vec<String>,
     json_responses: bool,
+    depth_limit_max: u32,
     backoff: BinanceHttpBackoff,
     command_order_quota: Option<bool>,
 }
@@ -456,6 +458,15 @@ impl BinanceRawSpotHttpClient {
             get_http_base_url(BinanceProductType::Spot, environment).to_string()
         });
 
+        let is_us = Url::parse(&base_url)
+            .is_ok_and(|url| url.origin().ascii_serialization() == BINANCE_US_SPOT_HTTP_URL);
+
+        let depth_limit_max = if is_us {
+            BINANCE_US_SPOT_DEPTH_MAX
+        } else {
+            BINANCE_SPOT_DEPTH_MAX
+        };
+
         let headers = Self::default_headers(&credential, json_responses);
 
         let client = HttpClient::builder()
@@ -479,6 +490,7 @@ impl BinanceRawSpotHttpClient {
             recv_window,
             order_rate_keys: order_keys,
             json_responses,
+            depth_limit_max,
             backoff,
             command_order_quota: None,
         })
@@ -843,7 +855,7 @@ impl BinanceRawSpotHttpClient {
         query: &str,
         use_orders: bool,
     ) -> BinanceHttpRateLimitKeys {
-        let weight = request_weight_spot(method, path, query);
+        let weight = request_weight_spot(method, path, query, self.depth_limit_max);
 
         BinanceHttpRateLimitKeys::new(
             BINANCE_GLOBAL_RATE_KEY,
@@ -2899,6 +2911,14 @@ impl BinanceSpotHttpClient {
         self
     }
 
+    pub(crate) fn with_us_depth_limit(mut self, us: bool) -> Self {
+        if us {
+            Arc::make_mut(&mut self.inner).depth_limit_max = BINANCE_US_SPOT_DEPTH_MAX;
+        }
+
+        self
+    }
+
     /// Creates a Spot client for an endpoint that returns JSON REST payloads.
     ///
     /// # Errors
@@ -3499,6 +3519,9 @@ impl BinanceSpotHttpClient {
 
     /// Requests an explicit L2 order-book snapshot.
     ///
+    /// An omitted depth uses the venue default of 100 levels per side. The valid depth range
+    /// is `[1, 7500]`, or `[1, 5000]` with the Binance US REST base URL.
+    ///
     /// # Errors
     ///
     /// Returns an error if the depth is invalid, the instrument is missing, the request fails, or a
@@ -3508,8 +3531,21 @@ impl BinanceSpotHttpClient {
         instrument_id: InstrumentId,
         depth: Option<u32>,
     ) -> anyhow::Result<OrderBook> {
+        let depth = self.validate_book_snapshot_depth(depth.map(u64::from))?;
         self.request_book_snapshot_with_permit(instrument_id, depth, None)
             .await
+    }
+
+    pub(crate) fn validate_book_snapshot_depth(
+        &self,
+        depth: Option<u64>,
+    ) -> anyhow::Result<Option<u32>> {
+        let limit = self.inner.depth_limit_max;
+        anyhow::ensure!(
+            depth.is_none_or(|value| (1..=u64::from(limit)).contains(&value)),
+            "Binance Spot order-book depth must be between 1 and {limit}"
+        );
+        Ok(depth.map(|value| value as u32))
     }
 
     pub(crate) async fn request_book_snapshot_with_permit(
@@ -3518,10 +3554,8 @@ impl BinanceSpotHttpClient {
         depth: Option<u32>,
         permit: Option<SnapshotPermit>,
     ) -> anyhow::Result<OrderBook> {
-        if depth.is_some_and(|value| value == 0 || value > 5000) {
-            anyhow::bail!("Binance Spot order-book depth must be between 1 and 5000");
-        }
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
+
         let params = DepthParams {
             symbol: instrument_id.symbol.to_string(),
             limit: depth,
@@ -5035,6 +5069,47 @@ mod tests {
     #[rstest]
     fn test_sbe_schema_header() {
         assert_eq!(SBE_SCHEMA_HEADER, "3:5");
+    }
+
+    #[rstest]
+    #[case::zero(None, 0, 7500, 5)]
+    #[case::over_global_max(None, 7501, 7500, 500)]
+    #[case::over_us_max(Some(BINANCE_US_SPOT_HTTP_URL), 5001, 5000, 250)]
+    #[case::us_default_port(Some("https://api.binance.us:443"), 5001, 5000, 250)]
+    #[case::us_lookalike_host(Some("https://api.binance.us.example.org"), 7501, 7500, 500)]
+    #[tokio::test]
+    async fn test_request_book_snapshot_rejects_invalid_depth(
+        #[case] base_url: Option<&str>,
+        #[case] depth: u32,
+        #[case] max: u32,
+        #[case] weight: usize,
+    ) {
+        let client = BinanceSpotHttpClient::new(
+            BinanceEnvironment::Live,
+            nautilus_core::time::get_atomic_clock_realtime(),
+            None,
+            None,
+            base_url.map(str::to_owned),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let result = client
+            .request_book_snapshot(InstrumentId::from("BTCUSDT.BINANCE"), Some(depth))
+            .await;
+        let admission = client.inner.rate_limit_keys(
+            &Method::GET,
+            "depth",
+            &format!("symbol=BTCUSDT&limit={depth}"),
+            false,
+        );
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Binance Spot order-book depth must be between 1 and {max}")
+        );
+        assert_eq!(admission.pacing.len(), weight);
     }
 
     #[rstest]

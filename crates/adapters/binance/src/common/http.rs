@@ -517,10 +517,7 @@ pub(crate) fn retry_config() -> RetryConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        num::NonZeroU32,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::num::NonZeroU32;
 
     use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
     use nautilus_core::time::get_atomic_clock_realtime;
@@ -1075,26 +1072,46 @@ mod tests {
     }
 
     #[rstest]
-    #[case::spot(BinanceProductType::Spot)]
-    #[case::usd_m(BinanceProductType::UsdM)]
-    #[case::coin_m(BinanceProductType::CoinM)]
+    #[case::spot(BinanceProductType::Spot, 5000, 250, 1)]
+    #[case::spot_deep(BinanceProductType::Spot, 7500, 500, 1)]
+    #[case::spot_deep_retry(BinanceProductType::Spot, 7500, 500, 2)]
+    #[case::usd_m(BinanceProductType::UsdM, 1000, 250, 1)]
+    #[case::coin_m(BinanceProductType::CoinM, 1000, 250, 1)]
     #[tokio::test]
-    async fn test_depth_retry_reacquires_snapshot_weight(#[case] product: BinanceProductType) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let captured = requests.clone();
+    async fn test_depth_retry_reacquires_snapshot_weight(
+        #[case] product: BinanceProductType,
+        #[case] limit: u32,
+        #[case] reservation: u32,
+        #[case] expected_requests: u32,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let backoff =
+            BinanceHttpBackoff::new(product, BinanceEnvironment::Live, Some(&url), None, None);
+        let charges = Arc::new(Mutex::new(Vec::new()));
+        let captured = charges.clone();
+        let ip = backoff.ip.clone();
+
         let app = Router::new().fallback(get(move || {
             let captured = captured.clone();
+            let ip = ip.clone();
             async move {
-                if captured.fetch_add(1, Ordering::Relaxed) == 0 {
+                let quota = ip.lock();
+                let quota = quota.quota.as_ref().unwrap();
+                let mut charges = captured.lock();
+                let used_before = charges
+                    .last()
+                    .filter(|(minute, _, _)| *minute == quota.minute)
+                    .map_or(0, |(_, used, _)| *used);
+                charges.push((quota.minute, quota.used, quota.used - used_before));
+
+                if charges.len() == 1 {
                     (StatusCode::SERVICE_UNAVAILABLE, "retry").into_response()
                 } else {
                     (StatusCode::OK, r#"{"lastUpdateId":42,"bids":[],"asks":[]}"#).into_response()
                 }
             }
         }));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
 
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -1103,15 +1120,18 @@ mod tests {
             initial_delay_ms: 1,
             max_delay_ms: 1,
             jitter_ms: 0,
-            operation_timeout_ms: Some(250),
+            operation_timeout_ms: Some(if expected_requests == 2 { 5000 } else { 250 }),
             ..retry_config()
         };
 
-        let pacer = Arc::new(SnapshotPacer::new(NonZeroU32::new(500).unwrap()));
-        let permit = pacer.acquire(250).await;
+        let pacer = Arc::new(SnapshotPacer::new(
+            NonZeroU32::new(reservation * 2 * expected_requests).unwrap(),
+        ));
+
+        let permit = pacer.acquire(reservation).await;
         let clock = get_atomic_clock_realtime();
 
-        let timed_out = if product == BinanceProductType::Spot {
+        if product == BinanceProductType::Spot {
             let client = BinanceSpotHttpClient::new_with_json_responses(
                 BinanceEnvironment::Live,
                 clock,
@@ -1131,13 +1151,19 @@ mod tests {
                 .depth_paced(
                     &DepthParams {
                         symbol: "BTCUSDT".into(),
-                        limit: Some(5000),
+                        limit: Some(limit),
                     },
                     permit,
                 )
                 .await;
 
-            matches!(result, Err(BinanceSpotHttpError::Timeout(message)) if message == "Request exceeded 250ms")
+            if expected_requests == 2 {
+                assert_eq!(result.unwrap().last_update_id, 42);
+            } else {
+                assert!(
+                    matches!(result, Err(BinanceSpotHttpError::Timeout(message)) if message == "Request exceeded 250ms")
+                );
+            }
         } else {
             let client = BinanceFuturesHttpClient::new(
                 product,
@@ -1159,19 +1185,29 @@ mod tests {
                 .depth_paced(
                     &BinanceDepthParams {
                         symbol: "BTCUSDT".into(),
-                        limit: Some(1000),
+                        limit: Some(limit),
                     },
                     permit,
                 )
                 .await;
 
-            matches!(result, Err(BinanceFuturesHttpError::Timeout(message)) if message == "Request exceeded 250ms")
-        };
+            assert!(
+                matches!(result, Err(BinanceFuturesHttpError::Timeout(message)) if message == "Request exceeded 250ms")
+            );
+        }
 
         server.abort();
 
-        assert_eq!(requests.load(Ordering::Relaxed), 1);
-        assert!(timed_out);
+        let weights: Vec<_> = charges
+            .lock()
+            .iter()
+            .map(|(_, _, weight)| *weight)
+            .collect();
+        assert_eq!(weights.len(), expected_requests as usize);
+
+        if product == BinanceProductType::Spot {
+            assert_eq!(weights, vec![reservation; expected_requests as usize]);
+        }
     }
 
     #[rstest]

@@ -213,6 +213,10 @@ pub struct BinanceRateLimitQuota {
 pub(crate) const BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE: NonZeroU32 =
     NonZeroU32::new(1_200).expect("non-zero");
 
+pub(crate) const BINANCE_SPOT_DEPTH_DEFAULT: u32 = 100;
+pub(crate) const BINANCE_SPOT_DEPTH_MAX: u32 = 7500;
+pub(crate) const BINANCE_US_SPOT_DEPTH_MAX: u32 = 5000;
+
 /// Spot & margin REST limits (default IP weights).
 ///
 /// References:

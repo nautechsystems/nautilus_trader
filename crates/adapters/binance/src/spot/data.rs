@@ -82,7 +82,7 @@ use crate::{
     common::{
         bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
         consts::{
-            BINANCE_PARTIAL_BOOK_DEPTH,
+            BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT,
             BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
             BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
@@ -128,7 +128,7 @@ use crate::{
 
 const BOOK_DEPTHS_JSON: [usize; 3] = [5, 10, 20];
 
-// Venue maximum, so seeded books are as deep as REST allows, at the top request weight of 250
+// Recovery uses the 250-weight tier to seed books
 const SNAPSHOT_DEPTH: u32 = 5000;
 
 /// Binance Spot data client for SBE market data.
@@ -199,6 +199,7 @@ impl BinanceSpotDataClient {
             proxy_url.clone(),
             config.us,
         )?
+        .with_us_depth_limit(config.us)
         .with_retry_config(config.retry_config());
 
         let creds = if spot_market_data_mode == BinanceSpotMarketDataMode::Sbe {
@@ -1966,11 +1967,9 @@ impl DataClient for BinanceSpotDataClient {
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
-        let depth = request.depth.map(|value| value.get() as u32);
-        anyhow::ensure!(
-            depth.is_none_or(|value| (1..=5000).contains(&value)),
-            "Binance Spot order-book depth must be between 1 and 5000"
-        );
+        let depth = self
+            .http_client
+            .validate_book_snapshot_depth(request.depth.map(|value| value.get() as u64))?;
         let http = self.http_client.clone();
         let book_sync = self.book_sync.clone();
         let sender = self.data_sender.clone();
@@ -1980,8 +1979,7 @@ impl DataClient for BinanceSpotDataClient {
         let clock = self.clock;
 
         self.spawn_command(async move {
-            // The venue applies a 100-level limit when none is given
-            let weight = depth_request_weight(depth.unwrap_or(100));
+            let weight = depth_request_weight(depth.unwrap_or(BINANCE_SPOT_DEPTH_DEFAULT));
             let permit = book_sync.pacer().acquire(weight).await;
 
             match http

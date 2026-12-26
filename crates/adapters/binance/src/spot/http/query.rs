@@ -31,7 +31,8 @@ use crate::{
 pub struct DepthParams {
     /// Trading pair symbol (e.g., "BTCUSDT").
     pub symbol: String,
-    /// Number of price levels to return (default 100, max 5000).
+    /// Maximum number of price levels to return per side. Defaults to 100.
+    /// The venue caps larger requests at 7500 on Binance Global and 5000 on Binance US.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }

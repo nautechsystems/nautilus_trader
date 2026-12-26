@@ -68,10 +68,12 @@ use nautilus_model::{
     enums::{BookAction, BookType, MarketStatusAction, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     instruments::Instrument,
+    orderbook::OrderBook,
 };
 use nautilus_network::{RECONNECTED, http::HttpClient};
 use parking_lot::Mutex;
 use rstest::rstest;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
 
@@ -117,7 +119,9 @@ struct DataTestServerConfig {
     depth_diff_update_stride: i64,
     depth_diff_delay: Duration,
     depth_snapshot_last_update_ids: Vec<i64>,
+    depth_snapshot_levels: usize,
     depth_requests: Arc<AtomicUsize>,
+    depth_queries: Arc<Mutex<Vec<HashMap<String, String>>>>,
     depth_request_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
     json_ws_streams: bool,
     reconnect_signals_remaining: Arc<AtomicUsize>,
@@ -138,7 +142,9 @@ impl Default for DataTestServerConfig {
             depth_diff_update_stride: 1,
             depth_diff_delay: Duration::from_millis(50),
             depth_snapshot_last_update_ids: vec![100],
+            depth_snapshot_levels: 1,
             depth_requests: Arc::new(AtomicUsize::new(0)),
+            depth_queries: Arc::default(),
             depth_request_times: Arc::default(),
             json_ws_streams: false,
             reconnect_signals_remaining: Arc::new(AtomicUsize::new(0)),
@@ -753,7 +759,11 @@ async fn send_depth_diffs(socket: &mut WebSocket, config: &DataTestServerConfig,
     }
 }
 
-async fn handle_depth(State(config): State<DataTestServerConfig>) -> Response {
+async fn handle_depth(
+    State(config): State<DataTestServerConfig>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    config.depth_queries.lock().push(query);
     config
         .depth_request_times
         .lock()
@@ -766,8 +776,15 @@ async fn handle_depth(State(config): State<DataTestServerConfig>) -> Response {
         .or_else(|| config.depth_snapshot_last_update_ids.last().copied())
         .unwrap_or(100);
 
-    let bids = vec![(4_200_000, 100_000)];
-    let asks = vec![(4_200_100, 200_000)];
+    // Distinct SBE mantissas let tests detect omitted levels, side swaps, and wrong precision
+    let offsets = 0..config.depth_snapshot_levels as i64;
+    let bids: Vec<_> = offsets
+        .clone()
+        .map(|offset| (4_200_000 - offset, 100_000 + offset))
+        .collect();
+    let asks: Vec<_> = offsets
+        .map(|offset| (4_200_100 + offset, 200_000 + offset))
+        .collect();
     sbe_response(build_depth_response(last_update_id, &bids, &asks)).into_response()
 }
 
@@ -2033,22 +2050,41 @@ async fn test_subscribe_book_deltas_with_partial_depth_stream(#[case] interval_m
 }
 
 #[rstest]
+#[case::omitted(None, 1)]
+#[case::minimum(Some(1), 1)]
+#[case::previous_maximum(Some(5000), 1)]
+#[case::higher_weight_tier(Some(5001), 5001)]
+#[case::maximum(Some(7500), 7500)]
 #[tokio::test]
-async fn test_request_book_snapshot_returns_exact_spot_book() {
-    let addr = start_data_test_server().await;
+async fn test_request_book_snapshot_returns_exact_spot_book(
+    #[case] depth: Option<usize>,
+    #[case] levels: usize,
+) {
+    let config = DataTestServerConfig {
+        depth_snapshot_levels: levels,
+        ..Default::default()
+    };
+
+    let depth_queries = config.depth_queries.clone();
+    let addr = start_data_test_server_with_config(config).await;
     let (mut client, mut rx) =
         create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
     client.connect().await.unwrap();
 
     while rx.try_recv().is_ok() {}
     let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+    let request_id = UUID4::new();
+    let mut expected_query = HashMap::from([("symbol".into(), "BTCUSDT".into())]);
+    if let Some(depth) = depth {
+        expected_query.insert("limit".into(), depth.to_string());
+    }
 
     client
         .request_book_snapshot(RequestBookSnapshot::new(
             instrument_id,
-            Some(NonZeroUsize::new(2).unwrap()),
+            depth.and_then(NonZeroUsize::new),
             Some(*BINANCE_CLIENT_ID),
-            UUID4::new(),
+            request_id,
             UnixNanos::default(),
             None,
         ))
@@ -2061,21 +2097,88 @@ async fn test_request_book_snapshot_returns_exact_spot_book() {
     let DataEvent::Response(DataResponse::Book(response)) = event else {
         panic!("expected book snapshot response");
     };
-    let bids = response.data.bids(None).collect::<Vec<_>>();
-    let asks = response.data.asks(None).collect::<Vec<_>>();
+
+    assert_eq!(*depth_queries.lock(), [expected_query]);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BINANCE_CLIENT_ID);
     assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.data.instrument_id, instrument_id);
     assert_eq!(response.data.book_type, BookType::L2_MBP);
-    assert_eq!(bids.len(), 1);
-    assert_eq!(asks.len(), 1);
-    assert_eq!(bids[0].price.value.as_decimal(), dec!(42000.00));
-    assert_eq!(bids[0].size_decimal(), dec!(1.00000));
-    assert_eq!(asks[0].price.value.as_decimal(), dec!(42001.00));
-    assert_eq!(asks[0].size_decimal(), dec!(2.00000));
+    assert_eq!(response.data.sequence, 100);
+    assert_spot_snapshot_levels(&response.data, levels);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_book_snapshot_direct_uses_deep_limit() {
+    let config = DataTestServerConfig {
+        depth_snapshot_levels: 7500,
+        ..Default::default()
+    };
+
+    let depth_queries = config.depth_queries.clone();
+    let addr = start_data_test_server_with_config(config).await;
+    let (mut client, _rx) =
+        create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+    let book = client
+        .http_client
+        .request_book_snapshot(instrument_id, Some(7500))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *depth_queries.lock(),
+        [HashMap::from([
+            ("symbol".into(), "BTCUSDT".into()),
+            ("limit".into(), "7500".into()),
+        ])]
+    );
+    assert_eq!(book.instrument_id, instrument_id);
+    assert_eq!(book.sequence, 100);
+    assert_spot_snapshot_levels(&book, 7500);
+}
+
+fn assert_spot_snapshot_levels(book: &OrderBook, levels: usize) {
+    assert_eq!(book.bids(None).count(), levels);
+    assert_eq!(book.asks(None).count(), levels);
+
+    for (index, (bid, ask)) in book.bids(None).zip(book.asks(None)).enumerate() {
+        let price_offset = Decimal::new(index as i64, 2);
+        let size_offset = Decimal::new(index as i64, 5);
+        assert_eq!(bid.price.value.as_decimal(), dec!(42000.00) - price_offset);
+        assert_eq!(bid.size_decimal(), dec!(1.00000) + size_offset);
+        assert_eq!(ask.price.value.as_decimal(), dec!(42001.00) + price_offset);
+        assert_eq!(ask.size_decimal(), dec!(2.00000) + size_offset);
+    }
+}
+
+#[rstest]
+#[case::global(false, 7501, 7500)]
+#[case::us(true, 5001, 5000)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    case::would_wrap_to_one(false, 4_294_967_297, 7500)
+)]
+#[tokio::test]
+async fn test_request_book_snapshot_rejects_invalid_depth(
+    #[case] us: bool,
+    #[case] depth: usize,
+    #[case] max: u32,
+) {
+    let (client, _rx) = create_test_data_client_with_config(BinanceDataClientConfig {
+        base_url_http: Some("http://127.0.0.1:1".into()),
+        spot_market_data_mode: BinanceSpotMarketDataMode::Json,
+        us,
+        ..Default::default()
+    });
 
     let error = client
         .request_book_snapshot(RequestBookSnapshot::new(
-            instrument_id,
-            Some(NonZeroUsize::new(5001).unwrap()),
+            InstrumentId::from("BTCUSDT.BINANCE"),
+            Some(NonZeroUsize::new(depth).unwrap()),
             Some(*BINANCE_CLIENT_ID),
             UUID4::new(),
             UnixNanos::default(),
@@ -2084,13 +2187,18 @@ async fn test_request_book_snapshot_returns_exact_spot_book() {
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Binance Spot order-book depth must be between 1 and 5000"
+        format!("Binance Spot order-book depth must be between 1 and {max}")
     );
 }
 
 #[rstest]
+#[case::recovery_tier(5000, 2)]
+#[case::higher_weight_tier(7500, 1)]
 #[tokio::test]
-async fn test_request_book_snapshot_paces_requests_by_weight() {
+async fn test_request_book_snapshot_paces_requests_by_weight(
+    #[case] depth: usize,
+    #[case] burst_requests: usize,
+) {
     let config = DataTestServerConfig::default();
     let depth_requests = config.depth_requests.clone();
     let addr = start_data_test_server_with_config(config).await;
@@ -2101,13 +2209,11 @@ async fn test_request_book_snapshot_paces_requests_by_weight() {
     while rx.try_recv().is_ok() {}
     let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
 
-    // The 600-weight burst admits two 250-weight snapshots; the next waits 15s for refill
-    let burst_requests = 2;
     for _ in 0..=burst_requests {
         client
             .request_book_snapshot(RequestBookSnapshot::new(
                 instrument_id,
-                Some(NonZeroUsize::new(5000).unwrap()),
+                Some(NonZeroUsize::new(depth).unwrap()),
                 Some(*BINANCE_CLIENT_ID),
                 UUID4::new(),
                 UnixNanos::default(),
@@ -2116,8 +2222,21 @@ async fn test_request_book_snapshot_paces_requests_by_weight() {
             .unwrap();
     }
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    for _ in 0..burst_requests {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            event,
+            Some(DataEvent::Response(DataResponse::Book(_)))
+        ));
+    }
 
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .is_err()
+    );
     assert_eq!(depth_requests.load(Ordering::Relaxed), burst_requests);
 }
 
@@ -2678,6 +2797,7 @@ async fn test_subscribe_book_deltas_full_depth_recovers_live_sequence_gap() {
     };
 
     let depth_requests = config.depth_requests.clone();
+    let depth_queries = config.depth_queries.clone();
     let addr = start_data_test_server_with_config(config).await;
     let (mut client, mut rx) =
         create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
@@ -2723,6 +2843,19 @@ async fn test_subscribe_book_deltas_full_depth_recovers_live_sequence_gap() {
         received.push(deltas);
     }
 
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    book.apply_deltas(&received[0]).unwrap();
+    book.apply_deltas(&received[1]).unwrap();
+    let bids_before_recovery = book
+        .bids(None)
+        .map(|level| (level.price.value.as_decimal(), level.size_decimal()))
+        .collect::<Vec<_>>();
+    book.apply_deltas(&received[2]).unwrap();
+    let bids_after_recovery = book
+        .bids(None)
+        .map(|level| (level.price.value.as_decimal(), level.size_decimal()))
+        .collect::<Vec<_>>();
+
     assert_eq!(
         received.iter().map(|d| d.sequence).collect::<Vec<_>>(),
         vec![100, 101, 103]
@@ -2731,7 +2864,27 @@ async fn test_subscribe_book_deltas_full_depth_recovers_live_sequence_gap() {
     assert_eq!(received[1].deltas[0].action, BookAction::Update);
     assert_eq!(received[2].deltas[0].action, BookAction::Clear);
     assert_eq!(received[2].deltas.len(), 3);
+    assert_eq!(
+        bids_before_recovery,
+        [
+            (dec!(42000.00), dec!(1.00000)),
+            (dec!(41999.00), dec!(1.25000))
+        ]
+    );
+    assert_eq!(bids_after_recovery, [(dec!(42000.00), dec!(1.00000))]);
+    assert_eq!(book.instrument_id, instrument_id);
+    assert_eq!(book.sequence, 103);
     assert_eq!(depth_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *depth_queries.lock(),
+        vec![
+            HashMap::from([
+                ("symbol".into(), "BTCUSDT".into()),
+                ("limit".into(), "5000".into())
+            ]);
+            2
+        ]
+    );
     assert!(
         recv_data(&mut rx, Duration::from_millis(200))
             .await

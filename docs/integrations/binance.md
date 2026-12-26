@@ -867,10 +867,18 @@ rejects concurrent L1 and L2 subscriptions for the same instrument.
 
 ### Snapshot requests
 
-Explicit order-book snapshot requests are supported separately from subscription synchronization:
+An explicit order-book snapshot request fetches a single book over REST. The adapter rejects
+explicit depths outside the following limits.
 
-- **Spot**: Depths in [1, 5000].
-- **Futures**: Depths 5, 10, 20, 50, 100, 500, or 1000.
+- Global Spot accepts depths in [1, 7500] per side on Live, Testnet, and Demo.
+- Binance US Spot accepts depths in [1, 5000] per side.
+- Futures accepts depths 5, 10, 20, 50, 100, 500, or 1000.
+
+Binance uses a limit of 100 levels per side if you omit the Spot depth.
+Binance returns fewer levels when the book has fewer prices.
+
+See the venue's [Global Spot depth limits and weights](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#order-book)
+and [Binance US depth limits and weights](https://docs.binance.us/#get-order-book-depth).
 
 ### Snapshot synchronization and recovery
 
@@ -922,14 +930,17 @@ the next diff.
 Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
 resyncs, such as after a reconnect, waits for budget instead of exceeding it:
 
-| Product | Snapshot budget  | Burst (half the budget) | Full snapshot cost |
-| ------- | ---------------- | ----------------------- | ------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)  |
-| Futures | 1,200 per minute | 600                     | 20 (1000 levels)   |
+| Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
+| ------- | ---------------- | ----------------------- | ------------------------------ |
+| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
+
+Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget.
+- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
+  costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
@@ -1348,18 +1359,18 @@ USD-M and COIN-M share the Futures weight and order budgets.
 
 Binance charges these weights per request:
 
-| Endpoint                  | Weight         | Notes                                 |
-| ------------------------- | -------------- | ------------------------------------- |
-| `/api/v3/order`           | 1              | Spot order placement.                 |
-| `/api/v3/allOrders`       | 20             | Spot historical orders (expensive).   |
-| `/api/v3/klines`          | 2              | Fixed cost for supported limits.      |
-| `/api/v3/depth`           | 5, 25, 50, 250 | Scales with `limit`; 250 at 5000.     |
-| `/fapi/v1/order`          | 0              | Futures order placement.              |
-| `/fapi/v1/algoOrder`      | 0              | Uses order-count limits.              |
-| `/fapi/v1/allOrders`      | 5              | Futures historical orders.            |
-| `/fapi/v1/commissionRate` | 20             | Futures commission rate query.        |
-| `/fapi/v1/klines`         | 1, 2, 5, 10    | Scales with `limit`; default costs 5. |
-| `/fapi/v1/depth`          | 2, 5, 10, 20   | Scales with `limit`; 20 at 1000.      |
+| Endpoint                  | Weight              | Notes                                                      |
+| ------------------------- | ------------------- | ---------------------------------------------------------- |
+| `/api/v3/order`           | 1                   | Spot order placement.                                      |
+| `/api/v3/allOrders`       | 20                  | Spot historical orders (expensive).                        |
+| `/api/v3/klines`          | 2                   | Fixed cost for supported limits.                           |
+| `/api/v3/depth`           | 5, 25, 50, 250, 500 | Scales with `limit`. Binance US uses the first four tiers. |
+| `/fapi/v1/order`          | 0                   | Futures order placement.                                   |
+| `/fapi/v1/algoOrder`      | 0                   | Uses order-count limits.                                   |
+| `/fapi/v1/allOrders`      | 5                   | Futures historical orders.                                 |
+| `/fapi/v1/commissionRate` | 20                  | Futures commission rate query.                             |
+| `/fapi/v1/klines`         | 1, 2, 5, 10         | Scales with `limit`; default costs 5.                      |
+| `/fapi/v1/depth`          | 2, 5, 10, 20        | Scales with `limit`; 20 at 1000.                           |
 
 USD-M Futures `POST /fapi/v1/order`, `POST /fapi/v1/algoOrder`, and `PUT /fapi/v1/order`
 consume 1 from both `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`, without IP request weight.
