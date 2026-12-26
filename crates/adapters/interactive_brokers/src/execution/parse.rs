@@ -23,7 +23,7 @@ use ibapi::orders::{Execution, Liquidity, OrderData, OrderStatus};
 use jiff::{
     Timestamp,
     civil::DateTime,
-    tz::{AmbiguousOffset, Offset},
+    tz::{AmbiguousOffset, Offset, TimeZone},
 };
 use nautilus_core::{UnixNanos, datetime::get_timezone};
 use nautilus_model::{
@@ -898,6 +898,8 @@ fn decimal_from_f64(value: f64) -> anyhow::Result<Decimal> {
 /// Timezones are resolved through Jiff's bundled IANA tz database, so any
 /// region abbreviation or name that IB stamps the execution with (e.g. `MET`,
 /// `EST`, `America/New_York`) is honored, matching the v1 pandas-based parser.
+/// Abbreviations missing from that database (`EDT`, `CDT`, `PST`) and Windows
+/// time zone IDs (`Eastern Standard Time`) are resolved separately.
 /// This matters because some IB accounts (e.g. European paper accounts) report a
 /// server timezone such as `MET` that the gateway cannot be coerced out of.
 ///
@@ -955,11 +957,14 @@ fn localize_with_zone(dt: DateTime, tz_str: &str, time_str: &str) -> anyhow::Res
         tz_str
     };
 
-    let zone = get_timezone(tz_name).map_err(|_| {
-        anyhow::anyhow!(
-            "Unrecognized execution timezone '{tz_str}' in '{time_str}'. Configure TWS / IB Gateway to emit a standard timezone (e.g. UTC)"
-        )
-    })?;
+    let zone = match get_timezone(tz_name) {
+        Ok(zone) => zone,
+        Err(_) => resolve_ib_timezone_alias(tz_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unrecognized execution timezone '{tz_str}' in '{time_str}'. Configure TWS / IB Gateway to emit a standard timezone (e.g. UTC)"
+            )
+        })?,
+    };
 
     let ambiguous = zone.to_ambiguous_timestamp(dt);
     match ambiguous.offset() {
@@ -970,6 +975,75 @@ fn localize_with_zone(dt: DateTime, tz_str: &str, time_str: &str) -> anyhow::Res
             anyhow::bail!("Execution timestamp '{time_str}' is non-existent in timezone '{tz_str}'")
         }
     }
+}
+
+/// Resolve an IB timezone token that is not an IANA name.
+///
+/// IB can stamp an execution with a daylight or standard abbreviation (`EDT`,
+/// `CDT`, `PST`) or a Windows time zone ID (`Eastern Standard Time`). Those
+/// tokens are absent from the IANA database, and rejecting them drops the fill.
+///
+/// Abbreviations name one offset, so they map to that fixed offset: `EDT` is
+/// UTC-4 even when the date falls in winter. Windows IDs name a region, and the
+/// ID keeps the words "Standard Time" during daylight time, so they map to the
+/// matching IANA zone and keep that zone's DST rules.
+///
+/// `CST` is read as US Central Standard Time (UTC-6). IANA lookup runs first,
+/// so abbreviations the database already defines (`EST`, `MST`, `HST`, `MET`)
+/// keep their existing resolution.
+fn resolve_ib_timezone_alias(tz_str: &str) -> Option<TimeZone> {
+    let fixed_hours = |hours: i8| Offset::from_hours(hours).ok().map(TimeZone::fixed);
+
+    match tz_str.to_ascii_uppercase().as_str() {
+        "EDT" => fixed_hours(-4),
+        "CDT" => fixed_hours(-5),
+        "CST" => fixed_hours(-6),
+        "MDT" => fixed_hours(-6),
+        "PDT" => fixed_hours(-7),
+        "PST" => fixed_hours(-8),
+        "AKDT" => fixed_hours(-8),
+        "AKST" => fixed_hours(-9),
+        "CEST" => fixed_hours(2),
+        _ => windows_timezone_to_iana(tz_str).and_then(|iana| get_timezone(iana).ok()),
+    }
+}
+
+/// Map a Windows time zone ID to its primary IANA zone.
+///
+/// The IDs follow the Unicode CLDR `windowsZones` territory-001 mappings for
+/// zones IB accounts commonly use.
+fn windows_timezone_to_iana(tz_str: &str) -> Option<&'static str> {
+    const WINDOWS_ZONES: &[(&str, &str)] = &[
+        ("Eastern Standard Time", "America/New_York"),
+        ("Central Standard Time", "America/Chicago"),
+        ("Mountain Standard Time", "America/Denver"),
+        ("US Mountain Standard Time", "America/Phoenix"),
+        ("Pacific Standard Time", "America/Los_Angeles"),
+        ("Alaskan Standard Time", "America/Anchorage"),
+        ("Hawaiian Standard Time", "Pacific/Honolulu"),
+        ("Atlantic Standard Time", "America/Halifax"),
+        ("GMT Standard Time", "Europe/London"),
+        ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+        ("W. Europe Standard Time", "Europe/Berlin"),
+        ("Central Europe Standard Time", "Europe/Budapest"),
+        ("Romance Standard Time", "Europe/Paris"),
+        ("Central European Standard Time", "Europe/Warsaw"),
+        ("E. Europe Standard Time", "Europe/Chisinau"),
+        ("GTB Standard Time", "Europe/Bucharest"),
+        ("China Standard Time", "Asia/Shanghai"),
+        ("Tokyo Standard Time", "Asia/Tokyo"),
+        ("Singapore Standard Time", "Asia/Singapore"),
+        ("India Standard Time", "Asia/Kolkata"),
+        ("AUS Eastern Standard Time", "Australia/Sydney"),
+        ("Cen. Australia Standard Time", "Australia/Adelaide"),
+        ("W. Australia Standard Time", "Australia/Perth"),
+        ("New Zealand Standard Time", "Pacific/Auckland"),
+    ];
+
+    WINDOWS_ZONES
+        .iter()
+        .find(|(windows, _)| windows.eq_ignore_ascii_case(tz_str))
+        .map(|(_, iana)| *iana)
 }
 
 fn datetime_to_unix_nanos(dt: Timestamp, time_str: &str) -> anyhow::Result<UnixNanos> {
@@ -1739,6 +1813,58 @@ mod tests {
         let time_str = "20230223 00:43:36 Mars/Olympus";
         let result = parse_execution_time(time_str);
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case::edt_summer("20260706 14:05:00 EDT", "20260706 18:05:00 Universal")]
+    #[case::edt_winter_keeps_daylight_offset(
+        "20230106 14:05:00 EDT",
+        "20230106 18:05:00 Universal"
+    )]
+    #[case::cdt("20260706 14:05:00 CDT", "20260706 19:05:00 Universal")]
+    #[case::cst("20260106 14:05:00 CST", "20260106 20:05:00 Universal")]
+    #[case::mdt("20260706 14:05:00 MDT", "20260706 20:05:00 Universal")]
+    #[case::pdt("20260706 14:05:00 PDT", "20260706 21:05:00 Universal")]
+    #[case::pst("20260106 14:05:00 PST", "20260106 22:05:00 Universal")]
+    #[case::akdt("20260706 14:05:00 AKDT", "20260706 22:05:00 Universal")]
+    #[case::akst("20260106 14:05:00 AKST", "20260106 23:05:00 Universal")]
+    #[case::cest("20260706 14:05:00 CEST", "20260706 12:05:00 Universal")]
+    #[case::lowercase_edt("20260706 14:05:00 edt", "20260706 18:05:00 Universal")]
+    fn test_parse_execution_time_daylight_and_standard_abbreviations(
+        #[case] time_str: &str,
+        #[case] expected_utc: &str,
+    ) {
+        let parsed = parse_execution_time(time_str).unwrap();
+        let expected = parse_execution_time(expected_utc).unwrap();
+        assert_eq!(parsed.as_i64(), expected.as_i64());
+    }
+
+    #[rstest]
+    #[case::eastern_winter(
+        "20230106 14:05:00 Eastern Standard Time",
+        "20230106 19:05:00 Universal"
+    )]
+    #[case::eastern_summer(
+        "20260706 14:05:00 Eastern Standard Time",
+        "20260706 18:05:00 Universal"
+    )]
+    #[case::central_summer(
+        "20260706 14:05:00 Central Standard Time",
+        "20260706 19:05:00 Universal"
+    )]
+    #[case::pacific_winter(
+        "20260106 14:05:00 Pacific Standard Time",
+        "20260106 22:05:00 Universal"
+    )]
+    #[case::gmt_summer("20260706 14:05:00 GMT Standard Time", "20260706 13:05:00 Universal")]
+    #[case::tokyo("20260706 14:05:00 Tokyo Standard Time", "20260706 05:05:00 Universal")]
+    fn test_parse_execution_time_windows_timezone_names(
+        #[case] time_str: &str,
+        #[case] expected_utc: &str,
+    ) {
+        let parsed = parse_execution_time(time_str).unwrap();
+        let expected = parse_execution_time(expected_utc).unwrap();
+        assert_eq!(parsed.as_i64(), expected.as_i64());
     }
 
     #[rstest]
