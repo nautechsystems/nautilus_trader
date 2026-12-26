@@ -4567,11 +4567,17 @@ pub(crate) mod tests {
         }
 
         let deadline = Instant::now() + snapshot_timeout;
-        let expired = book_sync.take_expired_snapshots(BybitProductType::Linear, deadline);
+        let recoveries = book_sync.claim_expired_snapshot_recoveries(
+            &book_subscriptions,
+            BybitProductType::Linear,
+            deadline,
+        );
 
         rx.try_recv().unwrap_err();
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].instrument_id, instrument_id);
+        assert_eq!(recoveries.len(), 1);
+        let (id, depth, recovery) = &recoveries[0];
+        assert_eq!((*id, *depth), (instrument_id, 50));
+        assert!(recovery.is_running());
         tasks.begin_shutdown();
     }
 

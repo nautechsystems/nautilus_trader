@@ -30,6 +30,11 @@ Released on TBD (UTC).
 - Fixed Binance historical trades to use the venue trade time for `ts_init`
 - Fixed Binance historical bars becoming available for replay before the candle closed
 - Fixed Binance Futures accepting oversized order book depths for snapshots and delta subscriptions
+- Fixed Bybit execution startup to wait for authentication on all required WebSocket connections
+- Fixed Bybit clients accepting official endpoints for the wrong environment, product, or stream
+- Fixed `bybit-flatten` falling back to Mainnet on invalid network flags or a malformed `.env` file
+- Fixed Bybit order book races that could keep canceled subscriptions or drop replacements
+- Fixed Bybit reconnect timeouts interrupting order books that had already recovered
 - Fixed Coinbase emitting `OrderSubmitted` instead of `OrderDenied` for unsupported time in force
 - Fixed Coinbase order and fill history requests looping on repeated cursors
 - Fixed Coinbase accepting order and fill history pages that require a proof token
@@ -68,6 +73,7 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
+- Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
 
 ### Deprecations
 

@@ -39,7 +39,7 @@ use nautilus_live::{
 use nautilus_model::identifiers::InstrumentId;
 use tokio_util::sync::CancellationToken;
 
-use super::sync::BookSyncTracker;
+use super::{BookSyncSignal, BookSyncSignalKind, sync::BookSyncTracker};
 use crate::{
     common::enums::BybitProductType,
     websocket::{
@@ -225,15 +225,23 @@ fn spawn_recovery_monitor(
             biased;
             () = task_cancel.cancelled() => {}
             () = time::sleep(snapshot_timeout) => {
-                let expired = book_sync.take_expired_snapshots(product_type, Instant::now());
+                let recoveries = book_sync.claim_expired_snapshot_recoveries(
+                    &book_subscriptions,
+                    product_type,
+                    Instant::now(),
+                );
 
-                for signal in expired {
+                for (instrument_id, depth, recovery) in recoveries {
+                    let signal = BookSyncSignal {
+                        instrument_id,
+                        kind: BookSyncSignalKind::SnapshotMissing,
+                    };
                     signal.log();
-                    start_recovery(
-                        signal.instrument_id,
-                        &book_subscriptions,
-                        &book_sync,
-                        &ws_client,
+                    spawn_recovery_task(
+                        instrument_id,
+                        depth,
+                        recovery,
+                        ws_client.clone(),
                         snapshot_timeout,
                         &spawner,
                     );
