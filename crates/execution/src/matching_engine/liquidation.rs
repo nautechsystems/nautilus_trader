@@ -24,8 +24,9 @@ use nautilus_model::{
     accounts::{Account, MarginAccount},
     data::BarType,
     enums::{AggregationSource, OptionPremiumStyle, PositionSide, PriceType},
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, Venue},
     instruments::Instrument,
+    orders::{Order, OrderAny},
     position::Position,
     types::{
         Currency, Money, Price,
@@ -34,8 +35,20 @@ use nautilus_model::{
 };
 use ruint::aliases::U256;
 use rust_decimal::Decimal;
+use ustr::Ustr;
 
 use super::OrderMatchingEngine;
+
+/// Returns whether a matching engine generated `order` to liquidate a position.
+#[must_use]
+pub fn is_liquidation_order(order: &OrderAny) -> bool {
+    let tag = liquidation_tag(order.instrument_id().venue);
+    order.tags().is_some_and(|tags| tags.contains(&tag))
+}
+
+pub(super) fn liquidation_tag(venue: Venue) -> Ustr {
+    Ustr::from(&format!("LIQUIDATION_{venue}_CLOSE"))
+}
 
 /// The settlement currencies of a margin account which breached its liquidation trigger ratio.
 #[derive(Debug)]
@@ -135,8 +148,8 @@ impl LiquidationRatio {
 
     /// Returns the settlement currencies of `account` which breach this ratio.
     ///
-    /// A currency is skipped until all of its open positions can be valued. Mark prices come from
-    /// `cache`, and quotes, trades, and bars from `market_data`, which can be the same cache.
+    /// A currency is skipped until all of its open positions can be valued. Prices come from
+    /// `market_data`, which can be the same cache. A mark price missing there comes from `cache`.
     ///
     /// # Errors
     ///
@@ -487,8 +500,9 @@ fn liquidation_price(
             .map(|(_, close)| close)
     };
 
-    cache
+    market_data
         .price(instrument_id, PriceType::Mark)
+        .or_else(|| cache.price(instrument_id, PriceType::Mark))
         .filter(is_valid)
         .or_else(quote_price)
         .or_else(|| {

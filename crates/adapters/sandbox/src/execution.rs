@@ -48,10 +48,11 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, WeakCell};
 use nautilus_execution::{
     client::core::ExecutionClientCore,
+    engine::netting_position_id,
     matching_engine::{
         OrderMatchingEngine,
         inflight::InflightOrders,
-        liquidation::{LiquidationPlan, LiquidationRatio},
+        liquidation::{LiquidationPlan, LiquidationRatio, is_liquidation_order},
         orders::{MatchingOrders, OtoCommand},
     },
     models::{fee::FeeModelHandle, fill::FillModelHandle, latency::LatencyModel},
@@ -64,14 +65,15 @@ use nautilus_model::{
     },
     enums::{AccountType, BookType, OmsType, OptionPremiumStyle, PriceType, TriggerType},
     events::{
-        AccountState, OrderCancelDenied, OrderEventAny, OrderFilled, OrderModifyDenied,
-        OrderRejected, PositionEvent,
+        AccountState, OrderCancelDenied, OrderCanceled, OrderEventAny, OrderFilled,
+        OrderModifyDenied, OrderRejected, PositionEvent,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue,
         parse_generic_spread_id_legs,
     },
     instruments::{Instrument, InstrumentAny},
+    orderbook::OrderBook,
     orders::{Order, OrderAny},
     position::Position,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
@@ -302,6 +304,7 @@ impl SandboxExecutionClient {
                 liquidation_ratio,
                 accepted_data: new_accepted_data(),
                 liquidation_attempts: AHashMap::new(),
+                stale_books: AHashMap::new(),
                 position_shares: Rc::default(),
                 liquidation_issues: Vec::new(),
                 unapplied_fills: Rc::default(),
@@ -465,9 +468,9 @@ impl SandboxExecutionClient {
 
             let mark_price_handler = {
                 let inner = inner_weak.clone();
-                TypedHandler::from(move |_: &MarkPriceUpdate| {
+                TypedHandler::from(move |mark: &MarkPriceUpdate| {
                     if let Some(inner_rc) = inner.upgrade() {
-                        SandboxInner::on_mark_price(&inner_rc);
+                        SandboxInner::on_mark_price(&inner_rc, mark);
                     }
                 })
             };
@@ -496,8 +499,11 @@ impl SandboxExecutionClient {
             // A declined fill changes no account, so no account state follows it
             let declined_handler = {
                 let inner = inner_weak.clone();
-                TypedHandler::from(move |_: &OrderEventAny| {
-                    if let Some(inner_rc) = inner.upgrade() {
+                TypedHandler::from(move |event: &OrderEventAny| {
+                    if let OrderEventAny::Filled(fill) = event
+                        && let Some(inner_rc) = inner.upgrade()
+                    {
+                        SandboxInner::on_fill_declined(&inner_rc, fill);
                         SandboxInner::on_account_state(&inner_rc);
                     }
                 })
@@ -763,6 +769,7 @@ impl SandboxExecutionClient {
         inner.unapplied_fills.borrow_mut().clear();
         inner.accepted_data = new_accepted_data();
         inner.liquidation_attempts.clear();
+        inner.stale_books.clear();
         inner.position_shares.borrow_mut().clear();
         inner.liquidation_issues.clear();
 
@@ -1386,12 +1393,15 @@ struct SandboxInner {
     inbound_seq: u64,
     /// The trigger ratio when liquidation is enabled for an account which is not frozen.
     liquidation_ratio: Option<LiquidationRatio>,
-    /// The last quotes, trades, and bars valid for the matching engines, which value positions for
-    /// liquidation. The shared cache also holds dropped, late, and requested data.
+    /// The last mark prices, and quotes, trades, and bars valid for the matching engines, which value
+    /// positions for liquidation. The shared cache also holds dropped, late, and requested data.
     accepted_data: Cache,
-    /// The book update count at the last liquidation of each instrument which still has a position
-    /// of the account. The instrument is liquidated again only once its book changes.
-    liquidation_attempts: AHashMap<InstrumentId, u64>,
+    /// The book at the last liquidation of each instrument which still has a position of the
+    /// account. The instrument is liquidated again only once its book offers new liquidity.
+    liquidation_attempts: AHashMap<InstrumentId, LiquidationAttempt>,
+    /// The update count of each book which holds only cached data, or data from before a restart.
+    /// Tracked only when liquidation is enabled.
+    stale_books: AHashMap<InstrumentId, u64>,
     /// Shared with [`AppliedFillSubscription`] and tracked only when liquidation is enabled.
     position_shares: Rc<RefCell<PositionShares>>,
     /// What the last check could not evaluate, so each issue is logged once while it lasts.
@@ -1773,6 +1783,7 @@ impl SandboxInner {
 
         self.matching_engines.remove(&instrument_id);
         self.awaiting_market_data.remove(&instrument_id);
+        self.stale_books.remove(&instrument_id);
         self.cache
             .borrow_mut()
             .purge_instrument_skip_order_guard(instrument_id);
@@ -2095,7 +2106,8 @@ impl SandboxInner {
                 .find(|position| {
                     position.account_id != self.account_id
                         && (assigned_position_id == Some(position.id)
-                            || (shares_position && position.strategy_id == strategy_id))
+                            || (shares_position
+                                && position.id == netting_position_id(instrument_id, strategy_id)))
                         && !self.closes_own_share(order, position)
                 })
             {
@@ -2194,10 +2206,15 @@ impl SandboxInner {
         }
 
         self.accepted_data = new_accepted_data();
-        self.liquidation_attempts = self
+        self.stale_books = self
             .matching_engines
             .iter()
             .map(|(id, engine)| (*id, engine.get_book().update_count))
+            .collect();
+        self.liquidation_attempts = self
+            .stale_books
+            .iter()
+            .map(|(id, count)| (*id, LiquidationAttempt::awaiting_update(*count)))
             .collect();
     }
 
@@ -2255,23 +2272,57 @@ impl SandboxInner {
             .collect()
     }
 
+    /// Allows another attempt in each instrument whose book offers new liquidity on a side which the
+    /// account's positions close against.
+    fn release_liquidation_attempts(&mut self) {
+        let cache = self.cache.borrow();
+
+        self.liquidation_attempts.retain(|instrument_id, attempt| {
+            let Some(engine) = self.matching_engines.get(instrument_id) else {
+                return true;
+            };
+            let book = engine.get_book();
+
+            if book.update_count == attempt.update_count {
+                return true;
+            }
+
+            let current = LiquidationAttempt::new(book);
+            let has_new_liquidity = cache
+                .positions_open(
+                    None,
+                    Some(instrument_id),
+                    None,
+                    Some(&self.account_id),
+                    None,
+                )
+                .iter()
+                .any(|position| current.adds_liquidity(attempt, position.is_long()));
+            *attempt = current;
+            !has_new_liquidity
+        });
+    }
+
     /// Closes the account's positions in each settlement currency which breaches the trigger ratio.
     ///
     /// Does nothing while own fills are in flight. An instrument where an earlier liquidation left
-    /// a position open is tried again once its book has changed and can fill the close.
+    /// a position open is tried again once its book offers new liquidity for the close.
     fn check_liquidation(&mut self) {
         if self.liquidation_ratio.is_none() {
             return;
+        }
+
+        // Before waiting for fills, as the next one can open a new position
+        if !self.liquidation_attempts.is_empty() {
+            let held = self.held_instrument_ids();
+            self.liquidation_attempts.retain(|id, _| held.contains(id));
         }
 
         if !self.unapplied_fills.borrow().is_empty() {
             return;
         }
 
-        if !self.liquidation_attempts.is_empty() {
-            let held = self.held_instrument_ids();
-            self.liquidation_attempts.retain(|id, _| held.contains(id));
-        }
+        self.release_liquidation_attempts();
 
         let Some(mut plan) = self.plan_liquidation() else {
             return;
@@ -2291,39 +2342,12 @@ impl SandboxInner {
         let ts_now = self.clock.borrow().timestamp_ns();
         let account_id = self.account_id;
         let cancel_open_orders = self.config.liquidation_cancel_open_orders;
-        let cache = self.cache.clone();
-        let can_close = |engine: &OrderMatchingEngine| {
-            let book = engine.get_book();
-            cache
-                .borrow()
-                .positions_open(
-                    None,
-                    Some(&engine.instrument.id()),
-                    None,
-                    Some(&account_id),
-                    None,
-                )
-                .iter()
-                .any(|position| {
-                    if position.is_long() {
-                        book.has_bid()
-                    } else {
-                        book.has_ask()
-                    }
-                })
-        };
         let mut engines: Vec<_> = self
             .matching_engines
             .values_mut()
             .filter(|engine| {
                 let instrument_id = engine.instrument.id();
-                let is_due = self
-                    .liquidation_attempts
-                    .get(&instrument_id)
-                    .is_none_or(|count| {
-                        *count != engine.get_book().update_count && can_close(engine)
-                    });
-                is_due
+                !self.liquidation_attempts.contains_key(&instrument_id)
                     && (held.contains(&instrument_id)
                         || (cancel_open_orders && !engine.get_open_orders().is_empty()))
             })
@@ -2346,7 +2370,8 @@ impl SandboxInner {
                 && currencies.contains(&engine.instrument.settlement_currency())
             {
                 self.liquidation_attempts
-                    .insert(instrument_id, engine.get_book().update_count);
+                    .entry(instrument_id)
+                    .or_insert_with(|| LiquidationAttempt::new(engine.get_book()));
             }
         }
     }
@@ -2373,23 +2398,36 @@ impl SandboxInner {
         instrument_id: InstrumentId,
         ts_event: UnixNanos,
         ts_accepted: Option<UnixNanos>,
-        matches_precision: impl FnOnce(&InstrumentAny) -> bool,
+        matches_precision: impl Fn(&InstrumentAny) -> bool,
     ) -> bool {
         if self.liquidation_ratio.is_none() || ts_accepted.is_some_and(|ts| ts_event < ts) {
             return false;
         }
 
-        match self.matching_engines.get(&instrument_id) {
-            Some(engine) => {
+        // The cache can hold a newer definition than the matching engine, and data must match both
+        let is_engine_match = self
+            .matching_engines
+            .get(&instrument_id)
+            .is_none_or(|engine| {
                 let is_late =
                     engine.book_type == BookType::L1_MBP && ts_event < engine.get_book().ts_last;
                 !is_late && matches_precision(&engine.instrument)
-            }
-            None => self
+            });
+
+        is_engine_match
+            && self
                 .cache
                 .borrow()
                 .instrument(&instrument_id)
-                .is_some_and(matches_precision),
+                .is_some_and(matches_precision)
+    }
+
+    fn accept_mark_price(&mut self, mark: &MarkPriceUpdate) {
+        let last = self.accepted_data.mark_price(&mark.instrument_id);
+        if last.is_none_or(|last| mark.ts_event >= last.ts_event)
+            && let Err(e) = self.accepted_data.add_mark_price(*mark)
+        {
+            log::error!("Failed to keep mark price for liquidation: {e}");
         }
     }
 
@@ -2494,7 +2532,7 @@ impl SandboxInner {
             return;
         }
 
-        let (quote, trade) = {
+        let (mut quote, mut trade) = {
             let cache = self.cache.borrow();
             (
                 cache.quote(&instrument_id).copied(),
@@ -2502,20 +2540,29 @@ impl SandboxInner {
             )
         };
 
-        // Cached data can be requested history, so it must not value or close a position which the
-        // account already holds
-        let book = engine.get_book();
-        let (ts_last, update_count) = (book.ts_last, book.update_count);
-        let is_held =
-            self.liquidation_ratio.is_some() && self.held_instrument_ids().contains(&instrument_id);
+        let update_count = engine.get_book().update_count;
+        let mut is_stale = false;
+        let mut is_held = false;
 
-        if !is_held {
-            if let Some(quote) = quote.filter(|quote| quote.ts_event >= ts_last) {
-                self.accept_quote(&quote);
-            }
+        // Cached data can be requested history. It must not replace live data, nor value or close a
+        // position which the account already holds.
+        if self.liquidation_ratio.is_some() {
+            let stale_count = self.stale_books.get(&instrument_id).copied().unwrap_or(0);
+            is_stale = update_count == stale_count;
+            is_held = self.held_instrument_ids().contains(&instrument_id);
 
-            if let Some(trade) = trade.filter(|trade| trade.ts_event >= ts_last) {
-                self.accept_trade(&trade);
+            if !is_stale {
+                let live = &self.accepted_data;
+                quote = quote.filter(|quote| live.quote(&instrument_id) == Some(quote));
+                trade = trade.filter(|trade| live.trade(&instrument_id) == Some(trade));
+            } else if !is_held {
+                if let Some(quote) = &quote {
+                    self.accept_quote(quote);
+                }
+
+                if let Some(trade) = &trade {
+                    self.accept_trade(trade);
+                }
             }
         }
 
@@ -2536,11 +2583,16 @@ impl SandboxInner {
             engine.process_trade_tick(&trade);
         }
 
-        let awaits_live_book = update_count == 0
-            || self.liquidation_attempts.get(&instrument_id) == Some(&update_count);
-        if is_held && awaits_live_book {
-            self.liquidation_attempts
-                .insert(instrument_id, engine.get_book().update_count);
+        if is_stale {
+            let update_count = engine.get_book().update_count;
+            self.stale_books.insert(instrument_id, update_count);
+
+            if is_held {
+                self.liquidation_attempts.insert(
+                    instrument_id,
+                    LiquidationAttempt::awaiting_update(update_count),
+                );
+            }
         }
     }
 
@@ -2747,9 +2799,12 @@ impl SandboxInner {
         inner.check_liquidation_after_book_update();
     }
 
-    fn on_mark_price(inner: &Rc<RefCell<Self>>) {
+    fn on_mark_price(inner: &Rc<RefCell<Self>>, mark: &MarkPriceUpdate) {
         Self::drain_inbound(inner);
-        inner.borrow_mut().check_liquidation();
+
+        let mut inner = inner.borrow_mut();
+        inner.accept_mark_price(mark);
+        inner.check_liquidation();
     }
 
     // The portfolio publishes the account once a fill is reflected in its positions and margins
@@ -2776,6 +2831,45 @@ impl SandboxInner {
         if is_spread {
             Self::on_account_state(inner);
         }
+    }
+
+    // The execution engine declines a liquidation whose position another account changed first, and
+    // the order would stay open
+    fn on_fill_declined(inner: &Rc<RefCell<Self>>, fill: &OrderFilled) {
+        let Ok(mut inner) = inner.try_borrow_mut() else {
+            return;
+        };
+
+        if fill.account_id != inner.account_id
+            || !inner
+                .cache
+                .borrow()
+                .order(&fill.client_order_id)
+                .is_some_and(|order| is_liquidation_order(&order))
+        {
+            return;
+        }
+
+        if let Some(engine) = inner.matching_engines.get_mut(&fill.instrument_id) {
+            engine.discard_declined_fill(fill.trade_id);
+        }
+
+        let ts_now = inner.clock.borrow().timestamp_ns();
+        inner.dispatch_order_event(OrderEventAny::Canceled(OrderCanceled::new(
+            fill.trader_id,
+            fill.strategy_id,
+            fill.instrument_id,
+            fill.client_order_id,
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            false,
+            Some(fill.venue_order_id),
+            Some(fill.account_id),
+            Some(Ustr::from(
+                "Position changed before the liquidation applied",
+            )),
+        )));
     }
 
     fn on_instrument_status(inner: &Rc<RefCell<Self>>, status: &InstrumentStatus) {
@@ -2938,6 +3032,44 @@ impl SandboxInner {
         ) {
             log::error!("Failed to arm sandbox inbound alert '{name}': {e}");
         }
+    }
+}
+
+/// A book at the last liquidation attempt, by the size at each price.
+#[derive(Debug)]
+struct LiquidationAttempt {
+    update_count: u64,
+    bids: AHashMap<Decimal, Decimal>,
+    asks: AHashMap<Decimal, Decimal>,
+}
+
+impl LiquidationAttempt {
+    fn new(book: &OrderBook) -> Self {
+        Self {
+            update_count: book.update_count,
+            bids: book.bids_as_map(None).into_iter().collect(),
+            asks: book.asks_as_map(None).into_iter().collect(),
+        }
+    }
+
+    // Any level in the next update counts as new
+    fn awaiting_update(update_count: u64) -> Self {
+        Self {
+            update_count,
+            bids: AHashMap::new(),
+            asks: AHashMap::new(),
+        }
+    }
+
+    fn adds_liquidity(&self, previous: &Self, is_long: bool) -> bool {
+        let (current, previous) = if is_long {
+            (&self.bids, &previous.bids)
+        } else {
+            (&self.asks, &previous.asks)
+        };
+        current
+            .iter()
+            .any(|(price, size)| previous.get(price).is_none_or(|last| size > last))
     }
 }
 

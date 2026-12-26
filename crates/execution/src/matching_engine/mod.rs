@@ -2505,10 +2505,7 @@ impl OrderMatchingEngine {
                 None,
                 None,
                 None,
-                Some(vec![Ustr::from(&format!(
-                    "LIQUIDATION_{}_CLOSE",
-                    self.venue
-                ))]),
+                Some(vec![liquidation::liquidation_tag(self.venue)]),
             ));
 
             let venue_order_id = self.ids_generator.get_venue_order_id(&order).unwrap();
@@ -5825,6 +5822,11 @@ impl OrderMatchingEngine {
         }
 
         Ok(quantity)
+    }
+
+    /// Discards a fill which the execution engine declined, so it no longer counts as pending.
+    pub fn discard_declined_fill(&mut self, trade_id: TradeId) {
+        self.pending_fills.shift_remove(&trade_id);
     }
 
     fn purge_applied_fills(&mut self) {

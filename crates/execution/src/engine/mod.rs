@@ -98,6 +98,7 @@ use ustr::Ustr;
 
 use crate::{
     client::ExecutionClientAdapter,
+    matching_engine::liquidation::is_liquidation_order,
     reconciliation::{
         SNAPSHOT_COVERING_FILL_ID, check_position_reconciliation,
         fill_precedes_reconciled_position, initialize_external_order_price,
@@ -2862,7 +2863,7 @@ impl ExecutionEngine {
 
         if affects_quantity
             && let Some(position_id) = position_id
-            && !self.validate_fill_for_external_position(
+            && !self.validate_reduce_only_fill_for_position(
                 &order_before_fill,
                 &fill,
                 oms_type,
@@ -3429,14 +3430,19 @@ impl ExecutionEngine {
         true
     }
 
-    fn validate_fill_for_external_position(
+    /// Returns whether `fill` still reduces the position which its reduce-only order was bound to.
+    ///
+    /// Only checks fills into external NETTING positions, and simulated liquidations. The latter
+    /// are generated for the position of one account, which can change while they are queued.
+    fn validate_reduce_only_fill_for_position(
         &self,
         order: &OrderAny,
         fill: &OrderFilled,
         oms_type: OmsType,
         position_id: PositionId,
     ) -> bool {
-        if oms_type != OmsType::Netting || !order.is_reduce_only() {
+        let is_liquidation = is_liquidation_order(order);
+        if !is_liquidation && (oms_type != OmsType::Netting || !order.is_reduce_only()) {
             return true;
         }
 
@@ -3451,14 +3457,16 @@ impl ExecutionEngine {
             return true;
         }
 
-        if position.strategy_id.is_external()
-            && position.strategy_id != fill.strategy_id
+        let is_external =
+            position.strategy_id.is_external() && position.strategy_id != fill.strategy_id;
+
+        if (is_liquidation || is_external)
             && (position.account_id != fill.account_id
                 || !position.is_opposite_side(fill.order_side)
                 || fill.last_qty > position.quantity)
         {
             log::error!(
-                "Cannot apply reduce-only fill {} to external NETTING position {position_id}: \
+                "Cannot apply reduce-only fill {} to position {position_id}: \
                  account, side, or quantity does not match the open position",
                 fill.trade_id,
             );
@@ -5038,10 +5046,9 @@ impl ExecutionEngine {
     }
 }
 
-pub(crate) fn netting_position_id(
-    instrument_id: InstrumentId,
-    strategy_id: StrategyId,
-) -> PositionId {
+/// Returns the ID of the position which NETTING fills of `strategy_id` in `instrument_id` share.
+#[must_use]
+pub fn netting_position_id(instrument_id: InstrumentId, strategy_id: StrategyId) -> PositionId {
     PositionId::new(format!("{instrument_id}-{strategy_id}"))
 }
 

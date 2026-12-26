@@ -1223,8 +1223,13 @@ async fn test_requested_bar_does_not_trigger_liquidation() {
 }
 
 #[rstest]
+#[case::cached_definition("900.000", "901.000")]
+#[case::engine_definition("900.00", "901.00")]
 #[tokio::test]
-async fn test_quote_for_newer_definition_does_not_trigger_liquidation() {
+async fn test_quote_for_other_definition_does_not_trigger_liquidation(
+    #[case] bid: &str,
+    #[case] ask: &str,
+) {
     let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |_| {}).await;
     sandbox.process(quote("1000.00", "1001.00", 1));
     sandbox.open_long(ACCOUNT_ID);
@@ -1238,7 +1243,7 @@ async fn test_quote_for_newer_definition_does_not_trigger_liquidation() {
         .borrow_mut()
         .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
         .unwrap();
-    sandbox.process(quote("900.000", "901.000", 2));
+    sandbox.process(quote(bid, ask, 2));
     sandbox.settle();
 
     assert_eq!(sandbox.liquidation_orders(), 0);
@@ -1823,6 +1828,271 @@ async fn test_order_does_not_retry_partial_liquidation() {
     sandbox.settle();
 
     assert_eq!(sandbox.liquidation_orders(), 1);
+}
+
+#[rstest]
+#[case::flipped("1.500")]
+#[case::reduced("0.500")]
+#[tokio::test]
+async fn test_queued_liquidation_does_not_fill_position_changed_by_another_account(
+    #[case] quantity: &str,
+) {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID, OTHER_ACCOUNT_ID], |config| {
+        config.liquidation_enabled = config.account_id == AccountId::from(ACCOUNT_ID);
+    })
+    .await;
+
+    let submit = |sandbox: &Sandbox, account_id, side, quantity: &str| {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument_id())
+            .strategy_id(SHARED_STRATEGY.into())
+            .client_order_id(UUID4::new().to_string().as_str().into())
+            .side(side)
+            .quantity(Quantity::from(quantity))
+            .build();
+        sandbox.submit(account_id, &order);
+    };
+
+    sandbox.process(quote("1000.00", "1001.00", 1));
+    submit(&sandbox, ACCOUNT_ID, OrderSide::Buy, POSITION_QTY);
+    sandbox.settle();
+
+    // The other account's fill is queued ahead of the liquidation
+    sandbox.process(quote("1000.00", "1001.00", 2));
+    submit(&sandbox, OTHER_ACCOUNT_ID, OrderSide::Sell, quantity);
+    sandbox.process(mark("900.00", 3));
+    assert_eq!(sandbox.liquidation_orders(), 1);
+    sandbox.settle();
+
+    let signed_qty = |sandbox: &Sandbox| -> Decimal {
+        sandbox
+            .cache
+            .borrow()
+            .positions_open(None, None, None, None, None)
+            .iter()
+            .map(|position| position.signed_decimal_qty())
+            .sum()
+    };
+    let expected =
+        Quantity::from(POSITION_QTY).as_decimal() - Quantity::from(quantity).as_decimal();
+    assert_eq!(signed_qty(&sandbox), expected);
+
+    let liquidation = |status| {
+        sandbox
+            .cache
+            .borrow()
+            .orders(None, None, None, None, None)
+            .iter()
+            .filter(|order| is_liquidation(order.client_order_id().as_str()))
+            .filter(|order| order.status() == status)
+            .count()
+    };
+    assert_eq!(liquidation(OrderStatus::Canceled), 1);
+
+    // The declined close leaves nothing behind which limits the next one
+    sandbox.process(mark("1000.00", 4));
+    sandbox.process(quote("1000.00", "1001.00", 4));
+    submit(&sandbox, ACCOUNT_ID, OrderSide::Sell, POSITION_QTY);
+    sandbox.settle();
+    sandbox.process(quote("1000.00", "1001.00", 5));
+    submit(&sandbox, OTHER_ACCOUNT_ID, OrderSide::Buy, quantity);
+    sandbox.settle();
+    assert_eq!(signed_qty(&sandbox), Decimal::ZERO);
+
+    sandbox.process(quote("1000.00", "1001.00", 6));
+    submit(&sandbox, ACCOUNT_ID, OrderSide::Buy, POSITION_QTY);
+    sandbox.settle();
+    sandbox.process(mark("900.00", 7));
+    sandbox.settle();
+
+    assert_eq!(sandbox.liquidation_orders(), 2);
+    assert_eq!(sandbox.open_positions(ACCOUNT_ID), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_hedging_and_netting_accounts_trade_under_one_strategy(
+    #[values(
+        [ACCOUNT_ID, OTHER_ACCOUNT_ID],
+        [OTHER_ACCOUNT_ID, ACCOUNT_ID]
+    )]
+    account_ids: [&str; 2],
+) {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID, OTHER_ACCOUNT_ID], |config| {
+        if config.account_id == AccountId::from(OTHER_ACCOUNT_ID) {
+            config.oms_type = OmsType::Hedging;
+        }
+    })
+    .await;
+
+    for (account_id, ts) in account_ids.into_iter().zip(1..) {
+        sandbox.process(quote("1000.00", "1001.00", ts));
+        let order = market_order(SHARED_STRATEGY, OrderSide::Buy);
+        sandbox.submit(account_id, &order);
+        sandbox.settle();
+
+        assert_eq!(sandbox.order_status(&order), OrderStatus::Filled);
+        assert_eq!(sandbox.open_positions(account_id), 1);
+    }
+
+    sandbox.process(mark("900.00", 3));
+    sandbox.settle();
+
+    assert_eq!(sandbox.liquidation_orders(), 2);
+    assert_eq!(sandbox.open_positions(ACCOUNT_ID), 0);
+    assert_eq!(sandbox.open_positions(OTHER_ACCOUNT_ID), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_position_opened_behind_queued_liquidation_is_checked() {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |_| {}).await;
+    sandbox.process(quote("1000.00", "1001.00", 1));
+    sandbox.open_long(ACCOUNT_ID);
+
+    sandbox.process(mark("900.00", 2));
+    sandbox.submit_market(ACCOUNT_ID, OrderSide::Buy);
+    assert_eq!(sandbox.liquidation_orders(), 1);
+    sandbox.settle();
+
+    assert_eq!(sandbox.liquidation_orders(), 2);
+    assert_eq!(sandbox.open_positions(ACCOUNT_ID), 0);
+}
+
+#[rstest]
+#[case::long(OrderSide::Buy)]
+#[case::short(OrderSide::Sell)]
+#[tokio::test]
+async fn test_partial_liquidation_waits_for_liquidity_on_its_side(#[case] side: OrderSide) {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |config| {
+        config.liquidity_consumption = true;
+    })
+    .await;
+
+    // The first level is the side which the close needs
+    let quote = |close_px, close_qty: &str, other_px, ts: u64| {
+        let (close, other) = (
+            (Price::from(close_px), Quantity::from(close_qty)),
+            (Price::from(other_px), Quantity::from("100.000")),
+        );
+        let (bid, ask) = match side {
+            OrderSide::Buy => (close, other),
+            OrderSide::Sell => (other, close),
+        };
+        Data::Quote(QuoteTick::new(
+            instrument_id(),
+            bid.0,
+            ask.0,
+            bid.1,
+            ask.1,
+            ts.into(),
+            ts.into(),
+        ))
+    };
+    let (adverse, others) = match side {
+        OrderSide::Buy => ("900.00", ["901.00", "902.00"]),
+        OrderSide::Sell => ("1100.00", ["1099.00", "1098.00"]),
+    };
+
+    sandbox.process(quote("1000.00", "100.000", "1000.00", 1));
+    sandbox.submit_market(ACCOUNT_ID, side);
+    sandbox.settle();
+
+    // Neither the other side nor less size can fill the rest
+    for (close_qty, other_px, ts) in [
+        ("0.400", others[0], 2),
+        ("0.400", others[1], 3),
+        ("0.300", others[1], 4),
+    ] {
+        sandbox.process(quote(adverse, close_qty, other_px, ts));
+        sandbox.settle();
+
+        assert_eq!(sandbox.liquidation_orders(), 1);
+        assert_eq!(sandbox.open_positions(ACCOUNT_ID), 1);
+    }
+
+    sandbox.process(quote(adverse, "100.000", others[1], 5));
+    sandbox.settle();
+
+    assert_eq!(sandbox.liquidation_orders(), 2);
+    assert_eq!(sandbox.open_positions(ACCOUNT_ID), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_late_mark_price_does_not_trigger_liquidation() {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |_| {}).await;
+    sandbox.process(quote("1000.00", "1001.00", 1));
+    sandbox.open_long(ACCOUNT_ID);
+    sandbox.process(mark("1000.00", 3));
+
+    sandbox.process(Data::MarkPrice(MarkPriceUpdate::new(
+        instrument_id(),
+        Price::from("900.00"),
+        2.into(),
+        4.into(),
+    )));
+    sandbox.settle();
+    assert_eq!(sandbox.liquidation_orders(), 0);
+
+    sandbox.process(mark("900.00", 5));
+    sandbox.settle();
+    assert_eq!(sandbox.liquidation_orders(), 1);
+}
+
+#[rstest]
+#[case::quote(|cache: &mut Cache| cache.add_quotes(&[cached_quote("850.00", "851.00", 2, 2)]))]
+#[case::trade(|cache: &mut Cache| {
+    let Data::Trade(trade) = trade("850.00", 2) else {
+        unreachable!()
+    };
+    cache.add_trades(&[trade])
+})]
+#[tokio::test]
+async fn test_requested_price_does_not_value_position_opened_at_live_depth(
+    #[case] add: impl FnOnce(&mut Cache) -> anyhow::Result<()>,
+) {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |config| {
+        config.book_type = BookType::L2_MBP;
+    })
+    .await;
+    sandbox.process(depth(Some("1000.00"), "1001.00", 1));
+    add(&mut sandbox.cache.borrow_mut()).unwrap();
+
+    sandbox.open_long(ACCOUNT_ID);
+
+    assert_eq!(sandbox.liquidation_orders(), 0);
+}
+
+#[rstest]
+#[case::quote(|cache: &mut Cache| cache.add_quotes(&[cached_quote("950.00", "951.00", 2, 2)]))]
+#[case::trade(|cache: &mut Cache| {
+    let Data::Trade(trade) = trade("950.00", 2) else {
+        unreachable!()
+    };
+    cache.add_trades(&[trade])
+})]
+#[tokio::test]
+async fn test_liquidation_does_not_fill_at_requested_price(
+    #[case] add: impl FnOnce(&mut Cache) -> anyhow::Result<()>,
+) {
+    let mut sandbox = Sandbox::new(&[ACCOUNT_ID], |_| {}).await;
+    sandbox.process(quote("1000.00", "1001.00", 1));
+    sandbox.open_long(ACCOUNT_ID);
+    add(&mut sandbox.cache.borrow_mut()).unwrap();
+
+    // Submission replays cached prices into the book
+    sandbox.submit(ACCOUNT_ID, &limit_order(SHARED_STRATEGY, "O-1", "400.00"));
+    sandbox.settle();
+    sandbox.process(mark("900.00", 3));
+    sandbox.settle();
+
+    let prices: Vec<_> = Outcome::from_cache(&sandbox.cache.borrow())
+        .fills
+        .into_iter()
+        .filter_map(|(.., price, _, is_liquidation)| is_liquidation.then_some(price))
+        .collect();
+    assert_eq!(prices, [Price::from("1000.00")]);
 }
 
 fn create_client(
