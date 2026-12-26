@@ -103,10 +103,11 @@ Each update first writes the data client, HTTP, and WebSocket caches. Then it pu
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
 
-For a single-instrument request, the adapter adds the `.OKX` suffix to the returned instrument or spread
-ID and checks it against the requested ID. For event contracts, it searches the available series until it
-finds a match. If it finds only unrelated definitions, the request fails without updating the instrument
-caches.
+For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
+ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
+client searches the configured series listings for an `EVENTS` definition with the requested ID and the
+queried series ID. When the list is unset or empty, the client searches the available series by instrument ID.
+If no definition matches, the request fails without updating the instrument caches.
 
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
@@ -1657,8 +1658,8 @@ it could read, which skips write-back. The adapter stamps definitions when it fe
 request can set, so leave `end` unset on `request_instruments`: the data engine trims a response to its window,
 which would drop every definition.
 
-When `request_instrument` fetches a definition excluded by `load_spreads`, `instrument_types`, or `contract_types`,
-the data client emits `DataRequestFailed` with the reason and no definition.
+If `load_spreads`, `instrument_types`, `instrument_families`, or `contract_types` excludes the requested
+instrument, the data client's `request_instrument` emits `DataRequestFailed` with the reason and no definition.
 
 Each data type has its own page limits:
 
@@ -1922,17 +1923,19 @@ Both client configurations reject `ANY` in `instrument_types` before discovery. 
 WebSocket subscription for `liquidation-warning` accepts `instType=ANY`. See
 [Liquidation and ADL event handling](#liquidation-and-adl-event-handling).
 
-`instrument_families` limits option, futures, and swap discovery by family, and event discovery by
-series ID. It does not filter spot or margin instruments.
-`OPTION` requires at least one family. A non-empty family list cannot combine `EVENTS` with options,
-futures, or swaps because series IDs and derivative families have different meanings; use separate clients.
-Family entries must be non-blank, and selection lists must not contain duplicates.
+`instrument_families` filters discovery and the data client's `request_instrument` results. It matches
+options, futures, and swaps by family, and event contracts by series ID. Spot, margin, and
+spread instruments are outside this filter.
 
-`contract_types` filters discovery by `LINEAR` or `INVERSE`. Non-inverse products, including spot,
-margin, and event contracts, count as `LINEAR`; an inverse-only filter excludes them. `None` and empty
-filter lists impose no restriction, except that options still require families. `OKXContractType.NONE`
-is a venue metadata placeholder and matches no instruments. Execution discovery fails if a selected type or
-family has no usable instruments after filtering.
+`OPTION` requires at least one family. With a non-empty family list, `instrument_types` cannot combine
+`EVENTS` with options, futures, or swaps because series IDs and derivative families have different meanings.
+Use separate clients. Family entries must be non-blank, and selection lists must not contain duplicates.
+
+`contract_types` filters discovery and the data client's `request_instrument` results by `LINEAR` or
+`INVERSE`. Non-inverse products, including spot, margin, and event contracts, count as `LINEAR`.
+An inverse-only filter excludes them. `None` and empty filter lists impose no restriction, except that
+options still require families. `OKXContractType.NONE` is a venue metadata placeholder and matches no
+instruments. Execution discovery fails if a selected type or family has no usable instruments after filtering.
 
 At connect and reconciliation, execution family and contract filters do not hide current orders or positions
 within the selected instrument types. The execution client fetches missing definitions for current exposure and targeted queries.
@@ -1966,7 +1969,7 @@ The OKX data client provides the following Python configuration options.
 | ---------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `instrument_types`                 | `[OKXInstrumentType.SPOT]` | OKX instrument types to load.                                                                                 |
 | `instrument_families`              | `None`                     | Required for options; derivative families or event series IDs.                                                |
-| `contract_types`                   | `None`                     | Discovery filter: `LINEAR` or `INVERSE`.                                                                      |
+| `contract_types`                   | `None`                     | Filters definitions by `LINEAR` or `INVERSE`.                                                                 |
 | `load_spreads`                     | `False`                    | Loads live spread instruments.                                                                                |
 | `base_url_http`                    | `None`                     | Override for the OKX REST endpoint.                                                                           |
 | `base_url_ws_public`               | `None`                     | Override for the public WebSocket URL.                                                                        |

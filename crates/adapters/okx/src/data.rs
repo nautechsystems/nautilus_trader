@@ -76,7 +76,8 @@ use crate::{
     common::{
         consts::{
             OKX_VENUE, OKX_WS_HEARTBEAT_SECS, contract_filter_with_config_types,
-            resolve_book_depth, resolve_instrument_families, select_book_channel,
+            instrument_family_in_scope, resolve_book_depth, resolve_instrument_families,
+            select_book_channel,
         },
         enums::{
             OKXBookAction, OKXBookChannel, OKXContractType, OKXGreeksType, OKXInstrumentStatus,
@@ -1863,39 +1864,8 @@ fn definition_in_scope(
     okx_inst: &OKXInstrument,
     instrument: &InstrumentAny,
 ) -> bool {
-    if !contract_filter_with_config(config, instrument) {
-        return false;
-    }
-
-    let Some(families) = &config.instrument_families else {
-        return true;
-    };
-
-    if families.is_empty()
-        || !matches!(
-            okx_inst.inst_type,
-            OKXInstrumentType::Option
-                | OKXInstrumentType::Futures
-                | OKXInstrumentType::Swap
-                | OKXInstrumentType::Events
-        )
-    {
-        return true;
-    }
-
-    let family_key = if matches!(okx_inst.inst_type, OKXInstrumentType::Events) {
-        // Events carry their family as the series ID, matching the REST path
-        // which passes configured families as series_id
-        okx_inst.series_id.map(|series| series.as_str())
-    } else {
-        Some(okx_inst.inst_family.as_str())
-    };
-
-    let Some(family_key) = family_key else {
-        return false;
-    };
-
-    families.iter().any(|family| family.as_str() == family_key)
+    contract_filter_with_config(config, instrument)
+        && instrument_family_in_scope(okx_inst, config.instrument_families.as_deref())
 }
 
 fn configured_instrument_types(config: &OKXDataClientConfig) -> Vec<OKXInstrumentType> {
@@ -2875,11 +2845,12 @@ impl DataClient for OKXDataClient {
         let publish = request.start.is_none() && request.end.is_none();
         let instrument_types = configured_instrument_types(&self.config);
         let contract_types = self.config.contract_types.clone();
+        let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
             let instrument = match http
-                .fetch_instrument(instrument_id)
+                .fetch_instrument(instrument_id, instrument_families.as_deref())
                 .await
                 .context("fetch instrument from API")
             {
@@ -4676,7 +4647,7 @@ mod tests {
 
     #[rstest]
     fn definition_in_scope_matches_events_family_on_series_id() {
-        let okx_inst = OKXInstrument {
+        let mut okx_inst = OKXInstrument {
             inst_type: OKXInstrumentType::Events,
             inst_id: Ustr::from("BTC-ABOVE-DAILY-260224-1600-65000"),
             inst_id_code: Some(1_000_000_001),
@@ -4737,6 +4708,9 @@ mod tests {
 
         assert!(definition_in_scope(&matching, &okx_inst, &instrument));
         assert!(!definition_in_scope(&other, &okx_inst, &instrument));
+
+        okx_inst.series_id = None;
+        assert!(!definition_in_scope(&matching, &okx_inst, &instrument));
     }
 
     #[tokio::test]
@@ -4857,6 +4831,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct RefreshServerState {
         instruments_payload: Arc<tokio::sync::Mutex<Value>>,
+        event_series_payloads: HashMap<String, Value>,
         spreads_payload: Arc<tokio::sync::Mutex<Value>>,
         instrument_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
         spread_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
@@ -4895,10 +4870,30 @@ mod tests {
                                 );
                             }
 
-                            let family = params.get("instFamily").cloned();
-                            let mut payload = state.instruments_payload.lock().await.clone();
+                            let series_id = params.get("seriesId");
+                            let inst_id = params.get("instId");
+                            let mut payload = match (series_id, inst_id) {
+                                (Some(series_id), None) => state
+                                    .event_series_payloads
+                                    .get(series_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({"code": "0", "msg": "", "data": []})),
+                                _ => state.instruments_payload.lock().await.clone(),
+                            };
 
-                            if let Some(family) = family
+                            if let (Some(_), Some(inst_id), Some(data)) = (
+                                series_id,
+                                inst_id,
+                                payload.get_mut("data").and_then(Value::as_array_mut),
+                            ) {
+                                data.retain(|item| item["instId"].as_str() == Some(inst_id));
+
+                                for item in data {
+                                    item["seriesId"] = json!("");
+                                }
+                            }
+
+                            if let Some(family) = params.get("instFamily")
                                 && let Some(data) =
                                     payload.get_mut("data").and_then(Value::as_array_mut)
                             {
@@ -4911,6 +4906,10 @@ mod tests {
                             (axum::http::StatusCode::OK, Json(payload))
                         }
                     }),
+                )
+                .route(
+                    "/api/v5/public/event-contract/series",
+                    get(|| async { Json(test_payload("http_get_event_contract_series.json")) }),
                 )
                 .route(
                     "/api/v5/sprd/spreads",
@@ -5696,6 +5695,266 @@ mod tests {
             assert_eq!(definition.ts_init(), ts_init);
             assert_eq!(definition.price_increment(), Price::from("0.5"));
         }
+    }
+
+    #[rstest]
+    #[case::matching_swap(OKXInstrumentType::Swap, Some(&["BTC-USD_UM"][..]), false, true)]
+    #[case::excluded_swap(OKXInstrumentType::Swap, Some(&["BTC-USD"][..]), false, false)]
+    #[case::excluded_futures(OKXInstrumentType::Futures, Some(&["ETH-USD"][..]), false, false)]
+    #[case::excluded_option(OKXInstrumentType::Option, Some(&["ETH-USD"][..]), false, false)]
+    #[case::no_filter(OKXInstrumentType::Swap, None, false, true)]
+    #[case::empty_filter(OKXInstrumentType::Swap, Some(&[][..]), false, true)]
+    #[case::dated_matching_swap(OKXInstrumentType::Swap, Some(&["BTC-USD_UM"][..]), true, true)]
+    #[case::dated_excluded_swap(OKXInstrumentType::Swap, Some(&["BTC-USD"][..]), true, false)]
+    #[case::matching_event(OKXInstrumentType::Events, Some(&["BTC-HIT-MONTHLY"][..]), false, true)]
+    #[case::matching_event_later_series(
+        OKXInstrumentType::Events,
+        Some(&["BTC-BETWEEN-DAILY", "BTC-HIT-MONTHLY"][..]),
+        false,
+        true
+    )]
+    #[case::excluded_event(OKXInstrumentType::Events, Some(&["BTC-ABOVE-DAILY"][..]), false, false)]
+    #[case::events_no_filter(OKXInstrumentType::Events, None, false, true)]
+    #[case::events_empty_filter(OKXInstrumentType::Events, Some(&[][..]), false, true)]
+    #[tokio::test]
+    async fn single_instrument_request_applies_family_filter(
+        #[case] inst_type: OKXInstrumentType,
+        #[case] families: Option<&[&str]>,
+        #[case] dated: bool,
+        #[case] accepted: bool,
+    ) {
+        let (filename, symbol, tick_size) = match inst_type {
+            OKXInstrumentType::Swap => ("http_get_instruments_swap.json", "BTC-USD-SWAP", "0.1"),
+            OKXInstrumentType::Futures => {
+                ("http_get_instruments_futures.json", "BTC-USD-241220", "0.1")
+            }
+            OKXInstrumentType::Option => (
+                "http_get_instruments_option.json",
+                "BTC-USD-241217-92000-C",
+                "0.0001",
+            ),
+            OKXInstrumentType::Events => (
+                "http_get_instruments_swap.json",
+                "BTC-ABOVE-DAILY-260224-1600-65000",
+                "0.001",
+            ),
+            _ => panic!("no request fixture for {inst_type:?}"),
+        };
+
+        let mut definition = test_payload(filename)["data"][0].clone();
+        if inst_type == OKXInstrumentType::Events {
+            definition["instId"] = json!(symbol);
+            definition["instType"] = json!("EVENTS");
+            definition["seriesId"] = json!("BTC-HIT-MONTHLY");
+            definition["instFamily"] = json!("BTC-ABOVE-DAILY");
+            definition["quoteCcy"] = json!("USDT");
+            definition["settleCcy"] = json!("USDT");
+            definition["tickSz"] = json!(tick_size);
+        } else if inst_type == OKXInstrumentType::Swap {
+            definition["instFamily"] = json!("BTC-USD_UM");
+        }
+
+        let code = 10_458;
+        definition["instIdCode"] = json!(code);
+        definition["tradeQuoteCcyList"] = json!(["USDT"]);
+
+        let event_series_payloads = if inst_type == OKXInstrumentType::Events {
+            let mut wrong_series = definition.clone();
+            wrong_series["instIdCode"] = json!(code + 1);
+            let mut wrong_product = definition.clone();
+            wrong_product["instType"] = json!("SWAP");
+            wrong_product["instFamily"] = json!("BTC-BETWEEN-DAILY");
+            wrong_product["seriesId"] = json!("BTC-BETWEEN-DAILY");
+            let mut wrong_id = definition.clone();
+            wrong_id["instId"] = json!("BTC-HIT-MONTHLY-260224-1600-67500");
+            HashMap::from([
+                (
+                    "BTC-BETWEEN-DAILY".to_string(),
+                    json!({"code": "0", "msg": "", "data": [wrong_series, wrong_product]}),
+                ),
+                (
+                    "BTC-HIT-MONTHLY".to_string(),
+                    json!({"code": "0", "msg": "", "data": [wrong_id, definition]}),
+                ),
+            ])
+        } else {
+            HashMap::new()
+        };
+
+        let payload = json!({"code": "0", "msg": "", "data": [definition]});
+
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(payload)),
+            event_series_payloads,
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let mut client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                instrument_types: vec![inst_type],
+                instrument_families: families.map(|families| {
+                    families
+                        .iter()
+                        .map(|family| (*family).to_string())
+                        .collect()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = format!("{symbol}.OKX").parse::<InstrumentId>().unwrap();
+        let request_id = UUID4::new();
+        let client_id = ClientId::from("REQUEST-CLIENT");
+        let start = dated.then(|| "2026-02-01T00:00:00Z".parse().unwrap());
+        let params = serde_json::from_value::<Params>(json!({"label": "single request"})).unwrap();
+
+        let request = RequestInstrument::new(
+            instrument_id,
+            start,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        );
+
+        client.request_instrument(request).unwrap();
+
+        let (published, completion) = tokio::time::timeout(Duration::from_secs(2), async {
+            match receiver.recv().await {
+                Some(DataEvent::Data(Data::Instrument(instrument))) => {
+                    (Some(*instrument), receiver.recv().await)
+                }
+                event => (None, event),
+            }
+        })
+        .await
+        .expect("instrument request timed out");
+
+        client.disconnect().await.unwrap();
+
+        let mut response_definition = None;
+
+        match completion {
+            Some(DataEvent::ResponseEnvelope(envelope)) if accepted => {
+                assert!(envelope.completed());
+                assert_eq!(envelope.correlation_id(), &request_id);
+
+                let Some(DataResponse::Instrument(response)) = envelope.response() else {
+                    panic!("expected a single instrument response");
+                };
+
+                assert_eq!(response.correlation_id, request_id);
+                assert_eq!(response.client_id, client_id);
+                assert_eq!(response.instrument_id, instrument_id);
+                assert_eq!(response.start, datetime_to_unix_nanos(start));
+                assert_eq!(response.end, None);
+                assert_eq!(response.params, Some(params));
+                assert_eq!(response.data.id(), instrument_id);
+                assert_eq!(response.data.price_increment(), Price::from(tick_size));
+                assert_eq!(response.data.size_increment(), Quantity::from("1"));
+                response_definition = Some(response.data.clone());
+            }
+            Some(DataEvent::RequestFailed(failure)) if !accepted => {
+                assert_eq!(failure.request_id, request_id);
+
+                let reason = if inst_type == OKXInstrumentType::Events {
+                    format!(
+                        "fetch instrument from API: Instrument {instrument_id} not found in configured event series"
+                    )
+                } else {
+                    format!(
+                        "fetch instrument from API: Instrument {instrument_id} filtered out by instrument_families config"
+                    )
+                };
+
+                assert_eq!(failure.reason, reason);
+                assert!(failure.response.is_none());
+            }
+            event => panic!("unexpected instrument request completion: {event:?}"),
+        }
+
+        let raw_symbol = instrument_id.symbol.inner();
+        let ws_instruments = client.public_ws().unwrap().instruments_snapshot();
+
+        let definitions = [
+            published,
+            client.instruments_by_symbol.get_cloned(&raw_symbol),
+            client.http_client.get_instrument(&raw_symbol),
+            ws_instruments.get(&raw_symbol).cloned(),
+        ];
+
+        let expected_id = (accepted && !dated).then_some(instrument_id);
+
+        for definition in definitions {
+            assert_eq!(definition.as_ref().map(Instrument::id), expected_id);
+
+            if let Some(definition) = definition {
+                let expected = response_definition.as_ref().unwrap();
+                assert_eq!(definition.ts_init(), expected.ts_init());
+                assert!(definition.same_definition(expected));
+            }
+        }
+
+        assert_eq!(
+            client.http_client.inst_id_code(&raw_symbol),
+            accepted.then_some(code)
+        );
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&raw_symbol),
+            accepted.then(|| vec![Ustr::from("USDT")])
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        let queries = state.instrument_queries.lock().await;
+        assert_instrument_family_queries(&queries, inst_type, families, symbol);
+    }
+
+    fn assert_instrument_family_queries(
+        queries: &[HashMap<String, String>],
+        inst_type: OKXInstrumentType,
+        families: Option<&[&str]>,
+        symbol: &str,
+    ) {
+        if inst_type == OKXInstrumentType::Events
+            && let Some(series_ids) = families.filter(|series| !series.is_empty())
+        {
+            assert_eq!(queries.len(), series_ids.len());
+
+            for (query, series_id) in queries.iter().zip(series_ids) {
+                assert_eq!(query.len(), 2);
+                assert_eq!(query.get("instType").map(String::as_str), Some("EVENTS"));
+                assert_eq!(query.get("seriesId").map(String::as_str), Some(*series_id));
+            }
+
+            return;
+        }
+
+        assert_eq!(queries.len(), 1);
+        let query = &queries[0];
+        let wire_type = inst_type.as_ref().to_ascii_uppercase();
+        assert_eq!(
+            query.get("instType").map(String::as_str),
+            Some(wire_type.as_str())
+        );
+        assert_eq!(query.get("instId").map(String::as_str), Some(symbol));
+        assert_eq!(
+            query.get("instFamily").map(String::as_str),
+            (inst_type == OKXInstrumentType::Option).then_some("BTC-USD")
+        );
+        assert_eq!(
+            query.get("seriesId").map(String::as_str),
+            (inst_type == OKXInstrumentType::Events).then_some("BTC-HIT-MONTHLY")
+        );
     }
 
     #[tokio::test]

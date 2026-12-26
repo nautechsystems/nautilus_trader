@@ -126,10 +126,10 @@ use crate::{
         consts::{
             OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_CANCEL_BATCH_SIZE, OKX_HTTP_URL,
             OKX_NAUTILUS_BROKER_ID, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
-            OKX_SUPPORTED_ORDER_TYPES, okx_algo_target_currency, okx_market_target_currency,
-            okx_reduce_only_wire_value, spot_trade_quote_ccy_wire_value,
-            validate_algo_trigger_type, validate_order_time_in_force,
-            validate_regular_order_params,
+            OKX_SUPPORTED_ORDER_TYPES, instrument_family_in_scope, okx_algo_target_currency,
+            okx_market_target_currency, okx_reduce_only_wire_value,
+            spot_trade_quote_ccy_wire_value, validate_algo_trigger_type,
+            validate_order_time_in_force, validate_regular_order_params,
         },
         credential::Credential,
         enums::{
@@ -2893,7 +2893,7 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument = self.fetch_instrument(instrument_id).await?;
+        let instrument = self.fetch_instrument(instrument_id, None).await?;
         Ok(self.cache_latest_instrument(&instrument))
     }
 
@@ -2916,6 +2916,7 @@ impl OKXHttpClient {
     pub(crate) async fn fetch_instrument(
         &self,
         instrument_id: InstrumentId,
+        instrument_families: Option<&[String]>,
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
@@ -2926,7 +2927,12 @@ impl OKXHttpClient {
         let ts_init = self.generate_ts_init();
 
         let raw_inst = if instrument_type == OKXInstrumentType::Events {
-            self.fetch_event_instrument(instrument_id).await?
+            if let Some(series_ids) = instrument_families.filter(|series| !series.is_empty()) {
+                self.fetch_event_instrument_in_series(instrument_id, series_ids)
+                    .await?
+            } else {
+                self.fetch_event_instrument(instrument_id).await?
+            }
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
@@ -2948,6 +2954,11 @@ impl OKXHttpClient {
                 .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
                 .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
+
+        anyhow::ensure!(
+            instrument_family_in_scope(&raw_inst, instrument_families),
+            "Instrument {instrument_id} filtered out by instrument_families config"
+        );
 
         self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
         if let Some(code) = raw_inst.inst_id_code {
@@ -3011,6 +3022,32 @@ impl OKXHttpClient {
         }
 
         Err(unmatched_instrument_error(instrument_id, first_symbol))
+    }
+
+    async fn fetch_event_instrument_in_series(
+        &self,
+        instrument_id: InstrumentId,
+        series_ids: &[String],
+    ) -> anyhow::Result<OKXInstrument> {
+        for series_id in series_ids {
+            // A single-ID EVENTS response can omit seriesId even when a series is specified
+            let params = GetInstrumentsParams {
+                inst_type: OKXInstrumentType::Events,
+                series_id: Some(series_id.clone()),
+                ..Default::default()
+            };
+
+            let definitions = self.inner.get_instruments(params).await?;
+            if let Some(definition) = definitions.into_iter().find(|definition| {
+                parse_instrument_id(definition.inst_id) == instrument_id
+                    && definition.inst_type == OKXInstrumentType::Events
+                    && instrument_family_in_scope(definition, Some(std::slice::from_ref(series_id)))
+            }) {
+                return Ok(definition);
+            }
+        }
+
+        anyhow::bail!("Instrument {instrument_id} not found in configured event series")
     }
 
     async fn request_spread_instrument(

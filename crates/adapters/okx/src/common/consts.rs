@@ -26,9 +26,12 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
-use super::enums::{
-    OKXBookChannel, OKXContractType, OKXInstrumentType, OKXTargetCurrency, OKXTradeMode,
-    OKXVipLevel,
+use super::{
+    enums::{
+        OKXBookChannel, OKXContractType, OKXInstrumentType, OKXTargetCurrency, OKXTradeMode,
+        OKXVipLevel,
+    },
+    models::OKXInstrument,
 };
 
 /// Venue identifier string.
@@ -518,6 +521,25 @@ pub fn resolve_instrument_families(
         }
         _ => Some(vec![]),
     }
+}
+
+pub(crate) fn instrument_family_in_scope(
+    instrument: &OKXInstrument,
+    families: Option<&[String]>,
+) -> bool {
+    let Some(families) = families.filter(|families| !families.is_empty()) else {
+        return true;
+    };
+
+    let family = match instrument.inst_type {
+        OKXInstrumentType::Swap | OKXInstrumentType::Futures | OKXInstrumentType::Option => {
+            Some(instrument.inst_family.as_str())
+        }
+        OKXInstrumentType::Events => instrument.series_id.map(|series| series.as_str()),
+        _ => return true,
+    };
+
+    family.is_some_and(|family| families.iter().any(|configured| configured == family))
 }
 
 /// Clamps a requested book depth to the nearest OKX-supported value.
