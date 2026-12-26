@@ -198,14 +198,8 @@ impl BybitDataClient {
                 )?
             };
 
-        // Create a WebSocket client for each product type (default to Linear if empty)
-        let product_types = if config.product_types.is_empty() {
-            vec![BybitProductType::Linear]
-        } else {
-            config.product_types.clone()
-        };
-
-        let ws_clients: Vec<BybitWebSocketClient> = product_types
+        let ws_clients: Vec<BybitWebSocketClient> = config
+            .effective_product_types()
             .iter()
             .map(|product_type| {
                 BybitWebSocketClient::new_public_with(
@@ -1258,11 +1252,7 @@ impl DataClient for BybitDataClient {
                 }
             });
 
-        let product_types = if self.config.product_types.is_empty() {
-            vec![BybitProductType::Linear]
-        } else {
-            self.config.product_types.clone()
-        };
+        let product_types = self.config.effective_product_types().to_vec();
 
         let mut all_instruments = Vec::new();
 
@@ -2111,11 +2101,7 @@ impl DataClient for BybitDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
         let publish = start.is_none() && end.is_none();
 
-        let product_types = if self.config.product_types.is_empty() {
-            vec![BybitProductType::Linear]
-        } else {
-            self.config.product_types.clone()
-        };
+        let product_types = self.config.effective_product_types().to_vec();
 
         self.spawn_request(
             "instrument collection request",

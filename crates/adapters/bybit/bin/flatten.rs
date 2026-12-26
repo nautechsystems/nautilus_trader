@@ -13,11 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Cancels all derivatives orders and flattens all derivatives positions on Bybit.
+//! Closes open Linear and Inverse positions on Bybit.
 //!
-//! Iterates Linear and Inverse product types. Spot and Option are skipped: Spot
-//! holdings are balances rather than positions, and Option flattening needs
-//! per-leg analysis that this script does not perform.
+//! Attempts to cancel working orders on each affected symbol before submitting a
+//! reduce-only market order. Spot holdings are balances, and Option flattening
+//! requires per-leg analysis.
 //!
 //! Run with:
 //! ```bash
@@ -29,15 +29,17 @@
 //! - `BYBIT_TESTNET_API_KEY` / `BYBIT_TESTNET_API_SECRET` (testnet)
 //! - `BYBIT_DEMO_API_KEY` / `BYBIT_DEMO_API_SECRET` (demo)
 //!
-//! Selector flags (mutually exclusive):
-//! - `BYBIT_DEMO=true` selects demo
-//! - `BYBIT_TESTNET=true` selects testnet
-//! - otherwise mainnet
+//! Selector flags accept `true` or `false`. Set at most one flag to `true`.
+//! - `BYBIT_DEMO=true` selects Demo.
+//! - `BYBIT_TESTNET=true` selects Testnet.
+//! - Mainnet applies when each selector is unset or `false`.
+
+mod flatten_environment;
 
 use std::time::Duration;
 
 use nautilus_bybit::{
-    common::enums::{BybitPositionIdx, BybitProductType},
+    common::enums::{BybitEnvironment, BybitPositionIdx, BybitProductType},
     http::client::BybitHttpClient,
 };
 use nautilus_core::UUID4;
@@ -51,36 +53,30 @@ const VENUE_SUFFIX: &str = "BYBIT";
 const FLATTEN_PRODUCT_TYPES: &[BybitProductType] =
     &[BybitProductType::Linear, BybitProductType::Inverse];
 
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or(false)
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    let environment = flatten_environment::load_environment()?;
     nautilus_common::logging::ensure_logging_initialized();
 
-    let demo = env_flag("BYBIT_DEMO");
-    let testnet = env_flag("BYBIT_TESTNET");
-
-    if demo && testnet {
-        anyhow::bail!("BYBIT_DEMO and BYBIT_TESTNET cannot both be set");
-    }
-
-    let env_label = if demo {
-        "DEMO"
-    } else if testnet {
-        "TESTNET"
-    } else {
-        "MAINNET"
+    let env_label = match environment {
+        BybitEnvironment::Demo => "DEMO",
+        BybitEnvironment::Testnet => "TESTNET",
+        BybitEnvironment::Mainnet => "MAINNET",
     };
     log::warn!("Bybit flatten starting against {env_label}");
 
     let client = BybitHttpClient::new_with_env(
-        None, None, None, demo, testnet, 30, 3, 1_000, 10_000, 5_000, None,
+        None,
+        None,
+        None,
+        environment == BybitEnvironment::Demo,
+        environment == BybitEnvironment::Testnet,
+        30,
+        3,
+        1_000,
+        10_000,
+        5_000,
+        None,
     )?;
 
     let account_id = AccountId::new(format!("{VENUE_SUFFIX}-UNIFIED"));

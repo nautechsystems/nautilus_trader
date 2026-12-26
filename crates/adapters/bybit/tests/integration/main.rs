@@ -15,6 +15,8 @@
 
 mod catalog;
 mod data_client;
+#[path = "../../bin/flatten_environment.rs"]
+mod flatten_environment;
 mod http;
 mod pagination;
 mod python;
