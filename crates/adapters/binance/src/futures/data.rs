@@ -2360,7 +2360,6 @@ impl DataClient for BinanceFuturesDataClient {
         let ws = self.ws_client.clone();
         let ws_public = self.ws_public_client.clone();
         let sender = self.data_sender.clone();
-        let instrument_update_lock = self.instrument_update_lock.clone();
         let instrument_publish_lock = self.instrument_publish_lock.clone();
         let cancel = self.command_tasks.cancellation_token();
         let instruments_cache = self.instruments.clone();
@@ -2376,63 +2375,44 @@ impl DataClient for BinanceFuturesDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let Some(_update_guard) = cancel
-                .run_until_cancelled(instrument_update_lock.lock())
-                .await
-            else {
-                return;
-            };
-
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
+        spawn_instrument_request(
+            &self.command_tasks,
+            sender.clone(),
+            request_id,
+            self.instrument_update_lock.clone(),
+            self.instrument_publish_lock.clone(),
+            Box::pin(async move {
+                http.request_instruments_in_generation(
                     &provider,
                     &instrument_publish_lock,
                     &cancel,
                     publish,
-                )))
+                )
                 .await
-            else {
-                return;
-            };
+                .context("failed to fetch Binance Futures instruments")
+            }),
+            move |instruments| {
+                Self::apply_requested_instruments(
+                    &instruments_cache,
+                    &instruments,
+                    &ws,
+                    &ws_public,
+                    &sender,
+                    publish,
+                );
 
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            match result {
-                Ok(instruments) => {
-                    Self::apply_requested_instruments(
-                        &instruments_cache,
-                        &instruments,
-                        &ws,
-                        &ws_public,
-                        &sender,
-                        publish,
-                    );
-
-                    let response = DataResponse::Instruments(InstrumentsResponse::new(
-                        request_id,
-                        client_id,
-                        venue,
-                        instruments,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instruments response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Instruments request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                DataResponse::Instruments(InstrumentsResponse::new(
+                    request_id,
+                    client_id,
+                    venue,
+                    instruments,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {

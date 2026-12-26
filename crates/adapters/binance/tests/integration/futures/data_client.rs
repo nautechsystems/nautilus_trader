@@ -27,6 +27,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
     extract::{
@@ -67,7 +68,7 @@ use nautilus_model::{
         OrderBookDeltas, QuoteTick,
     },
     enums::{AggressorSide, BookAction, BookType, MarketStatusAction, OrderSide, RecordFlag},
-    identifiers::{InstrumentId, TradeId},
+    identifiers::{ClientId, InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
@@ -5663,6 +5664,15 @@ async fn test_subscribe_instrument_status_replays_scheduled_delisting() {
     false
 )]
 #[case::usd_bulk(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", true, false, false)]
+#[case::coin_bulk(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", true, false, false)]
+#[case::usd_bulk_start_bounded(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", true, true, false)]
+#[case::coin_bulk_end_bounded(
+    BinanceProductType::CoinM,
+    "BTCUSD_260925.BINANCE",
+    true,
+    false,
+    true
+)]
 #[case::usd_start_bounded(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", false, true, false)]
 #[case::coin_end_bounded(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", false, false, true)]
 #[tokio::test]
@@ -5699,17 +5709,19 @@ async fn test_instrument_request_publication(
     let start = has_start.then(|| "2263-01-01T00:00:00Z".parse().unwrap());
     let end = has_end.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
     let bounded = start.is_some() || end.is_some();
+    let client_id = ClientId::from("BULK-TEST");
+    let params = Params::new([("probe".to_owned(), json!("futures"))].into());
 
     if bulk {
         client
             .request_instruments(RequestInstruments::new(
-                None,
-                None,
-                Some(*BINANCE_CLIENT_ID),
+                start,
+                end,
+                Some(client_id),
                 DataClient::venue(&client),
                 request_id,
                 UnixNanos::default(),
-                None,
+                Some(params.clone()),
             ))
             .unwrap();
     } else {
@@ -5758,14 +5770,22 @@ async fn test_instrument_request_publication(
             );
             (response.correlation_id, response.data)
         }
-        Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => (
-            response.correlation_id,
-            response
-                .data
-                .into_iter()
-                .find(|instrument| instrument.id() == id)
-                .unwrap(),
-        ),
+        Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => {
+            assert_eq!(response.client_id, client_id);
+            assert_eq!(response.venue, *BINANCE_VENUE);
+            assert_eq!(
+                response.start,
+                has_start.then(|| UnixNanos::from(9_246_182_400_000_000_000_u64))
+            );
+            assert_eq!(
+                response.end,
+                has_end.then(|| UnixNanos::from(1_735_689_600_000_000_000_u64))
+            );
+            assert_eq!(response.params, Some(params));
+            let [instrument]: [_; 1] = response.data.try_into().unwrap();
+            assert!(response.ts_init >= instrument.ts_init());
+            (response.correlation_id, instrument)
+        }
         other => panic!("expected instrument response, was {other:?}"),
     };
 
@@ -5819,6 +5839,237 @@ async fn test_instrument_request_publication(
         rx.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[rstest]
+#[case::fetch(
+    (StatusCode::BAD_REQUEST, axum::Json(json!({"code": -1121, "msg": "exchange info unavailable"}))).into_response(),
+    "Binance error -1121 (HTTP 400): exchange info unavailable"
+)]
+#[case::decode(json_response(&json!({})), "JSON error: missing field")]
+#[tokio::test]
+async fn test_bulk_instrument_request_fails(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product_type: BinanceProductType,
+    #[case] reply: Response,
+    #[case] cause: &str,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request_id = UUID4::new();
+
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request.send(reply).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::RequestFailed(failure)) = event else {
+        panic!("expected a bulk instrument request failure, was {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.response.is_none());
+    assert!(
+        failure.reason.starts_with(&format!(
+            "failed to fetch Binance Futures instruments: {cause}"
+        )),
+        "{failure:?}"
+    );
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bulk_instrument_request_returns_empty_selection(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product_type: BinanceProductType,
+) {
+    let addr = start_data_test_server().await;
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request_id = UUID4::new();
+
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) = event else {
+        panic!("expected an empty instruments response, was {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BINANCE_CLIENT_ID);
+    assert_eq!(response.venue, *BINANCE_VENUE);
+    assert!(response.data.is_empty());
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[case::usd(BinanceProductType::UsdM, "exchange_info_usdm.json")]
+#[case::coin(BinanceProductType::CoinM, "exchange_info_delivery_coinm.json")]
+#[tokio::test]
+async fn test_shutdown_cancels_bulk_instrument_requests(
+    #[case] product_type: BinanceProductType,
+    #[case] fixture: &str,
+    #[values(true, false)] reset: bool,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request = |id| {
+        RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            id,
+            UnixNanos::default(),
+            None,
+        )
+    };
+
+    let in_flight = UUID4::new();
+    let queued = UUID4::new();
+
+    client.request_instruments(request(in_flight)).unwrap();
+    let blocked = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.request_instruments(request(queued)).unwrap();
+
+    if reset {
+        client.reset().unwrap();
+    } else {
+        client.stop().unwrap();
+    }
+
+    let admission = client.request_instruments(request(UUID4::new()));
+    let mut pending = AHashSet::from([in_flight, queued]);
+    while !pending.is_empty() {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected the cancelled instrument request to fail");
+        };
+
+        assert!(
+            pending.remove(&failure.request_id),
+            "unexpected {failure:?}"
+        );
+        assert_eq!(failure.reason, "Binance instrument request cancelled");
+        assert!(failure.response.is_none());
+    }
+
+    let _ = blocked.send(json_response(&load_fixture(fixture)));
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        admission.unwrap_err().to_string(),
+        "task group admission is closed",
+    );
+    assert!(client.instruments.load().is_empty());
+    assert!(client.http_client.instruments_cache().is_empty());
+    assert_eq!(
+        requests.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[rstest]
