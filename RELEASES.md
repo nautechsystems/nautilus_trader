@@ -12,6 +12,19 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Upgraded `alloy` crate to v2.9.1
+- Upgraded `databento` crate to v0.66.0
+- Upgraded `libc` crate to v0.2.192
+- Upgraded `object_store` crate to v0.14.3
+- Upgraded `thiserror` crate to v2.0.24
+- Upgraded `tokio` crate to v1.55.0
+- Upgraded `uuid` crate to v1.30.0
+- Upgraded `linkify-it-py` package (dev) to v2.2.3
+- Upgraded `myst-parser` package (dev) to v5.2.1
+- Upgraded `ruff` package (dev) to v0.17.8
+- Upgraded `ty` package (dev) to v1.5.0
+- Upgraded `uvicorn` package (test) to v0.58.0
+
 ### Documentation Updates
 
 ### Deprecations

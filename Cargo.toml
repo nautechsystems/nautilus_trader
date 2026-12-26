@@ -204,7 +204,7 @@ jiff = { version = "0.2.46", default-features = false, features = [
   "tz-fat",
   "tzdb-bundle-always",
 ] }
-libc = "0.2.191"
+libc = "0.2.192"
 libfuzzer-sys = "0.4.13"
 log = { version = "0.4.35", features = [
   "std",
@@ -214,7 +214,7 @@ log = { version = "0.4.35", features = [
 ] }
 madsim = { version = "0.2.34", default-features = false, features = ["macros"] }
 mimalloc = "0.1.52"
-object_store = { version = "0.14.2", default-features = false, features = [
+object_store = { version = "0.14.3", default-features = false, features = [
   "fs",
 ] }
 parking_lot = "0.13.0"
@@ -306,8 +306,8 @@ sysinfo = { version = "0.40.5", default-features = false, features = [
   "system",
 ] }
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.2", default-features = false, features = [
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", default-features = false, features = [
   "parking_lot",
   "rt-multi-thread",
   "sync",
@@ -340,14 +340,14 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 ] }
 url = { version = "2.5.9", default-features = false }
 ustr = { version = "1.1.0", features = ["serde"] }
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
 webpki-roots = "1.0.12"
 zeroize = { version = "1.9.2", features = ["alloc", "zeroize_derive"] }
 
 # -----------------------------------------------------------------------------
 # Adapter dependencies
 # -----------------------------------------------------------------------------
-alloy = { version = "2.8.0", default-features = false }
+alloy = { version = "2.9.1", default-features = false }
 bollard = { version = "0.22.0", default-features = false, features = [
   "http",
   "pipe",
@@ -355,7 +355,7 @@ bollard = { version = "0.22.0", default-features = false, features = [
 bzip2 = "0.6.1"
 cosmrs = { version = "0.22.0", default-features = false }
 csv = "1.4.0"
-databento = { version = "0.65.1" }
+databento = { version = "0.66.0" }
 dydx-proto = { version = "0.4.0", default-features = false }
 fallible-streaming-iterator = "0.1.9"
 ibapi = "=5.0.0"

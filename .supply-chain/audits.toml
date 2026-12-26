@@ -105,6 +105,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network, filesystem, process or credential changes."
+
 [[audits.alloy-chains]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -186,6 +192,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-consensus]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Reworks experimental EIP-8141 transactions to proof frames, adds sidecar wrappers and a canonical hash, and corrects envelope size heuristics. Encoding and signing of existing tx types are unchanged. No unsafe, build, network or credential access added."
+
 [[audits.alloy-consensus-any]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -243,6 +255,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-consensus-any]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network or credential changes."
+
 [[audits.alloy-contract]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -299,6 +317,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-contract]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Browser WASM timeouts now come from alloy-transport instead of wasmtimer; the remaining source changes are inline multicall tests. Native call and signing paths are unchanged. No unsafe, build, network or credential changes."
 
 [[audits.alloy-core]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -417,6 +441,12 @@ criteria = "safe-to-deploy"
 delta = "0.4.12 -> 0.4.13"
 notes = "Reviewed checksum-verified published source. Raises BAL_RETENTION_PERIOD_EPOCHS from 3533 to 14299 to match the EIP-4444 retention window, which also raises the derived slot count. No new dependencies, unsafe operations, or ambient access."
 
+[[audits.alloy-eip7928]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.4.13 -> 0.4.14"
+notes = "Serializes storage keys, values and reads as zero-padded 32-byte hex while still accepting compact quantities on decode. No dependency, unsafe, build, network or credential changes."
+
 [[audits.alloy-eip8141]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -428,6 +458,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.1.1 -> 0.2.0"
 notes = "Updates draft frame and nonce constants, authorization, and checked calldata encoding for frame transactions."
+
+[[audits.alloy-eip8141]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.0 -> 0.3.0"
+notes = "Replaces the signature list types with PROOF frame claims, prefix validation and new verifier constants for the draft EIP-8141 format. Pure data types and checks; no dependency, unsafe, build, network or key handling changes."
 
 [[audits.alloy-eips]]
 who = "Chris Sellers <chris@cjdsellers.io>"
@@ -487,6 +523,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Checks deserialized proof counts and cell/proof alignment, validates commitment counts before KZG work, and uses bounded slice access to copy requested data cells."
 
+[[audits.alloy-eips]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Adds a canonical_hash method that defaults to trie_hash, returns computed KZG cells from sidecar validation, and compares contract names without allocating. Moves to alloy-eip8141 0.3. No unsafe, build, network or credential changes."
+
 [[audits.alloy-ens]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -538,6 +580,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-ens]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network or credential changes."
 
 [[audits.alloy-json-abi]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -627,6 +675,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-json-rpc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and the manifest changes only the crate version. No build script, unsafe, network or credential changes."
+
 [[audits.alloy-network]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -684,6 +738,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-network]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network, signing or credential changes."
+
 [[audits.alloy-network-primitives]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -740,6 +800,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-network-primitives]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network or credential changes."
 
 [[audits.alloy-primitives]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -830,6 +896,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-provider]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Adds nested multicalls, keeps call value in CallItemBuilder, polls when a block subscription fails, and fails transaction watchers once the block stream ends. Uses the existing client only; no unsafe, build, new destination or credential changes."
+
 [[audits.alloy-rlp]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -899,6 +971,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-rpc-client]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Switches the browser WASM sleep from wasmtimer to alloy-transport and corrects a doc comment. Native polling and request code is unchanged. No unsafe, build, network or credential changes."
+
 [[audits.alloy-rpc-types-any]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -955,6 +1033,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-rpc-types-any]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No build script, unsafe, network or credential changes."
 
 [[audits.alloy-rpc-types-eth]]
 who = "Chris Sellers <chris@cjdsellers.io>"
@@ -1013,6 +1097,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-rpc-types-eth]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Decodes log filters and subscription params in one pass, preserves trailing topic wildcards, breaks reward ties by gas used, and returns the canonical transaction hash. No unsafe, build, network or credential changes."
+
 [[audits.alloy-serde]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -1069,6 +1159,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Deserializes an existing JSON field by reference with the same result type."
+
+[[audits.alloy-serde]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Stops preallocating quantity vectors and hash maps from an untrusted size hint; decoded values are unchanged. No dependency, unsafe, build, network or credential changes."
 
 [[audits.alloy-signer]]
 who = "Chris Sellers <chris@cjdsellers.io>"
@@ -1127,6 +1223,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-signer]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and the manifest changes only the crate version. No signing, key handling, unsafe, build or network changes."
+
 [[audits.alloy-signer-local]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -1183,6 +1285,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-signer-local]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Version-only release: src is byte-identical to 2.8.0 and only internal alloy dependency versions move to 2.9.1. No signing, key handling, unsafe, build or network changes."
 
 [[audits.alloy-sol-macro]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -1396,6 +1504,12 @@ delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
 
+[[audits.alloy-transport]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Passes the retry count to an optional backoff hook whose default keeps prior behavior, and replaces wasmtimer with browser timers bound through wasm-bindgen on WASM only. No unsafe blocks, build, new destination or credential changes."
+
 [[audits.alloy-transport-http]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -1453,6 +1567,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-transport-http]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "Strips the URL from reqwest send and uncapped body-read errors so endpoint keys do not reach error text. Requests, TLS and status handling are unchanged. No unsafe, build, new destination or credential access changes."
 
 [[audits.alloy-trie]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -1528,6 +1648,12 @@ criteria = "safe-to-deploy"
 delta = "2.7.0 -> 2.8.0"
 importable = false
 notes = "Published source and build files are identical. Updates coordinated Alloy dependency versions and release metadata."
+
+[[audits.alloy-tx-macros]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.8.0 -> 2.9.1"
+notes = "The derive now emits canonical_hash dispatch and uses it in the generated Hash impl; results match trie_hash for types that do not override it. Token generation only, with no macro-time IO, unsafe, dependency or build changes."
 
 [[audits.android_system_properties]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2372,6 +2498,12 @@ criteria = "safe-to-deploy"
 delta = "1.6.0 -> 1.7.0"
 notes = "Retry executors share one retry decision path with unchanged ordering, and backoff budgets are tracked as a remaining duration that cannot overflow and stays exhausted after a rejected delay. The existing manual pin projections are unchanged."
 
+[[audits.backon]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.7.0 -> 1.7.1"
+notes = "Constant backoff with jitter saturates instead of overflowing at the maximum delay, the Embassy sleeper rounds sub-millisecond delays up and clamps to a schedulable instant, and a retry keeps its context when the sleeper is set after it. Remaining changes are docs and tests. No unsafe code, build script, or new capabilities."
+
 [[audits.base32]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2461,6 +2593,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.12.1 -> 0.12.2"
 notes = "Marks the sealed get_pos trait method unsafe and wraps its single call site in an unsafe block with a safety comment. The eager last-byte read and the lazy position read are unchanged. Dependency requirements are unchanged and there is no build script."
+
+[[audits.block-buffer]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.12.2 -> 0.12.3"
+notes = "Tightens the sealed trait bounds from ArraySize to block sizes of 1 to 255, which rules out zero-sized blocks for the existing unsafe cursor writes. The unsafe operations themselves are unchanged. Remaining changes are docs."
 
 [[audits.bollard]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2555,6 +2693,12 @@ criteria = "safe-to-deploy"
 delta = "9.1.3 -> 9.1.5"
 importable = false
 notes = "Reviews encoder changes with the std features used here: checked allocation in the new memory module, fallible hasher and block-split allocation, and worker-pool drain and abort guards. Library code outside tests adds no unsafe, and the raw-pointer compressor and allocator interfaces stay behind the ffi-api feature, which is not enabled. Runtime dependencies are unchanged and there is no build script."
+
+[[audits.brotli]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "9.1.5 -> 9.1.6"
+notes = "Rewrites the H5/H6 match search and bit writer for speed using checked slice access; no new unsafe code. The magic-number header now carries the crate version, with the size bound raised to match, and an empty stream skips hasher setup. FFI compressors set the output size to zero on failure. No build script or new capabilities."
 
 [[audits.brotli-decompressor]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2702,6 +2846,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "1.12.0 -> 1.14.0"
 notes = "Reviewed build-for-host target selection, external include directories, trim-paths merging, CUDA flag probes, and MSVC archive command files. Processes are still limited to the configured compiler, archiver, and Emscripten tools found on PATH, and the only new write is a .rsp command file beside the output archive on Windows. No network access, downloads, or new unsafe code; the find-msvc-tools requirement rises to 0.1.18."
+
+[[audits.cc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.14.0 -> 1.15.0"
+notes = "Adds a missing-header hint after failed Clang cross-compiles and treats child-exit notification failures as a fall back to the poll timeout instead of an error. Unsafe changes are confined to the existing pidfd, kqueue, and poll calls and keep descriptor ownership. No new commands or environment reads."
 
 [[audits.cfg-if]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3289,6 +3439,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.65.0 -> 0.65.1"
 notes = "Live subscribe and unsubscribe reject an empty symbol list instead of underflowing the chunk index, and resumed batch downloads reset the hasher before rehashing the partial file. No new network or filesystem capabilities."
+
+[[audits.databento]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.65.1 -> 0.66.0"
+notes = "Batch downloads take only the path and query from server-provided URLs and keep the configured gateway host, so credentials stay on that host. Downloads restart unless the server answers 206, and checksums are computed by re-reading the file; a mismatch still only warns. The live client is unchanged. No new unsafe code, dependencies, or build script."
 
 [[audits.datafusion]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4335,6 +4491,12 @@ criteria = "safe-to-deploy"
 delta = "0.70.0 -> 0.71.0"
 notes = "Reviewed published dependency and feature changes, decoder deprecation, and test clone fixes. Decoder implementation and batch state machine are unchanged; zstd moves to 0.14, whose buffers are accessed through existing safe APIs. No new unsafe or ambient capability."
 
+[[audits.dbn]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.74.0 -> 0.79.0"
+notes = "Reviewed the non-test source, including DBN v4 layouts, framing, encoders, and Python bindings. New unsafe is limited to record views, slices, and Python object allocation, each with size, alignment, or layout checks. RecordRef::from now panics when a value is shorter than its header length instead of reading past it. No build script, network, environment, or process use, and no new dependencies."
+
 [[audits.dbn-macros]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4424,6 +4586,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.71.0 -> 0.74.0"
 notes = "Reviewed source and code generation for v4 record header types, compile-time layout descriptions, field ordering, and Arrow attributes. Layout offsets come from the declared Rust structs. No new unsafe code, build script, network, filesystem, or process behavior."
+
+[[audits.dbn-macros]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.74.0 -> 0.79.0"
+notes = "The generated AsRef<[u8]> returns exactly the bytes of the struct instead of a slice sized by the record header length, which removes a possible out-of-bounds read. Remaining changes are version updates. No file, network, or environment access."
 
 [[audits.defmt]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -5115,6 +5283,12 @@ criteria = "safe-to-deploy"
 delta = "0.3.24 -> 0.3.25"
 notes = "Reviewed the published delta: Redox constructor-section support and upstream CI updates; constructor registration and its pointer invariants are unchanged."
 
+[[audits.inventory]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.3.25 -> 0.3.27"
+notes = "Adds the QNX target to the constructor section list and wraps the constructor static in an anonymous const so unexpected_cfgs can be allowed. Link sections for existing targets are unchanged. No build script or new capabilities."
+
 [[audits.ipnet]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -5351,6 +5525,12 @@ delta = "0.1.3 -> 1.0.0"
 importable = false
 notes = "Updates its Jiff time-zone database dependency. The Jiff 1 path remains outside the compiled workspace graph on all targets."
 
+[[audits.jobserver]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.35 -> 0.1.36"
+notes = "The pre_exec hook is installed only for pipe descriptors this client created, and it now retains the client so the descriptors cannot be closed and reused before spawn. The hook still makes only fcntl calls. The WebAssembly helper thread now shuts down while waiting for a token. No new capabilities."
+
 [[audits.js-sys]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -5393,6 +5573,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.2 -> 0.2.3"
 notes = "Adds AVX2 and AVX-512VL Keccak-p[1600] backends on x86-64, used only after runtime checks for AVX2 with BMI1 and BMI2 or for AVX2 with AVX-512F and AVX-512VL. Four-state loads and stores stay within each 25-word state, the transpose and rho-pi mapping match the portable code, and all operations are data-independent. Adds cpufeatures 0.3.2 as an x86-64 dependency; the AArch64 change only packs a single state directly."
 
+[[audits.keccak]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.3 -> 0.2.4"
+notes = "Unrolls the software permutation loops with macros. Checked the theta, rho, pi, chi, and iota steps against the previous loops: index ranges, order, and constants are the same. No unsafe code added, and the accelerated backends are unchanged."
+
 [[audits.keccak-asm]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -5434,6 +5620,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.2.190 -> 0.2.191"
 notes = "Reviewed checksum-verified published source and build-script changes. Adds platform FFI constants and declarations, fixes FreeBSD register layouts, restores Apple Mach declarations, and selects Emscripten layouts by compiler version. Native Linux declarations and dependencies are unchanged; no new build-time process or network access."
+
+[[audits.libc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.191 -> 0.2.192"
+notes = "The build script only adds qtee to a check-cfg list. Linux GNU gains constants, structs, and extern declarations; new x86_64 layouts and ioctl numbers were compared with kernel headers. Two CLONE constants widen to c_ulonglong and the ELF R_INFO macros are corrected. Existing macOS and Windows MSVC layouts are unchanged."
 
 [[audits.litemap]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -5593,6 +5785,12 @@ criteria = "safe-to-run"
 delta = "0.31.3 -> 0.31.4"
 notes = "Updates libc wrappers for recvfrom, POSIX spawn error handling, and feature-gated AIO projection. The workspace uses nix through development dependencies."
 
+[[audits.nix]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.31.4 -> 0.32.0"
+notes = "accept and accept4 take AsFd and return OwnedFd, built only after the call succeeds; vmsplice becomes unsafe; and Linux gains RcvMark, TcpCork, and an SO_MARK control message read as u32 like its neighbors. Remaining changes are platform cfg gates, docs, and tests. The build script, dependencies, and features are unchanged."
+
 [[audits.nom]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-run"
@@ -5659,6 +5857,12 @@ criteria = "safe-to-deploy"
 delta = "0.13.2 -> 0.14.2"
 importable = false
 notes = "Reviews local file close and rename behavior, cloud endpoint selection, request signing, multipart retries, and DNS hooks. Configured providers continue to own endpoints and credentials. Local mutation stays under resolved store paths."
+
+[[audits.object_store]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.14.2 -> 0.14.3"
+notes = "Vendors humantime parsing, adds opt-in dual-stack S3 hosts, sends Google Cloud Storage deletes to the JSON batch endpoint on the configured base URL with the existing token, types cloud list errors, retries S3 409 conflicts, and returns signing errors instead of panicking. Signing algorithms and path encoding for object requests are unchanged. No build script or new unsafe code."
 
 [[audits.openssl-probe]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -6127,6 +6331,12 @@ delta = "0.39.4 -> 0.41.0"
 importable = false
 notes = "Reviews the XML reader, attribute handling, and namespace declaration cap on hostile XML. The resolved version removes the vulnerable object_store 0.13 dependency path."
 
+[[audits.quick-xml]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.41.0 -> 0.42.0"
+notes = "Reviewed every non-test source change after normalizing line endings. Names, text, and events move from bytes to str with checked UTF-8 validation. forbid(unsafe_code) remains, with no build script, dependency, or feature change. Adds a serde recursion limit of 128 and caps namespace bindings in scope at 128. No new file, network, or process access."
+
 [[audits.quinn]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6536,6 +6746,12 @@ criteria = "safe-to-deploy"
 delta = "1.1.5 -> 1.1.6"
 notes = "Reviewed the published delta: syscall ABI corrections, MaybeUninit padding, bounded ancillary payloads, zero-length xattr handling, and platform-specific constants. Syscalls remain driven by existing explicit API calls."
 
+[[audits.rustix]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.1.6 -> 1.1.7"
+notes = "The build script and inline assembly are unchanged. Unsafe changes are fixes: stat buffers are zeroed, sleep remainders are read only on EINTR, select asserts that a slice holds an FD_SET, the errno range is stricter, msync reports errno, and a full-length sun_path stays in bounds. Apple mknodat is a new weakly linked wrapper. The renamed runtime module is byte-identical."
+
 [[audits.rustls]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6908,6 +7124,12 @@ criteria = "safe-to-deploy"
 delta = "1.16.5 -> 1.16.6"
 notes = "Reviews the MaybeUninit-backed inline representation and the spill, allocation, and drop paths. The prior repository redirects to the new upstream repository."
 
+[[audits.smallvec]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.16.6 -> 1.16.7"
+notes = "Drain and IntoIter drop remaining items with drop_in_place, with a guard that restores the tail if a destructor panics. The retained range is computed before the vector is mutably borrowed, and drain_filter uses raw pointers instead of overlapping slices. The optional bincode decoder now bounds preallocation and zero-sized item counts. No build script or new capabilities."
+
 [[audits.smawk]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-run"
@@ -7185,6 +7407,12 @@ criteria = "safe-to-deploy"
 delta = "2.0.20 -> 2.0.21"
 notes = "Docs URL only in the runtime crate. Proc-macro behavior lives in thiserror-impl."
 
+[[audits.thiserror]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Library changes are limited to version and documentation updates, with test expectations refreshed. The build script is unchanged."
+
 [[audits.thiserror-impl]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -7196,6 +7424,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "2.0.20 -> 2.0.21"
 notes = "Display-expression parser treats turbofish and hyphenated punctuation as expression content instead of format boundaries. Compile-time only. No unsafe or ambient capability."
+
+[[audits.thiserror-impl]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "The derive macro accepts a colon after a format argument expression and leaves invalid argument references for rustc to diagnose, without inferring a bound. No unsafe code or ambient capabilities."
 
 [[audits.time]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -7277,6 +7511,12 @@ criteria = "safe-to-deploy"
 delta = "1.54.1 -> 1.54.2"
 importable = false
 notes = "Reviewed the published runtime panic-handling delta. Join-waker state is cleaned up even when the waker panics, and the current-thread driver is restored on unwind. Dropping a panicking panic payload aborts instead of unwinding through task cleanup. The workspace does not enable the unstable io_uring path."
+
+[[audits.tokio]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.54.2 -> 1.55.0"
+notes = "Coalesces current-thread wakeups, reuses interval timers, boxes futures in debug builds only, and fixes mpsc, oneshot, semaphore, Barrier, File, and child-reaping behavior. New unsafe (waker vtables, oneshot waker release, UTF-8 append, fchmod, and generated kernel32 bindings) was checked and is sound. No build script, network destination, or process launch added. Test files were only searched by pattern."
 
 [[audits.tokio-macros]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -7590,6 +7830,18 @@ criteria = "safe-to-deploy"
 delta = "1.29.2 -> 1.29.3"
 notes = "Updates parser and serde error representations and removes the atomic feature coupling for v1 and v6. Workspace-selected v4 still uses OS-backed randomness."
 
+[[audits.uuid]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.29.3 -> 1.30.0"
+notes = "Merges the native and WebAssembly random sources into one module: getrandom is the default, and rand is used only when rng-rand is enabled without rng-getrandom. fast-rng becomes an alias for rng-rand. Failure to read randomness still panics. WebAssembly JavaScript support moves from vendored WebCrypto bindings to getrandom. No new unsafe code or build script."
+
+[[audits.uuid-rng-internal]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+version = "1.30.0"
+notes = "Reviewed the full crate: a no_std library that re-exports getrandom and rand behind optional features for WebAssembly targets. No unsafe code, build script, or direct ambient capabilities."
+
 [[audits.value-bag]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -7820,6 +8072,19 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "2.1.2 -> 2.1.3"
 notes = "Adds MATE desktop detection, simplifies environment string ownership, and adjusts WASI/Web target selection and conversion lint annotations. Existing environment and browser property reads are unchanged; no new filesystem, network, process, credential, or unsafe behavior."
+
+[[audits.windows-link]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.1 -> 0.101.0"
+notes = "Still one no_std link macro that uses raw-dylib with verbatim library names. It now emits unsafe extern blocks, adds a function pointer type alias per import, and adds an ordinal form with a compile-time range check. No build script, dependencies, or executable logic."
+
+[[audits.windows-sys]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.61.2 -> 0.101.0"
+importable = false
+notes = "Structural review by script of generated bindings: a strict item grammar and an item-level comparison with 0.61.2 found the same items and the same 323 DLL names. Differences are bool to u8, C callback ABIs, cfg gates, and spelling. Read by hand: core, lib.rs, grammar exceptions, and Win32_Foundation, the only feature object_store enables. Other modules were not read line by line. No build script or binaries."
 
 [[audits.winnow]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -8101,6 +8366,12 @@ criteria = "safe-to-deploy"
 delta = "0.14.4 -> 0.14.5"
 notes = "Adds owned-prefix and prefix-compression APIs, fallible context and buffer allocation, panic containment in the auto-finish wrappers, and a bounds check before the pass-through copy. The only unsafe change tightens the copy bounds."
 
+[[audits.zstd]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.14.5 -> 0.14.6"
+notes = "The no-op stream operation replaces its unsafe copy with the checked zstd-safe OutBuffer::write_from_slice, and decode_all no longer reads an empty source twice. Remaining changes are docs about untrusted frame sizes and tests."
+
 [[audits.zstd-safe]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -8145,6 +8416,12 @@ delta = "8.3.0 -> 8.4.0"
 importable = false
 notes = "CDict becomes a reference-counted handle that contexts hold, owned prefixes and dictionary bytes stay on the heap until zstd no longer references them, and streaming frames that read borrowed data no longer run on worker threads. New unsafe is FFI calls, success-gated MaybeUninit frame-header reads, and Box raw-pointer ownership; all are sound as reviewed. The experimental and zstdmt features are not enabled here."
 
+[[audits.zstd-safe]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "8.4.0 -> 8.5.0"
+notes = "Tracks the pledged source size so multithreaded frames fail as zstd 1.6.0 does instead of handing an empty job to a worker, ends decoder block sessions on every reset or one-shot call, and adds stage checks to the seekable compressor. New unsafe is one bounds-checked copy in OutBuffer::write_from_slice. The build script is unchanged."
+
 [[audits.zstd-sys]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -8174,6 +8451,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "2.1.3+zstd.1.5.7 -> 2.2.0+zstd.1.6.0"
 notes = "Bundled zstd moves to 1.6.0 and is byte-identical to the checksum-verified upstream release tarball; the build script is unchanged. Rust changes are regenerated bindings for the newly stable dictionary and frame-header API and a wasm assert shim fix."
+
+[[audits.zstd-sys]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "2.2.0+zstd.1.6.0 -> 2.2.1+zstd.1.6.0"
+notes = "The build script adds -fstack-clash-protection where the C compiler accepts it and reads the CMake toolchain variables only for the optional cmake backend. The bundled zstd sources are unchanged. The WebAssembly allocation shim gains realloc and a 16-byte header that preserves malloc alignment. No downloads or new commands."
 
 [[trusted.anstream]]
 criteria = "safe-to-deploy"

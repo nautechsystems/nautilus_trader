@@ -72,7 +72,6 @@ ahash = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 databento = { workspace = true }
-fallible-streaming-iterator = { workspace = true }
 indexmap = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
@@ -101,6 +100,7 @@ nautilus-testkit = { workspace = true, default-features = false, features = [
 
 criterion = { workspace = true }
 dotenvy = { workspace = true }
+fallible-streaming-iterator = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }

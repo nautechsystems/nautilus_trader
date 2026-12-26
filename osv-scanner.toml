@@ -44,4 +44,4 @@ reason = "chrono-tz unmaintained, transitive via Arrow/DataFusion, no fixed rele
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0542"
-reason = "humantime unmaintained, transitive via object_store, no fixed release"
+reason = "humantime unmaintained, dev-only transitive via cucumber, no fixed release"

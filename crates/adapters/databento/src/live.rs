@@ -1215,8 +1215,8 @@ fn handle_symbol_mapping_msg(
     symbol_venue_map: &AtomicMap<Symbol, Venue>,
     instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
 ) -> anyhow::Result<()> {
-    let changed =
-        symbol_map.get(msg.hd.instrument_id).map(String::as_str) != Some(msg.stype_out_symbol()?);
+    let mapped_symbol = symbol_map.get(u64::from(msg.hd.instrument_id));
+    let changed = mapped_symbol.map(String::as_str) != Some(msg.stype_out_symbol()?);
     symbol_map
         .on_symbol_mapping(msg)
         .map_err(|e| anyhow::anyhow!("on_symbol_mapping failed for {msg:?}: {e}"))?;
@@ -1280,9 +1280,11 @@ fn update_instrument_id_map_with_exchange(
     exchange: &str,
     share_class_space: bool,
 ) -> anyhow::Result<InstrumentId> {
-    let raw_symbol = symbol_map.get(raw_instrument_id).ok_or_else(|| {
-        anyhow::anyhow!("Cannot resolve raw_symbol for instrument_id {raw_instrument_id}")
-    })?;
+    let raw_symbol = symbol_map
+        .get(u64::from(raw_instrument_id))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Cannot resolve raw_symbol for instrument_id {raw_instrument_id}")
+        })?;
     let symbol = nautilus_symbol(raw_symbol, share_class_space);
     let venue = Venue::from_code(exchange)
         .map_err(|e| anyhow::anyhow!("Invalid venue code '{exchange}': {e}"))?;

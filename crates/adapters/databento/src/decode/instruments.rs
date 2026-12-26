@@ -13,15 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use ahash::AHashMap;
 use databento::dbn::{self, InstrumentDefRec};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{AssetClass, ExerciseStyle, SettlementType},
-    identifiers::{
-        InstrumentId, Symbol,
-        futures::{FuturesYearDigits, parse_futures_symbol},
-    },
+    identifiers::{InstrumentId, Symbol, futures::parse_futures_symbol},
     instruments::{
         CurrencyPair, Equity, FuturesContract, FuturesSpread, InstrumentAny, OptionContract,
         OptionSpread,
@@ -39,7 +35,7 @@ use super::{
         precision_from_raw,
     },
 };
-use crate::symbology::resolve_futures_instrument_id;
+use crate::symbology::resolve_futures_definition_id;
 
 /// # Errors
 ///
@@ -337,13 +333,7 @@ pub fn decode_option_contract(
     {
         let underlying_id =
             InstrumentId::new(Symbol::from(underlying.as_str()), instrument_id.venue);
-        let underlying_id = resolve_futures_instrument_id(
-            &dbn::RecordRef::from(msg),
-            underlying_id,
-            FuturesYearDigits::Two,
-            &AHashMap::new(),
-            None,
-        )?;
+        let underlying_id = resolve_futures_definition_id(msg, underlying_id)?;
         underlying = Ustr::from(underlying_id.symbol.as_str());
     }
 

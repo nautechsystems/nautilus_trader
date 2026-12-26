@@ -150,7 +150,7 @@ no-build-package = [
 ]
 
 [dependency-groups]
-dev = ["maturin==1.16.0", "ruff>=0.17.7", "ty>=1.4.0"]
+dev = ["maturin==1.16.0", "ruff>=0.17.8", "ty>=1.5.0"]
 test = [
   "pyarrow>=26.0.1",
   "polars",
@@ -159,13 +159,13 @@ test = [
   "pytest-cov>=7.1.0",
   "pytest-memray>=1.10.0; sys_platform == 'darwin' or sys_platform == 'linux'",
   "pytest-xdist[psutil]>=3.9.0",
-  "uvicorn>=0.56.0",
+  "uvicorn>=0.58.0",
   "uvloop>=0.24.0; sys_platform != 'win32'",
 ]
 docs = [
   "furo==2025.12.19",
-  "linkify-it-py>=2.1.0,<3.0.0",
-  "myst-parser>=5.2.0,<6.0.0",
+  "linkify-it-py>=2.2.3,<3.0.0",
+  "myst-parser>=5.2.1,<6.0.0",
   "sphinx-comments>=0.0.3,<1.0.0",
 ]
 
