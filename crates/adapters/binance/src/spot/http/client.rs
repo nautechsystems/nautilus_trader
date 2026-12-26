@@ -99,6 +99,7 @@ use super::{
 use crate::{
     book::pacing::{SnapshotAdmission, SnapshotPermit},
     common::{
+        bar::{BinanceBar, BinanceBarBatch},
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_NAUTILUS_SPOT_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
             BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_DEPTH_MAX, BINANCE_SPOT_RATE_LIMITS,
@@ -116,7 +117,7 @@ use crate::{
         instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
-            get_currency, parse_fill_report_sbe, parse_klines_to_binance_bars,
+            get_currency, parse_fill_report_sbe, parse_klines_into_binance_bars,
             parse_new_order_response_sbe, parse_order_status_report_sbe,
             parse_spot_instrument_json_with_fees, parse_spot_instrument_sbe_with_fees,
             parse_spot_trades_sbe_with_ts_init, should_warn_on_instrument_parse_error,
@@ -1175,7 +1176,7 @@ impl BinanceRawSpotHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or SBE decoding fails.
+    /// Returns an error if the request fails or the response cannot be decoded.
     pub async fn klines(
         &self,
         symbol: &str,
@@ -1184,6 +1185,24 @@ impl BinanceRawSpotHttpClient {
         end_time: Option<i64>,
         limit: Option<u32>,
     ) -> BinanceSpotHttpResult<BinanceKlines> {
+        let (klines, error) = self
+            .klines_with_partial(symbol, interval, start_time, end_time, limit)
+            .await?;
+
+        match error {
+            Some(e) => Err(e),
+            None => Ok(klines),
+        }
+    }
+
+    async fn klines_with_partial(
+        &self,
+        symbol: &str,
+        interval: &str,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        limit: Option<u32>,
+    ) -> BinanceSpotHttpResult<(BinanceKlines, Option<BinanceSpotHttpError>)> {
         let params = KlinesParams {
             symbol: symbol.to_string(),
             interval: interval.to_string(),
@@ -1200,7 +1219,8 @@ impl BinanceRawSpotHttpClient {
             spot_klines_from_json(response)
         } else {
             let bytes = self.get("klines", Some(&params)).await?;
-            Ok(parse::decode_klines(&bytes)?)
+            let klines = parse::decode_klines(&bytes)?;
+            Ok((klines, None))
         }
     }
 
@@ -2353,30 +2373,45 @@ fn spot_agg_trades_from_json(
     })
 }
 
-fn spot_klines_from_json(response: Vec<SpotKlineJson>) -> BinanceSpotHttpResult<BinanceKlines> {
-    let price_scale = decimal_common_scale(response.iter().flat_map(|kline| {
-        [
-            kline.1.as_str(),
-            kline.2.as_str(),
-            kline.3.as_str(),
-            kline.4.as_str(),
-            kline.7.as_str(),
-            kline.10.as_str(),
-        ]
-    }))?;
-    let qty_scale = decimal_common_scale(
-        response
-            .iter()
-            .flat_map(|kline| [kline.5.as_str(), kline.9.as_str()]),
-    )?;
-    let klines = response
+fn spot_klines_from_json(
+    response: Vec<SpotKlineJson>,
+) -> BinanceSpotHttpResult<(BinanceKlines, Option<BinanceSpotHttpError>)> {
+    let mut price_scale = 0;
+    let mut qty_scale = 0;
+    let mut valid_rows = 0;
+
+    // Preserve batch scales for the rows before the first invalid decimal
+    let scale_error = response
+        .iter()
+        .try_for_each(|kline| {
+            let prices = decimal_common_scale([
+                kline.1.as_str(),
+                kline.2.as_str(),
+                kline.3.as_str(),
+                kline.4.as_str(),
+                kline.7.as_str(),
+                kline.10.as_str(),
+            ])?;
+            let quantities = decimal_common_scale([kline.5.as_str(), kline.9.as_str()])?;
+            price_scale = price_scale.max(prices);
+            qty_scale = qty_scale.max(quantities);
+            valid_rows += 1;
+            Ok(())
+        })
+        .err();
+
+    let mut klines = Vec::with_capacity(valid_rows);
+
+    let error = response
         .into_iter()
-        .map(|kline| {
+        .take(valid_rows)
+        .try_for_each(|kline| {
             let volume = decimal_i128_bytes(&kline.5, qty_scale)?;
             let quote_volume = decimal_i128_bytes(&kline.7, price_scale)?;
             let taker_buy_base_volume = decimal_i128_bytes(&kline.9, qty_scale)?;
             let taker_buy_quote_volume = decimal_i128_bytes(&kline.10, price_scale)?;
-            Ok(BinanceKline {
+
+            let kline = BinanceKline {
                 open_time: millis_to_micros(kline.0)?,
                 open_price: decimal_mantissa(&kline.1, price_scale)?,
                 high_price: decimal_mantissa(&kline.2, price_scale)?,
@@ -2388,15 +2423,21 @@ fn spot_klines_from_json(response: Vec<SpotKlineJson>) -> BinanceSpotHttpResult<
                 num_trades: kline.8,
                 taker_buy_base_volume,
                 taker_buy_quote_volume,
-            })
-        })
-        .collect::<BinanceSpotHttpResult<Vec<_>>>()?;
+            };
 
-    Ok(BinanceKlines {
+            klines.push(kline);
+            Ok(())
+        })
+        .err()
+        .or(scale_error);
+
+    let klines = BinanceKlines {
         price_exponent: decimal_exponent(price_scale)?,
         qty_exponent: decimal_exponent(qty_scale)?,
         klines,
-    })
+    };
+
+    Ok((klines, error))
 }
 
 fn decimal_i128_bytes(value: &str, scale: u32) -> BinanceSpotHttpResult<[u8; 16]> {
@@ -3443,7 +3484,20 @@ impl BinanceSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<u32>,
-    ) -> anyhow::Result<Vec<crate::common::bar::BinanceBar>> {
+    ) -> anyhow::Result<Vec<BinanceBar>> {
+        self.request_bar_batch(bar_type, start, end, limit)
+            .await?
+            .project(|bar, _| bar)
+            .into_result()
+    }
+
+    pub(crate) async fn request_bar_batch(
+        &self,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<BinanceBarBatch<BinanceBar>> {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
@@ -3473,9 +3527,9 @@ impl BinanceSpotHttpClient {
         let instrument_id = bar_type.instrument_id();
         let symbol = instrument_id.symbol;
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
-        let klines = self
+        let (klines, conversion_error) = self
             .inner
-            .klines(
+            .klines_with_partial(
                 symbol.as_str(),
                 &interval,
                 start.map(|dt| dt.as_millisecond()),
@@ -3485,14 +3539,23 @@ impl BinanceSpotHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let mut bars =
-            parse_klines_to_binance_bars(&klines, bar_type, &instrument, UnixNanos::default())?;
+        let mut bars = Vec::with_capacity(klines.klines.len());
+        let error = parse_klines_into_binance_bars(
+            &klines,
+            bar_type,
+            &instrument,
+            UnixNanos::default(),
+            &mut bars,
+        )
+        .err()
+        .or_else(|| conversion_error.map(anyhow::Error::new));
         let now = self.clock.get_time_ns();
         bars.retain(|bar| bar.ts_event < now);
         for bar in &mut bars {
             bar.ts_init = bar.ts_event;
         }
-        Ok(bars)
+
+        Ok(BinanceBarBatch { bars, error })
     }
 
     /// Requests core bars for an instrument.
@@ -3507,12 +3570,10 @@ impl BinanceSpotHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<Bar>> {
-        Ok(self
-            .request_binance_bars(bar_type, start, end, limit)
+        self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .into_iter()
-            .map(|bar| bar.bar())
-            .collect())
+            .project(|_, bar| bar)
+            .into_result()
     }
 
     /// Requests an explicit L2 order-book snapshot.
@@ -5343,9 +5404,10 @@ mod tests {
         ]]))
         .unwrap();
 
-        let parsed = spot_klines_from_json(response).unwrap();
+        let (parsed, error) = spot_klines_from_json(response).unwrap();
         let kline = &parsed.klines[0];
 
+        assert!(error.is_none());
         assert_eq!(parsed.price_exponent, -3);
         assert_eq!(parsed.qty_exponent, -3);
         assert_eq!(parsed.klines.len(), 1);

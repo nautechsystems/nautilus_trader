@@ -55,6 +55,22 @@ pub(crate) fn spawn_request(
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{error:#}")]
+pub(crate) struct RequestFailure {
+    error: anyhow::Error,
+    response: Box<DataResponse>,
+}
+
+impl RequestFailure {
+    pub(crate) fn with_response(error: anyhow::Error, response: DataResponse) -> Self {
+        Self {
+            error,
+            response: Box::new(response),
+        }
+    }
+}
+
 pub(super) struct RequestCompletion {
     sender: EventSender<DataEvent>,
     request_id: UUID4,
@@ -100,11 +116,18 @@ impl RequestCompletion {
 
         let event = match result {
             Ok(response) => DataEvent::Response(response),
-            Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-                request_id: self.request_id,
-                reason: format!("{e:#}"),
-                response: None,
-            }),
+            Err(e) => {
+                let reason = format!("{e:#}");
+                let response = e
+                    .downcast::<RequestFailure>()
+                    .ok()
+                    .map(|failure| *failure.response);
+                DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: self.request_id,
+                    reason,
+                    response,
+                })
+            }
         };
 
         if let Err(e) = self.sender.send(event) {

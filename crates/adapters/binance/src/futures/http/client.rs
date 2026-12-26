@@ -89,7 +89,7 @@ use super::{
 use crate::{
     book::pacing::{SnapshotAdmission, SnapshotPermit},
     common::{
-        bar::BinanceBar,
+        bar::{BinanceBar, BinanceBarBatch},
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_DAPI_PATH, BINANCE_DAPI_RATE_LIMITS, BINANCE_FAPI_PATH,
             BINANCE_FAPI_RATE_LIMITS, BINANCE_INVALID_LISTEN_KEY_CODE,
@@ -3847,6 +3847,19 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<BinanceBar>> {
+        self.request_bar_batch(bar_type, start, end, limit)
+            .await?
+            .project(|bar, _| bar)
+            .into_result()
+    }
+
+    pub(crate) async fn request_bar_batch(
+        &self,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<BinanceBarBatch<BinanceBar>> {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
@@ -3887,23 +3900,29 @@ impl BinanceFuturesHttpClient {
         let klines = self.inner.klines(&params).await?;
         let now = self.clock.get_time_ns();
 
-        let mut result = Vec::with_capacity(klines.len());
-        for kline in klines {
-            let ts_init = parse_millis(kline.close_time, "Futures kline close time")?;
-            let bar = parse_futures_kline_binance_bar(
-                &kline,
-                bar_type,
-                price_precision,
-                size_precision,
-                ts_init,
-            )?;
+        let mut bars = Vec::with_capacity(klines.len());
 
-            if bar.ts_event < now {
-                result.push(bar);
-            }
-        }
+        let error = klines
+            .into_iter()
+            .try_for_each(|kline| {
+                let ts_init = parse_millis(kline.close_time, "Futures kline close time")?;
+                let bar = parse_futures_kline_binance_bar(
+                    &kline,
+                    bar_type,
+                    price_precision,
+                    size_precision,
+                    ts_init,
+                )?;
 
-        Ok(result)
+                if bar.ts_event < now {
+                    bars.push(bar);
+                }
+
+                Ok(())
+            })
+            .err();
+
+        Ok(BinanceBarBatch { bars, error })
     }
 
     /// Requests core bars for an instrument.
@@ -3918,12 +3937,10 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<Bar>> {
-        Ok(self
-            .request_binance_bars(bar_type, start, end, limit)
+        self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .into_iter()
-            .map(|bar| bar.bar())
-            .collect())
+            .project(|_, bar| bar)
+            .into_result()
     }
 
     /// Requests an explicit L2 order-book snapshot.

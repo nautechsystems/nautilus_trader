@@ -80,9 +80,12 @@ use crate::{
         sync::{BookSyncTracker, DepthSequencing, DepthSnapshot, DepthUpdate},
     },
     common::{
-        bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
+        bar::{
+            binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type,
+            validate_kline_limit,
+        },
         consts::{
-            BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT,
+            BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT, BINANCE_SPOT_KLINE_LIMIT_MAX,
             BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
             BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
@@ -333,15 +336,6 @@ impl BinanceSpotDataClient {
 
         if let Err(e) = self.command_tasks.spawn(future) {
             log::warn!("Skipping Binance Spot {context} after shutdown began: {e}");
-        }
-    }
-
-    fn spawn_command<F>(&self, future: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        if let Err(e) = self.command_tasks.spawn(future) {
-            log::warn!("Skipping Binance Spot data command after shutdown began: {e}");
         }
     }
 
@@ -1801,43 +1795,48 @@ impl DataClient for BinanceSpotDataClient {
             bar_type.spec().is_time_aggregated(),
             "historical BinanceBar requests require time aggregation"
         );
+        let limit = validate_kline_limit(request.limit, BINANCE_SPOT_KLINE_LIMIT_MAX)?;
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id;
         let data_type = request.data_type;
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|value| value.get() as u32);
         let params = request.params;
         let clock = self.clock;
         let venue = self.venue();
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            match http.request_binance_bars(bar_type, start, end, limit).await {
-                Ok(bars) => {
-                    let response = DataResponse::Data(CustomDataResponse::new(
-                        request_id,
-                        client_id,
-                        Some(venue),
-                        data_type,
-                        binance_bars_to_custom_data(bar_type, bars),
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send BinanceBar response: {e}");
-                    }
-                }
-                Err(e) => log::error!("BinanceBar request failed for {bar_type}: {e:?}"),
-            }
-        });
-        Ok(())
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "custom bar request",
+            async move {
+                http.request_bar_batch(bar_type, start, end, limit)
+                    .await
+                    .and_then(|batch| {
+                        let batch = binance_bars_to_custom_data(bar_type, batch);
+                        batch.into_response(|data| {
+                            DataResponse::Data(CustomDataResponse::new(
+                                request_id,
+                                client_id,
+                                Some(venue),
+                                data_type,
+                                data,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    })
+                    .with_context(|| {
+                        format!("failed to request Binance Spot klines for {bar_type}")
+                    })
+            },
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -1888,18 +1887,6 @@ impl DataClient for BinanceSpotDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
-
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let start = request.start;
-        let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
-        let request_id = request.request_id;
-        let client_id = request.client_id.unwrap_or(self.client_id);
-        let params = request.params;
-        let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Binance historical bars require EXTERNAL aggregation"
@@ -1912,32 +1899,44 @@ impl DataClient for BinanceSpotDataClient {
             bar_type.spec().is_time_aggregated(),
             "Binance historical bars require time aggregation"
         );
+        let limit = validate_kline_limit(request.limit, BINANCE_SPOT_KLINE_LIMIT_MAX)?;
+        let http = self.http_client.clone();
+        let request_id = request.request_id;
+        let client_id = request.client_id.unwrap_or(self.client_id);
+        let params = request.params;
+        let clock = self.clock;
+        let start = request.start;
+        let end = request.end;
+        let start_nanos = datetime_to_unix_nanos(start);
+        let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let result = http.request_bars(bar_type, start, end, limit).await;
-
-            match result.context("failed to request bars from Binance") {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "bar request",
+            async move {
+                http.request_bar_batch(bar_type, start, end, limit)
+                    .await
+                    .and_then(|batch| {
+                        batch.project(|_, bar| bar).into_response(|bars| {
+                            DataResponse::Bars(BarsResponse::new(
+                                request_id,
+                                client_id,
+                                bar_type,
+                                bars,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    })
+                    .with_context(|| {
+                        format!("failed to request Binance Spot klines for {bar_type}")
+                    })
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {

@@ -217,6 +217,8 @@ pub(crate) const BINANCE_SPOT_DEPTH_DEFAULT: u32 = 100;
 pub(crate) const BINANCE_SPOT_DEPTH_MAX: u32 = 7500;
 pub(crate) const BINANCE_US_SPOT_DEPTH_MAX: u32 = 5000;
 pub(crate) const BINANCE_TRADE_LIMIT_MAX: u32 = 1000;
+pub(crate) const BINANCE_SPOT_KLINE_LIMIT_MAX: u32 = 1000;
+pub(crate) const BINANCE_FUTURES_KLINE_LIMIT_MAX: u32 = 1500;
 
 /// Spot & margin REST limits (default IP weights).
 ///

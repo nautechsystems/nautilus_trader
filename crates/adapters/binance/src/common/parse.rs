@@ -45,7 +45,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::instruments::CONTRACT_TYPE_INFO_KEY;
+use super::{bar::BinanceBar, instruments::CONTRACT_TYPE_INFO_KEY};
 use crate::{
     common::{
         consts::BINANCE,
@@ -1537,48 +1537,89 @@ pub fn parse_klines_to_binance_bars(
     bar_type: BarType,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> anyhow::Result<Vec<crate::common::bar::BinanceBar>> {
+) -> anyhow::Result<Vec<BinanceBar>> {
+    let mut bars = Vec::with_capacity(klines.klines.len());
+    parse_klines_into_binance_bars(klines, bar_type, instrument, ts_init, &mut bars)?;
+    Ok(bars)
+}
+
+pub(crate) fn parse_klines_into_binance_bars(
+    klines: &BinanceKlines,
+    bar_type: BarType,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+    bars: &mut Vec<BinanceBar>,
+) -> anyhow::Result<()> {
+    if klines.klines.is_empty() {
+        return Ok(());
+    }
+
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
-
-    let mut bars = Vec::with_capacity(klines.klines.len());
+    let price_scale = u32::try_from(-i32::from(klines.price_exponent))
+        .context("invalid Spot kline price exponent")?;
+    let qty_scale = u32::try_from(-i32::from(klines.qty_exponent))
+        .context("invalid Spot kline quantity exponent")?;
 
     for kline in &klines.klines {
-        let open =
-            Price::from_mantissa_exponent(kline.open_price, klines.price_exponent, price_precision);
-        let high =
-            Price::from_mantissa_exponent(kline.high_price, klines.price_exponent, price_precision);
-        let low =
-            Price::from_mantissa_exponent(kline.low_price, klines.price_exponent, price_precision);
-        let close = Price::from_mantissa_exponent(
+        anyhow::ensure!(
+            ![
+                kline.open_price,
+                kline.high_price,
+                kline.low_price,
+                kline.close_price
+            ]
+            .contains(&i64::MIN),
+            "null price in Spot kline {}",
+            kline.open_time,
+        );
+
+        let open = Price::from_mantissa_exponent_checked(
+            kline.open_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let high = Price::from_mantissa_exponent_checked(
+            kline.high_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let low = Price::from_mantissa_exponent_checked(
+            kline.low_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let close = Price::from_mantissa_exponent_checked(
             kline.close_price,
             klines.price_exponent,
             price_precision,
-        );
+        )?;
 
         let volume_mantissa = i128::from_le_bytes(kline.volume);
-        let volume_dec =
-            Decimal::from_i128_with_scale(volume_mantissa, (-klines.qty_exponent as i32) as u32);
+        let volume_dec = Decimal::try_from_i128_with_scale(volume_mantissa, qty_scale)
+            .context("invalid Spot kline volume")?;
         let volume = Quantity::from_decimal_dp(volume_dec, size_precision)?;
 
-        let quote_volume = Decimal::from_i128_with_scale(
-            i128::from_le_bytes(kline.quote_volume),
-            (-klines.price_exponent as i32) as u32,
-        );
-        let taker_buy_base_volume = Decimal::from_i128_with_scale(
+        let quote_volume =
+            Decimal::try_from_i128_with_scale(i128::from_le_bytes(kline.quote_volume), price_scale)
+                .context("invalid Spot kline quote volume")?;
+        let taker_buy_base_volume = Decimal::try_from_i128_with_scale(
             i128::from_le_bytes(kline.taker_buy_base_volume),
-            (-klines.qty_exponent as i32) as u32,
-        );
-        let taker_buy_quote_volume = Decimal::from_i128_with_scale(
+            qty_scale,
+        )
+        .context("invalid Spot kline taker buy base volume")?;
+        let taker_buy_quote_volume = Decimal::try_from_i128_with_scale(
             i128::from_le_bytes(kline.taker_buy_quote_volume),
-            (-klines.price_exponent as i32) as u32,
-        );
+            price_scale,
+        )
+        .context("invalid Spot kline taker buy quote volume")?;
+
         let count = u64::try_from(kline.num_trades).map_err(|_| {
             anyhow::anyhow!("invalid negative kline trade count {}", kline.num_trades)
         })?;
         let ts_event = parse_micros(kline.close_time, "Spot SBE kline close time")?;
 
-        let bar = crate::common::bar::BinanceBar::new(
+        let bar = BinanceBar::new(
             bar_type,
             open,
             high,
@@ -1595,7 +1636,7 @@ pub fn parse_klines_to_binance_bars(
         bars.push(bar);
     }
 
-    Ok(bars)
+    Ok(())
 }
 
 /// Parses Binance SBE klines into core bars.

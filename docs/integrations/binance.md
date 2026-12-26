@@ -1040,9 +1040,16 @@ Historical trades use the venue event time for both `ts_event` and `ts_init`. Th
 Each accepted request completes once with its original request ID. Success returns a trade batch, which
 is empty if no trades match. An error or cancellation completes the request with a failure.
 
-Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
-endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
-responses through the `bar_types` request parameter. The Binance data client does not aggregate them.
+Historical core `Bar` and custom `BinanceBar` requests require externally aggregated `LAST` time bars
+and use the corresponding venue kline endpoint. Internally aggregated bars are built by the `DataEngine`
+from raw trade, quote, or source-bar responses through the `bar_types` request parameter. The Binance
+data client does not aggregate them.
+
+The maximum request `limit` is 1000 on Spot and 1500 on USD-M and COIN-M Futures. The client refuses
+requests that exceed the limit or arrive during shutdown. Each accepted request completes once with its
+original request ID. A successful response contains only closed klines and is empty if none match.
+Fetch errors, decode errors, and cancellation complete the request with a failure. If row conversion
+fails partway through a batch, the failure includes the usable closed klines converted before the error.
 
 ## Binance specific data
 
