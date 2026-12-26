@@ -1578,6 +1578,39 @@ async fn test_request_historical_binance_bars_empty_response_emits_empty_batch()
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_request_unsupported_custom_data_refuses_without_an_event() {
+    let (mut client, mut events) = create_test_data_client(
+        "http://127.0.0.1:1".to_string(),
+        "ws://127.0.0.1:1/ws".to_string(),
+    );
+    let data_type = DataType::new("BinanceFuturesOpenInterest", None, None);
+
+    let request = RequestCustomData::new(
+        *BINANCE_CLIENT_ID,
+        data_type,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let error = client.request_data(request).unwrap_err();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "Unsupported Binance Spot custom data request: BinanceFuturesOpenInterest"
+    );
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+    );
+}
+
+#[rstest]
 #[case(
     "BTCUSDT.BINANCE-1-MINUTE-BID-EXTERNAL",
     "historical BinanceBar requests require LAST price type"

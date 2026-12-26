@@ -1776,12 +1776,12 @@ impl DataClient for BinanceSpotDataClient {
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != "BinanceBar" {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Binance Spot custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
+
         let bar_type = parse_binance_bar_type(&request.data_type)?;
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,

@@ -61,8 +61,8 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{
-        BookOrder, CustomData, Data, DataType, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        depth::DEPTH10_LEN,
+        BookOrder, CustomData, CustomDataTrait, Data, DataType, OrderBookDelta, OrderBookDeltas,
+        QuoteTick, depth::DEPTH10_LEN,
     },
     enums::{AggregationSource, BookAction, BookType, OrderSide, PriceType, RecordFlag},
     identifiers::{ClientId, InstrumentId, Venue},
@@ -87,7 +87,8 @@ use crate::{
             validate_kline_limit,
         },
         consts::{
-            BINANCE_BOOK_DEPTHS, BINANCE_FUTURES_KLINE_LIMIT_MAX, BINANCE_PARTIAL_BOOK_DEPTH,
+            BINANCE_BOOK_DEPTHS, BINANCE_FUTURES_KLINE_LIMIT_MAX,
+            BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX, BINANCE_PARTIAL_BOOK_DEPTH,
             BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
         enums::{BinanceEnvironment, BinanceProductType},
@@ -99,7 +100,7 @@ use crate::{
             parse_required_price_at_precision, parse_required_quantity_at_precision,
             quote_to_l1_deltas,
         },
-        requests::spawn_request,
+        requests::{RequestFailure, spawn_request},
         status::{InstrumentStatusCache, SymbolTradingStatus, publish_refreshed_instruments},
         symbol::{format_binance_stream_symbol, format_binance_symbol},
         urls::{get_usdm_ws_route_base_url, get_ws_public_base_url},
@@ -114,7 +115,7 @@ use crate::{
         http::{
             client::{BinanceFuturesHttpClient, BinanceFuturesInstrument},
             error::BinanceFuturesHttpError,
-            models::BinanceOrderBook,
+            models::{BinanceOpenInterestHistRow, BinanceOrderBook},
             query::{BinanceDepthParams, BinanceOpenInterestHistParams, BinanceOpenInterestParams},
         },
         websocket::streams::{
@@ -667,6 +668,127 @@ impl BinanceFuturesDataClient {
         Ok(Some(instrument_id))
     }
 
+    fn request_open_interest(&self, request: RequestCustomData) -> anyhow::Result<()> {
+        let data_type = request.data_type;
+        let historical = match data_type.type_name() {
+            "BinanceFuturesOpenInterest" => false,
+            "BinanceFuturesOpenInterestHist" => true,
+            name => anyhow::bail!("Unsupported Binance Futures custom data request: {name}"),
+        };
+
+        let instrument_id = Self::required_instrument_id_metadata(&data_type)?;
+        anyhow::ensure!(
+            instrument_id.venue == self.venue(),
+            "Binance Futures custom data requires BINANCE venue instrument, received {instrument_id}"
+        );
+        let period = historical
+            .then(|| Self::required_period_metadata(&data_type))
+            .transpose()?;
+        let limit = request.limit.filter(|_| historical).map(NonZeroUsize::get);
+        anyhow::ensure!(
+            limit
+                .is_none_or(|value| value <= BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX as usize),
+            "Binance Futures historical open interest limit must not exceed {BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX}"
+        );
+        let limit = limit.map(|value| value as u32);
+        let request_id = request.request_id;
+        let http = self.http_client.clone();
+        let clock = self.clock;
+        let venue = self.venue();
+
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "open interest request",
+            async move {
+                let (payload, ts_init, error): (Arc<dyn CustomDataTrait>, _, _) = if let Some(
+                    period,
+                ) = period
+                {
+                    let (symbol, pair, contract_type) = match http.product_type() {
+                        BinanceProductType::UsdM => {
+                            (Some(format_binance_symbol(&instrument_id)), None, None)
+                        }
+                        BinanceProductType::CoinM => {
+                            let (pair, contract_type) =
+                                Self::coinm_open_interest_hist_params(&http, &instrument_id)?;
+                            (None, Some(pair), Some(contract_type))
+                        }
+                        product_type => {
+                            anyhow::bail!(
+                                "Unsupported Binance open interest product {product_type:?}"
+                            )
+                        }
+                    };
+
+                    let query = BinanceOpenInterestHistParams {
+                        symbol,
+                        pair,
+                        contract_type,
+                        period: period.clone(),
+                        start_time: request.start.map(|dt| dt.as_millisecond()),
+                        end_time: request.end.map(|dt| dt.as_millisecond()),
+                        limit,
+                    };
+
+                    let history = http.open_interest_hist_rows(&query).await.with_context(|| {
+                        format!("failed to request Binance Futures open interest history for {instrument_id}")
+                    })?;
+
+                    let ts_init = clock.get_time_ns();
+                    let (batch, error) =
+                        Self::parse_open_interest_hist(instrument_id, period, history, ts_init)?;
+                    (Arc::new(batch), ts_init, error)
+                } else {
+                    let query = BinanceOpenInterestParams {
+                        symbol: format_binance_symbol(&instrument_id),
+                    };
+
+                    let open_interest = http.open_interest(&query).await.with_context(|| {
+                        format!("failed to request current Binance Futures open interest for {instrument_id}")
+                    })?;
+
+                    let ts_init = clock.get_time_ns();
+                    let open_interest_value = Self::parse_open_interest_decimal(
+                        "open_interest",
+                        &open_interest.open_interest,
+                    )?;
+                    let ts_event = parse_millis(open_interest.time, "Futures open interest time")?;
+
+                    let snapshot = BinanceFuturesOpenInterest::new(
+                        instrument_id,
+                        open_interest_value,
+                        ts_event,
+                        ts_init,
+                    );
+
+                    (Arc::new(snapshot), ts_init, None)
+                };
+
+                let data = CustomData::new(payload, data_type.clone());
+                let start_nanos = datetime_to_unix_nanos(request.start);
+                let end_nanos = datetime_to_unix_nanos(request.end);
+                let response = DataResponse::Data(CustomDataResponse::new(
+                    request_id,
+                    request.client_id,
+                    Some(venue),
+                    data_type,
+                    data,
+                    start_nanos,
+                    end_nanos,
+                    ts_init,
+                    request.params,
+                ));
+
+                match error {
+                    Some(error) => Err(RequestFailure::with_response(error, response).into()),
+                    None => Ok(response),
+                }
+            },
+        )
+    }
+
     fn required_instrument_id_metadata(data_type: &DataType) -> anyhow::Result<InstrumentId> {
         let Some(raw_instrument_id) = data_type
             .metadata()
@@ -720,6 +842,59 @@ impl BinanceFuturesDataClient {
     fn parse_open_interest_decimal(field: &str, value: &str) -> anyhow::Result<Decimal> {
         Decimal::from_str_exact(value)
             .with_context(|| format!("invalid Binance open interest `{field}` value `{value}`"))
+    }
+
+    fn parse_open_interest_hist(
+        instrument_id: InstrumentId,
+        period: String,
+        history: Vec<BinanceOpenInterestHistRow>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<(BinanceFuturesOpenInterestHist, Option<anyhow::Error>)> {
+        let mut points = Vec::with_capacity(history.len());
+        let mut error = None;
+
+        for row in history {
+            match Self::parse_open_interest_hist_point(row) {
+                Ok(point) => points.push(point),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+
+        if points.is_empty()
+            && let Some(e) = error
+        {
+            return Err(e);
+        }
+
+        let ts_event = points.last().map_or(ts_init, |point| point.ts_event);
+        let batch =
+            BinanceFuturesOpenInterestHist::new(instrument_id, period, points, ts_event, ts_init);
+        Ok((batch, error))
+    }
+
+    fn parse_open_interest_hist_point(
+        row: BinanceOpenInterestHistRow,
+    ) -> anyhow::Result<BinanceFuturesOpenInterestHistPoint> {
+        let record = row
+            .0
+            .context("failed to decode Binance Futures open interest history row")?;
+        let sum_open_interest =
+            Self::parse_open_interest_decimal("sum_open_interest", &record.sum_open_interest)?;
+        let sum_open_interest_value = Self::parse_open_interest_decimal(
+            "sum_open_interest_value",
+            &record.sum_open_interest_value,
+        )?;
+        let ts_event = parse_millis(
+            record.timestamp,
+            "Futures historical open interest timestamp",
+        )?;
+        Ok(BinanceFuturesOpenInterestHistPoint::new(
+            sum_open_interest,
+            sum_open_interest_value,
+            ts_event,
+        ))
     }
 
     fn liquidation_data_type(instrument_id: InstrumentId) -> DataType {
@@ -2482,10 +2657,8 @@ impl DataClient for BinanceFuturesDataClient {
 
     /// Requests Binance futures custom data.
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
-        let data_type = request.data_type;
-        let data_type_name = data_type.type_name().to_string();
-
-        if data_type_name == "BinanceBar" {
+        if request.data_type.type_name() == "BinanceBar" {
+            let data_type = request.data_type;
             let bar_type = parse_binance_bar_type(&data_type)?;
             anyhow::ensure!(
                 bar_type.aggregation_source() == AggregationSource::External,
@@ -2546,219 +2719,7 @@ impl DataClient for BinanceFuturesDataClient {
             );
         }
 
-        if data_type_name != "BinanceFuturesOpenInterest"
-            && data_type_name != "BinanceFuturesOpenInterestHist"
-        {
-            log::warn!("Unsupported custom data request: {data_type_name}");
-            return Ok(());
-        }
-
-        let instrument_id = Self::required_instrument_id_metadata(&data_type)?;
-
-        if instrument_id.venue != self.venue() {
-            anyhow::bail!(
-                "Binance Futures custom data requires BINANCE venue instrument, received {instrument_id}"
-            );
-        }
-
-        let period = if data_type_name == "BinanceFuturesOpenInterestHist" {
-            Some(Self::required_period_metadata(&data_type)?)
-        } else {
-            None
-        };
-
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let request_id = request.request_id;
-        let client_id = request.client_id;
-        let params = request.params;
-        let clock = self.clock;
-        let venue = self.venue();
-        let limit = request.limit.map(|n| n.get() as u32);
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
-        let start_ms = request.start.map(|dt| dt.as_millisecond());
-        let end_ms = request.end.map(|dt| dt.as_millisecond());
-
-        self.spawn_command(async move {
-            let response = if data_type_name == "BinanceFuturesOpenInterest" {
-                let response_data_type = data_type.clone();
-                let query = BinanceOpenInterestParams {
-                    symbol: format_binance_symbol(&instrument_id),
-                };
-
-                match http
-                    .open_interest(&query)
-                    .await
-                    .context("failed to request current open interest from Binance Futures")
-                {
-                    Ok(open_interest) => {
-                        let ts_init = clock.get_time_ns();
-                        let open_interest_value = match Self::parse_open_interest_decimal(
-                            "open_interest",
-                            &open_interest.open_interest,
-                        ) {
-                            Ok(value) => value,
-                            Err(e) => {
-                                log::error!(
-                                    "Current open interest request failed for {instrument_id}: {e:?}"
-                                );
-                                return;
-                            }
-                        };
-                        let ts_event = match parse_millis(
-                            open_interest.time,
-                            "Futures open interest time",
-                        ) {
-                                Ok(value) => value,
-                                Err(e) => {
-                                    log::error!(
-                                        "Current open interest request failed for {instrument_id}: {e:?}"
-                                    );
-                                    return;
-                                }
-                            };
-                        let payload = Arc::new(BinanceFuturesOpenInterest::new(
-                            instrument_id,
-                            open_interest_value,
-                            ts_event,
-                            ts_init,
-                        ));
-                        let custom = CustomData::new(payload, response_data_type.clone());
-
-                        Some(DataResponse::Data(CustomDataResponse::new(
-                            request_id,
-                            client_id,
-                            Some(venue),
-                            response_data_type,
-                            custom,
-                            start_nanos,
-                            end_nanos,
-                            ts_init,
-                            params,
-                        )))
-                    }
-                    Err(e) => {
-                        log::error!("Current open interest request failed for {instrument_id}: {e:?}");
-                        None
-                    }
-                }
-            } else {
-                let response_data_type = data_type.clone();
-                let period = period.expect("period required for historical open interest");
-                let query = match http.product_type() {
-                    BinanceProductType::UsdM => BinanceOpenInterestHistParams {
-                        symbol: Some(format_binance_symbol(&instrument_id)),
-                        pair: None,
-                        contract_type: None,
-                        period: period.clone(),
-                        start_time: start_ms,
-                        end_time: end_ms,
-                        limit,
-                    },
-                    BinanceProductType::CoinM => {
-                        let (pair, contract_type) =
-                            match Self::coinm_open_interest_hist_params(&http, &instrument_id) {
-                                Ok(values) => values,
-                                Err(e) => {
-                                    log::error!(
-                                        "Historical open interest request failed for {instrument_id}: {e:?}"
-                                    );
-                                    return;
-                                }
-                            };
-                        BinanceOpenInterestHistParams {
-                            symbol: None,
-                            pair: Some(pair),
-                            contract_type: Some(contract_type),
-                            period: period.clone(),
-                            start_time: start_ms,
-                            end_time: end_ms,
-                            limit,
-                        }
-                    }
-                    product_type => {
-                        log::error!(
-                            "Historical open interest request failed for {instrument_id}: unsupported product type {product_type:?}"
-                        );
-                        return;
-                    }
-                };
-
-                match http
-                    .open_interest_hist(&query)
-                    .await
-                    .context("failed to request historical open interest from Binance Futures")
-                {
-                    Ok(history) => {
-                        let ts_init = clock.get_time_ns();
-                        let points: Vec<BinanceFuturesOpenInterestHistPoint> = match history
-                            .into_iter()
-                            .map(|point| -> anyhow::Result<_> {
-                                Ok(BinanceFuturesOpenInterestHistPoint::new(
-                                    Self::parse_open_interest_decimal(
-                                        "sum_open_interest",
-                                        &point.sum_open_interest,
-                                    )?,
-                                    Self::parse_open_interest_decimal(
-                                        "sum_open_interest_value",
-                                        &point.sum_open_interest_value,
-                                    )?,
-                                    parse_millis(
-                                        point.timestamp,
-                                        "Futures historical open interest timestamp",
-                                    )?,
-                                ))
-                            })
-                            .collect()
-                        {
-                            Ok(points) => points,
-                            Err(e) => {
-                                log::error!(
-                                    "Historical open interest request failed for {instrument_id}: {e:?}"
-                                );
-                                return;
-                            }
-                        };
-                        let ts_event = points.last().map_or(ts_init, |point| point.ts_event);
-                        let payload = Arc::new(BinanceFuturesOpenInterestHist::new(
-                            instrument_id,
-                            period,
-                            points,
-                            ts_event,
-                            ts_init,
-                        ));
-                        let custom = CustomData::new(payload, response_data_type.clone());
-
-                        Some(DataResponse::Data(CustomDataResponse::new(
-                            request_id,
-                            client_id,
-                            Some(venue),
-                            response_data_type,
-                            custom,
-                            start_nanos,
-                            end_nanos,
-                            ts_init,
-                            params,
-                        )))
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Historical open interest request failed for {instrument_id}: {e:?}"
-                        );
-                        None
-                    }
-                }
-            };
-
-            if let Some(response) = response
-                && let Err(e) = sender.send(DataEvent::Response(response))
-            {
-                log::error!("Failed to send custom data response: {e}");
-            }
-        });
-
-        Ok(())
+        self.request_open_interest(request)
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {

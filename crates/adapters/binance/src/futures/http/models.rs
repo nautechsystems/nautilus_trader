@@ -37,8 +37,8 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -530,6 +530,18 @@ pub struct BinanceOpenInterestHistRecord {
     /// USD-M-specific optional circulating supply field.
     #[serde(default, rename = "CMCCirculatingSupply")]
     pub cmc_circulating_supply: Option<String>,
+}
+
+pub(crate) struct BinanceOpenInterestHistRow(
+    pub(crate) Result<BinanceOpenInterestHistRecord, serde_json::Error>,
+);
+
+impl<'de> Deserialize<'de> for BinanceOpenInterestHistRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = <&RawValue>::deserialize(deserializer)?;
+        let record = serde_json::from_str(row.get());
+        Ok(Self(record))
+    }
 }
 
 /// Futures account balance entry.

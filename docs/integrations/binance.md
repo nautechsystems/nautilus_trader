@@ -113,6 +113,9 @@ The integration includes several custom data types:
 - `BinanceFuturesOpenInterest`: Current Futures open interest snapshot (request only).
 - `BinanceFuturesOpenInterestHist`: Futures open interest history for a period (request only).
 
+Spot accepts `BinanceBar` custom data requests. Futures also accepts both
+[open interest types](#futures-open-interest). Both clients refuse requests for other custom data types.
+
 See the Binance [API Reference](/docs/python-api-latest/adapters/binance.html) for full definitions.
 
 `BinanceBar`, `BinanceFuturesTicker`, `BinanceFuturesOpenInterest`, and
@@ -1194,7 +1197,7 @@ restores active per-symbol streams after all-market is unsubscribed.
 
 ### Futures open interest
 
-Open interest is request-only. The Futures data client has no open interest subscription. Both types require
+Open interest is request-only. Both types require
 `instrument_id` metadata, and `BinanceFuturesOpenInterestHist` also requires a Binance `period` string such as
 `"5m"`:
 
@@ -1229,6 +1232,13 @@ self.request_data(
 and its notional value for one bucket. COIN-M history is keyed by pair and contract type, which
 the adapter derives from the symbol for perpetuals and from the cached instrument definition for
 delivery contracts.
+
+Historical requests accept an optional `limit` of up to 500 rows. The client refuses larger limits.
+
+Each accepted open interest request completes once with its original request ID. A historical request
+succeeds with an empty batch if no rows match. Fetch errors, conversion errors, and shutdown
+cancellation complete the request with a failure. If any historical points convert successfully,
+a conversion failure includes them in a partial batch.
 
 ## Funding rates
 

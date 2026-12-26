@@ -71,8 +71,9 @@ use super::{
         BinanceFuturesKline, BinanceFuturesMarkPrice, BinanceFuturesOrder,
         BinanceFuturesTicker24hr, BinanceFuturesTrade, BinanceFuturesUsdExchangeInfo,
         BinanceFuturesUsdSymbol, BinanceHedgeModeResponse, BinanceLeverageResponse,
-        BinanceOpenInterest, BinanceOpenInterestHistRecord, BinanceOrderBook, BinancePositionRisk,
-        BinancePriceTicker, BinanceServerTime, BinanceUserTrade, ListenKeyResponse,
+        BinanceOpenInterest, BinanceOpenInterestHistRecord, BinanceOpenInterestHistRow,
+        BinanceOrderBook, BinancePositionRisk, BinancePriceTicker, BinanceServerTime,
+        BinanceUserTrade, ListenKeyResponse,
     },
     query::{
         BatchCancelItem, BatchModifyItem, BatchOrderItem, BinanceAggTradesParams,
@@ -1059,6 +1060,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceOpenInterestHistParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceOpenInterestHistRecord>> {
+        self.open_interest_hist_rows(params).await
+    }
+
+    async fn open_interest_hist_rows<T: DeserializeOwned>(
+        &self,
+        params: &BinanceOpenInterestHistParams,
+    ) -> BinanceFuturesHttpResult<Vec<T>> {
         self.get("/futures/data/openInterestHist", Some(params), false, false)
             .await
     }
@@ -2709,6 +2717,13 @@ impl BinanceFuturesHttpClient {
         params: &BinanceOpenInterestHistParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceOpenInterestHistRecord>> {
         self.inner.open_interest_hist(params).await
+    }
+
+    pub(crate) async fn open_interest_hist_rows(
+        &self,
+        params: &BinanceOpenInterestHistParams,
+    ) -> BinanceFuturesHttpResult<Vec<BinanceOpenInterestHistRow>> {
+        self.inner.open_interest_hist_rows(params).await
     }
 
     /// Queries a single order by order ID or client order ID.
