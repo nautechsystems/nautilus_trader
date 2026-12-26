@@ -102,8 +102,8 @@ use crate::{
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_NAUTILUS_SPOT_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
             BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_DEPTH_MAX, BINANCE_SPOT_RATE_LIMITS,
-            BINANCE_US_SPOT_DEPTH_MAX, BINANCE_US_SPOT_HTTP_URL, BINANCE_VENUE,
-            BinanceRateLimitQuota,
+            BINANCE_TRADE_LIMIT_MAX, BINANCE_US_SPOT_DEPTH_MAX, BINANCE_US_SPOT_HTTP_URL,
+            BINANCE_VENUE, BinanceRateLimitQuota,
         },
         credential::SigningCredential,
         encoder::{decode_client_order_id, encode_broker_id, legacy_client_order_id},
@@ -119,7 +119,7 @@ use crate::{
             get_currency, parse_fill_report_sbe, parse_klines_to_binance_bars,
             parse_new_order_response_sbe, parse_order_status_report_sbe,
             parse_spot_instrument_json_with_fees, parse_spot_instrument_sbe_with_fees,
-            parse_spot_trades_sbe, should_warn_on_instrument_parse_error,
+            parse_spot_trades_sbe_with_ts_init, should_warn_on_instrument_parse_error,
         },
         symbol::format_instrument_id,
         urls::get_http_base_url,
@@ -1145,10 +1145,13 @@ impl BinanceRawSpotHttpClient {
         &self,
         params: &AggTradesParams,
     ) -> BinanceSpotHttpResult<BinanceAggTrades> {
-        if params.limit.is_some_and(|limit| limit > 1000) {
-            return Err(BinanceSpotHttpError::ValidationError(
-                "aggregate trade limit must not exceed 1000".to_string(),
-            ));
+        if params
+            .limit
+            .is_some_and(|limit| limit > BINANCE_TRADE_LIMIT_MAX)
+        {
+            return Err(BinanceSpotHttpError::ValidationError(format!(
+                "aggregate trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+            )));
         }
 
         if matches!((params.start_time, params.end_time), (Some(start), Some(end)) if start > end) {
@@ -3375,7 +3378,6 @@ impl BinanceSpotHttpClient {
     ) -> anyhow::Result<Vec<TradeTick>> {
         let symbol = instrument_id.symbol.inner();
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
-        let ts_init = self.generate_ts_init();
 
         let trades = self
             .inner
@@ -3383,7 +3385,7 @@ impl BinanceSpotHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        parse_spot_trades_sbe(&trades, &instrument, ts_init)
+        parse_spot_trades_sbe_with_ts_init(&trades, &instrument, None)
     }
 
     /// Requests bounded aggregate trades for an instrument.
@@ -3426,11 +3428,7 @@ impl BinanceSpotHttpClient {
                 .collect(),
         };
 
-        let mut parsed = parse_spot_trades_sbe(&trades, &instrument, UnixNanos::default())?;
-        for trade in &mut parsed {
-            trade.ts_init = trade.ts_event;
-        }
-        Ok(parsed)
+        parse_spot_trades_sbe_with_ts_init(&trades, &instrument, None)
     }
 
     /// Requests bar (kline/candlestick) data.

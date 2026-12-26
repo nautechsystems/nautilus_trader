@@ -85,7 +85,7 @@ use crate::{
             BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT,
             BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
-            BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
+            BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
         credential::resolve_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
@@ -1842,53 +1842,48 @@ impl DataClient for BinanceSpotDataClient {
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
+        let limit = request.limit.map(|n| n.get());
+        anyhow::ensure!(
+            limit.is_none_or(|value| value <= BINANCE_TRADE_LIMIT_MAX as usize),
+            "Binance Spot trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+        );
 
+        let limit = limit.map(|value| value as u32);
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let limit = request.limit.map(|n| n.get() as u32);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
         let start = request.start;
         let end = request.end;
-        anyhow::ensure!(
-            limit.is_none_or(|value| value <= 1000),
-            "Binance Spot trade limit must not exceed 1000"
-        );
-
-        self.spawn_command(async move {
-            let result = if start.is_some() || end.is_some() {
-                http.request_agg_trades(instrument_id, start, end, limit)
-                    .await
-            } else {
-                http.request_trades(instrument_id, limit).await
-            };
-
-            match result.context("failed to request trades from Binance") {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "trade request",
+            async move {
+                let trades = if start.is_some() || end.is_some() {
+                    http.request_agg_trades(instrument_id, start, end, limit)
+                        .await
+                } else {
+                    http.request_trades(instrument_id, limit).await
                 }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
-            }
-        });
+                .with_context(|| {
+                    format!("failed to request Binance Spot trades for {instrument_id}")
+                })?;
 
-        Ok(())
+                Ok(DataResponse::Trades(TradesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    trades,
+                    datetime_to_unix_nanos(start),
+                    datetime_to_unix_nanos(end),
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {

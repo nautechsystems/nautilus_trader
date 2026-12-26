@@ -94,7 +94,7 @@ use crate::{
             BINANCE_API_KEY_HEADER, BINANCE_DAPI_PATH, BINANCE_DAPI_RATE_LIMITS, BINANCE_FAPI_PATH,
             BINANCE_FAPI_RATE_LIMITS, BINANCE_INVALID_LISTEN_KEY_CODE,
             BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
-            BINANCE_RETRY_AFTER_HEADER, BinanceRateLimitQuota,
+            BINANCE_RETRY_AFTER_HEADER, BINANCE_TRADE_LIMIT_MAX, BinanceRateLimitQuota,
         },
         credential::SigningCredential,
         encoder::{encode_broker_id, legacy_client_order_id},
@@ -1083,10 +1083,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceAggTradesParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceFuturesAggTrade>> {
-        if params.limit.is_some_and(|limit| limit > 1000) {
-            return Err(BinanceFuturesHttpError::ValidationError(
-                "aggregate trade limit must not exceed 1000".to_string(),
-            ));
+        if params
+            .limit
+            .is_some_and(|limit| limit > BINANCE_TRADE_LIMIT_MAX)
+        {
+            return Err(BinanceFuturesHttpError::ValidationError(format!(
+                "aggregate trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+            )));
         }
 
         if let (Some(start), Some(end)) = (params.start_time, params.end_time) {
@@ -3787,21 +3790,12 @@ impl BinanceFuturesHttpClient {
         let params = BinanceTradesParams { symbol, limit };
 
         let trades = self.inner.trades(&params).await?;
-        let ts_init = UnixNanos::default();
-
-        let mut result = Vec::with_capacity(trades.len());
-        for trade in trades {
-            let tick = parse_futures_trade_tick(
-                &trade,
-                instrument_id,
-                price_precision,
-                size_precision,
-                ts_init,
-            )?;
-            result.push(tick);
-        }
-
-        Ok(result)
+        trades
+            .iter()
+            .map(|trade| {
+                parse_futures_trade_tick(trade, instrument_id, price_precision, size_precision)
+            })
+            .collect()
     }
 
     /// Requests bounded aggregate public trades for an instrument.
@@ -3835,14 +3829,7 @@ impl BinanceFuturesHttpClient {
         trades
             .iter()
             .map(|trade| {
-                let ts_init = parse_millis(trade.time, "Futures aggregate trade time")?;
-                parse_futures_agg_trade_tick(
-                    trade,
-                    instrument_id,
-                    price_precision,
-                    size_precision,
-                    ts_init,
-                )
+                parse_futures_agg_trade_tick(trade, instrument_id, price_precision, size_precision)
             })
             .collect()
     }
@@ -4124,7 +4111,6 @@ fn parse_futures_trade_tick(
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let price = parse_required_price_at_precision(&trade.price, price_precision, "trade.price")
         .map_err(|e| anyhow::anyhow!("invalid Futures trade id {}: {e}", trade.id))?;
@@ -4138,15 +4124,16 @@ fn parse_futures_trade_tick(
         AggressorSide::Buy
     };
 
-    Ok(TradeTick::new(
+    TradeTick::new_checked(
         instrument_id,
         price,
         size,
         aggressor_side,
         TradeId::new(trade.id.to_string()),
         ts_event,
-        ts_init,
-    ))
+        ts_event,
+    )
+    .with_context(|| format!("invalid Futures trade id {}", trade.id))
 }
 
 fn parse_futures_agg_trade_tick(
@@ -4154,7 +4141,6 @@ fn parse_futures_agg_trade_tick(
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let trade = BinanceFuturesTrade {
         id: trade.id,
@@ -4164,13 +4150,8 @@ fn parse_futures_agg_trade_tick(
         time: trade.time,
         is_buyer_maker: trade.is_buyer_maker,
     };
-    parse_futures_trade_tick(
-        &trade,
-        instrument_id,
-        price_precision,
-        size_precision,
-        ts_init,
-    )
+
+    parse_futures_trade_tick(&trade, instrument_id, price_precision, size_precision)
 }
 
 fn parse_futures_kline_binance_bar(
@@ -5743,13 +5724,8 @@ mod tests {
             is_buyer_maker: false,
         };
 
-        let result = parse_futures_trade_tick(
-            &trade,
-            InstrumentId::from("BTCUSDT-PERP.BINANCE"),
-            2,
-            3,
-            UnixNanos::from(1_000_000_000_u64),
-        );
+        let result =
+            parse_futures_trade_tick(&trade, InstrumentId::from("BTCUSDT-PERP.BINANCE"), 2, 3);
 
         let error = result.unwrap_err().to_string();
         assert!(error.contains("trade.price"));

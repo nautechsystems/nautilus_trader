@@ -1058,6 +1058,14 @@ pub fn parse_spot_trades_sbe(
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<TradeTick>> {
+    parse_spot_trades_sbe_with_ts_init(trades, instrument, Some(ts_init))
+}
+
+pub(crate) fn parse_spot_trades_sbe_with_ts_init(
+    trades: &BinanceTrades,
+    instrument: &InstrumentAny,
+    ts_init: Option<UnixNanos>,
+) -> anyhow::Result<Vec<TradeTick>> {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -1065,16 +1073,18 @@ pub fn parse_spot_trades_sbe(
     let mut result = Vec::with_capacity(trades.trades.len());
 
     for trade in &trades.trades {
-        let price = Price::from_mantissa_exponent(
+        let price = Price::from_mantissa_exponent_checked(
             trade.price_mantissa,
             trades.price_exponent,
             price_precision,
-        );
-        let size = Quantity::from_mantissa_exponent(
-            trade.qty_mantissa as u64,
+        )?;
+        let qty_mantissa = u64::try_from(trade.qty_mantissa)
+            .with_context(|| format!("invalid Spot trade quantity for trade {}", trade.id))?;
+        let size = Quantity::from_mantissa_exponent_checked(
+            qty_mantissa,
             trades.qty_exponent,
             size_precision,
-        );
+        )?;
 
         // is_buyer_maker means the buyer was the maker, so the aggressor was selling
         let aggressor_side = if trade.is_buyer_maker {
@@ -1086,15 +1096,16 @@ pub fn parse_spot_trades_sbe(
         // SBE trade timestamps are in microseconds
         let ts_event = parse_micros(trade.time, "Spot SBE trade time")?;
 
-        let tick = TradeTick::new(
+        let tick = TradeTick::new_checked(
             instrument_id,
             price,
             size,
             aggressor_side,
             TradeId::new(trade.id.to_string()),
             ts_event,
-            ts_init,
-        );
+            ts_init.unwrap_or(ts_event),
+        )
+        .with_context(|| format!("invalid Spot trade id {}", trade.id))?;
 
         result.push(tick);
     }

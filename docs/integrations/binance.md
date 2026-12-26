@@ -1027,10 +1027,18 @@ tick counts and trade IDs differ between the two settings. The adapter skips ins
 and zero-quantity `NA` messages, which the aggregate stream does not include. Spot and COIN-M
 clients reject the option.
 
-Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
-aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
-option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures requires each supplied bound to be
-within the last 48 hours. When both are supplied, the range must be shorter than one hour.
+Historical trade requests accept a limit of up to 1000 records. Requests without time bounds use the
+recent-trades endpoint. Supplying either bound selects aggregate trades. The `use_usdm_raw_trades`
+option applies only to subscriptions.
+
+Spot passes the supplied bounds to `/api/v3/aggTrades`. On Futures, each supplied bound can be at most
+48 hours old. When both Futures bounds are supplied, the range must be shorter than one hour.
+
+Historical trades use the venue event time for both `ts_event` and `ts_init`. The response has its own
+`ts_init` from the adapter clock.
+
+Each accepted request completes once with its original request ID. Success returns a trade batch, which
+is empty if no trades match. An error or cancellation completes the request with a failure.
 
 Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
 endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
