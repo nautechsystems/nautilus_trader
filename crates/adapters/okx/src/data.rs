@@ -85,10 +85,10 @@ use crate::{
         },
         models::OKXInstrument,
         parse::{
-            bar_spec_as_okx_channel, decode_messages, extract_inst_family,
-            okx_instrument_type_from_symbol, okx_status_to_market_action,
-            parse_base_quote_from_symbol, parse_instrument_any, parse_instrument_id,
-            parse_millisecond_timestamp, parse_price, parse_quantity,
+            bar_spec_as_okx_channel, decode_messages, extract_inst_family, merge_event_series,
+            merge_event_series_definition, okx_instrument_type_from_symbol,
+            okx_status_to_market_action, parse_base_quote_from_symbol, parse_instrument_any,
+            parse_instrument_id, parse_millisecond_timestamp, parse_price, parse_quantity,
         },
         task::{spawn_task, terminate_tasks},
     },
@@ -107,9 +107,9 @@ use crate::{
             OKXWsMessage,
         },
         parse::{
-            extract_fees_from_cached_instrument, merge_event_series, parse_book_depth_msg,
-            parse_book_msg_vec, parse_index_prices, parse_option_summary_greeks,
-            parse_rpi_book_msg_vec, parse_trades, parse_ws_message_data,
+            extract_fees_from_cached_instrument, parse_book_depth_msg, parse_book_msg_vec,
+            parse_index_prices, parse_option_summary_greeks, parse_rpi_book_msg_vec, parse_trades,
+            parse_ws_message_data,
         },
     },
 };
@@ -2850,7 +2850,7 @@ impl DataClient for OKXDataClient {
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-            let instrument = match http
+            let mut instrument = match http
                 .fetch_instrument(instrument_id, instrument_families.as_deref())
                 .await
                 .context("fetch instrument from API")
@@ -2899,6 +2899,13 @@ impl DataClient for OKXDataClient {
                 }
 
                 return;
+            }
+
+            if instrument_families.as_ref().is_none_or(Vec::is_empty)
+                && matches!(&instrument, InstrumentAny::BinaryOption(option) if option.description.is_none())
+                && let Some(cached) = instruments.load().get(&instrument.raw_symbol().inner())
+            {
+                merge_event_series_definition(&mut instrument, cached);
             }
 
             if publish {
@@ -5165,10 +5172,6 @@ mod tests {
                                 payload.get_mut("data").and_then(Value::as_array_mut),
                             ) {
                                 data.retain(|item| item["instId"].as_str() == Some(inst_id));
-
-                                for item in data {
-                                    item["seriesId"] = json!("");
-                                }
                             }
 
                             if let Some(family) = params.get("instFamily")
@@ -6045,7 +6048,7 @@ mod tests {
             wrong_product["seriesId"] = json!("BTC-BETWEEN-DAILY");
             let mut wrong_id = definition.clone();
             wrong_id["instId"] = json!("BTC-HIT-MONTHLY-260224-1600-67500");
-            HashMap::from([
+            let payloads = HashMap::from([
                 (
                     "BTC-BETWEEN-DAILY".to_string(),
                     json!({"code": "0", "msg": "", "data": [wrong_series, wrong_product]}),
@@ -6054,7 +6057,9 @@ mod tests {
                     "BTC-HIT-MONTHLY".to_string(),
                     json!({"code": "0", "msg": "", "data": [wrong_id, definition]}),
                 ),
-            ])
+            ]);
+            definition["seriesId"] = json!("");
+            payloads
         } else {
             HashMap::new()
         };
@@ -6195,6 +6200,294 @@ mod tests {
         );
         let queries = state.instrument_queries.lock().await;
         assert_instrument_family_queries(&queries, inst_type, families, symbol);
+    }
+
+    #[rstest]
+    #[case::unset_filter(None)]
+    #[case::empty_filter(Some(vec![]))]
+    #[tokio::test]
+    async fn event_request_retains_series_through_partial_settlement(
+        #[case] instrument_families: Option<Vec<String>>,
+    ) {
+        let mut payload = test_payload("http_get_instruments_events.json");
+        let raw = serde_json::from_value(payload["data"][0].clone()).unwrap();
+        let initial = parse_instrument_any(&raw, None, None, UnixNanos::from(10))
+            .unwrap()
+            .unwrap();
+        let row = payload["data"][0].as_object_mut().unwrap();
+        row.remove("seriesId");
+        row.insert("tickSz".to_string(), json!("0.005"));
+
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(payload)),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let mut client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                instrument_types: vec![OKXInstrumentType::Events],
+                instrument_families,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let id = initial.id();
+        let symbol = id.symbol.inner();
+        let request_id = UUID4::new();
+
+        apply_instrument_definitions(
+            std::slice::from_ref(&initial),
+            &client.instruments_by_symbol,
+            &client.http_client,
+            client.ws_public.as_ref(),
+            client.ws_business.as_ref(),
+            &client.data_sender,
+        );
+        assert_eq!(instrument_events(&mut receiver).len(), 1);
+
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let (published, completion) = tokio::time::timeout(Duration::from_secs(2), async {
+            (receiver.recv().await, receiver.recv().await)
+        })
+        .await
+        .expect("event request timed out");
+
+        let Some(DataEvent::Data(Data::Instrument(published))) = published else {
+            panic!("expected changed event definition");
+        };
+
+        let Some(DataEvent::ResponseEnvelope(envelope)) = completion else {
+            panic!("expected correlated event response");
+        };
+
+        let Some(DataResponse::Instrument(response)) = envelope.response() else {
+            panic!("expected single instrument response");
+        };
+
+        assert_eq!(envelope.correlation_id(), &request_id);
+        assert!(envelope.completed());
+        assert_eq!(response.instrument_id, id);
+        assert_event_definition(
+            &response.data,
+            Some("BTC-UPDOWN-5MIN"),
+            631_644,
+            "0.005",
+            "Live",
+        );
+        assert!(published.same_definition(&response.data));
+        assert_eq!(published.ts_init(), response.data.ts_init());
+        assert_event_request_caches(&client, &published);
+
+        let settlement = test_payload("ws_instruments_events.json")["data"][0].clone();
+        let received_at = UnixNanos::from(published.ts_init().as_u64() + 1);
+        handle_instruments_message(
+            &client.data_sender,
+            &client.instruments_by_symbol,
+            &client.http_client,
+            &client.config,
+            client.ws_public.as_ref(),
+            client.ws_business.as_ref(),
+            OKXWsInbound::Timestamped {
+                message: ws_instruments_message(settlement),
+                received_at,
+            },
+        );
+
+        let DataEvent::Data(Data::Instrument(settling)) = receiver.try_recv().unwrap() else {
+            panic!("expected settlement definition");
+        };
+
+        let DataEvent::Data(Data::InstrumentStatus(status)) = receiver.try_recv().unwrap() else {
+            panic!("expected settlement status");
+        };
+
+        assert_event_definition(
+            &settling,
+            Some("BTC-UPDOWN-5MIN"),
+            631_644,
+            "0.001",
+            "Settling",
+        );
+        assert_eq!(settling.ts_init(), received_at);
+        assert_event_request_caches(&client, &settling);
+        assert_eq!(
+            status,
+            InstrumentStatus::new(
+                id,
+                MarketStatusAction::NotAvailableForTrading,
+                received_at,
+                received_at,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            )
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        let queries = state.instrument_queries.lock().await;
+        assert_instrument_family_queries(
+            &queries,
+            OKXInstrumentType::Events,
+            None,
+            symbol.as_str(),
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    #[rstest]
+    #[case::cold(None, Some(""), 631_644, None, 631_644, "0.005")]
+    #[case::warm(Some(10), Some(""), 631_644, Some("BTC-UPDOWN-5MIN"), 631_644, "0.005")]
+    #[case::explicit(
+        Some(10),
+        Some("ETH-UPDOWN-5MIN"),
+        631_644,
+        Some("ETH-UPDOWN-5MIN"),
+        631_644,
+        "0.005"
+    )]
+    #[case::conflicting_code(Some(10), None, 631_645, None, 631_645, "0.005")]
+    #[case::stale(
+        Some(u64::MAX),
+        Some(""),
+        631_644,
+        Some("BTC-UPDOWN-5MIN"),
+        631_644,
+        "0.001"
+    )]
+    #[tokio::test]
+    async fn exact_event_http_request_applies_cached_series(
+        #[case] cached_at: Option<u64>,
+        #[case] wire_series: Option<&str>,
+        #[case] wire_code: u64,
+        #[case] expected_series: Option<&str>,
+        #[case] expected_code: u64,
+        #[case] expected_tick: &str,
+    ) {
+        let mut payload = test_payload("http_get_instruments_events.json");
+        let raw: OKXInstrument = serde_json::from_value(payload["data"][0].clone()).unwrap();
+        let id = parse_instrument_id(raw.inst_id);
+        let row = payload["data"][0].as_object_mut().unwrap();
+        if let Some(series) = wire_series {
+            row.insert("seriesId".to_string(), json!(series));
+        } else {
+            row.remove("seriesId");
+        }
+
+        row.insert("instIdCode".to_string(), json!(wire_code));
+        row.insert("instFamily".to_string(), json!("BTC-UPDOWN-5MIN"));
+        row.insert("tickSz".to_string(), json!("0.005"));
+
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(payload)),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let http = refresh_http_client(addr);
+
+        if let Some(cached_at) = cached_at {
+            let initial = parse_instrument_any(&raw, None, None, UnixNanos::from(cached_at))
+                .unwrap()
+                .unwrap();
+            http.cache_instrument(initial);
+        }
+
+        let returned = http.request_instrument(id).await.unwrap();
+        let cached = http.get_instrument(&raw.inst_id).unwrap();
+
+        assert_event_definition(
+            &returned,
+            expected_series,
+            expected_code,
+            expected_tick,
+            "Live",
+        );
+        assert!(cached.same_definition(&returned));
+        assert_eq!(cached.ts_init(), returned.ts_init());
+        assert_eq!(http.inst_id_code(&raw.inst_id), Some(expected_code));
+
+        if cached_at == Some(u64::MAX) {
+            assert_eq!(returned.ts_init(), UnixNanos::from(u64::MAX));
+        }
+
+        let queries = state.instrument_queries.lock().await;
+        assert_instrument_family_queries(
+            &queries,
+            OKXInstrumentType::Events,
+            None,
+            raw.inst_id.as_str(),
+        );
+    }
+
+    fn assert_event_definition(
+        definition: &InstrumentAny,
+        expected_series: Option<&str>,
+        expected_code: u64,
+        expected_tick: &str,
+        expected_state: &str,
+    ) {
+        let InstrumentAny::BinaryOption(option) = definition else {
+            panic!("expected binary option");
+        };
+
+        assert_eq!(
+            option.id,
+            InstrumentId::from("BTC-UPDOWN-5MIN-261226-2235-2240.OKX")
+        );
+        assert_eq!(option.price_increment, Price::from(expected_tick));
+        assert_eq!(option.size_increment, Quantity::from("0.1"));
+        assert_eq!(option.description, expected_series.map(Ustr::from));
+        let info = option.info().unwrap();
+        assert_eq!(info.get_str("series_id"), expected_series);
+        assert_eq!(info.get_u64("inst_id_code"), Some(expected_code));
+        assert_eq!(info.get_str("state"), Some(expected_state));
+    }
+
+    fn assert_event_request_caches(client: &OKXDataClient, expected: &InstrumentAny) {
+        let symbol = expected.raw_symbol().inner();
+
+        for cached in [
+            client.instruments_by_symbol.get_cloned(&symbol),
+            client.http_client.get_instrument(&symbol),
+            client
+                .public_ws()
+                .unwrap()
+                .instruments_snapshot()
+                .get(&symbol)
+                .cloned(),
+            client
+                .business_ws()
+                .unwrap()
+                .instruments_snapshot()
+                .get(&symbol)
+                .cloned(),
+        ] {
+            let cached = cached.expect("event definition cached");
+            assert!(cached.same_definition(expected));
+            assert_eq!(cached.ts_init(), expected.ts_init());
+        }
     }
 
     fn assert_instrument_family_queries(

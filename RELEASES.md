@@ -42,10 +42,15 @@ Released on TBD (UTC).
 - Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
+- Fixed OKX clients accepting blank credentials before authentication
+- Fixed OKX data and execution clients accepting `ANY` in `instrument_types` for discovery
+- Fixed OKX single instrument requests bypassing family and event series filters
+- Fixed OKX event contracts losing their series on partial WebSocket updates and REST lookups by ID
 
 ### Internal Improvements
 
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
+- Standardized the location of OKX algo order acknowledgment models
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-nextest` tool to v0.9.154
 - Upgraded `cargo-vet` tool to v0.10.5
@@ -74,6 +79,7 @@ Released on TBD (UTC).
 
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
 - Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
+- Clarified how OKX data and execution clients use `load_spreads` for discovery and order reporting
 
 ### Deprecations
 

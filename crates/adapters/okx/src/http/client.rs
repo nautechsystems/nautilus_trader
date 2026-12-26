@@ -141,12 +141,12 @@ use crate::{
         models::OKXInstrument,
         parse::{
             INST_ID_CODE_INFO_KEY, TRADE_QUOTE_CCY_LIST_INFO_KEY, extract_inst_family,
-            is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
-            okx_instrument_type_from_symbol, parse_account_state_with_completeness,
-            parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
-            parse_index_price_update, parse_instrument_any, parse_instrument_id,
-            parse_mark_price_update, parse_millisecond_timestamp, parse_order_status_report,
-            parse_position_status_report, parse_price, parse_quantity,
+            is_okx_spread_symbol, is_order_status_report_more_advanced,
+            merge_event_series_definition, okx_instrument_type, okx_instrument_type_from_symbol,
+            parse_account_state_with_completeness, parse_base_quote_from_symbol, parse_candlestick,
+            parse_fill_report, parse_funding_rate, parse_index_price_update, parse_instrument_any,
+            parse_instrument_id, parse_mark_price_update, parse_millisecond_timestamp,
+            parse_order_status_report, parse_position_status_report, parse_price, parse_quantity,
             parse_spot_position_quantity, parse_spread_fill_report, parse_spread_instrument,
             parse_spread_order_status_report, parse_trade_tick, prefer_rpi_response_fields,
         },
@@ -2894,16 +2894,26 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
         let instrument = self.fetch_instrument(instrument_id, None).await?;
-        Ok(self.cache_latest_instrument(&instrument))
+        Ok(self.cache_latest_instrument_with(&instrument, merge_event_series_definition))
     }
 
     pub(crate) fn cache_latest_instrument(&self, instrument: &InstrumentAny) -> InstrumentAny {
+        self.cache_latest_instrument_with(instrument, |_, _| {})
+    }
+
+    fn cache_latest_instrument_with(
+        &self,
+        instrument: &InstrumentAny,
+        merge: impl Fn(&mut InstrumentAny, &InstrumentAny),
+    ) -> InstrumentAny {
         let symbol = instrument.raw_symbol().inner();
         let mut current = instrument.clone();
         self.instruments_cache.rcu(|cache| {
             let cached = cache.entry(symbol).or_insert_with(|| instrument.clone());
             if cached.ts_init() <= instrument.ts_init() {
-                *cached = instrument.clone();
+                let mut update = instrument.clone();
+                merge(&mut update, cached);
+                *cached = update;
             }
 
             current = cached.clone();
@@ -8505,7 +8515,7 @@ fn spot_position_base_currency(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{cell::Cell, collections::HashMap, time::Duration};
 
     use anyhow::Context;
     use nautilus_core::UnixNanos;
@@ -8513,9 +8523,10 @@ mod tests {
         data::BarType,
         identifiers::{InstrumentId, Symbol},
         instruments::{
-            CryptoFuture, CryptoFuturesSpread, InstrumentAny,
+            CryptoFuture, CryptoFuturesSpread, Instrument, InstrumentAny,
             stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
         },
+        types::Price,
     };
     use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
     use rstest::rstest;
@@ -8524,12 +8535,84 @@ mod tests {
 
     use super::{
         Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
-        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        OKXHttpError, OKXInstrument, OKXInstrumentDefinitionError, OKXInstrumentType,
+        OKXPlaceAlgoOrderAck, OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack,
+        deserialize_okx_response, merge_event_series_definition, parse_instrument_any,
         parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
         resolve_okx_error_message,
     };
-    use crate::http::models::OKXFeeRate;
+    use crate::{common::testing::load_test_json, http::models::OKXFeeRate};
+
+    #[rstest]
+    #[case::accepted_correction(true, 2, "ETH-UPDOWN-5MIN")]
+    #[case::mapping_only(false, 1, "BTC-UPDOWN-5MIN")]
+    fn test_cache_requested_event_uses_current_identity(
+        #[case] correction_accepted: bool,
+        #[case] expected_attempts: usize,
+        #[case] expected_series: &str,
+    ) {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:9".to_string()),
+            5,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_events.json")).unwrap();
+        let original: OKXInstrument = serde_json::from_value(payload["data"][0].clone()).unwrap();
+
+        let parse = |row: &OKXInstrument, ts_init| {
+            parse_instrument_any(row, None, None, UnixNanos::from(ts_init))
+                .unwrap()
+                .unwrap()
+        };
+
+        client.cache_instrument(parse(&original, 10_u64));
+
+        let mut wire = original.clone();
+        wire.series_id = None;
+        wire.inst_id_code = None;
+        wire.tick_sz = "0.005".to_string();
+        let pending = parse(&wire, 30_u64);
+
+        let mut corrected = original;
+        corrected.series_id = Some(Ustr::from("ETH-UPDOWN-5MIN"));
+        corrected.inst_id_code = Some(631_645);
+        let correction = parse(&corrected, 20_u64);
+        let attempts = Cell::new(0);
+        let returned = client.cache_latest_instrument_with(&pending, |update, cached| {
+            if attempts.replace(attempts.get() + 1) == 0 {
+                client.inst_id_codes.insert(corrected.inst_id, 631_645);
+
+                if correction_accepted {
+                    client.cache_latest_instrument(&correction);
+                }
+            }
+
+            merge_event_series_definition(update, cached);
+        });
+
+        let cached = client.get_instrument(&corrected.inst_id).unwrap();
+
+        let InstrumentAny::BinaryOption(option) = &returned else {
+            panic!("expected event definition");
+        };
+
+        assert_eq!(attempts.get(), expected_attempts);
+        assert_eq!(option.id, pending.id());
+        assert_eq!(option.ts_init, UnixNanos::from(30));
+        assert_eq!(option.price_increment, Price::from("0.005"));
+        assert_eq!(option.description, Some(Ustr::from(expected_series)));
+        let info = option.info().unwrap();
+        assert_eq!(info.get_str("series_id"), Some(expected_series));
+        assert_eq!(info.get_u64("inst_id_code"), None);
+        assert!(cached.same_definition(&returned));
+        assert_eq!(client.inst_id_code(&corrected.inst_id), Some(631_645));
+    }
 
     #[rstest]
     #[case::missing(serde_json::json!({}), Some("A123"), None)]

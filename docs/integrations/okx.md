@@ -117,6 +117,11 @@ client searches the configured series listings for an `EVENTS` definition with t
 queried series ID. When the list is unset or empty, the client searches the available series by instrument ID.
 If no definition matches, the request fails without updating the instrument caches.
 
+The by-ID event lookup also serves direct `OKXHttpClient.request_instrument` calls. If its reply omits
+`seriesId` or returns it empty, the adapter reuses a cached series that passes the same identity
+checks as a WebSocket update. Otherwise, a reply without a series yields a definition without one.
+When the adapter applies the fetched definition, it takes the price and size increments from the reply.
+
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
 - Set the interval to `0` to disable periodic reconciliation. Instruments channel updates are always applied.

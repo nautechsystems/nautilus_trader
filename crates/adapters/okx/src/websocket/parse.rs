@@ -61,11 +61,11 @@ use crate::{
         },
         models::OKXInstrument,
         parse::{
-            INST_ID_CODE_INFO_KEY, SERIES_ID_INFO_KEY, decode_messages,
-            determine_order_type_with_alt, is_market_price, okx_channel_to_bar_spec,
-            okx_status_to_market_action, parse_decoded_messages, parse_fee, parse_fee_currency,
-            parse_funding_rate_msg, parse_instrument_any, parse_instrument_id, parse_message_vec,
-            parse_millisecond_timestamp, parse_parent_client_order_id, parse_price, parse_quantity,
+            decode_messages, determine_order_type_with_alt, is_market_price, merge_event_series,
+            okx_channel_to_bar_spec, okx_status_to_market_action, parse_decoded_messages,
+            parse_fee, parse_fee_currency, parse_funding_rate_msg, parse_instrument_any,
+            parse_instrument_id, parse_message_vec, parse_millisecond_timestamp,
+            parse_parent_client_order_id, parse_price, parse_quantity,
             parse_spread_order_status_report as parse_common_spread_order_status_report,
             venue_position_id,
         },
@@ -170,53 +170,6 @@ pub(crate) fn extract_fees_from_cached_instrument(
         }
         _ => (None, None),
     }
-}
-
-pub(crate) fn merge_event_series(update: &mut OKXInstrument, cached: Option<&InstrumentAny>) {
-    if update.inst_type != OKXInstrumentType::Events
-        || (update.series_id.is_some() && update.inst_id_code.is_some())
-    {
-        return;
-    }
-
-    let Some(InstrumentAny::BinaryOption(cached)) = cached else {
-        return;
-    };
-
-    if cached.id != parse_instrument_id(update.inst_id)
-        || cached.raw_symbol.inner() != update.inst_id
-    {
-        return;
-    }
-
-    let Some(info) = cached.info() else {
-        return;
-    };
-
-    let Some(series_id) = info
-        .get_str(SERIES_ID_INFO_KEY)
-        .filter(|series| !series.is_empty())
-    else {
-        return;
-    };
-
-    if update
-        .series_id
-        .is_some_and(|series| series.as_str() != series_id)
-    {
-        return;
-    }
-
-    let cached_code = info.get_u64(INST_ID_CODE_INFO_KEY);
-
-    if matches!(update.inst_id_code.zip(cached_code), Some((new, old)) if new != old) {
-        return;
-    }
-
-    update
-        .series_id
-        .get_or_insert_with(|| Ustr::from(series_id));
-    update.inst_id_code = update.inst_id_code.or(cached_code);
 }
 
 /// Represents the result of parsing an OKX order message into a specific event.
