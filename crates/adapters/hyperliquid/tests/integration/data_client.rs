@@ -49,7 +49,10 @@ use nautilus_common::{
     clients::DataClient,
     config::ConfigError,
     enums::Environment,
-    live::runner::{replace_system_event_sender, set_data_event_sender},
+    live::{
+        dst::time::Instant,
+        runner::{replace_system_event_sender, set_data_event_sender},
+    },
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
@@ -72,7 +75,8 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas, OrderBookDepth,
+        Bar, BarType, BookOrder, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas,
+        OrderBookDepth,
     },
     enums::{AssetClass, BookAction, BookType, MarketStatusAction, RecordFlag},
     identifiers::{InstrumentId, Symbol, TraderId},
@@ -90,6 +94,7 @@ use serde_json::{Value, json};
 use ustr::Ustr;
 
 use crate::{
+    book::recovery::tests::spawn_claimed_recovery,
     common::{
         consts::{ASSET_INDEX_INFO_KEY, HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE},
         enums::HyperliquidEnvironment,
@@ -122,6 +127,7 @@ struct TestServerState {
     bbo_updates: Arc<tokio::sync::Notify>,
     compact_updates: Arc<tokio::sync::Notify>,
     compact_messages: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    next_compact_snapshot: Arc<tokio::sync::Mutex<Option<Value>>>,
     gate_bbo_messages: Arc<tokio::sync::Mutex<bool>>,
     initial_bbo_message: Arc<tokio::sync::Notify>,
     healing_bbo_message: Arc<tokio::sync::Notify>,
@@ -741,9 +747,18 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                         if state.withhold_book_snapshot().await {
                                             None
                                         } else {
-                                            Some(compact_snapshot(
-                                                subscription["c"].as_str().unwrap(),
-                                            ))
+                                            Some(
+                                                state
+                                                    .next_compact_snapshot
+                                                    .lock()
+                                                    .await
+                                                    .take()
+                                                    .unwrap_or_else(|| {
+                                                        compact_snapshot(
+                                                            subscription["c"].as_str().unwrap(),
+                                                        )
+                                                    }),
+                                            )
                                         }
                                     }
                                     "activeAssetCtx" => Some(active_asset_ctx_message()),
@@ -857,6 +872,14 @@ fn compact_snapshot(coin: &str) -> Value {
     json!({"channel":"l2", "data":{"s":{
         "coin":coin,"time":1_703_875_200_000_u64,"levels":[bids,asks],
     }}})
+}
+
+fn compact_replacement_snapshot() -> Value {
+    let mut snapshot = compact_snapshot("BTC");
+    snapshot["data"]["s"]["time"] = json!(1_703_875_201_000_u64);
+    snapshot["data"]["s"]["levels"][0][0]["sz"] = json!("7");
+    snapshot["data"]["s"]["levels"][1][0]["sz"] = json!("3");
+    snapshot
 }
 
 fn compact_update(coin: &str, time: u64, removed: &Value, levels: &Value) -> Value {
@@ -3040,6 +3063,206 @@ async fn compact_l2_reconnect_replays_the_source_and_precision(#[case] malformed
     assert_eq!(books[1]["s"], 5);
     assert_eq!(books[1]["m"], 2);
     drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn compact_l2_late_replay_snapshot_keeps_publishing() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = HyperliquidBookFeed::L2;
+    config.stale_stream_recovery_enabled = false;
+    config.book_snapshot_timeout_secs = 60;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    client
+        .subscribe_book_deltas(book_deltas_subscription(id))
+        .unwrap();
+    recv_compact_snapshot(&mut rx, id).await;
+
+    *state.withhold_next_l2_book.lock().await = true;
+    assert!(client.ws_client.request_reconnect());
+    wait_for_frames(&state.subscriptions, "l2", "BTC", 2).await;
+
+    let timeout = Duration::from_secs(60);
+    let mut expired = Vec::new();
+    wait_until_async(
+        || {
+            expired = client
+                .book_sync
+                .claim_expired_recoveries(Instant::now() + timeout);
+            let observed = !expired.is_empty();
+            async move { observed }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let [(signal, recovery)] = expired.try_into().unwrap();
+    assert_eq!(signal.instrument_id, id);
+    state
+        .compact_messages
+        .lock()
+        .await
+        .push(compact_replacement_snapshot());
+    state.compact_updates.notify_one();
+    let replay = recv_compact_snapshot(&mut rx, id).await;
+
+    let tasks = spawn_claimed_recovery(id, recovery, client.ws_client.clone(), timeout);
+    wait_until_async(|| async { tasks.all_finished() }, Duration::from_secs(5)).await;
+
+    state.compact_messages.lock().await.push(compact_update(
+        "BTC",
+        1_703_875_201_100,
+        &json!([[], []]),
+        &json!([[{"p":"100","s":"9"}], []]),
+    ));
+    state.compact_updates.notify_one();
+    let update = recv_compact_snapshot(&mut rx, id).await;
+
+    assert_snapshot(&replay, id, 41);
+    assert_eq!(replay.ts_event.as_u64(), 1_703_875_201_000_000_000);
+    assert_snapshot(&update, id, 41);
+    assert_eq!(update.ts_event.as_u64(), 1_703_875_201_100_000_000);
+    assert_eq!(update.deltas[1].order.size, Quantity::from("9"));
+    assert_eq!(
+        frames_for(&state.subscriptions, "BTC").await,
+        vec![json!({"type":"l2","c":"BTC"}); 2],
+    );
+    assert!(frames_for(&state.unsubscriptions, "BTC").await.is_empty());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::initial(false)]
+#[case::replay(true)]
+#[tokio::test]
+async fn compact_l2_recovers_missing_snapshot_without_stale_recovery(#[case] replay: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = HyperliquidBookFeed::L2;
+    config.stale_stream_recovery_enabled = false;
+    config.book_snapshot_timeout_secs = 1;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut subscription = book_deltas_subscription(id);
+    subscription.params = Some(Params::new(
+        [
+            ("n_sig_figs".to_owned(), json!(5)),
+            ("mantissa".to_owned(), json!(2)),
+        ]
+        .into(),
+    ));
+
+    if !replay {
+        *state.withhold_next_l2_book.lock().await = true;
+        *state.next_compact_snapshot.lock().await = Some(compact_replacement_snapshot());
+    }
+
+    client.subscribe_book_deltas(subscription).unwrap();
+
+    if replay {
+        recv_compact_snapshot(&mut rx, id).await;
+        *state.withhold_next_l2_book.lock().await = true;
+        *state.next_compact_snapshot.lock().await = Some(compact_replacement_snapshot());
+        assert!(client.ws_client.request_reconnect());
+    }
+
+    let recovered = recv_compact_snapshot(&mut rx, id).await;
+    let book_subscription = json!({"type":"l2","c":"BTC","s":5,"m":2});
+
+    assert_snapshot(&recovered, id, 41);
+    assert_eq!(recovered.ts_event.as_u64(), 1_703_875_201_000_000_000);
+    assert_eq!(recovered.deltas[1].order.size, Quantity::from("7"));
+    assert_eq!(
+        frames_for(&state.subscriptions, "BTC").await,
+        vec![book_subscription.clone(); 2 + usize::from(replay)],
+    );
+    assert_eq!(
+        frames_for(&state.unsubscriptions, "BTC").await,
+        vec![book_subscription],
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::synchronized(true)]
+#[case::awaiting_snapshot(false)]
+#[tokio::test]
+async fn compact_l2_deltas_join_depth_at_a_fresh_snapshot(#[case] synchronized: bool) {
+    let state = TestServerState::default();
+    *state.withhold_l2_book.lock().await = !synchronized;
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = HyperliquidBookFeed::L2;
+    config.stale_stream_recovery_enabled = false;
+    config.book_snapshot_timeout_secs = 0;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    client
+        .subscribe_book_depth(book_depth_subscription(id))
+        .unwrap();
+
+    if synchronized {
+        recv_compact_depth_only(&mut rx, id).await;
+        *state.withhold_l2_book.lock().await = true;
+    }
+
+    client
+        .subscribe_book_deltas(book_deltas_subscription(id))
+        .unwrap();
+
+    let expected_subscriptions = 1 + usize::from(synchronized);
+    wait_for_frames(&state.subscriptions, "l2", "BTC", expected_subscriptions).await;
+    wait_until_async(
+        || async { client.pending_tasks.all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    state
+        .compact_messages
+        .lock()
+        .await
+        .push(compact_replacement_snapshot());
+    state.compact_updates.notify_one();
+
+    let deltas = recv_compact_snapshot(&mut rx, id).await;
+    let depth = recv_compact_depth_only(&mut rx, id).await;
+    let book_subscription = json!({"type":"l2","c":"BTC"});
+
+    assert_snapshot(&deltas, id, 41);
+    assert_eq!(deltas.ts_event.as_u64(), 1_703_875_201_000_000_000);
+    assert_eq!(depth.ts_event, deltas.ts_event);
+    assert_eq!(depth.bids[0].size, Quantity::from("7"));
+    assert_eq!(depth.asks[0].size, Quantity::from("3"));
+
+    let level = |order: &BookOrder| (order.side, order.price, order.size);
+
+    for (index, (bid, ask)) in depth.bids.iter().zip(&depth.asks).enumerate() {
+        assert_eq!(level(bid), level(&deltas.deltas[1 + index].order));
+        assert_eq!(level(ask), level(&deltas.deltas[21 + index].order));
+    }
+
+    assert_eq!(
+        frames_for(&state.subscriptions, "BTC").await,
+        vec![book_subscription.clone(); expected_subscriptions],
+    );
+    assert_eq!(
+        frames_for(&state.unsubscriptions, "BTC").await,
+        vec![book_subscription; usize::from(synchronized)],
+    );
     client.disconnect().await.unwrap();
 }
 
