@@ -611,7 +611,7 @@ wheels = [
 
 [[package]]
 name = "nautilus-trader"
-version = "2.0.0rc12"
+version = "2.0.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

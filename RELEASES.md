@@ -1,3 +1,23 @@
+# NautilusTrader 2.0.0
+
+Released on TBD (UTC).
+
+### Enhancements
+
+### Breaking Changes
+
+### Security
+
+### Fixes
+
+### Internal Improvements
+
+### Documentation Updates
+
+### Deprecations
+
+---
+
 # NautilusTrader 2.0.0rc12
 
 Released on 26th December 2026 (UTC).

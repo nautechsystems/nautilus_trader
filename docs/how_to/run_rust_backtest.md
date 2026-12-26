@@ -17,11 +17,11 @@ Add the following to your `Cargo.toml`. The `streaming` and
 
 ```toml
 [dependencies]
-nautilus-backtest = { version = "0.70", features = ["streaming"] }
-nautilus-execution = "0.70"
-nautilus-model = { version = "0.70", features = ["test-support"] }
-nautilus-persistence = "0.70"
-nautilus-trading = { version = "0.70", features = ["examples"] }
+nautilus-backtest = { version = "0.71", features = ["streaming"] }
+nautilus-execution = "0.71"
+nautilus-model = { version = "0.71", features = ["test-support"] }
+nautilus-persistence = "0.71"
+nautilus-trading = { version = "0.71", features = ["examples"] }
 
 anyhow = "1"
 tempfile = "3"
