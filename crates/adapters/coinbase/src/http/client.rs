@@ -712,18 +712,12 @@ impl CoinbaseRawHttpClient {
                 break;
             }
 
-            if !response.has_next {
+            if !response.has_next || (!require_complete && response.cursor.is_empty()) {
                 break;
             }
 
-            if require_complete
-                && (response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()))
-            {
+            if response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()) {
                 return Err(Error::decode("Coinbase order list cursor did not advance"));
-            }
-
-            if response.cursor.is_empty() {
-                break;
             }
 
             cursor = response.cursor;
@@ -829,7 +823,7 @@ impl CoinbaseRawHttpClient {
                 break;
             }
 
-            if require_complete && !seen_cursors.insert(response.cursor.clone()) {
+            if !seen_cursors.insert(response.cursor.clone()) {
                 return Err(Error::decode("Coinbase fill list cursor did not advance").into());
             }
 
