@@ -19,6 +19,11 @@ Released on TBD (UTC).
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
+- Fixed Coinbase emitting `OrderSubmitted` instead of `OrderDenied` for unsupported time in force
+- Fixed Coinbase order and fill history requests looping on repeated cursors
+- Fixed Coinbase accepting order and fill history pages that require a proof token
+- Fixed Coinbase publishing book snapshots and updates with repeated or lower sequence numbers
+- Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
 

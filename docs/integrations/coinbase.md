@@ -333,21 +333,24 @@ these collections returns an empty collection when no rows match. See the
 
 ### Order book recovery
 
-Coinbase numbers every envelope on a connection with one `sequence_num`, shared by all channels and
-products, and `level2` events carry no per-book sequence. The feed handler checks that each envelope
-follows the previous one. A skipped or repeated number means an envelope was lost, and it could have
-belonged to any subscribed book, so every `level2` book on the connection stops emitting at the gap.
+Coinbase numbers sequenced WebSocket messages with one `sequence_num` across all channels and
+products on a connection. A skip, repeat, or backward step signals a gap. Because `level2` events
+carry no per-book sequence, a gap stops output from all synced books. The adapter drops `level2`
+envelopes whose `sequence_num` is at or below the highest seen on that connection.
 
-Each affected book then recovers on its own. The adapter unsubscribes and resubscribes that product,
-since a duplicate subscribe returns no new snapshot, and the book resumes only once its own fresh
-snapshot arrives. A snapshot is accepted only after the replacement write completes. Retries follow the
-shared budget described in
-[order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership).
+Each affected book recovers independently. The adapter unsubscribes and resubscribes that product
+because a duplicate subscribe returns no new snapshot. A book resumes only when the adapter accepts
+a snapshot for that product. During replacement, the adapter waits for both writes to complete on
+the same connection before accepting snapshots.
 
-After a reconnect, each book waits for the snapshot from its replayed subscription.
-`book_snapshot_timeout_secs` bounds the initial, post-reconnect, and recovery snapshot waits, and a
-book whose snapshot misses the deadline recovers the same way. Setting it to `0` disables snapshot
-deadlines.
+On reconnect, the adapter resets sequence tracking and replays subscriptions to get fresh snapshots.
+A pending initial subscription keeps waiting, and a running recovery retains its
+[retry budget](../developer_guide/adapters.md#recovery-state-and-retry-budgets).
+
+`book_snapshot_timeout_secs` bounds initial, post-reconnect, and replacement snapshot waits.
+An initial or post-reconnect deadline can start recovery while the book still needs a snapshot.
+A replacement deadline ends that attempt. Setting the timeout to `0` disables snapshot deadlines.
+Sequence gaps can still start recovery, and the shared retry budget still applies.
 
 ### Live recovery validation
 

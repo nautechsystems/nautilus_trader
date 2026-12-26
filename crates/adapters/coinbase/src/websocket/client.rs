@@ -1087,11 +1087,16 @@ fn resubscribe_all(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use nautilus_common::live::dst::time::Instant;
+    use nautilus_live::task::TaskGroup;
     use nautilus_network::websocket::SubscriptionState;
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
 
     use super::*;
+    use crate::book::{
+        BookSequenceOutcome, BookSyncSignalKind, recovery::start_recovery, sync::BookSyncTracker,
+    };
 
     #[rstest]
     #[tokio::test]
@@ -1244,6 +1249,60 @@ mod tests {
             .expect("managed subscription wire deadline");
         ws_client.disconnect().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_after_expiry_selection_prevents_replacement_writes() {
+        let (url, mut received_rx, server) = capture_subscription_commands().await;
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+        ws_client.connect().await.unwrap();
+        let heartbeat = tokio::time::timeout(Duration::from_secs(5), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from("BTC-USD.COINBASE");
+        let products = AtomicMap::new();
+        products.insert(id, id.symbol.inner());
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        tracker.record_subscription(id, now, SnapshotGate::default());
+        assert!(tracker.record_snapshot(id, now));
+        tracker.reset_on_reconnect(&products);
+        assert_eq!(tracker.seed_pending_snapshots(&products, timeout, now), 1);
+        let expired_at = now + timeout;
+        let expired = tracker.take_expired_snapshots(&products, expired_at);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].instrument_id, id);
+        assert_eq!(expired[0].kind, BookSyncSignalKind::SnapshotMissing);
+        assert!(tracker.record_snapshot(id, expired_at));
+
+        let tasks = TaskGroup::new();
+        start_recovery(
+            expired[0].instrument_id,
+            &products,
+            &tracker,
+            &ws_client,
+            timeout,
+            &tasks.spawner().unwrap(),
+        );
+        let recoveries = tasks.len();
+        let update = tracker.validate_update(id, expired_at);
+
+        ws_client.disconnect().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(heartbeat["channel"], "heartbeats");
+        assert_eq!(recoveries, 0);
+        assert_eq!(update, BookSequenceOutcome::Accept);
+        assert_eq!(
+            received_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Disconnected,
+        );
     }
 
     async fn capture_subscription_commands() -> (
