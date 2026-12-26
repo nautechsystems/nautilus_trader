@@ -1513,7 +1513,10 @@ Upstream references:
 
 ## Authentication
 
-To use the OKX adapter, create API credentials in your OKX account:
+You can use the OKX data client without API credentials for public market data that does not
+require login.
+
+Create API credentials in your OKX account for authenticated requests.
 
 1. Log into your OKX account and navigate to the API management page.
 2. Create a new API key with the required permissions for trading and data access.
@@ -1527,7 +1530,11 @@ export OKX_API_SECRET="your_api_secret"
 export OKX_API_PASSPHRASE="your_passphrase"
 ```
 
-Or pass them directly in the configuration (not recommended for production).
+Or pass them directly in the configuration (not recommended for production). Explicit values take
+precedence over environment variables, even when blank.
+
+Authenticated HTTP and WebSocket constructors reject empty or whitespace-only credentials and
+identify the blank field in the error.
 
 ## Demo trading
 

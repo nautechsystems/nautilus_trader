@@ -22,6 +22,7 @@ mod account_bills;
 mod book_lifecycle;
 mod common;
 mod config;
+mod credential;
 mod data_client;
 mod dst;
 mod exec_client;

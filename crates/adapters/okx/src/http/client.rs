@@ -825,7 +825,10 @@ impl OKXRawHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid or the HTTP transport cannot be created.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: String,
@@ -840,6 +843,7 @@ impl OKXRawHttpClient {
         proxy_url: Option<String>,
     ) -> anyhow::Result<Self> {
         crate::config::validate_retry_delays(retry_delay_ms, retry_delay_max_ms)?;
+        let credential = Credential::try_new(api_key, api_secret, api_passphrase)?;
 
         let retry_config = RetryConfig {
             max_retries,
@@ -869,7 +873,7 @@ impl OKXRawHttpClient {
                 .map_err(|e| {
                     OKXHttpError::ValidationError(format!("Failed to create HTTP client: {e}"))
                 })?,
-            credential: Some(Credential::new(api_key, api_secret, api_passphrase)),
+            credential: Some(credential),
             retry_manager,
             cancellation_token: CancellationToken::new(),
             environment,
@@ -2246,7 +2250,11 @@ impl OKXHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid, credentials are missing, or transport setup fails.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A required credential environment variable is missing or contains invalid Unicode.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: Option<String>,

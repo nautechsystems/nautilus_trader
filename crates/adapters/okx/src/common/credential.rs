@@ -66,6 +66,27 @@ impl Credential {
         }
     }
 
+    pub(crate) fn try_new(
+        api_key: String,
+        api_secret: String,
+        api_passphrase: String,
+    ) -> anyhow::Result<Self> {
+        let fields = [
+            ("api_key", api_key.trim().is_empty()),
+            ("api_secret", api_secret.trim().is_empty()),
+            ("api_passphrase", api_passphrase.trim().is_empty()),
+        ];
+
+        // Store the values before returning an error so rejected credentials are zeroized on drop
+        let credential = Self::new(api_key, api_secret, api_passphrase);
+
+        for (field, is_blank) in fields {
+            anyhow::ensure!(!is_blank, "`{field}` must not be blank");
+        }
+
+        Ok(credential)
+    }
+
     /// Resolves credentials from provided values or environment variables.
     #[must_use]
     pub fn resolve(
@@ -277,6 +298,23 @@ mod tests {
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().api_key(), "my_key");
+    }
+
+    #[rstest]
+    fn test_try_new_preserves_non_blank_credential_bytes() {
+        let api_key = " fixture-key ";
+        let api_secret = "\tfixture-secret ";
+        let api_passphrase = " fixture-passphrase\t";
+        let credential = Credential::try_new(
+            api_key.to_string(),
+            api_secret.to_string(),
+            api_passphrase.to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(credential.api_key(), api_key);
+        assert_eq!(credential.api_secret.as_ref(), api_secret.as_bytes());
+        assert_eq!(credential.api_passphrase(), api_passphrase);
     }
 
     #[rstest]
