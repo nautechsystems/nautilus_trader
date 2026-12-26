@@ -490,8 +490,9 @@ and noted there as *Not currently implemented* by the adapter.
 
 ### Time in force
 
-The adapter accepts the values in this matrix. Combinations not listed are rejected at submit time with
-`"Unsupported TIF {tif} for {order_type}"`.
+The adapter validates the order type, reduce-only flag, and instrument before it checks time in
+force. For a time-in-force value outside this matrix, the adapter emits `OrderDenied` with reason
+`UNSUPPORTED_TIME_IN_FORCE: {time_in_force}` and stops submission.
 
 | Order type   | GTC | GTD | IOC | FOK | Notes                                                                                                                                           |
 | ------------ | --- | --- | --- | --- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -586,10 +587,10 @@ order commands and Coinbase venue events into Nautilus execution events.
 `submit_order` builds the Coinbase `order_configuration` shape directly from
 Nautilus order fields:
 
-- `MARKET` IOC and GTC (the Nautilus default) -> `market_market_ioc`. FOK -> `market_market_fok`. `Day` and
-  `Gtd` are rejected before the HTTP call so callers do not silently receive IOC semantics. A `MARKET` order
-  built with `Gtc` executes as IOC at the venue. Strategies that require strict backtest/live parity should
-  construct `MarketOrder` with `Ioc` explicitly.
+- `MARKET` IOC and GTC (the Nautilus default) -> `market_market_ioc`. FOK -> `market_market_fok`.
+  Strategies that require strict backtest/live parity should construct `MarketOrder` with `Ioc`
+  explicitly. For `DAY`, the adapter emits `OrderDenied` with reason `UNSUPPORTED_TIME_IN_FORCE: DAY`
+  before an `OrderSubmitted` event or HTTP request. `MarketOrder` rejects `GTD` at construction.
 - `LIMIT` GTC -> `limit_limit_gtc`, GTD -> `limit_limit_gtd` (requires
   `expire_time`), FOK -> `limit_limit_fok`.
 - `STOP_LIMIT` GTC -> `stop_limit_stop_limit_gtc`, GTD ->
@@ -932,7 +933,7 @@ The current Python examples show how to pair these configs with
 - **MARKET orders default to IOC.** A `MarketOrder` constructed with the Nautilus default `TimeInForce::Gtc`
   is mapped to `market_market_ioc` at the venue. Explicit `TimeInForce::Ioc` is honored. `TimeInForce::Fok`
   routes to `market_market_fok`, which Coinbase documents as perpetuals-only and rejects at runtime on spot
-  with `UNSUPPORTED_ORDER_CONFIGURATION`. `Day` and `Gtd` are rejected at submit time.
+  with `UNSUPPORTED_ORDER_CONFIGURATION`. See [Time in force](#time-in-force) for supported values.
 - **Historical funding rate requests are not implemented.** Funding rates
   are available only as live updates from the derivatives REST poll.
 

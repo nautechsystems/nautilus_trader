@@ -77,7 +77,7 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::CoinbaseHttpClient,
+        client::{CoinbaseHttpClient, order_configuration_kind},
         error::Error as CoinbaseHttpError,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
@@ -1545,6 +1545,10 @@ fn validate_order(
         return Err(OrderDeniedReason::InstrumentNotFound { instrument_id });
     }
 
+    let time_in_force = order.time_in_force();
+    order_configuration_kind(order_type, time_in_force)
+        .ok_or(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))?;
+
     Ok(())
 }
 
@@ -2401,6 +2405,7 @@ mod tests {
                 CoinbaseTimeInForce as CbTif, CoinbaseTriggerStatus,
             },
         },
+        http::models::CreateOrderResponse,
         websocket::messages::WsOrderUpdate,
     };
 
@@ -2819,8 +2824,15 @@ mod tests {
         assert!(!is_coinbase_ambiguous_command_failure(&err));
     }
 
-    #[tokio::test]
-    async fn test_rate_limited_submit_retains_context() {
+    #[rstest]
+    #[case::transport(CoinbaseHttpError::transport("connection closed"))]
+    #[case::timeout(CoinbaseHttpError::Timeout)]
+    #[case::rate_limit(CoinbaseHttpError::rate_limit(Some(1_000)))]
+    #[case::server_error(CoinbaseHttpError::exchange("HTTP 503: unavailable"))]
+    #[case::malformed_ack(CoinbaseHttpError::Serde(
+        serde_json::from_value::<CreateOrderResponse>(serde_json::Value::Null).unwrap_err()
+    ))]
+    fn test_ambiguous_submit_failure_retains_context(#[case] failure: CoinbaseHttpError) {
         let (emitter, mut rx) = make_emitter();
         let order_contexts = Arc::new(Mutex::new(AHashMap::new()));
 
@@ -2834,8 +2846,7 @@ mod tests {
         order_contexts
             .lock()
             .insert("client-1".to_string(), context.clone());
-        let err = anyhow::Error::new(CoinbaseHttpError::rate_limit(Some(1_000)))
-            .context("failed to submit order");
+        let err = anyhow::Error::new(failure).context("failed to submit order");
 
         handle_coinbase_submit_failure(
             &err,
