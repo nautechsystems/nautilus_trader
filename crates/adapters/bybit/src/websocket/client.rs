@@ -487,12 +487,16 @@ impl BybitWebSocketClient {
     /// Returns an error if the underlying WebSocket connection cannot be established,
     /// after retrying multiple times with exponential backoff.
     pub async fn connect(&mut self) -> BybitWsResult<()> {
+        self.connect_with_epoch().await.map(|_| ())
+    }
+
+    pub(crate) async fn connect_with_epoch(&mut self) -> BybitWsResult<ConnectionEpoch> {
         let connect_lock = Arc::clone(&self.connect_lock);
         let _guard = connect_lock.lock().await;
         self.connect_locked().await
     }
 
-    async fn connect_locked(&mut self) -> BybitWsResult<()> {
+    async fn connect_locked(&mut self) -> BybitWsResult<ConnectionEpoch> {
         if !self.task_handle.is_empty() {
             self.close_locked().await?;
         }
@@ -566,6 +570,12 @@ impl BybitWebSocketClient {
             })?;
 
         let connection_mode = client.connection_mode_atomic();
+
+        let connection_epoch = ConnectionEpoch {
+            initial: client.connection_epoch(),
+            current: client.connection_epoch_atomic(),
+        };
+
         let reconnect_handle = client.reconnect_handle();
         client.set_auth_tracker(self.auth_tracker.clone(), self.requires_auth);
 
@@ -758,7 +768,7 @@ impl BybitWebSocketClient {
         }
 
         rollback.disarm();
-        Ok(())
+        Ok(connection_epoch)
     }
 
     /// Disconnects the WebSocket client and stops the background task.
@@ -830,6 +840,12 @@ impl BybitWebSocketClient {
         let connection_mode_arc = self.connection_mode.load();
         ConnectionMode::from_atomic(&connection_mode_arc).is_closed()
             || self.signal.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_authenticated_on(&self, epoch: &ConnectionEpoch) -> bool {
+        self.is_active()
+            && self.auth_tracker.is_authenticated()
+            && epoch.current.load(Ordering::Acquire) == epoch.initial
     }
 
     /// Waits until the WebSocket client becomes active or times out.
@@ -1527,6 +1543,21 @@ impl BybitWebSocketClient {
     pub async fn unsubscribe_wallet(&self) -> BybitWsResult<()> {
         self.unsubscribe(vec![BybitWsPrivateChannel::Wallet.as_ref().to_string()])
             .await
+    }
+
+    pub(crate) async fn require_authenticated_on(
+        &self,
+        epoch: &ConnectionEpoch,
+    ) -> BybitWsResult<()> {
+        self.require_authenticated().await?;
+
+        if !self.is_authenticated_on(epoch) {
+            return Err(BybitWsError::Authentication(
+                "Authenticated WebSocket connection is no longer available".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Waits for the session to be authenticated, aborting early if the client
@@ -2405,6 +2436,12 @@ impl Drop for BybitWebSocketClient {
             self.task_handle.abort();
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectionEpoch {
+    initial: u64,
+    current: Arc<AtomicU64>,
 }
 
 fn replay_subscriptions(
