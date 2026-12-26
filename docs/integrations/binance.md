@@ -1045,6 +1045,14 @@ and use the corresponding venue kline endpoint. Internally aggregated bars are b
 from raw trade, quote, or source-bar responses through the `bar_types` request parameter. The Binance
 data client does not aggregate them.
 
+Historical `Bar` and `BinanceBar` rows keep the venue's inclusive kline close time as `ts_event`.
+The row's `ts_init` marks the exact close boundary, one microsecond after `ts_event` for SBE REST
+and one millisecond after `ts_event` for JSON REST. The Global Spot data client uses SBE for historical
+klines in either WebSocket mode. Binance US Spot and Binance Futures use JSON.
+
+A row is eligible when its `ts_init` is at or before the adapter clock and within any supplied inclusive
+request bounds. The response has its own `ts_init` from the adapter clock.
+
 The maximum request `limit` is 1000 on Spot and 1500 on USD-M and COIN-M Futures. The client refuses
 requests that exceed the limit or arrive during shutdown. Each accepted request completes once with its
 original request ID. A successful response contains only closed klines and is empty if none match.

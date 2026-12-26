@@ -2519,7 +2519,12 @@ impl DataClient for BinanceFuturesDataClient {
                     http.request_bar_batch(bar_type, start, end, limit)
                         .await
                         .and_then(|batch| {
-                            let batch = binance_bars_to_custom_data(bar_type, batch);
+                            let batch = binance_bars_to_custom_data(
+                                bar_type,
+                                batch,
+                                start_nanos,
+                                end_nanos,
+                            );
                             batch.into_response(|data| {
                                 DataResponse::Data(CustomDataResponse::new(
                                     request_id,
@@ -2879,18 +2884,20 @@ impl DataClient for BinanceFuturesDataClient {
                 http.request_bar_batch(bar_type, start, end, limit)
                     .await
                     .and_then(|batch| {
-                        batch.project(|_, bar| bar).into_response(|bars| {
-                            DataResponse::Bars(BarsResponse::new(
-                                request_id,
-                                client_id,
-                                bar_type,
-                                bars,
-                                start_nanos,
-                                end_nanos,
-                                clock.get_time_ns(),
-                                params,
-                            ))
-                        })
+                        batch
+                            .project(start_nanos, end_nanos, |_, bar| bar)
+                            .into_response(|bars| {
+                                DataResponse::Bars(BarsResponse::new(
+                                    request_id,
+                                    client_id,
+                                    bar_type,
+                                    bars,
+                                    start_nanos,
+                                    end_nanos,
+                                    clock.get_time_ns(),
+                                    params,
+                                ))
+                            })
                     })
                     .with_context(|| {
                         format!("failed to request Binance Futures klines for {bar_type}")

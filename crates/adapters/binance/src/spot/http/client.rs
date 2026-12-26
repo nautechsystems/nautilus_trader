@@ -44,7 +44,11 @@ use indexmap::{IndexMap, map::Entry};
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    DurationNanos,
+    datetime::{
+        NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY,
+        datetime_to_unix_nanos,
+    },
     hex,
     nanos::UnixNanos,
     time::AtomicTime,
@@ -3487,7 +3491,11 @@ impl BinanceSpotHttpClient {
     ) -> anyhow::Result<Vec<BinanceBar>> {
         self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .project(|bar, _| bar)
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |bar, _| bar,
+            )
             .into_result()
     }
 
@@ -3549,11 +3557,15 @@ impl BinanceSpotHttpClient {
         )
         .err()
         .or_else(|| conversion_error.map(anyhow::Error::new));
+
+        let close_tick = if self.inner.json_responses {
+            DurationNanos::from_millis(1)
+        } else {
+            DurationNanos::from_micros(1)
+        };
+
         let now = self.clock.get_time_ns();
-        bars.retain(|bar| bar.ts_event < now);
-        for bar in &mut bars {
-            bar.ts_init = bar.ts_event;
-        }
+        bars.retain_mut(|bar| bar.set_close_boundary(close_tick, now));
 
         Ok(BinanceBarBatch { bars, error })
     }
@@ -3572,7 +3584,11 @@ impl BinanceSpotHttpClient {
     ) -> anyhow::Result<Vec<Bar>> {
         self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .project(|_, bar| bar)
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |_, bar| bar,
+            )
             .into_result()
     }
 

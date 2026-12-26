@@ -460,13 +460,9 @@ impl Kline {
     }
 
     fn expected(&self, peer: &KlinePeer, bar_type: BarType, sbe: bool) -> BinanceBar {
-        let close = if sbe {
-            (self.open_ms + MINUTE_MS) * 1_000_000 - 1_000
-        } else {
-            (self.open_ms + MINUTE_MS) * 1_000_000 - 1_000_000
-        };
-
-        let ts_event = UnixNanos::from(close as u64);
+        let boundary = ((self.open_ms + MINUTE_MS) * 1_000_000) as u64;
+        let ts_event = UnixNanos::from(boundary - if sbe { 1_000 } else { 1_000_000 });
+        let ts_init = UnixNanos::from(boundary);
         let open = Price::from_decimal_dp(dec!(123.4), peer.price_precision).unwrap();
         let high = Price::from_decimal_dp(dec!(130.5), peer.price_precision).unwrap();
         let low = Price::from_decimal_dp(dec!(120.3), peer.price_precision).unwrap();
@@ -485,13 +481,13 @@ impl Kline {
             dec!(53),
             dec!(4321.09),
             ts_event,
-            ts_event,
+            ts_init,
         )
     }
 }
 
-fn kline_reply(product: BinanceProductType, klines: &[Kline]) -> Response {
-    if product == Spot {
+fn kline_reply(sbe: bool, klines: &[Kline]) -> Response {
+    if sbe {
         let mut bytes = vec![0_u8; 16 + 120 * klines.len()];
         let encoder = KlinesResponseEncoder::default().wrap(WriteBuf::new(&mut bytes), 8);
         let mut header = encoder.header(0);
@@ -556,44 +552,60 @@ fn failure_response(event: DataEvent, request_id: UUID4, reason: &str) -> Option
 }
 
 #[rstest]
-#[case(Spot, 1000)]
-#[case(UsdM, 1500)]
-#[case(CoinM, 1500)]
+#[case::spot_sbe(Spot, false, 1000)]
+#[case::spot_json(Spot, true, 1000)]
+#[case::usd_m(UsdM, false, 1500)]
+#[case::coin_m(CoinM, false, 1500)]
 #[tokio::test]
 async fn test_historical_bars_complete_with_rows_and_metadata(
     #[case] product: BinanceProductType,
+    #[case] us: bool,
     #[case] limit: usize,
 ) {
-    let mut peer = KlinePeer::start(product).await;
+    let mut peer = KlinePeer::start_with_us(product, us).await;
     let mut spec = BarRequest::new(peer.bar_type("1-MINUTE-LAST-EXTERNAL"));
-    let now_ms = get_atomic_clock_realtime().get_time_ns().as_i64() / 1_000_000;
-    let start_ms = now_ms.div_euclid(MINUTE_MS) * MINUTE_MS - 5 * MINUTE_MS;
-    let future_ms = start_ms + 10 * MINUTE_MS;
-    spec.start = Some(Timestamp::from_nanosecond(i128::from(start_ms) * 1_000_000 + 123).unwrap());
-    let end_ms = future_ms + MINUTE_MS;
-    spec.end = Some(Timestamp::from_nanosecond(i128::from(end_ms) * 1_000_000 + 456).unwrap());
+    let start_ms = HISTORICAL_OPEN_MS + 2 * MINUTE_MS;
+    let start_ns = start_ms as u64 * 1_000_000;
+    let end_ns = (HISTORICAL_OPEN_MS + 3 * MINUTE_MS) as u64 * 1_000_000;
     spec.limit = NonZeroUsize::new(limit);
 
     let klines = [
+        Kline::new(start_ms - 2 * MINUTE_MS),
+        Kline::new(start_ms - MINUTE_MS),
         Kline::new(start_ms),
         Kline::new(start_ms + MINUTE_MS),
-        Kline::new(future_ms),
     ];
 
-    let expected: Vec<_> = klines[..2]
+    let sbe = product == Spot && !us;
+    let expected: Vec<_> = klines[1..3]
         .iter()
-        .map(|kline| kline.expected(&peer, spec.bar_type, product == Spot))
+        .map(|kline| kline.expected(&peer, spec.bar_type, sbe))
         .collect();
+    let clock = get_atomic_clock_realtime();
 
-    for kind in [BarKind::Core, BarKind::Custom] {
-        let oldest_response_time = get_atomic_clock_realtime().get_time_ns();
-        let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
-        result.unwrap();
-        let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(product, &klines)).unwrap();
+    for (now, start, end, rows) in [
+        (end_ns - 1, start_ns, end_ns, &expected[..1]),
+        (end_ns, start_ns, end_ns - 1, &expected[..1]),
+        (end_ns, start_ns, end_ns, expected.as_slice()),
+        (end_ns, start_ns + 1, end_ns, &expected[1..]),
+    ] {
+        spec.start = Some(Timestamp::from_nanosecond(i128::from(start)).unwrap());
+        spec.end = Some(Timestamp::from_nanosecond(i128::from(end)).unwrap());
+        let now = UnixNanos::from(now);
+        clock.make_static();
+        clock.set_time(now);
 
-        let event = recv(&mut peer.events).await;
-        spec.assert_response(event, kind, request_id, oldest_response_time, &expected);
+        for kind in [BarKind::Core, BarKind::Custom] {
+            let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
+            result.unwrap();
+            let reply = peer.receive_request(&spec).await;
+            reply.send(kline_reply(sbe, &klines)).unwrap();
+
+            let event = recv(&mut peer.events).await;
+            spec.assert_response(event, kind, request_id, now, rows);
+        }
+
+        clock.make_realtime();
     }
 
     peer.finish().await;
@@ -614,7 +626,7 @@ async fn test_empty_historical_bars_complete_successfully(#[case] product: Binan
         let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
         result.unwrap();
         let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(product, &[])).unwrap();
+        reply.send(kline_reply(product == Spot, &[])).unwrap();
 
         let event = recv(&mut peer.events).await;
         spec.assert_response(event, kind, request_id, oldest_response_time, &[]);
@@ -645,7 +657,7 @@ async fn test_historical_bar_failures_complete_with_original_id(
         bad_row.count = -1;
 
         let complete_wire = kline_reply(
-            product,
+            product == Spot,
             &[
                 Kline::new(HISTORICAL_OPEN_MS),
                 Kline::new(HISTORICAL_OPEN_MS + MINUTE_MS),
@@ -667,7 +679,7 @@ async fn test_historical_bar_failures_complete_with_original_id(
             ),
             (b"malformed".as_slice().into_response(), wire_error),
             (truncated_wire, wire_error),
-            (kline_reply(product, &[bad_row]), "negative"),
+            (kline_reply(product == Spot, &[bad_row]), "negative"),
         ];
 
         for (response, reason) in failures {
@@ -701,7 +713,9 @@ async fn test_invalid_historical_ohlc_completes_both_requests_with_decode_failur
         let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
         result.unwrap();
         let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(product, &[bad_row])).unwrap();
+        reply
+            .send(kline_reply(product == Spot, &[bad_row]))
+            .unwrap();
 
         let event = recv(&mut peer.events).await;
         assert!(failure_response(event, request_id, "high >= open").is_none());
@@ -721,7 +735,7 @@ async fn test_unrepresentable_spot_kline_volume_completes_both_requests_with_dec
         let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
         result.unwrap();
         let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(Spot, &[bad_row])).unwrap();
+        reply.send(kline_reply(true, &[bad_row])).unwrap();
 
         let event = recv(&mut peer.events).await;
         assert!(failure_response(event, request_id, "invalid Spot kline quote volume").is_none());
@@ -741,7 +755,7 @@ async fn test_null_spot_kline_price_completes_both_requests_with_decode_failure(
         let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
         result.unwrap();
         let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(Spot, &[bad_row])).unwrap();
+        reply.send(kline_reply(true, &[bad_row])).unwrap();
 
         let event = recv(&mut peer.events).await;
         assert!(failure_response(event, request_id, "null price in Spot kline").is_none());
@@ -765,9 +779,9 @@ async fn test_historical_bar_failure_includes_usable_rows_before_failed_conversi
     let mut peer = KlinePeer::start(product).await;
     let mut spec = BarRequest::new(peer.bar_type("1-MINUTE-LAST-EXTERNAL"));
     let end_ms = HISTORICAL_OPEN_MS + 3 * MINUTE_MS;
-    spec.start = Some(Timestamp::from_millisecond(HISTORICAL_OPEN_MS).unwrap());
+    spec.start = Some(Timestamp::from_millisecond(HISTORICAL_OPEN_MS + MINUTE_MS).unwrap());
     spec.end = Some(Timestamp::from_millisecond(end_ms).unwrap());
-    spec.limit = NonZeroUsize::new(3);
+    spec.limit = NonZeroUsize::new(4);
     let first = Kline::new(HISTORICAL_OPEN_MS);
     let expected = [first.expected(&peer, spec.bar_type, product == Spot)];
     let mut bad_row = Kline::new(HISTORICAL_OPEN_MS + MINUTE_MS);
@@ -780,6 +794,7 @@ async fn test_historical_bar_failure_includes_usable_rows_before_failed_conversi
     };
 
     let rows = [
+        Kline::new(HISTORICAL_OPEN_MS - MINUTE_MS),
         first,
         bad_row,
         Kline::new(HISTORICAL_OPEN_MS + 2 * MINUTE_MS),
@@ -790,7 +805,7 @@ async fn test_historical_bar_failure_includes_usable_rows_before_failed_conversi
         let (request_id, result) = spec.submit(peer.client.as_ref(), kind);
         result.unwrap();
         let reply = peer.receive_request(&spec).await;
-        reply.send(kline_reply(product, &rows)).unwrap();
+        reply.send(kline_reply(product == Spot, &rows)).unwrap();
 
         let event = recv(&mut peer.events).await;
         let partial = failure_response(event, request_id, reason).unwrap();

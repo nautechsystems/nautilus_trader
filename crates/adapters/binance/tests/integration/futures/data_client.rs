@@ -814,7 +814,7 @@ fn futures_klines_response(
     let close_time = query
         .get("endTime")
         .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or_else(|| Timestamp::now().as_millisecond() - 1_000);
+        .map_or_else(|| Timestamp::now().as_millisecond() - 1_000, |end| end - 1);
     state.market_queries.lock().push((path.to_string(), query));
 
     if state.empty_klines {
@@ -1789,7 +1789,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     let bar_type = BarType::from(bar_type_raw);
     let data_type = binance_bar_data_type(bar_type);
     let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-    let end = Timestamp::from_millisecond(1_700_000_059_999).unwrap();
+    let end = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let request_id = UUID4::new();
 
     client
@@ -1841,7 +1841,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     );
     assert_eq!(
         query.get("endTime").map(String::as_str),
-        Some("1700000059999")
+        Some("1700000060000")
     );
     assert_eq!(query.get("limit").map(String::as_str), Some("321"));
     assert_eq!(response.correlation_id, request_id);
@@ -1852,7 +1852,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     );
     assert_eq!(
         response.end,
-        Some(UnixNanos::from_millis(1_700_000_059_999))
+        Some(UnixNanos::from_millis(1_700_000_060_000))
     );
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].data_type, binance_bar_item_data_type(bar_type));
@@ -1866,7 +1866,8 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     assert_eq!(bars[0].count, 7);
     assert_eq!(bars[0].taker_buy_base_volume, dec!(3));
     assert_eq!(bars[0].taker_buy_quote_volume, dec!(162501.25));
-    assert_eq!(bars[0].ts_init, bars[0].ts_event);
+    assert_eq!(bars[0].ts_event, UnixNanos::from_millis(1_700_000_059_999));
+    assert_eq!(bars[0].ts_init, UnixNanos::from_millis(1_700_000_060_000));
 }
 
 #[rstest]

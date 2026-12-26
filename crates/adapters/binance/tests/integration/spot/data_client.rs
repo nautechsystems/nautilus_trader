@@ -817,11 +817,12 @@ async fn handle_klines(
         .and_then(|value| value.parse::<i64>().ok())
         .map_or_else(
             || jiff::Timestamp::now().as_microsecond() - 1_000_000,
-            |value| value * 1_000,
+            |value| value * 1_000 - 1,
         );
+
     let span_us = match query.get("interval").map(String::as_str) {
-        Some("1s") => 999_000,
-        _ => 59_999_000,
+        Some("1s") => 999_999,
+        _ => 59_999_999,
     };
     config.kline_queries.lock().push(query);
 
@@ -1420,7 +1421,7 @@ async fn test_request_historical_one_second_binance_bars_preserves_fields() {
     let bar_type = BarType::from("BTCUSDT.BINANCE-1-SECOND-LAST-EXTERNAL");
     let data_type = binance_bar_data_type(bar_type);
     let start = jiff::Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-    let end = jiff::Timestamp::from_millisecond(1_700_000_000_999).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_700_000_001_000).unwrap();
     let request_id = UUID4::new();
 
     client
@@ -1467,7 +1468,7 @@ async fn test_request_historical_one_second_binance_bars_preserves_fields() {
     );
     assert_eq!(
         query.get("endTime").map(String::as_str),
-        Some("1700000000999")
+        Some("1700000001000")
     );
     assert_eq!(query.get("limit").map(String::as_str), Some("321"));
     assert_eq!(response.correlation_id, request_id);
@@ -1478,7 +1479,7 @@ async fn test_request_historical_one_second_binance_bars_preserves_fields() {
     );
     assert_eq!(
         response.end,
-        Some(UnixNanos::from_millis(1_700_000_000_999))
+        Some(UnixNanos::from_millis(1_700_000_001_000))
     );
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].data_type, binance_bar_item_data_type(bar_type));
@@ -1492,7 +1493,11 @@ async fn test_request_historical_one_second_binance_bars_preserves_fields() {
     assert_eq!(bars[0].count, 7);
     assert_eq!(bars[0].taker_buy_base_volume, dec!(3.25000));
     assert_eq!(bars[0].taker_buy_quote_volume, dec!(136501.25));
-    assert_eq!(bars[0].ts_init, bars[0].ts_event);
+    assert_eq!(
+        bars[0].ts_event,
+        UnixNanos::from_micros(1_700_000_000_999_999)
+    );
+    assert_eq!(bars[0].ts_init, UnixNanos::from_millis(1_700_000_001_000));
     let expected_bar = bars[0].clone();
 
     client

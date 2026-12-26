@@ -30,7 +30,8 @@ use indexmap::IndexMap;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    datetime::{NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    DurationNanos,
+    datetime::{NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY, datetime_to_unix_nanos},
     nanos::UnixNanos,
     time::AtomicTime,
 };
@@ -3849,7 +3850,11 @@ impl BinanceFuturesHttpClient {
     ) -> anyhow::Result<Vec<BinanceBar>> {
         self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .project(|bar, _| bar)
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |bar, _| bar,
+            )
             .into_result()
     }
 
@@ -3905,16 +3910,16 @@ impl BinanceFuturesHttpClient {
         let error = klines
             .into_iter()
             .try_for_each(|kline| {
-                let ts_init = parse_millis(kline.close_time, "Futures kline close time")?;
-                let bar = parse_futures_kline_binance_bar(
+                let ts_event = parse_millis(kline.close_time, "Futures kline close time")?;
+                let mut bar = parse_futures_kline_binance_bar(
                     &kline,
                     bar_type,
                     price_precision,
                     size_precision,
-                    ts_init,
+                    ts_event,
                 )?;
 
-                if bar.ts_event < now {
+                if bar.set_close_boundary(DurationNanos::from_millis(1), now) {
                     bars.push(bar);
                 }
 
@@ -3939,7 +3944,11 @@ impl BinanceFuturesHttpClient {
     ) -> anyhow::Result<Vec<Bar>> {
         self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .project(|_, bar| bar)
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |_, bar| bar,
+            )
             .into_result()
     }
 
@@ -4176,7 +4185,7 @@ fn parse_futures_kline_binance_bar(
     bar_type: BarType,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
+    ts_event: UnixNanos,
 ) -> anyhow::Result<BinanceBar> {
     let open = parse_required_price_at_precision(&kline.open, price_precision, "kline.open")
         .map_err(|e| anyhow::anyhow!("invalid Futures kline {}: {e}", kline.open_time))?;
@@ -4189,7 +4198,6 @@ fn parse_futures_kline_binance_bar(
     let volume =
         parse_required_quantity_at_precision(&kline.volume, size_precision, "kline.volume")
             .map_err(|e| anyhow::anyhow!("invalid Futures kline {}: {e}", kline.open_time))?;
-    let ts_event = parse_millis(kline.close_time, "Futures kline close time")?;
 
     let quote_volume = kline.quote_volume.parse::<Decimal>().map_err(|e| {
         anyhow::anyhow!(
@@ -4234,7 +4242,7 @@ fn parse_futures_kline_binance_bar(
         taker_buy_base_volume,
         taker_buy_quote_volume,
         ts_event,
-        ts_init,
+        UnixNanos::default(),
     ))
 }
 

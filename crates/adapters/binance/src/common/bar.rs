@@ -17,7 +17,7 @@ use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
 use anyhow::Context;
 use nautilus_common::messages::data::DataResponse;
-use nautilus_core::{Params, UnixNanos, correctness::FAILED};
+use nautilus_core::{DurationNanos, Params, UnixNanos, correctness::FAILED};
 use nautilus_model::{
     data::{
         DataType, HasTsInit,
@@ -152,6 +152,16 @@ impl BinanceBar {
             self.ts_init,
         )
     }
+
+    pub(crate) fn set_close_boundary(&mut self, close_tick: DurationNanos, now: UnixNanos) -> bool {
+        match self.ts_event.checked_add(close_tick) {
+            Some(boundary) if boundary <= now => {
+                self.ts_init = boundary;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl HasTsInit for BinanceBar {
@@ -189,14 +199,22 @@ impl<T> BinanceBarBatch<T> {
 }
 
 impl BinanceBarBatch<BinanceBar> {
-    pub(crate) fn project<T>(self, project: impl Fn(BinanceBar, Bar) -> T) -> BinanceBarBatch<T> {
+    pub(crate) fn project<T>(
+        self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        project: impl Fn(BinanceBar, Bar) -> T,
+    ) -> BinanceBarBatch<T> {
         let mut bars = Vec::with_capacity(self.bars.len());
 
         for bar in self.bars {
             match bar.bar_checked() {
                 Ok(core) => {
-                    let row = project(bar, core);
-                    bars.push(row);
+                    if start.is_none_or(|start| bar.ts_init >= start)
+                        && end.is_none_or(|end| bar.ts_init <= end)
+                    {
+                        bars.push(project(bar, core));
+                    }
                 }
                 Err(e) => {
                     return BinanceBarBatch {
@@ -234,9 +252,13 @@ pub(crate) fn binance_bar_data_type(bar_type: BarType) -> DataType {
 pub(crate) fn binance_bars_to_custom_data(
     bar_type: BarType,
     batch: BinanceBarBatch<BinanceBar>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
 ) -> BinanceBarBatch<CustomData> {
     let data_type = binance_bar_data_type(bar_type);
-    batch.project(|bar, _| CustomData::new(Arc::new(bar), data_type.clone()))
+    batch.project(start, end, |bar, _| {
+        CustomData::new(Arc::new(bar), data_type.clone())
+    })
 }
 
 pub(crate) fn parse_binance_bar_type(data_type: &DataType) -> anyhow::Result<BarType> {
