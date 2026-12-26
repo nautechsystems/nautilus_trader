@@ -96,6 +96,7 @@ use crate::{
             parse_required_price_at_precision, parse_required_quantity_at_precision,
             quote_to_l1_deltas,
         },
+        requests::spawn_request,
         status::{InstrumentStatusCache, SymbolTradingStatus, publish_refreshed_instruments},
         symbol::{format_binance_stream_symbol, format_binance_symbol},
         urls::{get_usdm_ws_route_base_url, get_ws_public_base_url},
@@ -2924,40 +2925,37 @@ impl DataClient for BinanceFuturesDataClient {
         );
         let http = self.http_client.clone();
         let book_sync = self.book_sync.clone();
-        let sender = self.data_sender.clone();
         let instrument_id = request.single_instrument_id()?;
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let permit = book_sync.pacer().acquire(depth_request_weight(depth)).await;
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "book snapshot request",
+            async move {
+                let permit = book_sync.pacer().acquire(depth_request_weight(depth)).await;
 
-            match http
-                .request_book_snapshot_with_permit(instrument_id, Some(depth), Some(permit))
-                .await
-            {
-                Ok(book) => {
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                let book = http
+                    .request_book_snapshot_with_permit(instrument_id, Some(depth), Some(permit))
+                    .await
+                    .with_context(|| format!("book snapshot request failed for {instrument_id}"))?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Book snapshot request failed for {instrument_id}: {e:?}"),
-            }
-        });
-        Ok(())
+                Ok(DataResponse::Book(BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 }
 
