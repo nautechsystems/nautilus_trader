@@ -70,7 +70,8 @@ use super::fixed::compare_raw_signed;
 use super::fixed::{
     FIXED_PRECISION, FIXED_SCALAR, MAX_PRECISION, canonical_raw, check_fixed_precision,
     format_scaled_i128, mantissa_exponent_to_fixed_i128, mantissa_exponent_to_raw_checked,
-    parse_decimal_mantissa, raw_scales_match, remove_underscores, scaled_raw_to_decimal,
+    min_increment_precision, parse_decimal_mantissa, raw_scales_match, remove_underscores,
+    scaled_raw_to_decimal,
 };
 #[cfg(feature = "high-precision")]
 use super::fixed::{
@@ -467,6 +468,14 @@ impl Price {
     #[must_use]
     pub fn to_formatted_string(&self) -> String {
         format!("{self}").separate_with_underscores()
+    }
+
+    pub(crate) fn min_increment_precision(&self) -> u8 {
+        if self.precision == ERROR_PRICE.precision {
+            return 0;
+        }
+
+        min_increment_precision(self.raw_at_precision().unsigned_abs(), self.precision)
     }
 
     fn raw_at_precision(&self) -> i128 {

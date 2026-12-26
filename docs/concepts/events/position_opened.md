@@ -15,12 +15,12 @@ fields are:
 | -------------- | ----------------- | -------------------------------------------------- |
 | `entry`        | `OrderSide`       | The entry order side that opened the position.     |
 | `side`         | `PositionSide`    | The current position side (`LONG` or `SHORT`).     |
-| `signed_qty`   | `float`           | The signed position quantity.                      |
+| `signed_qty`   | `Decimal`         | The signed position quantity.                      |
 | `quantity`     | `Quantity`        | The current open quantity.                         |
 | `last_qty`     | `Quantity`        | The quantity of the fill that opened the position. |
 | `last_px`      | `Price`           | The price of the fill that opened the position.    |
 | `currency`     | `Currency`        | The position quote currency.                       |
-| `avg_px_open`  | `float`           | The average open price.                            |
+| `avg_px_open`  | `Decimal`         | The average open price.                            |
 | `realized_pnl` | `Money` or `None` | The current cycle's realized PnL in cost currency. |
 
 At opening, realized PnL subtracts the opening fill's commission when that commission is denominated

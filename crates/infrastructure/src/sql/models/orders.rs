@@ -741,7 +741,9 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingUpdateRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderPendingUpdate::new(
+        let quantity = read_optional_parsed(row, "quantity")?;
+
+        let order_event = OrderPendingUpdate::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -752,8 +754,9 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingUpdateRow {
             ts_init,
             reconciliation,
             venue_order_id,
-        );
-        order_event.causation_id = causation_id;
+            quantity,
+        )
+        .with_causation_id(causation_id);
         Ok(Self(order_event))
     }
 }

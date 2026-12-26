@@ -548,8 +548,8 @@ async fn highest_completed_order_id_reads_past_warning_notice() {
 #[rstest]
 fn stop_cancels_execution_lifecycle_and_aborts_tracked_tasks() {
     let (mut client, _receiver, _cache) = create_test_execution_client();
-    client.is_connected.store(true, Ordering::Relaxed);
-    client.core.set_connected();
+    client.session_established.store(true, Ordering::Relaxed);
+    client.core.set_session_established();
     let cancellation = client.pending_tasks.cancellation_token();
     client
         .pending_tasks
@@ -560,8 +560,8 @@ fn stop_cancels_execution_lifecycle_and_aborts_tracked_tasks() {
 
     assert!(cancellation.is_cancelled());
     assert!(!client.pending_tasks.is_open());
-    assert!(!client.is_connected.load(Ordering::Relaxed));
-    assert!(client.core.is_disconnected());
+    assert!(!client.session_established.load(Ordering::Relaxed));
+    assert!(!client.core.session_established());
 }
 
 #[rstest]

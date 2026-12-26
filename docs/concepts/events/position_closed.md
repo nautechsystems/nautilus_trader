@@ -1,9 +1,11 @@
 # PositionClosed
 
 `PositionClosed` records the final snapshot of a position. The `ExecutionEngine` emits it when a
-fill flattens the position or a fill correction leaves the corrected position closed. See
-[From fill to position](index.md#from-fill-to-position-the-causal-chain). Handler:
-`on_position_closed`.
+[fill](index.md#from-fill-to-position-the-causal-chain) flattens the position or a fill correction
+leaves it closed. In live trading, [contract settlement](../positions.md#settlement-at-contract-expiration)
+can also emit `PositionClosed` without a closing order or fill. In that case, `closing_order_id` is
+`None`, `last_qty` is the settled quantity, and `last_px` is the settlement price.
+Handler: `on_position_closed`.
 
 ## Fields
 
@@ -14,7 +16,7 @@ fields that describe the close and final result are:
 | ------------------ | ------------------------- | ----------------------------------------------------------- |
 | `closing_order_id` | `ClientOrderId` or `None` | The client order ID that closed the position, if available. |
 | `peak_quantity`    | `Quantity`                | The largest directional quantity reached by the position.   |
-| `avg_px_close`     | `float` or `None`         | The average close price, if available.                      |
+| `avg_px_close`     | `Decimal` or `None`       | The average close price, if available.                      |
 | `realized_return`  | `float`                   | The final realized return for the position.                 |
 | `realized_pnl`     | `Money` or `None`         | The final realized PnL, if available.                       |
 | `unrealized_pnl`   | `Money`                   | Set to zero by the engine.                                  |

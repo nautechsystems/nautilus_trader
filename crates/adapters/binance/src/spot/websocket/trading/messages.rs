@@ -29,7 +29,8 @@ use super::user_data::{
 };
 use crate::spot::http::{
     models::{
-        BinanceCancelOpenOrdersResponse, BinanceCancelOrderResponse, BinanceNewOrderResponse,
+        BinanceCancelOpenOrdersResponse, BinanceCancelOrderListResponse,
+        BinanceCancelOrderResponse, BinanceNewOrderResponse,
     },
     query::{CancelOrderParams, CancelReplaceOrderParams, NewOrderParams},
 };
@@ -141,6 +142,15 @@ pub enum BinanceSpotWsTradingMessage {
         /// New order response.
         new_order_response: BinanceNewOrderResponse,
     },
+    /// Cancel-replace accepted after canceling an order list.
+    CancelReplaceListAccepted {
+        /// Request ID for correlation.
+        request_id: String,
+        /// Canceled list and its child reports.
+        cancel_response: BinanceCancelOrderListResponse,
+        /// Replacement order response.
+        new_order_response: BinanceNewOrderResponse,
+    },
     /// Cancel-replace rejected.
     CancelReplaceRejected {
         /// Request ID for correlation.
@@ -150,6 +160,13 @@ pub enum BinanceSpotWsTradingMessage {
         /// Error code from venue.
         code: i32,
         /// Error message from venue.
+        msg: String,
+    },
+    /// Request failed before it could be sent.
+    RequestNotSent {
+        /// Request ID for correlation.
+        request_id: String,
+        /// Failure reason.
         msg: String,
     },
     /// Request failed without a structured venue response.

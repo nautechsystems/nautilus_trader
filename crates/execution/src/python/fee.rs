@@ -126,30 +126,15 @@ fn fee_args_to_any(
 
 fn call_fee_get_commission<M: FeeModel>(
     model: &M,
-    py: Python<'_>,
-    order: &Bound<'_, PyAny>,
-    fill_quantity: Quantity,
-    fill_px: Price,
-    instrument: &Bound<'_, PyAny>,
-) -> PyResult<Money> {
-    let (order_any, instrument_any) = fee_args_to_any(py, order, instrument)?;
-    model
-        .get_commission(&order_any, fill_quantity, fill_px, &instrument_any)
-        .map_err(to_pyruntime_err)
-}
-
-fn call_fee_get_commission_with_context<M: FeeModel>(
-    model: &M,
-    py: Python<'_>,
     order: &Bound<'_, PyAny>,
     fill_quantity: Quantity,
     fill_px: Price,
     instrument: &Bound<'_, PyAny>,
     underlying_px: Option<Price>,
 ) -> PyResult<Money> {
-    let (order_any, instrument_any) = fee_args_to_any(py, order, instrument)?;
+    let (order_any, instrument_any) = fee_args_to_any(order.py(), order, instrument)?;
     model
-        .get_commission_with_context(
+        .get_commission(
             &order_any,
             fill_quantity,
             fill_px,
@@ -183,54 +168,31 @@ impl FeeModel for PythonFeeModel {
         fill_quantity: Quantity,
         fill_px: Price,
         instrument: &InstrumentAny,
-    ) -> anyhow::Result<Money> {
-        Python::attach(|py| -> anyhow::Result<Money> {
-            let order = order_any_to_pyobject(py, order.clone())?;
-            let instrument = instrument_any_to_pyobject(py, instrument.clone())?;
-            self.obj
-                .bind(py)
-                .call_method1(
-                    "get_commission",
-                    (order, fill_quantity, fill_px, instrument),
-                )?
-                .extract()
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        })
-        .map_err(|e| anyhow::anyhow!("Python FeeModel.get_commission failed: {e}"))
-    }
-
-    fn get_commission_with_context(
-        &self,
-        order: &OrderAny,
-        fill_quantity: Quantity,
-        fill_px: Price,
-        instrument: &InstrumentAny,
         underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
-        Python::attach(|py| -> anyhow::Result<Money> {
+        let mut method = "get_commission_with_context";
+        Python::attach(|py| -> PyResult<Money> {
             let obj = self.obj.bind(py);
-            if !has_method_override_before_base(py, obj, "get_commission_with_context")? {
-                let order = order_any_to_pyobject(py, order.clone())?;
-                let instrument = instrument_any_to_pyobject(py, instrument.clone())?;
-                return obj
-                    .call_method1(
-                        "get_commission",
-                        (order, fill_quantity, fill_px, instrument),
-                    )?
-                    .extract()
-                    .map_err(|e| anyhow::anyhow!("{e}"));
+            let with_context = has_method_override_before_base(py, obj, method)?;
+            if !with_context {
+                method = "get_commission";
             }
 
             let order = order_any_to_pyobject(py, order.clone())?;
             let instrument = instrument_any_to_pyobject(py, instrument.clone())?;
-            obj.call_method1(
-                "get_commission_with_context",
-                (order, fill_quantity, fill_px, instrument, underlying_px),
-            )?
-            .extract()
-            .map_err(|e| anyhow::anyhow!("{e}"))
+
+            let result = if with_context {
+                obj.call_method1(
+                    method,
+                    (order, fill_quantity, fill_px, instrument, underlying_px),
+                )?
+            } else {
+                obj.call_method1(method, (order, fill_quantity, fill_px, instrument))?
+            };
+
+            result.extract().map_err(Into::into)
         })
-        .map_err(|e| anyhow::anyhow!("Python FeeModel.get_commission_with_context failed: {e}"))
+        .map_err(|e| anyhow::anyhow!("Python FeeModel.{method} failed: {e}"))
     }
 }
 
@@ -293,7 +255,7 @@ impl FixedFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 }
 
@@ -351,7 +313,7 @@ impl MakerTakerFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 }
 
@@ -385,7 +347,7 @@ impl PerContractFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 }
 
@@ -436,7 +398,7 @@ impl ProbabilityPriceFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 }
 
@@ -485,7 +447,7 @@ impl CappedOptionFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 
     #[pyo3(signature = (order, fill_quantity, fill_px, instrument, underlying_px = None))]
@@ -497,9 +459,8 @@ impl CappedOptionFeeModel {
         instrument: &Bound<'_, PyAny>,
         underlying_px: Option<Price>,
     ) -> PyResult<Money> {
-        call_fee_get_commission_with_context(
+        call_fee_get_commission(
             self,
-            order.py(),
             order,
             fill_quantity,
             fill_px,
@@ -553,7 +514,7 @@ impl TieredNotionalOptionFeeModel {
         fill_px: Price,
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
-        call_fee_get_commission(self, order.py(), order, fill_quantity, fill_px, instrument)
+        call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
 }
 
@@ -667,6 +628,7 @@ mod tests {
                     Quantity::from(100_000),
                     Price::from("0.80000"),
                     &instrument,
+                    None,
                 )
                 .unwrap();
 
@@ -693,6 +655,7 @@ mod tests {
                     Quantity::from(100_000),
                     Price::from("0.80000"),
                     &instrument,
+                    None,
                 )
                 .unwrap();
 
@@ -749,7 +712,7 @@ mod tests {
             let handle = pyobject_to_fee_model_handle(&model).unwrap();
             let (instrument, order) = commission_inputs();
             let commission = handle
-                .get_commission_with_context(
+                .get_commission(
                     &order,
                     Quantity::from(100_000),
                     Price::from("0.80000"),
@@ -764,7 +727,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_python_fee_model_context_calls_python_override() {
+    #[case::available(Some(Price::from("0.70000")))]
+    #[case::unavailable(None)]
+    fn test_python_fee_model_context_calls_python_override(#[case] underlying_px: Option<Price>) {
         Python::initialize();
 
         Python::attach(|py| {
@@ -805,22 +770,24 @@ mod tests {
             let handle = pyobject_to_fee_model_handle(&model).unwrap();
             let (instrument, order) = commission_inputs();
             let commission = handle
-                .get_commission_with_context(
+                .get_commission(
                     &order,
                     Quantity::from(100_000),
                     Price::from("0.80000"),
                     &instrument,
-                    Some(Price::from("0.70000")),
+                    underlying_px,
                 )
                 .unwrap();
 
             assert_eq!(commission, expected_commission);
-            assert_context_callback_args(&model, &order, &instrument);
+            assert_context_callback_args(&model, &order, &instrument, underlying_px);
         });
     }
 
     #[rstest]
-    fn test_python_fee_model_context_propagates_python_error() {
+    #[case("get_commission")]
+    #[case("get_commission_with_context")]
+    fn test_python_fee_model_propagates_callback_errors(#[case] method: &str) {
         Python::initialize();
 
         Python::attach(|py| {
@@ -828,11 +795,12 @@ mod tests {
             locals
                 .set_item("FeeModel", py.get_type::<PyFeeModel>())
                 .unwrap();
+            locals.set_item("method", method).unwrap();
             let model = py
                 .eval(
                     c_str!(
                         "type('CustomFeeModel', (FeeModel,), {\
-                            'get_commission': lambda self, order, fill_quantity, fill_px, instrument: \
+                            method: lambda self, *args: \
                                 (_ for _ in ()).throw(RuntimeError('boom'))\
                         })()"
                     ),
@@ -844,7 +812,7 @@ mod tests {
             let handle = pyobject_to_fee_model_handle(&model).unwrap();
             let (instrument, order) = commission_inputs();
             let error = handle
-                .get_commission_with_context(
+                .get_commission(
                     &order,
                     Quantity::from(100_000),
                     Price::from("0.80000"),
@@ -852,10 +820,59 @@ mod tests {
                     None,
                 )
                 .unwrap_err();
-            let error = error.to_string();
 
-            assert!(error.contains("Python FeeModel.get_commission_with_context failed"));
-            assert!(error.contains("boom"));
+            assert_eq!(
+                error.to_string(),
+                format!("Python FeeModel.{method} failed: RuntimeError: boom")
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_fee_model_preserves_override_lookup_error() {
+        Python::initialize();
+
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c_str!(
+                    r#"
+class FeeMeta(type):
+    @property
+    def __mro__(cls):
+        raise RuntimeError("lookup failed")
+
+class CustomFeeModel(metaclass=FeeMeta):
+    def get_commission(self, *args):
+        raise AssertionError("unexpected callback")
+"#
+                ),
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let model = locals
+                .get_item("CustomFeeModel")
+                .unwrap()
+                .unwrap()
+                .call0()
+                .unwrap();
+            let handle = pyobject_to_fee_model_handle(&model).unwrap();
+            let (instrument, order) = commission_inputs();
+            let error = handle
+                .get_commission(
+                    &order,
+                    Quantity::from(100_000),
+                    Price::from("0.80000"),
+                    &instrument,
+                    None,
+                )
+                .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "Python FeeModel.get_commission_with_context failed: RuntimeError: lookup failed"
+            );
         });
     }
 
@@ -882,6 +899,7 @@ mod tests {
         model: &Bound<'_, PyAny>,
         order: &OrderAny,
         instrument: &InstrumentAny,
+        underlying_px: Option<Price>,
     ) {
         let calls: Vec<(String, Quantity, Price, String, Option<Price>)> =
             model.getattr("calls").unwrap().extract().unwrap();
@@ -893,7 +911,7 @@ mod tests {
                 Quantity::from(100_000),
                 Price::from("0.80000"),
                 instrument.id().to_string(),
-                Some(Price::from("0.70000")),
+                underlying_px,
             )]
         );
     }

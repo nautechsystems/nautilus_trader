@@ -64,9 +64,7 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::book::OrderBook,
-    types::Price,
 };
-use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -83,18 +81,19 @@ use crate::{
         },
         credential::credential_env_vars,
         enums::BybitProductType,
-        instruments::economics_differ,
-        parse::{extract_raw_symbol, make_bybit_symbol},
+        instruments::{economics_differ, option_price_grid_differ},
+        parse::{
+            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
+            ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
+        },
         status::{diff_and_emit_statuses, emit_status},
     },
     config::{BybitDataClientConfig, diagnostic_credential},
     data_types::register_bybit_custom_data,
-    http::{
-        client::{BybitHttpClient, BybitRecentTradeParseError},
-        models::BybitTickerOption,
-    },
+    http::client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
     websocket::{
         client::BybitWebSocketClient,
+        error::BybitWsError,
         messages::{BybitWsMessage, BybitWsOrderbookDepthMsg},
         parse::{
             parse_kline_topic, parse_millis_i64, parse_orderbook_deltas, parse_orderbook_quote,
@@ -121,7 +120,7 @@ pub struct BybitDataClient {
     shutdown_errors: Vec<String>,
     data_sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-    instrument_publish_lock: Arc<parking_lot::Mutex<()>>,
+    instrument_publish_lock: Arc<parking_lot::Mutex<AHashMap<InstrumentId, UnixNanos>>>,
     book_depths: Arc<AtomicMap<InstrumentId, u32>>,
     book_sync: BookSyncTracker,
     quote_subs: Arc<AtomicSet<InstrumentId>>,
@@ -135,6 +134,14 @@ pub struct BybitDataClient {
     instrument_subs: Arc<AtomicSet<InstrumentId>>,
     subscribe_all_instruments: Arc<AtomicBool>,
     clock: &'static AtomicTime,
+}
+
+impl Drop for BybitDataClient {
+    fn drop(&mut self) {
+        let _publish_guard = self.instrument_publish_lock.lock();
+        self.session_tasks.abort();
+        self.command_tasks.abort();
+    }
 }
 
 impl BybitDataClient {
@@ -234,7 +241,7 @@ impl BybitDataClient {
             shutdown_errors: Vec::new(),
             data_sender,
             instruments: Arc::new(AtomicMap::new()),
-            instrument_publish_lock: Arc::new(parking_lot::Mutex::new(())),
+            instrument_publish_lock: Arc::new(parking_lot::Mutex::new(AHashMap::new())),
             book_depths: Arc::new(AtomicMap::new()),
             book_sync: BookSyncTracker::default(),
             quote_subs: Arc::new(AtomicSet::new()),
@@ -258,29 +265,98 @@ impl BybitDataClient {
     fn get_ws_client_for_product(
         &self,
         product_type: BybitProductType,
-    ) -> Option<&BybitWebSocketClient> {
+    ) -> anyhow::Result<&BybitWebSocketClient> {
         self.ws_clients
             .iter()
             .find(|ws| ws.product_type() == Some(product_type))
+            .with_context(|| format!("No Bybit WebSocket client configured for {product_type:?}"))
     }
 
-    fn get_product_type_for_instrument(
+    fn get_product_type_for_instrument(instrument_id: InstrumentId) -> BybitProductType {
+        BybitProductType::from_suffix(instrument_id.symbol.as_str())
+            .unwrap_or(BybitProductType::Linear)
+    }
+
+    fn spawn_request<F>(
         &self,
-        instrument_id: InstrumentId,
-    ) -> Option<BybitProductType> {
-        let guard = self.instruments.load();
-        guard
-            .get(&instrument_id)
-            .and_then(|_| BybitProductType::from_suffix(instrument_id.symbol.as_str()))
-    }
-
-    fn spawn_command<F>(&self, future: F)
+        description: &'static str,
+        request_id: UUID4,
+        publish: bool,
+        request: impl FnOnce(CancellationToken, Arc<RequestCompletion>) -> F + Send + 'static,
+    ) -> anyhow::Result<()>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Future<Output = Result<DataResponse, RequestFailure>> + Send + 'static,
     {
-        if let Err(e) = self.command_tasks.spawn(future) {
-            log::warn!("Skipping Bybit data command after shutdown began: {e}");
-        }
+        let tasks = self.command_tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
+
+        // Retain ownership until submission decides whether a dropped task owes a completion
+        let completion = Arc::new(RequestCompletion {
+            request_id,
+            description,
+            sender: self.data_sender.clone(),
+            admitted: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            partial: parking_lot::Mutex::new(None),
+        });
+
+        let task_completion = Arc::clone(&completion);
+
+        let publication = publish.then(|| {
+            (
+                self.http_client.clone(),
+                self.instruments.clone(),
+                self.instrument_publish_lock.clone(),
+                self.clock,
+            )
+        });
+
+        tasks.spawn(async move {
+            let result = request(cancel.clone(), Arc::clone(&task_completion)).await;
+            let mut guard = publication.as_ref().map(|(_, _, lock, _)| lock.lock());
+
+            let result = if cancel.is_cancelled() {
+                match result {
+                    Ok(response) => Err(RequestFailure {
+                        error: anyhow::anyhow!("Bybit {description} cancelled"),
+                        response: partial_collection(response),
+                    }),
+                    failed => failed,
+                }
+            } else {
+                if let (Some((http, cache, _, clock)), Some(guard)) = (&publication, guard.as_mut())
+                {
+                    let response = match &result {
+                        Ok(response) => Some(response),
+                        Err(e) => e.response.as_deref(),
+                    };
+                    let instruments = match response {
+                        Some(DataResponse::Instruments(response)) => response.data.as_slice(),
+                        Some(DataResponse::Instrument(response)) => {
+                            std::slice::from_ref(&response.data)
+                        }
+                        _ => &[],
+                    };
+
+                    apply_instrument_definitions(
+                        http,
+                        cache,
+                        &task_completion.sender,
+                        instruments,
+                        guard,
+                        false,
+                        clock,
+                    );
+                }
+
+                result
+            };
+
+            task_completion.complete(result);
+        })?;
+
+        completion.admitted.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn finish_tasks(&self) -> anyhow::Result<()> {
@@ -384,7 +460,7 @@ impl BybitDataClient {
 
                         match result {
                             Ok((fetched, statuses)) => {
-                                let _publish_guard = instrument_publish_lock.lock();
+                                let mut publish_guard = instrument_publish_lock.lock();
 
                                 if cancel.is_cancelled() {
                                     return;
@@ -395,7 +471,9 @@ impl BybitDataClient {
                                     &instruments,
                                     &sender,
                                     &fetched,
+                                    &mut publish_guard,
                                     false,
+                                    clock,
                                 );
 
                                 all_statuses.extend(statuses);
@@ -452,8 +530,12 @@ impl BybitDataClient {
     }
 
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _publish_guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -869,7 +951,6 @@ fn handle_ws_message(
     }
 }
 
-// Validates the update ID before parsing, so a delta without levels still advances the book
 #[expect(clippy::too_many_arguments)]
 fn handle_orderbook_deltas(
     msg: &BybitWsOrderbookDepthMsg,
@@ -883,51 +964,88 @@ fn handle_orderbook_deltas(
     ts_init: UnixNanos,
 ) {
     let instrument_id = instrument.id();
-    let is_snapshot = msg.msg_type.eq_ignore_ascii_case("snapshot");
 
-    let outcome = match u64::try_from(msg.data.u) {
-        Ok(update_id) => book_sync.validate(instrument_id, is_snapshot, update_id, Instant::now()),
+    let outcome = if msg.msg_type.eq_ignore_ascii_case("snapshot") {
+        handle_orderbook_snapshot(msg, instrument, data_sender, book_sync, ts_init)
+    } else {
+        handle_orderbook_delta(msg, instrument, data_sender, book_sync, ts_init)
+    };
+
+    if outcome == BookSequenceOutcome::Recover {
+        start_recovery(
+            instrument_id,
+            book_depths,
+            book_sync,
+            ws_client,
+            snapshot_timeout,
+            tasks,
+        );
+    }
+}
+
+fn handle_orderbook_snapshot(
+    msg: &BybitWsOrderbookDepthMsg,
+    instrument: &InstrumentAny,
+    data_sender: &EventSender<DataEvent>,
+    book_sync: &BookSyncTracker,
+    ts_init: UnixNanos,
+) -> BookSequenceOutcome {
+    let instrument_id = instrument.id();
+
+    let snapshot = book_sync.accept_snapshot(instrument_id, || {
+        let deltas = parse_orderbook_deltas(msg, instrument, ts_init).map_err(|e| {
+            log::error!("Failed to parse orderbook snapshot for {instrument_id}: {e}");
+            BybitWsError::Json(e.to_string())
+        })?;
+
+        // Parsing validates the update ID even when the snapshot has no levels
+        let update_id = msg.data.u.cast_unsigned();
+        Ok((update_id, deltas))
+    });
+
+    match snapshot {
+        Ok(deltas) => {
+            send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+            BookSequenceOutcome::Accept
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+fn handle_orderbook_delta(
+    msg: &BybitWsOrderbookDepthMsg,
+    instrument: &InstrumentAny,
+    data_sender: &EventSender<DataEvent>,
+    book_sync: &BookSyncTracker,
+    ts_init: UnixNanos,
+) -> BookSequenceOutcome {
+    let instrument_id = instrument.id();
+
+    let update_id = match u64::try_from(msg.data.u) {
+        Ok(update_id) => update_id,
         Err(e) => {
             log::error!(
                 "Invalid orderbook update ID {} for {instrument_id}: {e}",
                 msg.data.u
             );
-            BookSequenceOutcome::Recover
+            return BookSequenceOutcome::Recover;
         }
     };
 
-    match outcome {
-        BookSequenceOutcome::Accept => {}
-        BookSequenceOutcome::Suppress => return,
-        BookSequenceOutcome::Recover => {
-            start_recovery(
-                instrument_id,
-                book_depths,
-                book_sync,
-                ws_client,
-                snapshot_timeout,
-                tasks,
-            );
-            return;
-        }
-    }
-
-    if !is_snapshot && msg.data.b.is_empty() && msg.data.a.is_empty() {
-        return;
+    // A delta without levels still advances the update ID
+    let outcome = book_sync.validate_delta(instrument_id, update_id, Instant::now());
+    if outcome != BookSequenceOutcome::Accept || (msg.data.b.is_empty() && msg.data.a.is_empty()) {
+        return outcome;
     }
 
     match parse_orderbook_deltas(msg, instrument, ts_init) {
-        Ok(deltas) => send_data(data_sender, Data::BookDeltas(Box::new(deltas))),
+        Ok(deltas) => {
+            send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+            BookSequenceOutcome::Accept
+        }
         Err(e) => {
             log::error!("Failed to parse orderbook deltas for {instrument_id}: {e}");
-            start_recovery(
-                instrument_id,
-                book_depths,
-                book_sync,
-                ws_client,
-                snapshot_timeout,
-                tasks,
-            );
+            BookSequenceOutcome::Recover
         }
     }
 }
@@ -937,20 +1055,44 @@ fn apply_instrument_definitions(
     cache: &AtomicMap<InstrumentId, InstrumentAny>,
     sender: &EventSender<DataEvent>,
     instruments: &[InstrumentAny],
+    option_price_confirmations: &mut AHashMap<InstrumentId, UnixNanos>,
     publish_unchanged: bool,
+    clock: &AtomicTime,
 ) {
     let current = cache.load();
     let mut accepted = Vec::new();
     let mut changed = Vec::new();
 
+    if !option_price_confirmations.is_empty() {
+        let now = clock.get_time_ns();
+        option_price_confirmations.retain(|id, _| {
+            current
+                .get(id)
+                .is_some_and(|i| i.expiration_ns().is_none_or(|expiry| expiry > now))
+        });
+    }
+
     for instrument in instruments {
-        let previous = current.get(&instrument.id());
+        let id = instrument.id();
+        let previous = current.get(&id);
         if previous.is_some_and(|previous| previous.ts_init() > instrument.ts_init()) {
             continue;
         }
 
+        let confirm = option_price_confirmations
+            .get(&id)
+            .is_some_and(|published_at| instrument.ts_init() > *published_at);
         if publish_unchanged
-            || previous.is_none_or(|previous| economics_differ(previous, instrument))
+            || confirm
+            || previous.is_none_or(|previous| {
+                economics_differ(previous, instrument)
+                    || previous
+                        .info()
+                        .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+                        != instrument
+                            .info()
+                            .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+            })
         {
             changed.push(instrument);
         }
@@ -971,6 +1113,40 @@ fn apply_instrument_definitions(
 
     for instrument in changed {
         send_data(sender, instrument.clone().into());
+        update_option_price_confirmation(
+            option_price_confirmations,
+            current.get(&instrument.id()),
+            instrument,
+            clock,
+        );
+    }
+}
+
+fn update_option_price_confirmation(
+    confirmations: &mut AHashMap<InstrumentId, UnixNanos>,
+    previous: Option<&InstrumentAny>,
+    instrument: &InstrumentAny,
+    clock: &AtomicTime,
+) {
+    // Execution can reject the first publication if its bootstrap request started later.
+    let id = instrument.id();
+
+    if previous.is_some_and(|prev| option_price_grid_differ(prev, instrument)) {
+        let published_at = clock.get_time_ns();
+        if instrument
+            .expiration_ns()
+            .is_none_or(|expiry| expiry > published_at)
+        {
+            confirmations.insert(id, published_at);
+            return;
+        }
+    }
+
+    if confirmations
+        .get(&id)
+        .is_some_and(|published_at| instrument.ts_init() > *published_at)
+    {
+        confirmations.remove(&id);
     }
 }
 
@@ -1032,9 +1208,11 @@ impl DataClient for BybitDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("Resetting {id}", id = self.client_id);
-        let _publish_guard = self.instrument_publish_lock.lock();
+        let mut publish_guard = self.instrument_publish_lock.lock();
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+        publish_guard.clear();
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1101,13 +1279,15 @@ impl DataClient for BybitDataClient {
         }
 
         {
-            let _publish_guard = self.instrument_publish_lock.lock();
+            let mut publish_guard = self.instrument_publish_lock.lock();
             apply_instrument_definitions(
                 &self.http_client,
                 &self.instruments,
                 &self.data_sender,
                 &all_instruments,
+                &mut publish_guard,
                 true,
+                self.clock,
             );
         }
 
@@ -1263,8 +1443,12 @@ impl DataClient for BybitDataClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _publish_guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1322,10 +1506,7 @@ impl DataClient for BybitDataClient {
         let instrument_id = liquidation_instrument_id(&cmd.data_type, self.venue())?;
         let product_type = liquidation_product_type(instrument_id)?;
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if let Some(subscribed) = self.liquidation_subs.get_cloned(&instrument_id) {
             anyhow::ensure!(
@@ -1370,10 +1551,7 @@ impl DataClient for BybitDataClient {
                 anyhow::bail!("Bybit only supports L2_MBP order book deltas");
             }
 
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             let default_depth = if product_type == BybitProductType::Option {
                 BYBIT_OPTION_DEFAULT_ORDERBOOK_DEPTH
             } else {
@@ -1384,10 +1562,7 @@ impl DataClient for BybitDataClient {
 
             validate_orderbook_depth(depth, product_type)?;
 
-            let ws_client = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
+            let ws_client = self.get_ws_client_for_product(product_type)?.clone();
 
             if let Some(subscribed_depth) = self.book_depths.load().get(&instrument_id) {
                 anyhow::ensure!(
@@ -1427,17 +1602,10 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.trade_subs.insert(instrument_id);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.subscribe_trades(instrument_id)
@@ -1453,10 +1621,7 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot || product_type == BybitProductType::Option {
                 anyhow::bail!("Funding rates not available for {product_type:?} instruments");
             }
@@ -1471,6 +1636,7 @@ impl DataClient for BybitDataClient {
                 anyhow::bail!("Funding rates only available for perpetuals, not {instrument_id}");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1479,11 +1645,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1500,14 +1662,12 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_mark_prices(&mut self, cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot {
                 anyhow::bail!("Mark prices not available for Spot instruments");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1516,11 +1676,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1537,14 +1693,12 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot {
                 anyhow::bail!("Index prices not available for Spot instruments");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1553,11 +1707,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1574,20 +1724,15 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            let instrument_id = bar_type.instrument_id();
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            ensure_supported_live_bar_price_type(bar_type)?;
 
+            let instrument_id = bar_type.instrument_id();
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Option {
                 anyhow::bail!("Bybit does not support kline/bar data for options");
             }
 
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.spawn_ws(
                 async move {
                     ws.subscribe_bars(bar_type)
@@ -1620,10 +1765,7 @@ impl DataClient for BybitDataClient {
 
         let product_type = liquidation_product_type(instrument_id)?;
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         // A failed subscribe may have removed the entry and released its reference already
         if !remove_owned_liquidation_sub(&self.liquidation_subs, instrument_id, &subscription) {
@@ -1644,22 +1786,16 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             let Some(depth) = self.book_depths.load().get(&instrument_id).copied() else {
                 return Ok(());
             };
 
+            let ws = ws.clone();
             self.book_depths.remove(&instrument_id);
             self.book_sync.remove(instrument_id);
-
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_orderbook(instrument_id, depth)
@@ -1681,17 +1817,10 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.trade_subs.remove(&instrument_id);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_trades(instrument_id)
@@ -1707,10 +1836,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_funding_rates(&mut self, cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1727,11 +1855,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1748,10 +1872,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_mark_prices(&mut self, cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1768,11 +1891,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1789,10 +1908,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1809,11 +1927,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1830,16 +1944,12 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_live_bar_price_type(bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_bars(bar_type)
@@ -1855,6 +1965,10 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_option_greeks(&mut self, cmd: SubscribeOptionGreeks) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
+                .unwrap_or(BybitProductType::Option);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             self.option_greeks_subs.insert(instrument_id);
 
             let mut should_subscribe = false;
@@ -1865,15 +1979,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let product_type = self
-                    .get_product_type_for_instrument(instrument_id)
-                    .unwrap_or(BybitProductType::Option);
-
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1890,6 +1996,10 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_option_greeks(&mut self, cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
+                .unwrap_or(BybitProductType::Option);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             self.option_greeks_subs.remove(&instrument_id);
 
             let mut should_unsubscribe = false;
@@ -1908,15 +2018,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let product_type = self
-                    .get_product_type_for_instrument(instrument_id)
-                    .unwrap_or(BybitProductType::Option);
-
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1998,10 +2100,6 @@ impl DataClient for BybitDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instruments_cache = self.instruments.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = self.venue();
@@ -2019,78 +2117,55 @@ impl DataClient for BybitDataClient {
             self.config.product_types.clone()
         };
 
-        self.spawn_command(async move {
-            let mut all_instruments = Vec::new();
+        self.spawn_request(
+            "instrument collection request",
+            request_id,
+            publish,
+            move |cancel, completion| async move {
+                let mut collection =
+                    RequestCollection::new(completion, move |result, instruments| {
+                        collection_response(result, instruments, |instruments| {
+                            DataResponse::Instruments(InstrumentsResponse::new(
+                                request_id,
+                                client_id,
+                                venue,
+                                instruments,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    });
 
-            for product_type in product_types {
-                let Some(result) = cancel
-                    .run_until_cancelled(Box::pin(http.fetch_instruments(product_type, None, None)))
-                    .await
-                else {
-                    return;
-                };
-
-                match result {
-                    Ok(instruments) => all_instruments.extend(instruments),
-                    Err(e) => {
-                        send_request_failed(
-                            &sender,
-                            request_id,
-                            format!(
-                                "failed to fetch Bybit instruments for {product_type:?}: {e:#}"
-                            ),
-                            &instrument_publish_lock,
-                            &cancel,
-                        );
-
-                        return;
+                let result = async {
+                    for product_type in product_types {
+                        http.collect_instruments(
+                            product_type,
+                            None,
+                            None,
+                            CollectionMode::DataRequest(&cancel),
+                            &mut collection.data,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("failed to fetch Bybit instruments for {product_type:?}")
+                        })?;
                     }
+
+                    Ok(())
                 }
-            }
+                .await;
 
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            if publish {
-                apply_instrument_definitions(
-                    &http,
-                    &instruments_cache,
-                    &sender,
-                    &all_instruments,
-                    false,
-                );
-            }
-
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
-                request_id,
-                client_id,
-                venue,
-                all_instruments,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instruments = self.instruments.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start = request.start;
@@ -2105,70 +2180,48 @@ impl DataClient for BybitDataClient {
             .unwrap_or(BybitProductType::Linear);
         let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
 
-        self.spawn_command(async move {
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.fetch_instruments(
+        self.spawn_request(
+            "instrument request",
+            request_id,
+            publish,
+            move |cancel, _| async move {
+                let mut instruments = Vec::new();
+                http.collect_instruments(
                     product_type,
                     Some(raw_symbol),
                     None,
-                )))
+                    CollectionMode::DataRequest(&cancel),
+                    &mut instruments,
+                )
                 .await
-            else {
-                return;
-            };
+                .with_context(|| format!("failed to fetch Bybit instrument {instrument_id}"))?;
 
-            match result.context("fetch instrument from API") {
-                Ok(fetched) => {
-                    if let Some(instrument) = fetched.into_iter().find(|i| i.id() == instrument_id)
-                    {
-                        let _publish_guard = instrument_publish_lock.lock();
+                let instrument = instruments
+                    .into_iter()
+                    .find(|instrument| instrument.id() == instrument_id)
+                    .with_context(|| format!("Bybit instrument not found: {instrument_id}"))?;
 
-                        if cancel.is_cancelled() {
-                            return;
-                        }
-
-                        if publish {
-                            let definitions = std::slice::from_ref(&instrument);
-                            apply_instrument_definitions(
-                                &http,
-                                &instruments,
-                                &sender,
-                                definitions,
-                                false,
-                            );
-                        }
-
-                        let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                            request_id,
-                            client_id,
-                            instrument.id(),
-                            instrument,
-                            start_nanos,
-                            end_nanos,
-                            clock.get_time_ns(),
-                            params,
-                        )));
-
-                        if let Err(e) = sender.send(DataEvent::Response(response)) {
-                            log::error!("Failed to send instrument response: {e}");
-                        }
-                    } else {
-                        log::error!("Instrument not found: {instrument_id}");
-                    }
-                }
-                Err(e) => log::error!("Instrument request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    instrument,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))))
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let depth = request.depth.map(|n| n.get() as u32);
+        let depth = request
+            .depth
+            .map(|depth| u32::try_from(depth.get()).unwrap_or(u32::MAX));
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
@@ -2177,48 +2230,46 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_orderbook_snapshot(product_type, instrument_id, depth)
-                .await
-                .context("failed to request book snapshot from Bybit")
-            {
-                Ok(deltas) => {
-                    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
-                    if let Err(e) = book.apply_deltas(&deltas) {
-                        log::error!("Failed to apply book deltas for {instrument_id}: {e}");
-                        return;
-                    }
-
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "book snapshot request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let deltas = cancel
+                    .run_until_cancelled(http.request_orderbook_snapshot(
+                        product_type,
                         instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        depth,
+                    ))
+                    .await
+                    .context("Bybit book snapshot request cancelled")?
+                    .with_context(|| {
+                        format!("failed to request Bybit book snapshot for {instrument_id}")
+                    })?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Book snapshot request failed for {instrument_id}: {e:?}"),
-            }
-        });
+                let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+                book.apply_deltas(&deltas).with_context(|| {
+                    format!("failed to apply Bybit book snapshot for {instrument_id}")
+                })?;
 
-        Ok(())
+                Ok(DataResponse::Book(BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2232,14 +2283,25 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_trades(product_type, instrument_id, limit)
-                .await
-                .context("failed to request trades from Bybit")
-            {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
+        self.spawn_request(
+            "trade request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let mut trades = Vec::new();
+                let result = http
+                    .collect_trades(
+                        product_type,
+                        instrument_id,
+                        limit,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut trades,
+                    )
+                    .await
+                    .with_context(|| format!("failed to request Bybit trades for {instrument_id}"));
+
+                collection_response(result, trades, |trades| {
+                    DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,
                         instrument_id,
@@ -2248,34 +2310,18 @@ impl DataClient for BybitDataClient {
                         end_nanos,
                         clock.get_time_ns(),
                         params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) if e.is::<BybitRecentTradeParseError>() => {
-                    send_request_failed(
-                        &sender,
-                        request_id,
-                        format!("{e:#}"),
-                        &instrument_publish_lock,
-                        &cancel,
-                    );
-                }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                    ))
+                })
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_historical_bar_price_type(bar_type)?;
 
         let http = self.http_client.clone();
         let bars_timestamp_on_close = self.config.bars_timestamp_on_close;
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2290,47 +2336,48 @@ impl DataClient for BybitDataClient {
         let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
             .unwrap_or(BybitProductType::Linear);
 
-        self.spawn_command(async move {
-            match http
-                .request_bars(
-                    product_type,
-                    bar_type,
-                    start,
-                    end,
-                    limit,
-                    bars_timestamp_on_close,
-                )
-                .await
-                .context("failed to request bars from Bybit")
-            {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "bar request",
+            request_id,
+            false,
+            move |cancel, completion| async move {
+                let mut collection = RequestCollection::new(completion, move |result, bars| {
+                    collection_response(result, finish_bars(bars, limit), |bars| {
+                        DataResponse::Bars(BarsResponse::new(
+                            request_id,
+                            client_id,
+                            bar_type,
+                            bars,
+                            start_nanos,
+                            end_nanos,
+                            clock.get_time_ns(),
+                            params,
+                        ))
+                    })
+                });
+
+                let result = http
+                    .collect_bars(
+                        product_type,
                         bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        (start, end),
+                        limit,
+                        bars_timestamp_on_close,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut collection.data,
+                    )
+                    .await
+                    .with_context(|| format!("failed to request Bybit bars for {bar_type}"));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -2348,33 +2395,45 @@ impl DataClient for BybitDataClient {
             anyhow::bail!("Funding rates not available for {product_type} instruments");
         }
 
-        self.spawn_command(async move {
-            match http
-                .request_funding_rates(product_type, instrument_id, start, end, limit)
-                .await
-                .context("failed to request funding rates from Bybit")
-            {
-                Ok(funding_rates) => {
-                    let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                        request_id,
-                        client_id,
+        self.spawn_request(
+            "funding rate request",
+            request_id,
+            false,
+            move |cancel, completion| async move {
+                let mut collection =
+                    RequestCollection::new(completion, move |result, history: FundingHistory| {
+                        let (rates, result) = history.finish(result, limit);
+                        collection_response(result, rates, |rates| {
+                            DataResponse::FundingRates(FundingRatesResponse::new(
+                                request_id,
+                                client_id,
+                                instrument_id,
+                                rates,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    });
+
+                let result = http
+                    .collect_funding_rates(
+                        product_type,
                         instrument_id,
-                        funding_rates,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                        (start, end),
+                        limit,
+                        CollectionMode::DataRequest(&cancel),
+                        &mut collection.data,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("failed to request Bybit funding rates for {instrument_id}")
+                    });
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send funding rates response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Funding rates request failed for {instrument_id}: {e:?}"),
-            }
-        });
-
-        Ok(())
+                collection.finish(result)
+            },
+        )
     }
 
     fn request_option_chain_reference_price(
@@ -2383,123 +2442,199 @@ impl DataClient for BybitDataClient {
     ) -> anyhow::Result<()> {
         let series_id = request.series_id;
         let instrument_id = request.instrument_id;
+        anyhow::ensure!(
+            series_id.venue == *BYBIT_VENUE,
+            "invalid Bybit option series venue for {series_id}"
+        );
+        anyhow::ensure!(
+            instrument_id.venue == *BYBIT_VENUE,
+            "invalid Bybit option instrument venue for {instrument_id}"
+        );
+        let raw_symbol = instrument_id
+            .symbol
+            .inner()
+            .as_str()
+            .strip_suffix(BybitProductType::Option.suffix())
+            .filter(|symbol| !symbol.is_empty())
+            .with_context(|| format!("invalid Bybit option symbol for {instrument_id}"))?;
         let http_client = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id());
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str()).to_string();
-            let query = crate::http::query::BybitTickersParams {
-                category: BybitProductType::Option,
-                symbol: Some(raw_symbol),
-                base_coin: None,
-                exp_date: None,
-            };
+        self.spawn_request(
+            "option-chain reference price request",
+            request_id,
+            false,
+            move |cancel, _| async move {
+                let price = cancel
+                    .run_until_cancelled(
+                        http_client.request_option_chain_reference_price(raw_symbol),
+                    )
+                    .await
+                    .context("Bybit option-chain reference price request cancelled")?
+                    .with_context(|| {
+                        format!("Bybit option-chain reference price request failed for {series_id}")
+                    })?;
 
-            let price = match http_client
-                .request_option_tickers_raw_with_params(&query)
-                .await
-                .and_then(|tickers| option_chain_reference_price(&tickers))
-            {
-                Ok(price) => price,
-                Err(e) => {
-                    send_request_failed(
-                        &sender,
+                Ok(DataResponse::OptionChainReferencePrice(
+                    OptionChainReferencePriceResponse::new(
                         request_id,
-                        format!(
-                            "option-chain reference price request failed for {series_id}: {e:#}"
-                        ),
-                        &instrument_publish_lock,
-                        &cancel,
-                    );
-                    return;
-                }
-            };
-
-            let response =
-                DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
-                    request_id,
-                    client_id,
-                    series_id,
-                    price,
-                    clock.get_time_ns(),
-                    params,
-                ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send option-chain reference price response: {e}");
-            }
-        });
-
-        Ok(())
+                        client_id,
+                        series_id,
+                        price,
+                        clock.get_time_ns(),
+                        params,
+                    ),
+                ))
+            },
+        )
     }
 }
 
-fn send_request_failed(
-    sender: &EventSender<DataEvent>,
-    request_id: UUID4,
-    reason: String,
-    publish_lock: &parking_lot::Mutex<()>,
-    cancel: &CancellationToken,
-) {
-    let _publish_guard = publish_lock.lock();
-
-    if cancel.is_cancelled() {
-        return;
-    }
-
-    let failure = DataEvent::RequestFailed(DataRequestFailed {
-        request_id,
-        reason,
-        response: None,
-    });
-
-    if let Err(e) = sender.send(failure) {
-        log::error!("Failed to send data request failure for {request_id}: {e}");
-    }
+struct RequestFailure {
+    error: anyhow::Error,
+    response: Option<Box<DataResponse>>,
 }
 
-fn option_chain_reference_price(tickers: &[BybitTickerOption]) -> anyhow::Result<Option<Price>> {
-    for ticker in tickers {
-        let decimal = ticker
-            .underlying_price
-            .parse::<Decimal>()
-            .with_context(|| {
-                format!(
-                    "failed to parse Bybit option underlying price '{}'",
-                    ticker.underlying_price
-                )
-            })?;
-
-        if decimal <= Decimal::ZERO {
-            continue;
+impl From<anyhow::Error> for RequestFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            response: None,
         }
+    }
+}
 
-        let price = Price::from_decimal(decimal).with_context(|| {
-            format!("failed to convert Bybit option underlying price {decimal}")
-        })?;
+struct RequestCompletion {
+    request_id: UUID4,
+    description: &'static str,
+    sender: EventSender<DataEvent>,
+    admitted: AtomicBool,
+    completed: AtomicBool,
+    partial: parking_lot::Mutex<Option<Box<DataResponse>>>,
+}
 
-        return Ok(Some(price));
+impl RequestCompletion {
+    fn cancellation_error(&self) -> anyhow::Error {
+        anyhow::anyhow!("Bybit {} cancelled before completion", self.description)
     }
 
-    Ok(None)
+    fn complete(&self, result: Result<DataResponse, RequestFailure>) {
+        self.completed.store(true, Ordering::Relaxed);
+
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(failure) => DataEvent::RequestFailed(DataRequestFailed {
+                request_id: self.request_id,
+                reason: format!("{:#}", failure.error),
+                response: failure.response.map(|response| *response),
+            }),
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete Bybit {} {}: {e}",
+                self.description,
+                self.request_id
+            );
+        }
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if *self.admitted.get_mut() && !*self.completed.get_mut() {
+            let response = self.partial.get_mut().take();
+            self.complete(Err(RequestFailure {
+                error: self.cancellation_error(),
+                response,
+            }));
+        }
+    }
+}
+
+struct RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    data: T,
+    completion: Arc<RequestCompletion>,
+    respond: Option<F>,
+}
+
+impl<T, F> RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    fn new(completion: Arc<RequestCompletion>, respond: F) -> Self {
+        Self {
+            data: T::default(),
+            completion,
+            respond: Some(respond),
+        }
+    }
+
+    fn finish(mut self, result: anyhow::Result<()>) -> Result<DataResponse, RequestFailure> {
+        let respond = self
+            .respond
+            .take()
+            .expect("request collection responds once");
+        respond(result, std::mem::take(&mut self.data))
+    }
+}
+
+impl<T, F> Drop for RequestCollection<T, F>
+where
+    T: Default,
+    F: FnOnce(anyhow::Result<()>, T) -> Result<DataResponse, RequestFailure>,
+{
+    fn drop(&mut self) {
+        if let Some(respond) = self.respond.take()
+            && let Err(failure) = respond(
+                Err(self.completion.cancellation_error()),
+                std::mem::take(&mut self.data),
+            )
+        {
+            *self.completion.partial.lock() = failure.response;
+        }
+    }
+}
+
+fn partial_collection(response: DataResponse) -> Option<Box<DataResponse>> {
+    let nonempty = match &response {
+        DataResponse::Instruments(response) => !response.data.is_empty(),
+        DataResponse::Trades(response) => !response.data.is_empty(),
+        DataResponse::Bars(response) => !response.data.is_empty(),
+        DataResponse::FundingRates(response) => !response.data.is_empty(),
+        _ => false,
+    };
+
+    nonempty.then(|| Box::new(response))
+}
+
+fn collection_response<T>(
+    result: anyhow::Result<()>,
+    rows: Vec<T>,
+    response: impl FnOnce(Vec<T>) -> DataResponse,
+) -> Result<DataResponse, RequestFailure> {
+    match result {
+        Ok(()) => Ok(response(rows)),
+        Err(e) => Err(RequestFailure {
+            error: e,
+            response: (!rows.is_empty()).then(|| Box::new(response(rows))),
+        }),
+    }
 }
 
 impl BybitDataClient {
     fn subscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let product_type = self
-            .get_product_type_for_instrument(instrument_id)
-            .unwrap_or(BybitProductType::Linear);
+        let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2561,14 +2696,9 @@ impl BybitDataClient {
     }
 
     fn unsubscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let product_type = self
-            .get_product_type_for_instrument(instrument_id)
-            .unwrap_or(BybitProductType::Linear);
+        let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2635,9 +2765,10 @@ pub(crate) mod tests {
         messages::{
             DataEvent,
             data::{
-                SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes,
-                SubscriptionError, UnsubscribeBookDeltas, UnsubscribeCustomData,
-                UnsubscribeFundingRates, UnsubscribeQuotes,
+                DataResponse, InstrumentsResponse, SubscribeBars, SubscribeBookDeltas,
+                SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes, SubscribeTrades,
+                SubscriptionError, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeCustomData,
+                UnsubscribeFundingRates, UnsubscribeQuotes, UnsubscribeTrades,
             },
         },
         testing::wait_until_async,
@@ -2660,21 +2791,22 @@ pub(crate) mod tests {
     #[cfg(feature = "python")]
     use pyo3::types::{PyAnyMethods, PyDictMethods};
     use rstest::rstest;
+    use serde_json::{Value, json};
     use ustr::Ustr;
 
     use super::{
-        BybitDataClient, apply_instrument_definitions, handle_orderbook_deltas, handle_ws_message,
-        remove_owned_liquidation_sub, validate_orderbook_depth,
+        BybitDataClient, BybitHttpClient, apply_instrument_definitions, handle_orderbook_deltas,
+        handle_ws_message, remove_owned_liquidation_sub, validate_orderbook_depth,
     };
     use crate::{
-        book::{BookSequenceOutcome, sync::BookSyncTracker},
+        book::sync::BookSyncTracker,
         common::{
-            consts::BYBIT_CLIENT_ID,
+            consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             credential::Credential,
             enums::{BybitEnvironment, BybitProductType, BybitSymbolType},
             parse::{parse_linear_instrument, parse_option_instrument},
             rate_limit::BYBIT_OPTION_SUBSCRIPTION_LIMIT,
-            testing::load_test_json,
+            testing::{eth_option_definition, load_test_json},
         },
         config::BybitDataClientConfig,
         data_types::BybitLiquidation,
@@ -2694,6 +2826,240 @@ pub(crate) mod tests {
         let instrument = &response.result.list[0];
         let ts = UnixNanos::new(1_700_000_000_000_000_000);
         parse_linear_instrument(instrument, ts, ts).unwrap()
+    }
+
+    #[rstest]
+    #[case::empty(false)]
+    #[case::partial(true)]
+    #[tokio::test]
+    async fn test_forced_request_drop_completes_admitted_work(#[case] retain: bool) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let request_id = UUID4::new();
+        let instrument = linear_instrument();
+        let expected_id = instrument.id();
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        client
+            .spawn_request(
+                "instrument collection request",
+                request_id,
+                true,
+                move |_, completion| async move {
+                    let mut collection =
+                        super::RequestCollection::new(completion, move |result, instruments| {
+                            super::collection_response(result, instruments, |instruments| {
+                                DataResponse::Instruments(InstrumentsResponse::new(
+                                    request_id,
+                                    *BYBIT_CLIENT_ID,
+                                    *BYBIT_VENUE,
+                                    instruments,
+                                    None,
+                                    None,
+                                    ts,
+                                    None,
+                                ))
+                            })
+                        });
+
+                    if retain {
+                        collection.data.push(instrument);
+                    }
+
+                    entered.send(()).unwrap();
+                    collection.finish(std::future::pending().await)
+                },
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected a failed request, received {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            "Bybit instrument collection request cancelled before completion"
+        );
+
+        if retain {
+            let Some(DataResponse::Instruments(response)) = failure.response else {
+                panic!("expected the completed portion of the instrument collection");
+            };
+
+            assert_eq!(response.correlation_id, request_id);
+            assert_eq!(
+                response.data.iter().map(Instrument::id).collect::<Vec<_>>(),
+                [expected_id]
+            );
+        } else {
+            assert!(failure.response.is_none());
+        }
+
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::success(None, "Bybit instruments request cancelled")]
+    #[case::partial(Some("later page failed"), "later page failed")]
+    #[tokio::test]
+    async fn test_cancelled_instrument_publication_retains_completed_collection(
+        #[case] collection_error: Option<&'static str>,
+        #[case] failure_message: &str,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let instrument = linear_instrument();
+        let request_id = UUID4::new();
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+
+        let response = InstrumentsResponse::new(
+            request_id,
+            *BYBIT_CLIENT_ID,
+            *BYBIT_VENUE,
+            vec![instrument.clone()],
+            None,
+            None,
+            ts,
+            None,
+        );
+
+        client
+            .spawn_request(
+                "instruments request",
+                request_id,
+                true,
+                move |cancel, _| async move {
+                    cancel.cancel();
+                    let response = DataResponse::Instruments(response);
+
+                    match collection_error {
+                        Some(error) => Err(super::RequestFailure {
+                            error: anyhow::anyhow!(error),
+                            response: Some(Box::new(response)),
+                        }),
+                        None => Ok(response),
+                    }
+                },
+            )
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.disconnect().await.unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected a failed request, received {event:?}");
+        };
+
+        let Some(DataResponse::Instruments(response)) = failure.response else {
+            panic!("expected the validated definitions in the failure response");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, failure_message);
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.data, [instrument]);
+        assert!(client.instruments.load().is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::changed(json!({"tags": ["ST"]}), json!({"tags": ["newTag", "ST"]}), true)]
+    #[case::empty_added(json!({}), json!({"tags": []}), true)]
+    #[case::removed(json!({"tags": ["ST"]}), json!({}), true)]
+    #[case::unchanged(
+        json!({"tags": ["ST"], "full_name": "Before"}),
+        json!({"tags": ["ST"], "full_name": "After"}),
+        false,
+    )]
+    #[tokio::test]
+    async fn test_instrument_refresh_publishes_changed_tags(
+        #[case] previous_info: Value,
+        #[case] next_info: Value,
+        #[case] publishes: bool,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let base = linear_instrument();
+        let id = base.id();
+        let next_ts = UnixNanos::new(base.ts_init().as_u64() + 1);
+        let next_info: Params = serde_json::from_value(next_info).unwrap();
+        let previous_info: Params = serde_json::from_value(previous_info).unwrap();
+
+        for (ts, info) in [
+            (base.ts_init(), previous_info),
+            (next_ts, next_info.clone()),
+        ] {
+            let mut instrument = base.clone();
+
+            let InstrumentAny::CryptoPerpetual(definition) = &mut instrument else {
+                panic!("expected a linear perpetual instrument");
+            };
+
+            definition.ts_init = ts;
+            definition.info = Some(info);
+            apply_instrument_definitions(
+                &http,
+                &cache,
+                &sender,
+                &[instrument],
+                &mut AHashMap::new(),
+                false,
+                get_atomic_clock_realtime(),
+            );
+        }
+
+        let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
+            panic!("expected the initial instrument definition");
+        };
+
+        let refreshed = match events.try_recv() {
+            Ok(DataEvent::Data(Data::Instrument(instrument))) => Some(instrument),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            other => panic!("unexpected refresh event: {other:?}"),
+        };
+
+        assert_eq!(initial.id(), id);
+        assert_eq!(
+            refreshed.as_deref().map(|definition| (
+                definition.id(),
+                definition.ts_init(),
+                definition.info()
+            )),
+            publishes.then_some((id, next_ts, Some(&next_info))),
+        );
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+
+        for cached in [
+            cache.get_cloned(&id).unwrap(),
+            http.get_instrument(&id.symbol.inner()).unwrap(),
+        ] {
+            assert_eq!(cached.ts_init(), next_ts);
+            assert_eq!(cached.info(), Some(&next_info));
+        }
     }
 
     #[rstest]
@@ -2730,7 +3096,9 @@ pub(crate) mod tests {
                 &client.instruments,
                 &client.data_sender,
                 &[incoming],
+                &mut client.instrument_publish_lock.lock(),
                 false,
+                client.clock,
             );
         }
 
@@ -2755,6 +3123,164 @@ pub(crate) mod tests {
             assert_eq!(cached.ts_init(), accepted_at);
             assert_eq!(cached.price_increment(), expected_increment);
         }
+    }
+
+    #[rstest]
+    #[case::stepped(true)]
+    #[case::scalar_fallback(false)]
+    fn test_option_price_step_boundaries_refresh_parser_caches(#[case] stepped: bool) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let execution = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let mut confirmations = AHashMap::new();
+        let clock = AtomicTime::new(false, 0.into());
+        let mut previous = eth_option_definition();
+        let mut changed = previous.clone();
+        if stepped {
+            let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+            steps[0].max = "4".to_string();
+            steps[1].min = "4".to_string();
+        } else {
+            previous.price_filter.tick_size_step = None;
+            changed.price_filter.tick_size_step = None;
+            previous.price_filter.scalar.tick_size = "0.01".to_string();
+        }
+
+        let mut apply = |request_start, publication_time, definition| {
+            clock.set_time(UnixNanos::new(publication_time));
+            let ts = UnixNanos::new(request_start);
+            let instrument = parse_option_instrument(definition, ts, ts).unwrap();
+            apply_instrument_definitions(
+                &http,
+                &cache,
+                &sender,
+                &[instrument],
+                &mut confirmations,
+                false,
+                &clock,
+            );
+        };
+
+        apply(1, 1, &previous);
+
+        let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
+            panic!("expected the initial instrument definition");
+        };
+
+        let instrument_id = initial.id();
+        let bootstrap = UnixNanos::new(5);
+        let bootstrap = parse_option_instrument(&previous, bootstrap, bootstrap).unwrap();
+        execution.cache_instruments(&[bootstrap]);
+
+        apply(2, 10, &changed);
+
+        let DataEvent::Data(Data::Instrument(refreshed)) = events.try_recv().unwrap() else {
+            panic!("expected the changed option instrument definition");
+        };
+
+        execution.cache_execution_instrument(&refreshed);
+        let price = Some(Price::from("4.79"));
+        let product = BybitProductType::Option;
+        execution
+            .validate_order_price(product, instrument_id, price)
+            .unwrap();
+
+        assert_eq!(refreshed.id(), instrument_id);
+        assert_eq!(refreshed.ts_init(), UnixNanos::new(2));
+
+        if stepped {
+            let steps = refreshed.info().unwrap().get("tick_size_steps").unwrap();
+            assert_eq!(refreshed.price_precision(), initial.price_precision());
+            assert_eq!(refreshed.price_increment(), initial.price_increment());
+            assert_eq!(steps[0]["max"], "4");
+            assert_eq!(steps[1]["min"], "4");
+        } else {
+            assert_eq!(refreshed.price_precision(), 1);
+            assert_eq!(refreshed.price_increment(), Price::from("0.1"));
+            assert!(refreshed.info().is_none());
+        }
+
+        apply(1, 11, &previous);
+        apply(3, 12, &changed);
+        apply(10, 13, &changed);
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        apply(11, 14, &changed);
+
+        let DataEvent::Data(Data::Instrument(confirmed)) = events.try_recv().unwrap() else {
+            panic!("expected the option price band confirmation");
+        };
+
+        execution.cache_execution_instrument(&confirmed);
+        assert_eq!(confirmed.info(), refreshed.info());
+        assert_eq!(confirmed.ts_init(), UnixNanos::new(11));
+        assert_eq!(
+            execution
+                .validate_order_price(product, instrument_id, price)
+                .unwrap_err()
+                .to_string(),
+            "Bybit option price 4.79 must be a multiple of tick size 0.1"
+        );
+
+        apply(12, 15, &changed);
+        apply(4, 16, &previous);
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert!(confirmations.is_empty());
+
+        let stale = parse_option_instrument(&previous, 3.into(), 3.into()).unwrap();
+        http.cache_instruments(&[stale]);
+
+        for cached in [
+            cache.get_cloned(&instrument_id).unwrap(),
+            http.get_instrument(&instrument_id.symbol.inner()).unwrap(),
+        ] {
+            assert_eq!(cached.ts_init(), UnixNanos::new(12));
+            assert_eq!(cached.info(), refreshed.info());
+        }
+    }
+
+    #[rstest]
+    #[case::expired(true)]
+    #[case::removed(false)]
+    fn test_option_price_confirmation_expires_with_definition(#[case] expired: bool) {
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let definition = eth_option_definition();
+        let previous = parse_option_instrument(&definition, 1.into(), 1.into()).unwrap();
+        let instrument_id = previous.id();
+        let mut confirmations = AHashMap::from_iter([(instrument_id, 1.into())]);
+
+        let now = if expired {
+            let expiration = previous.expiration_ns().unwrap();
+            cache.insert(instrument_id, previous);
+            expiration
+        } else {
+            2.into()
+        };
+
+        let current = parse_option_instrument(&definition, now, now).unwrap();
+
+        apply_instrument_definitions(
+            &http,
+            &cache,
+            &sender,
+            &[current],
+            &mut confirmations,
+            false,
+            &AtomicTime::new(false, now),
+        );
+
+        assert!(confirmations.is_empty());
     }
 
     fn tradfi_linear_instrument() -> InstrumentAny {
@@ -3573,8 +4099,8 @@ pub(crate) mod tests {
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
 
         // The delta fixture follows the snapshot fixture's update ID
-        let synced = book_sync.validate(instrument_id, true, 123_456_789, Instant::now());
-        assert_eq!(synced, BookSequenceOutcome::Accept);
+        let synced = book_sync.accept_snapshot(instrument_id, || Ok((123_456_789, ())));
+        assert_eq!(synced, Ok(()));
         quote_subs.insert(instrument_id);
 
         let mut funding_cache = AHashMap::new();
@@ -3708,11 +4234,82 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    #[case::gap(102, "27450.00")]
-    #[case::malformed_level(101, "not-a-price")]
-    #[case::negative_update_id(-1, "27450.00")]
+    #[case::invalid_price(0, true)]
+    #[case::invalid_size(1, false)]
+    #[tokio::test]
+    async fn test_rejected_orderbook_snapshot_keeps_recovery(
+        #[case] field: usize,
+        #[case] replacement_has_levels: bool,
+    ) {
+        let instrument = linear_instrument();
+        let instrument_id = instrument.id();
+        let (_, _, _, book_depths, _, _) = empty_subs();
+        let book_sync = BookSyncTracker::default();
+        let ws_client = BybitWebSocketClient::new_public(None, 20);
+        let tasks = TaskGroup::new();
+        let spawner = tasks.spawner().unwrap();
+        book_depths.insert(instrument_id, 50);
+        book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
+        let recovery = book_sync.claim_recovery(instrument_id).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = tx.into();
+
+        let handle = |msg: &BybitWsOrderbookDepthMsg| {
+            handle_orderbook_deltas(
+                msg,
+                &instrument,
+                &sender,
+                &book_depths,
+                &book_sync,
+                &ws_client,
+                Duration::from_secs(10),
+                &spawner,
+                UnixNanos::new(1),
+            );
+        };
+
+        let mut invalid = orderbook_msg("snapshot", 200, true);
+        invalid.data.a[0][field] = "invalid".to_string();
+
+        handle(&invalid);
+        handle(&orderbook_msg("delta", 201, true));
+
+        assert!(recovery.is_running(), "invalid image completed recovery");
+        assert!(book_sync.claim_recovery(instrument_id).is_none());
+        rx.try_recv().unwrap_err();
+
+        handle(&orderbook_msg("snapshot", 1, replacement_has_levels));
+        handle(&orderbook_msg("delta", 2, true));
+
+        assert!(recovery.is_accepted());
+
+        let DataEvent::Data(Data::BookDeltas(snapshot)) = rx.try_recv().unwrap() else {
+            panic!("Expected a replacement snapshot");
+        };
+
+        let DataEvent::Data(Data::BookDeltas(delta)) = rx.try_recv().unwrap() else {
+            panic!("Expected an incremental update");
+        };
+
+        assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+        assert_eq!(
+            snapshot.deltas.len(),
+            if replacement_has_levels { 5 } else { 1 },
+        );
+        assert_eq!(delta.deltas[0].action, BookAction::Update);
+        assert_eq!(delta.deltas[0].order.order_id, 2);
+        rx.try_recv().unwrap_err();
+        tasks.begin_shutdown();
+    }
+
+    #[rstest]
+    #[case::gap("delta", 102, "27450.00")]
+    #[case::malformed_delta("delta", 101, "not-a-price")]
+    #[case::negative_update_id("delta", -1, "27450.00")]
+    #[case::malformed_snapshot("snapshot", 200, "not-a-price")]
     #[tokio::test]
     async fn test_handle_orderbook_fault_suppresses_output_and_claims_recovery(
+        #[case] msg_type: &str,
         #[case] update_id: i64,
         #[case] bid_price: &str,
     ) {
@@ -3727,7 +4324,7 @@ pub(crate) mod tests {
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = tx.into();
-        let mut fault = orderbook_msg("delta", update_id, true);
+        let mut fault = orderbook_msg(msg_type, update_id, true);
         fault.data.b[0][0] = bid_price.to_string();
 
         for msg in [orderbook_msg("snapshot", 100, true), fault] {
@@ -3767,8 +4364,8 @@ pub(crate) mod tests {
         let spawner = tasks.spawner().unwrap();
         book_depths.insert(instrument_id, 50);
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
-        let synced = book_sync.validate(instrument_id, true, 100, Instant::now());
-        assert_eq!(synced, BookSequenceOutcome::Accept);
+        let synced = book_sync.accept_snapshot(instrument_id, || Ok((100, ())));
+        assert_eq!(synced, Ok(()));
 
         let mut funding_cache = AHashMap::new();
         let clock = get_atomic_clock_realtime();
@@ -3862,6 +4459,64 @@ pub(crate) mod tests {
         client.reset().unwrap();
 
         assert!(!client.trade_subs.contains(&instrument_id));
+    }
+
+    #[rstest]
+    #[case::subscribe(true)]
+    #[case::unsubscribe(false)]
+    #[tokio::test]
+    async fn test_trade_command_rejects_unconfigured_product_before_dispatch(
+        #[case] subscribe: bool,
+    ) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Linear],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("BTCUSD-INVERSE.BYBIT");
+        let ws = client
+            .get_ws_client_for_product(BybitProductType::Linear)
+            .unwrap()
+            .clone();
+
+        let result = if subscribe {
+            client.subscribe_trades(SubscribeTrades::new(
+                instrument_id,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        } else {
+            client.trade_subs.insert(instrument_id);
+            ws.trade_subs().insert(instrument_id);
+            client.unsubscribe_trades(&UnsubscribeTrades::new(
+                instrument_id,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        };
+
+        assert_eq!(
+            result.unwrap_err().root_cause().to_string(),
+            "No Bybit WebSocket client configured for Inverse",
+        );
+        assert!(client.command_tasks.is_empty());
+        assert_eq!(client.trade_subs.contains(&instrument_id), !subscribe);
+        assert_eq!(ws.trade_subs().contains(&instrument_id), !subscribe);
     }
 
     #[rstest]
@@ -4059,6 +4714,86 @@ pub(crate) mod tests {
 
         let subs = client.ticker_subs.get_cloned(&instrument_id).unwrap();
         assert!(subs.contains("funding"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_bar_subscription_rejects_before_dispatch() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+
+        let subscribe = SubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let unsubscribe = UnsubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let reason = "Invalid bar type: Bybit bars only support LAST price type, received INDEX";
+
+        assert_eq!(
+            client.subscribe_bars(subscribe).unwrap_err().to_string(),
+            reason
+        );
+        assert_eq!(
+            client
+                .unsubscribe_bars(&unsubscribe)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_subscribe_funding_rates_rejects_unconfigured_product_without_recording_intent() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Linear],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("BTCUSD-INVERSE.BYBIT");
+
+        let command = SubscribeFundingRates::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let error = client.subscribe_funding_rates(command).unwrap_err();
+
+        assert_eq!(
+            error.root_cause().to_string(),
+            "No Bybit WebSocket client configured for Inverse",
+        );
+        assert!(!client.ticker_subs.contains_key(&instrument_id));
     }
 
     #[tokio::test]

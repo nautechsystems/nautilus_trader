@@ -16,7 +16,7 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorCore},
     config::ConfigError,
@@ -27,7 +27,7 @@ use nautilus_common::{
 use nautilus_model::{
     data::{
         Bar, FundingRateUpdate, IndexPriceUpdate, InstrumentClose, InstrumentStatus,
-        MarkPriceUpdate, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
+        MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
     },
     identifiers::InstrumentId,
@@ -198,24 +198,7 @@ impl DataActor for DataTester {
                 log::error!("Failed to request quotes for {instrument_id}: {e}");
             }
 
-            // Request order book snapshot if configured
-            if self.config.request_book_snapshot {
-                let _ = self.request_book_snapshot(
-                    instrument_id,
-                    self.config
-                        .book_depth
-                        .map(|depth| {
-                            NonZeroUsize::new(depth).ok_or_else(|| {
-                                ConfigError::range("book_depth", "must be positive, was 0")
-                            })
-                        })
-                        .transpose()?,
-                    client_id,
-                    request_params.clone(),
-                );
-            }
-
-            // TODO: Request book deltas when Rust data engine has RequestBookDeltas
+            self.request_book_data(instrument_id, book_depth, request_start);
 
             if self.config.request_trades
                 && let Err(e) = self.request_trades(
@@ -512,6 +495,26 @@ impl DataActor for DataTester {
         Ok(())
     }
 
+    fn on_historical_book_deltas(&mut self, deltas: &[OrderBookDelta]) -> anyhow::Result<()> {
+        for delta in deltas {
+            warn_if_implausible_unix_nanos("historical book delta", delta.ts_event, delta.ts_init);
+        }
+
+        if self.config.log_data {
+            log_info!(
+                "Received {} historical book deltas",
+                deltas.len(),
+                color = LogColor::Cyan
+            );
+
+            for delta in deltas.iter().take(5) {
+                log_info!("  {delta:?}", color = LogColor::Cyan);
+            }
+        }
+
+        Ok(())
+    }
+
     fn on_historical_trades(&mut self, trades: &[TradeTick]) -> anyhow::Result<()> {
         for trade in trades {
             warn_if_implausible_unix_nanos("historical trade", trade.ts_event, trade.ts_init);
@@ -637,6 +640,35 @@ impl DataTester {
             core: DataActorCore::new(config.base.clone()),
             config,
             books: AHashMap::new(),
+        }
+    }
+
+    fn request_book_data(
+        &mut self,
+        instrument_id: InstrumentId,
+        depth: Option<NonZeroUsize>,
+        start: Timestamp,
+    ) {
+        if self.config.request_book_snapshot {
+            let _ = self.request_book_snapshot(
+                instrument_id,
+                depth,
+                self.config.client_id,
+                self.config.request_params.clone(),
+            );
+        }
+
+        if self.config.request_book_deltas
+            && let Err(e) = self.request_book_deltas(
+                instrument_id,
+                Some(start),
+                self.config.request_end,
+                self.config.request_limit,
+                self.config.client_id,
+                self.config.request_params.clone(),
+            )
+        {
+            log::error!("Failed to request book deltas for {instrument_id}: {e}");
         }
     }
 }

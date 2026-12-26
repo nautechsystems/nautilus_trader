@@ -67,9 +67,9 @@ use super::{
     cache::{OptionGreeksCache, QuoteCache},
     convert::{
         BarRequest, BarRequestRange, IbPriceConverter, TickPageOutcome, bar_request_range,
-        bar_type_to_ib_bar_size, extend_historical_tick_batch, historical_tick_in_range,
-        historical_tick_request_end, historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar,
-        ib_serves_historical_price_type, jiff_to_ib_datetime,
+        bar_type_to_ib_bar_size, ensure_supported_bar_price_type, extend_historical_tick_batch,
+        historical_tick_in_range, historical_tick_request_end, historical_timestamp_to_unix_nanos,
+        ib_bar_to_nautilus_bar, ib_serves_historical_price_type, jiff_to_ib_datetime,
         price_type_to_ib_realtime_what_to_show_for_security,
         price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
         should_continue_historical_tick_pagination,
@@ -109,7 +109,7 @@ pub struct InteractiveBrokersDataClient {
     client_id: ClientId,
     config: InteractiveBrokersDataClientConfig,
     instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -261,7 +261,7 @@ impl InteractiveBrokersDataClient {
             client_id,
             config,
             instrument_provider,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -544,7 +544,10 @@ impl Debug for InteractiveBrokersDataClient {
         f.debug_struct(stringify!(InteractiveBrokersDataClient))
             .field("client_id", &self.client_id)
             .field("config", &self.config)
-            .field("is_connected", &self.is_connected.load(Ordering::Relaxed))
+            .field(
+                "session_established",
+                &self.session_established.load(Ordering::Relaxed),
+            )
             .field("has_ib_client", &self.ib_client.is_some())
             .finish_non_exhaustive()
     }
@@ -581,7 +584,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.cancel_active_subscriptions()?;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.clear_bar_tracking_state();
 
@@ -596,7 +599,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.cancel_active_subscriptions()?;
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         self.clear_bar_tracking_state();
         self.quote_cache = Arc::new(tokio::sync::Mutex::new(QuoteCache::new()));
         self.option_greeks_cache = Arc::new(tokio::sync::Mutex::new(OptionGreeksCache::new()));
@@ -665,7 +668,7 @@ impl DataClient for InteractiveBrokersDataClient {
         self.ib_client = Some(handle);
 
         let data_farm_state = Arc::clone(&self.data_farm_state);
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let cancellation_token = self.cancellation_token.child_token();
 
         if let Err(e) = self.session_tasks.spawn(async move {
@@ -674,7 +677,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 data_farm_state,
                 ib_data_type,
                 cancellation_token,
-                is_connected,
+                session_established,
             )
             .await
             {
@@ -693,7 +696,7 @@ impl DataClient for InteractiveBrokersDataClient {
             return Err(anyhow::Error::new(e).context("failed to register IB data farm monitor"));
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
 
         let instrument_count = self.instrument_provider.count();
         if instrument_count > 0 {
@@ -722,13 +725,13 @@ impl DataClient for InteractiveBrokersDataClient {
         self.cancel_active_subscriptions()?;
         self.ib_client = None;
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         tracing::info!("Disconnected Interactive Brokers data client");
         tasks_result
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1107,6 +1110,8 @@ impl DataClient for InteractiveBrokersDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(&bar_type)?;
+
             let cmd = cmd.with_bar_types(bar_type);
             tracing::debug!("Subscribing to bars for {}", bar_type);
 
@@ -2212,6 +2217,7 @@ impl DataClient for InteractiveBrokersDataClient {
 
     fn request_bars(&self, cmd: RequestBars) -> anyhow::Result<()> {
         let bar_type = cmd.single_bar_type()?;
+        ensure_supported_bar_price_type(&bar_type)?;
 
         tracing::debug!("Requesting bars for {bar_type}");
 
@@ -3160,6 +3166,63 @@ mod tests {
         let client = InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
 
         assert_eq!(client.venue(), None);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_reference_bars_are_rejected_before_connecting(#[case] price_type: &str) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        let target = BarType::from(format!("AAPL.NASDAQ-1-MINUTE-{price_type}-EXTERNAL").as_str());
+
+        let subscribe = SubscribeBars::new(
+            target,
+            Some(*IB_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let request = RequestBars::new(
+            target,
+            None,
+            None,
+            None,
+            Some(*IB_CLIENT_ID),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let expected = format!("Interactive Brokers does not provide {price_type} bars: {target}");
+
+        assert_eq!(
+            client
+                .subscribe_bars(subscribe)
+                .unwrap_err()
+                .root_cause()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            client.request_bars(request).unwrap_err().to_string(),
+            expected
+        );
+        assert_eq!(
+            bar_type_to_ib_bar_size(&target).unwrap_err().to_string(),
+            expected
+        );
     }
 
     #[rstest]

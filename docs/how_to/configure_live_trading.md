@@ -17,9 +17,9 @@ as standalone Python scripts or services.
 :::
 
 :::warning[One LiveNode per process]
-Running multiple `LiveNode` instances concurrently in the same process is not supported because
-runtime state is not isolated. `run_async()` also rejects a second hosted node on the same event
-loop. Add multiple strategies to a single node, or run additional nodes in separate processes.
+A `LiveNode` holds exclusive ownership of the process runtime. Building a second node while
+the first still owns that runtime fails. Add multiple strategies to a single node, or run
+additional nodes in separate processes.
 
 See [Processes and threads](../concepts/architecture.md#processes-and-threads) for details.
 :::
@@ -55,6 +55,7 @@ from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.config import LoggerConfig
 from nautilus_trader.config import MessageBusConfig
 from nautilus_trader.config import PortfolioConfig
+from nautilus_trader.live import LiveNodeBuilder
 from nautilus_trader.model import TraderId
 
 config = LiveNodeConfig(
@@ -68,6 +69,7 @@ config = LiveNodeConfig(
     exec_engine=LiveExecutionEngineConfig(),
     portfolio=PortfolioConfig(),
 )
+builder = LiveNodeBuilder.from_config("My Node", config)
 ```
 
 ### Core configuration parameters
@@ -120,23 +122,28 @@ let database = RedisCacheConfig {
     response_timeout: 2,
     ..Default::default()
 };
-
-let cache_database = database
-    .create(trader_id, instance_id, config.clone())
-    .await?;
 ```
 
 Attach the adapter after building the Rust-native node and before starting it. The node restores
 the database before reconciliation when `exec_engine.load_cache` is enabled, which is the default.
 
 ```rust
+use nautilus_live::node::{LiveNode, config::LiveNodeConfig};
+use nautilus_model::identifiers::TraderId;
+
 let node_config = LiveNodeConfig {
-    trader_id,
+    trader_id: TraderId::from("TRADER-001"),
+    cache: Some(config.clone()),
     ..Default::default()
 };
 let mut node = LiveNode::build("LiveNode".to_string(), Some(node_config))?;
+let cache_database = database
+    .create(node.trader_id(), node.instance_id(), config)
+    .await?;
 node.set_cache_database(cache_database)?;
-node.run().await?;
+let result = node.run().await;
+node.dispose();
+result?;
 ```
 
 Set `CacheConfig.flush_on_start = true` to clear the attached backing instead of restoring it. A
@@ -205,12 +212,18 @@ Message bus behavior stays in `MessageBusConfig`. Redis connection settings live
 `RedisMessageBusConfig`, which implements `MessageBusBackingFactory` and constructs the backing
 from those settings.
 
+Run this Rust example on a multithreaded Tokio runtime, such as
+`#[tokio::main(flavor = "multi_thread")]`. Redis message bus disposal blocks in place and
+requires that runtime when called from async code.
+
 ```rust
 use nautilus_common::{
-    enums::SerializationEncoding,
-    msgbus::{MessageBusBackingFactory, MessageBusConfig},
+    enums::{Environment, SerializationEncoding},
+    msgbus::MessageBusConfig,
 };
 use nautilus_infrastructure::redis::msgbus::RedisMessageBusConfig;
+use nautilus_live::node::LiveNode;
+use nautilus_model::identifiers::TraderId;
 
 let config = MessageBusConfig {
     encoding: SerializationEncoding::Json,
@@ -229,7 +242,14 @@ let redis_config = RedisMessageBusConfig {
     ..Default::default()
 };
 
-let backing = redis_config.create(trader_id, instance_id, config.clone())?;
+let trader_id = TraderId::from("TRADER-001");
+let mut node = LiveNode::builder(trader_id, Environment::Live)?
+    .with_msgbus_config(config)
+    .with_external_msgbus_factory(Box::new(redis_config))
+    .build()?;
+let result = node.run().await;
+node.dispose();
+result?;
 ```
 
 Python injects the Redis config through `LiveNodeBuilder`:
@@ -364,14 +384,14 @@ and caveats, see [Runtime checks](../concepts/execution/reconciliation.md#runtim
 | `inflight_check_interval_ms`         | 2,000&nbsp;ms  | How often to check in-flight order status. Set to 0 to disable.                                                                                                                                |
 | `inflight_check_threshold_ms`        | 5,000&nbsp;ms  | Time before an in-flight order triggers a venue status check. Lower if colocated.                                                                                                              |
 | `inflight_check_retries`             | 5&nbsp;retries | Retry attempts to verify an in-flight order with the venue.                                                                                                                                    |
-| `open_check_interval_secs`           | None           | How often (seconds) to check open orders at the venue. None or 0.0 disables. Recommended: 5-10s.                                                                                               |
+| `open_check_interval_secs`           | None           | How often (seconds) to check open orders at the venue. `None` disables the check. Use a positive interval such as 5 to 10 seconds.                                                             |
 | `open_check_open_only`               | True           | When true, bulk queries request open orders; targeted queries can recover terminal reports. When false, bulk queries include full history (resource-intensive).                                |
-| `open_check_lookback_mins`           | 60&nbsp;min    | Lookback window (minutes) for order status polling. Only orders modified within this window.                                                                                                   |
+| `open_check_lookback_mins`           | 60&nbsp;min    | Venue query lookback. Missing orders last updated before this window keep their local status. `None` removes the time filter.                                                                  |
 | `open_check_threshold_ms`            | 5,000&nbsp;ms  | Minimum time since last cached event before acting on venue discrepancies.                                                                                                                     |
 | `open_check_missing_retries`         | 5&nbsp;checks  | Eligible missing-order checks before a targeted status query.                                                                                                                                  |
 | `max_single_order_queries_per_cycle` | 10             | Cap on single-order queries per cycle. Prevents rate-limit exhaustion.                                                                                                                         |
 | `single_order_query_delay_ms`        | 100&nbsp;ms    | Delay (ms) between single-order queries to avoid rate limits.                                                                                                                                  |
-| `reconciliation_startup_delay_secs`  | 10.0&nbsp;s    | Delay (seconds) *after* startup reconciliation before continuous checks begin.                                                                                                                 |
+| `reconciliation_startup_delay_secs`  | 10.0&nbsp;s    | Grace period after startup reconciliation before scheduling continuous checks. Applies when startup reconciliation is enabled.                                                                 |
 | `own_books_audit_interval_secs`      | None           | Interval (seconds) between audits that remove own-book orders the cache no longer holds as active. None disables.                                                                              |
 | `position_check_interval_secs`       | None           | Interval (seconds) between position consistency checks. On discrepancy, queries for missing fills. None disables. Recommended: 30-60s.                                                         |
 | `position_check_lookback_mins`       | 60&nbsp;min    | Lookback window (minutes) for querying fill reports on position discrepancy.                                                                                                                   |
@@ -380,8 +400,8 @@ and caveats, see [Runtime checks](../concepts/execution/reconciliation.md#runtim
 
 :::warning
 
-- **`open_check_lookback_mins`**: do not reduce below 60 minutes. A short window
-  triggers false "missing order" resolutions because orders fall outside the query range.
+- **`open_check_lookback_mins`**: a shorter window leaves more missing orders outside
+  the window for automatic recovery. Use a window that covers the orders you expect to recover.
 - **`open_check_threshold_ms`**: increase if venue timestamps lag the local clock, so
   recently updated orders are not marked missing prematurely.
 - **`reconciliation_startup_delay_secs`**: do not reduce below 10 seconds in production.
@@ -417,7 +437,7 @@ closed orders, closed positions, and Redis account events is optional.
 | `purge_account_events_lookback_mins`   | None    | How old (minutes) an account event must be before purging. Recommended: 60 min.    |
 | `purge_from_database`                  | False   | Also purge persisted closed orders, closed positions, and Redis account events.    |
 
-Setting an interval enables the purge loop; leaving it unset disables scheduling and deletion.
+Set a positive interval to enable the purge loop. An unset or zero interval disables that loop.
 Each loop delegates to the [cache purge APIs](../concepts/cache.md#purging-cached-data).
 If you use Redis, check the [Redis cache requirements](../concepts/cache.md#redis) before enabling
 `purge_from_database`.
@@ -456,6 +476,8 @@ them as direct properties.
 
 ## Windows signal handling
 
-`LiveNode` handles Ctrl+C (SIGINT) and, on Unix, SIGTERM in its Rust run loop.
-The Python bridge also routes SIGINT into the same shutdown path, so runner and tasks shut down
-cleanly.
+`LiveNode` handles Ctrl+C (SIGINT) and, on Unix, SIGTERM in its Rust run loop. Python
+`run()` handles interrupts on the main thread. With `run_async()` or Python `run()`
+on a worker thread, the host handles signals. Before starting the node, capture
+`handle = node.handle()` on the node's owning thread. Share that handle with the host
+and call `handle.stop()` from its signal handler to request graceful shutdown.

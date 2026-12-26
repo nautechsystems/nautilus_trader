@@ -124,6 +124,16 @@ pub struct OKXPriceLimit {
     pub enabled: bool,
 }
 
+/// Represents a currency and the currencies that share its underlying asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXDeltaHedgeCurrency {
+    /// Currency code for this row.
+    pub ccy: String,
+    /// Codes of currencies that share the same underlying asset.
+    pub hedge_ccy: Vec<String>,
+}
+
 /// Represents an option summary row from the GET /api/v5/public/opt-summary endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1430,6 +1440,15 @@ pub struct OKXTransactionDetail {
     /// Timestamp, Unix timestamp format in milliseconds.
     #[serde(deserialize_with = "deserialize_string_to_u64")]
     pub ts: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OKXTransactionDetailWithFillTime {
+    #[serde(flatten)]
+    pub(super) detail: OKXTransactionDetail,
+    #[serde(default, deserialize_with = "deserialize_optional_string_to_u64")]
+    pub(super) fill_time: Option<u64>,
 }
 
 /// Represents a single historical position record from `GET /api/v5/account/positions-history`.

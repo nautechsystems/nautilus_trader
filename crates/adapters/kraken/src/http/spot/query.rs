@@ -130,6 +130,7 @@ impl KrakenSpotAddOrderParamsBuilder {
                     .to_string(),
             );
         }
+
         Ok(())
     }
 }

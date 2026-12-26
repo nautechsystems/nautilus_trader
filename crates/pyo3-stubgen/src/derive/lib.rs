@@ -77,7 +77,7 @@ pub fn gen_stub_pyclass_complex_enum(attr: TokenStream, item: TokenStream) -> To
 /// impl A {
 ///     #[getter]
 ///     fn f(&self) -> Vec<u32> {
-///         todo!()
+///         vec![1, 2, 3]
 ///     }
 /// }
 /// ```
@@ -95,7 +95,7 @@ pub fn gen_stub_pymethods(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// #[pyo3::pyfunction]
 /// #[pyo3(name = "is_odd")]
 /// pub fn is_odd(x: u32) -> bool {
-///     todo!()
+///     x % 2 == 1
 /// }
 /// ```
 ///
@@ -107,7 +107,7 @@ pub fn gen_stub_pymethods(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// #[pyo3::pyfunction]
 /// #[pyo3(name = "is_odd")]
 /// pub fn is_odd(x: u32) -> bool {
-///     todo!()
+///     x % 2 == 1
 /// }
 /// ```
 ///

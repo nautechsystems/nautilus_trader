@@ -16,7 +16,7 @@
 //! Integration tests for Bybit HTTP client using a mock server.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc,
@@ -25,10 +25,11 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use axum::{
     Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -44,6 +45,7 @@ use nautilus_bybit::{
             BybitWithdrawStatus, BybitWithdrawType,
         },
         parse::parse_linear_instrument,
+        status::diff_and_emit_statuses,
         urls::bybit_http_base_url,
     },
     http::{
@@ -52,15 +54,18 @@ use nautilus_bybit::{
         models::BybitInstrumentLinearResponse,
         query::{
             BybitFeeRateParams, BybitInstrumentsInfoParamsBuilder, BybitNativeTpSlParams,
-            BybitPositionListParamsBuilder, BybitWalletBalanceParams, BybitWithdrawParamsBuilder,
+            BybitPositionListParamsBuilder, BybitTransactionLogParamsBuilder,
+            BybitWalletBalanceParams, BybitWithdrawParamsBuilder,
             BybitWithdrawalRecordsParamsBuilder,
         },
     },
 };
-use nautilus_common::{cache::InstrumentLookupError, testing::wait_until_async};
+use nautilus_common::{
+    cache::InstrumentLookupError, messages::DataEvent, testing::wait_until_async,
+};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data, InstrumentStatus},
     enums::{
         AvgPxReconciliation, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TriggerType,
@@ -71,6 +76,8 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
+#[cfg(feature = "python")]
+use pyo3::{prelude::*, types::PyDict};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -450,7 +457,7 @@ struct TestServerState {
     // (endpoint, settle_coin)
     settle_coin_queries: SettleCoinQueries,
     realtime_requests: Arc<tokio::sync::Mutex<usize>>,
-    history_requests: Arc<tokio::sync::Mutex<usize>>,
+    history_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     position_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     order_submissions: Arc<tokio::sync::Mutex<Vec<CapturedOrder>>>,
     batch_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -469,7 +476,7 @@ impl Default for TestServerState {
             wallet_balance_requests: Arc::new(tokio::sync::Mutex::new(0)),
             settle_coin_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             realtime_requests: Arc::new(tokio::sync::Mutex::new(0)),
-            history_requests: Arc::new(tokio::sync::Mutex::new(0)),
+            history_queries: Arc::default(),
             position_queries: Arc::default(),
             order_submissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             batch_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -1301,7 +1308,7 @@ async fn handle_get_orders_realtime(
 
 #[allow(dead_code)]
 async fn handle_get_orders_history_reconciliation(
-    query: Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
     State(state): State<TestServerState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -1364,11 +1371,6 @@ async fn handle_get_orders_history_reconciliation(
         queries.push(("history".to_string(), settle_coin.clone()));
     }
 
-    {
-        let mut count = state.history_requests.lock().await;
-        *count += 1;
-    }
-
     let mut orders = load_test_data("http_get_orders_history_with_duplicate.json");
 
     // Make order IDs unique per settle coin for regression testing
@@ -1399,6 +1401,7 @@ async fn handle_get_orders_history_reconciliation(
         array.truncate(limit);
     }
 
+    state.history_queries.lock().await.push(query);
     Json(orders).into_response()
 }
 
@@ -1451,47 +1454,188 @@ async fn start_test_server()
 #[case::orderbook_snapshot(RequiredInstrumentCachePath::OrderbookSnapshot)]
 #[case::bars(RequiredInstrumentCachePath::Bars)]
 #[tokio::test]
-async fn test_public_market_data_request_missing_cached_instrument_returns_lookup_error(
+async fn test_public_market_data_request_requires_exact_cached_instrument(
     #[case] path: RequiredInstrumentCachePath,
+    #[values("missing", "foreign_cache", "foreign_request", "wrong_product")] request_case: &str,
 ) {
-    let client = BybitHttpClient::new(
-        Some("http://127.0.0.1:9".to_string()),
-        1,
-        0,
-        1,
-        1,
-        5_000,
-        None,
-    )
-    .unwrap();
-    let instrument_id = InstrumentId::new(Symbol::from("BTCUSDT-LINEAR"), *BYBIT_VENUE);
+    let (addr, _state) = start_test_server().await.unwrap();
+    let client =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let bybit_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let foreign_id = InstrumentId::from("BTCUSDT-LINEAR.OTHER");
+
+    if request_case != "missing" {
+        let mut instruments = client
+            .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+            .await
+            .unwrap();
+
+        let InstrumentAny::CryptoPerpetual(instrument) = &mut instruments[0] else {
+            panic!("expected a perpetual fixture");
+        };
+
+        assert_eq!(instrument.id(), bybit_id);
+
+        if request_case != "wrong_product" {
+            instrument.id = foreign_id;
+        }
+
+        client.cache_instruments(&instruments);
+    }
+
+    let instrument_id = if request_case == "foreign_request" {
+        foreign_id
+    } else {
+        bybit_id
+    };
+
+    let product = if request_case == "wrong_product" {
+        BybitProductType::Spot
+    } else {
+        BybitProductType::Linear
+    };
 
     let result = match path {
         RequiredInstrumentCachePath::Trades => client
-            .request_trades(BybitProductType::Linear, instrument_id, None)
+            .request_trades(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::FundingRates => client
-            .request_funding_rates(BybitProductType::Linear, instrument_id, None, None, None)
+            .request_funding_rates(product, instrument_id, None, None, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::OrderbookSnapshot => client
-            .request_orderbook_snapshot(BybitProductType::Linear, instrument_id, None)
+            .request_orderbook_snapshot(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::Bars => {
-            let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+            let bar_type =
+                BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
             client
-                .request_bars(BybitProductType::Linear, bar_type, None, None, None, true)
+                .request_bars(product, bar_type, None, None, Some(1), true)
                 .await
                 .map(|_| ())
         }
     };
 
-    assert_eq!(
-        result.unwrap_err().to_string(),
+    let expected = if request_case == "wrong_product" {
+        "Bybit instrument BTCUSDT-LINEAR.BYBIT does not match requested category 'spot'".to_string()
+    } else {
         InstrumentLookupError::not_found(instrument_id).to_string()
-    );
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+}
+
+#[rstest]
+#[case::spot(
+    BybitProductType::Spot,
+    "spot",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(200), Some(200)),
+        (Some(201), Some(201)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::linear(
+    BybitProductType::Linear,
+    "linear",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "inverse",
+    "BTCUSD",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::option(
+    BybitProductType::Option,
+    "option",
+    "ETH-26JUN26-16000-P",
+    &[(None, None), (Some(25), Some(25)), (Some(26), Some(25))]
+)]
+#[tokio::test]
+async fn test_request_orderbook_snapshot_depth_limits(
+    #[case] product_type: BybitProductType,
+    #[case] category: &'static str,
+    #[case] symbol: &'static str,
+    #[case] limits: &[(Option<u32>, Option<u32>)],
+) {
+    let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let app = Router::new()
+        .route("/v5/market/instruments-info", get(handle_get_instruments))
+        .route(
+            "/v5/market/orderbook",
+            get({
+                let queries = queries.clone();
+                move |method: Method, Query(params): Query<HashMap<String, String>>| {
+                    let queries = queries.clone();
+                    async move {
+                        queries.lock().await.push((method, params));
+                        StatusCode::BAD_REQUEST
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 5, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = client
+        .request_instruments(product_type, Some(symbol.to_string()), None)
+        .await
+        .unwrap();
+    let instrument_id = instruments
+        .iter()
+        .find(|instrument| instrument.raw_symbol().as_str() == symbol)
+        .unwrap()
+        .id();
+
+    let mut expected = Vec::new();
+
+    for &(limit, expected_limit) in limits {
+        let error = client
+            .request_orderbook_snapshot(product_type, instrument_id, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<BybitHttpError>(),
+            Some(BybitHttpError::UnexpectedStatus { status: 400, .. })
+        ));
+
+        let mut params = HashMap::from([
+            ("category".to_string(), category.to_string()),
+            ("symbol".to_string(), symbol.to_string()),
+        ]);
+
+        if let Some(expected_limit) = expected_limit {
+            params.insert("limit".to_string(), expected_limit.to_string());
+        }
+
+        expected.push((Method::GET, params));
+    }
+
+    server.abort();
+    assert_eq!(*queries.lock().await, expected);
 }
 
 #[rstest]
@@ -2095,6 +2239,107 @@ async fn test_instrument_statuses_preserve_market_actions(
     server.abort();
 
     assert_eq!(statuses, [(id, expected)].into_iter().collect());
+}
+
+#[rstest]
+#[case::linear(
+    BybitProductType::Linear,
+    "BTC-29DEC23",
+    "LinearFutures",
+    "BTC-29DEC23-LINEAR.BYBIT"
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "BTCUSDZ23",
+    "InverseFutures",
+    "BTCUSDZ23-INVERSE.BYBIT"
+)]
+#[tokio::test]
+async fn test_pending_open_future_emits_pre_open_then_trading(
+    #[case] product_type: BybitProductType,
+    #[case] symbol: &str,
+    #[case] contract_type: &str,
+    #[case] instrument_id: &str,
+) {
+    let mut response = load_test_data(&format!(
+        "http_get_instruments_{}.json",
+        product_type.as_str(),
+    ));
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let definition = &mut response["result"]["list"][0];
+    definition["symbol"] = json!(symbol);
+    definition["contractType"] = json!(contract_type);
+    definition["deliveryTime"] = json!("1703836800000");
+
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new().route(
+        "/v5/market/instruments-info",
+        get(move || {
+            let mut response = response.clone();
+            let request = requests.fetch_add(1, Ordering::Relaxed);
+            response["result"]["list"][0]["status"] = json!(["PendingOpen", "Trading"][request]);
+            async move { Json(response) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 60, 0, 1000, 10_000, 5_000, None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = tx.into();
+    let mut cached_statuses = AHashMap::new();
+    let id = InstrumentId::from(instrument_id);
+    let ts_event = UnixNanos::from(1);
+    let ts_init = UnixNanos::from(2);
+
+    for (action, is_trading) in [
+        (MarketStatusAction::PreOpen, false),
+        (MarketStatusAction::Trading, true),
+    ] {
+        let statuses = client
+            .request_instrument_statuses(product_type)
+            .await
+            .unwrap();
+        diff_and_emit_statuses(
+            &statuses,
+            &mut cached_statuses,
+            None,
+            &sender,
+            ts_event,
+            ts_init,
+        );
+
+        let DataEvent::Data(Data::InstrumentStatus(status)) = rx.try_recv().unwrap() else {
+            panic!("Expected instrument status event");
+        };
+
+        let expected = InstrumentStatus::new(
+            id,
+            action,
+            ts_event,
+            ts_init,
+            None,
+            None,
+            Some(is_trading),
+            None,
+            None,
+        );
+
+        assert_eq!(status, expected);
+        assert_eq!(cached_statuses, [(id, action)].into_iter().collect());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    server.abort();
 }
 
 #[rstest]
@@ -3887,8 +4132,18 @@ async fn test_unscoped_spot_position_reports_fail_without_wallet_request() {
 }
 
 #[rstest]
+#[case::retained(None, Some(1), 10, true)]
+#[case::outside_terminal_retention(None, Some(24), 10, false)]
+#[case::zero_limit(None, Some(24), 0, true)]
+#[case::end_without_start(None, None, 10, false)]
+#[case::zero_limit_without_start(Some("ETHUSDT.BYBIT"), None, 0, true)]
 #[tokio::test]
-async fn test_request_order_status_reports_with_time_filtering() {
+async fn test_request_order_status_reports_with_time_filtering(
+    #[case] instrument_id: Option<&str>,
+    #[case] lookback_hours: Option<i64>,
+    #[case] limit: u32,
+    #[case] complete: bool,
+) {
     let (addr, state) = start_reconciliation_test_server().await.unwrap();
     let base_url = format!("http://{addr}");
 
@@ -3915,30 +4170,59 @@ async fn test_request_order_status_reports_with_time_filtering() {
     }
 
     let account_id = AccountId::from("BYBIT-UNIFIED");
-    let start_time = Timestamp::now() - jiff::SignedDuration::from_hours(24 * (7));
     let end_time = Timestamp::now();
+    let start_time = lookback_hours.map(|hours| end_time - jiff::SignedDuration::from_hours(hours));
 
-    let _reports = client
+    let result = client
         .request_order_status_reports(
             account_id,
             BybitProductType::Linear,
-            None,
+            instrument_id.map(InstrumentId::from),
             false, // Query history
-            Some(start_time),
+            start_time,
             Some(end_time),
-            Some(10),
+            Some(limit),
         )
-        .await
-        .unwrap();
+        .await;
 
-    // The history endpoint should have been called with startTime and endTime
     let queries = state.settle_coin_queries.lock().await;
 
-    // Should have called history endpoint for each settle coin (USDT, USDC)
-    assert!(
-        queries.len() >= 2,
-        "Should have called history endpoint at least twice (one per settle coin)"
-    );
+    if limit == 0 {
+        assert_eq!(result.unwrap(), vec![]);
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if start_time.is_none() {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "full order history requests with an end time require a start time"
+        );
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if complete {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "requested order history reaches Bybit's 24-hour terminal-order retention"
+        );
+    }
+
+    let history_queries = state.history_queries.lock().await;
+    let start_ms = start_time.unwrap().as_millisecond().to_string();
+    let end_ms = end_time.as_millisecond().to_string();
+    let mut settle_coins = HashSet::new();
+
+    for query in history_queries.iter() {
+        assert_eq!(query.get("startTime"), Some(&start_ms));
+        assert_eq!(query.get("endTime"), Some(&end_ms));
+        settle_coins.insert(query["settleCoin"].as_str());
+    }
+
+    assert_eq!(settle_coins, HashSet::from(["USDT", "USDC"]));
 }
 
 /// Handler that returns only a partial bar on first page, then closed bars on second page.
@@ -5434,6 +5718,14 @@ async fn user_handle_sub_apikeys(
     Json(load_test_data("http_get_user_sub_apikeys.json")).into_response()
 }
 
+async fn user_handle_query_api(headers: axum::http::HeaderMap) -> Response {
+    if let Some(r) = require_bybit_auth(&headers) {
+        return r;
+    }
+
+    Json(load_test_data("http_get_user_query_api.json")).into_response()
+}
+
 async fn user_handle_update_sub_api(
     State(cap): State<UserApiCapture>,
     headers: axum::http::HeaderMap,
@@ -5458,10 +5750,17 @@ async fn user_handle_update_master_api(
         return r;
     }
 
-    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-        *cap.last_body.lock().await = Some(value);
-    }
-    Json(load_test_data("http_post_user_update_master_api.json")).into_response()
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let response = if value["readOnly"] == 1
+        && value["permissions"]["Compliance"] == json!(["ComplianceAppeal"])
+    {
+        "http_post_user_update_master_api_permission_denied.json"
+    } else {
+        "http_post_user_update_master_api.json"
+    };
+
+    *cap.last_body.lock().await = Some(value);
+    Json(load_test_data(response)).into_response()
 }
 
 fn create_user_api_router(cap: UserApiCapture) -> Router {
@@ -5473,6 +5772,7 @@ fn create_user_api_router(cap: UserApiCapture) -> Router {
             get(user_handle_escrow_sub_members),
         )
         .route("/v5/user/sub-apikeys", get(user_handle_sub_apikeys))
+        .route("/v5/user/query-api", get(user_handle_query_api))
         .route("/v5/user/update-sub-api", post(user_handle_update_sub_api))
         .route("/v5/user/update-api", post(user_handle_update_master_api))
         // Exposed so the readiness probe can reach a known endpoint.
@@ -5675,17 +5975,85 @@ async fn test_update_sub_api_key_serializes_permissions_pascal_case() {
     client.update_sub_api_key(&params).await.unwrap();
 
     let body = cap.last_body.lock().await.clone().expect("body captured");
-    let perms = body
-        .get("permissions")
-        .and_then(Value::as_object)
-        .expect("permissions object");
-    // Permission keys must be serialized in PascalCase and must contain only
-    // the buckets that were explicitly set on the builder.
-    assert!(perms.contains_key("Spot"));
-    assert!(perms.contains_key("Wallet"));
-    assert!(
-        !perms.contains_key("ContractTrade"),
-        "unset permission keys must be skipped: {body}"
+    assert_eq!(
+        body["permissions"],
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"]}),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_retains_compliance_from_key_info() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdate, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let response = client.get_account_details().await.unwrap();
+    let current = response.result.permissions;
+
+    let permissions = BybitApiKeyPermissionUpdate {
+        wallet: Some(current.wallet),
+        options: Some(vec!["OptionsTrade".to_string()]),
+        compliance: current.compliance,
+        ..Default::default()
+    };
+
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let response = client.update_master_api_key(&params).await.unwrap();
+    let body = cap.last_body.lock().await.clone().unwrap();
+    let updated = response.result.permissions;
+
+    assert!(current.options.is_empty());
+    assert_eq!(
+        body,
+        json!({"permissions": {
+            "Wallet": ["AccountTransfer", "SubMemberTransfer"],
+            "Options": ["OptionsTrade"],
+            "Compliance": ["ComplianceAppeal"],
+        }}),
+    );
+    assert_eq!(updated.options, vec!["OptionsTrade"]);
+    assert_eq!(
+        updated.compliance,
+        Some(vec!["ComplianceAppeal".to_string()])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_reports_permission_denied() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdateBuilder, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let permissions = BybitApiKeyPermissionUpdateBuilder::default()
+        .compliance(vec!["ComplianceAppeal".to_string()])
+        .build()
+        .unwrap();
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .read_only(true)
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let error = client.update_master_api_key(&params).await.unwrap_err();
+    let body = cap.last_body.lock().await.clone().unwrap();
+
+    assert!(matches!(
+        error,
+        BybitHttpError::BybitError { error_code: 10005, message } if message == "Permission denied"
+    ));
+    assert_eq!(
+        body,
+        json!({"readOnly": 1, "permissions": {"Compliance": ["ComplianceAppeal"]}}),
     );
 }
 
@@ -6848,5 +7216,320 @@ async fn test_state_changing_http_commands_are_sent_once() {
     assert!(
         counts.get("/v5/market/time").copied().unwrap_or(0) > 1,
         "a read must still retry, counts={counts:?}"
+    );
+}
+
+/// The `nextPageCursor` of `http_get_transaction_log.json`, already percent-encoded by Bybit.
+const TRANSACTION_LOG_CURSOR: &str = "1001%3A1%2C1001%3A1";
+
+#[derive(Clone, Default)]
+struct TransactionLogServerState {
+    queries: Arc<tokio::sync::Mutex<Vec<String>>>,
+    repeat_cursor: Arc<AtomicBool>,
+    echo_first_cursor: Arc<AtomicBool>,
+    lowercase_cursor: Arc<AtomicBool>,
+}
+
+impl TransactionLogServerState {
+    /// The cursor this server issues on its first page.
+    fn issued_cursor(&self) -> String {
+        if self.lowercase_cursor.load(Ordering::Relaxed) {
+            TRANSACTION_LOG_CURSOR.to_lowercase()
+        } else {
+            TRANSACTION_LOG_CURSOR.to_string()
+        }
+    }
+}
+
+async fn handle_transaction_log(
+    State(state): State<TransactionLogServerState>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(r) = require_bybit_auth(&headers) {
+        return r;
+    }
+    let query = uri.query().unwrap_or_default().to_string();
+    let request_count = {
+        let mut queries = state.queries.lock().await;
+        queries.push(query.clone());
+        queries.len()
+    };
+    let has_cursor = query.contains("cursor=");
+    if has_cursor && !query.contains(&format!("cursor={}", state.issued_cursor())) {
+        // The token must go on the wire exactly as issued; any other form names no page
+        return Json(json!({
+            "retCode": 10001,
+            "retMsg": "params error: cursor",
+            "result": {},
+            "retExtInfo": {},
+            "time": 1_765_451_500_000_i64
+        }))
+        .into_response();
+    }
+    let serve_first_page = !has_cursor
+        || state.repeat_cursor.load(Ordering::Relaxed)
+        || (state.echo_first_cursor.load(Ordering::Relaxed) && request_count == 1);
+
+    if serve_first_page {
+        let mut first_page = load_test_data("http_get_transaction_log.json");
+        first_page["result"]["nextPageCursor"] = json!(state.issued_cursor());
+        return Json(first_page).into_response();
+    }
+
+    Json(load_test_data("http_get_transaction_log_last_page.json")).into_response()
+}
+
+async fn start_transaction_log_server() -> (SocketAddr, TransactionLogServerState) {
+    let state = TransactionLogServerState::default();
+    let router = Router::new()
+        .route("/v5/market/time", get(handle_get_server_time))
+        .route("/v5/account/transaction-log", get(handle_transaction_log))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    wait_for_server(addr, "/v5/market/time").await;
+    (addr, state)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_walks_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .account_type(BybitAccountType::Unified)
+        .category(BybitProductType::Linear)
+        .currency("USDT".to_string())
+        .start_time(1_765_396_800_000)
+        .end_time(1_765_452_000_000)
+        .limit(3)
+        .build()
+        .unwrap();
+    let entries = client.fetch_all_transaction_log(&params).await.unwrap();
+
+    let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "2b6e1a20-0000-4000-8000-000000000003",
+            "2b6e1a20-0000-4000-8000-000000000002",
+            "2b6e1a20-0000-4000-8000-000000000001",
+            "2b6e1a20-0000-4000-8000-000000000001",
+            "2b6e1a20-0000-4000-8000-00000000000b",
+            "2b6e1a20-0000-4000-8000-00000000000a",
+        ]
+    );
+    // Newest first across both pages, each with the type and signed change Bybit reported
+    let movements: Vec<_> = entries
+        .iter()
+        .map(|e| (e.transaction_type.as_str(), e.change))
+        .collect();
+    assert_eq!(
+        movements,
+        [
+            ("TRANSFER_IN", Some(dec!(100))),
+            ("TRADE", Some(dec!(-1.4925))),
+            ("SETTLEMENT", Some(dec!(0.01234567))),
+            ("SETTLEMENT", Some(dec!(-0.0025))),
+            ("TRANSFER_OUT", Some(dec!(-24.9975))),
+            ("TRANSFER_IN", Some(dec!(10025))),
+        ]
+    );
+    // Funding received on the first page, paid on the second
+    assert_eq!(entries[2].funding, Some(dec!(0.01234567)));
+    assert_eq!(entries[3].funding, Some(dec!(-0.0025)));
+    // Each balance is the older balance plus the entry's change, across the page boundary
+    for pair in entries.windows(2) {
+        let (newer, older) = (&pair[0], &pair[1]);
+        assert_eq!(
+            newer.cash_balance,
+            Some(older.cash_balance.unwrap() + newer.change.unwrap()),
+            "{} at {}",
+            newer.transaction_type,
+            newer.transaction_time,
+        );
+    }
+    assert_eq!(entries[5].cash_balance, Some(dec!(10025)));
+
+    let log = state.queries.lock().await.clone();
+    assert_eq!(log.len(), 2, "expected exactly two page requests: {log:?}");
+    for query in &log {
+        for filter in [
+            "accountType=UNIFIED",
+            "category=linear",
+            "currency=USDT",
+            "startTime=1765396800000",
+            "endTime=1765452000000",
+            "limit=3",
+        ] {
+            assert!(query.contains(filter), "{filter} lost: {log:?}");
+        }
+    }
+    assert!(
+        !log[0].contains("cursor="),
+        "first page must not carry a cursor: {log:?}"
+    );
+    assert!(
+        log[1].contains(&format!("cursor={TRANSACTION_LOG_CURSOR}")),
+        "second page must carry the cursor as Bybit returned it: {log:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_rejects_echo_of_starting_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.echo_first_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .cursor(TRANSACTION_LOG_CURSOR.to_string())
+        .build()
+        .unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("did not advance"), "{err}");
+    assert_eq!(state.queries.lock().await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_refuses_a_cursor_it_would_alter() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.lowercase_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default().build().unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("page cursor"), "{err}");
+    let log = state.queries.lock().await.clone();
+    assert_eq!(
+        log.len(),
+        1,
+        "no request may carry a rewritten cursor: {log:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_refuses_an_equivalent_of_the_starting_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.echo_first_cursor.store(true, Ordering::Relaxed);
+    state.lowercase_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    // The seed differs from the issued token only in escape case: both name the same page
+    let params = BybitTransactionLogParamsBuilder::default()
+        .cursor(TRANSACTION_LOG_CURSOR.to_lowercase())
+        .build()
+        .unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state.queries.lock().await.len(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_rejects_repeated_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.repeat_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default().build().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.fetch_all_transaction_log(&params),
+    )
+    .await
+    .expect("pagination did not stop on a repeated cursor");
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("did not advance"), "{err}");
+    assert_eq!(state.queries.lock().await.len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_transaction_log_returns_every_page() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .currency("USDT".to_string())
+        .build()
+        .unwrap();
+    let entries = client.request_transaction_log(&params).await.unwrap();
+
+    assert_eq!(entries.len(), 6);
+    assert!(entries.iter().all(|e| e.currency == "USDT"));
+    let log = state.queries.lock().await.clone();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|q| q.contains("currency=USDT")), "{log:?}");
+}
+
+#[cfg(feature = "python")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_request_transaction_log() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_test_client(format!("http://{addr}"));
+
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item("account_type", BybitAccountType::Unified)
+            .unwrap();
+        globals
+            .set_item("product_type", BybitProductType::Linear)
+            .unwrap();
+        py.run(
+            c"import asyncio
+from decimal import Decimal
+
+async def check():
+    entries = await asyncio.wait_for(
+        client.request_transaction_log(
+            account_type=account_type,
+            product_type=product_type,
+            currency='USDT',
+            base_coin='ETH',
+            transaction_type='SETTLEMENT',
+            start=1765396800000,
+            end=1765452000000,
+            limit=3,
+        ),
+        timeout=5,
+    )
+    assert all(isinstance(entry.change, Decimal) for entry in entries)
+    assert [entry.change for entry in entries] == [
+        Decimal(value) for value in ('100', '-1.4925', '0.01234567', '-0.0025', '-24.9975', '10025')
+    ]
+
+asyncio.run(check())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+
+    let query = "accountType=UNIFIED&category=linear&currency=USDT&baseCoin=ETH&type=SETTLEMENT&startTime=1765396800000&endTime=1765452000000&limit=3";
+    let log = state.queries.lock().await;
+    assert_eq!(
+        *log,
+        [
+            query.to_string(),
+            format!("{query}&cursor={TRANSACTION_LOG_CURSOR}")
+        ]
     );
 }

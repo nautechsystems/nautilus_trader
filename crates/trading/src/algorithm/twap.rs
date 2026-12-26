@@ -13,22 +13,20 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Time-Weighted Average Price (TWAP) execution algorithm.
+//! Time-weighted average price (TWAP) execution spreads a market order across
+//! regular intervals to reduce market impact.
 //!
-//! The TWAP algorithm executes orders by evenly spreading them over a specified
-//! time horizon at regular intervals. This helps reduce market impact by avoiding
-//! concentration of trade size at any given time.
+//! TWAP submits the first slice immediately and uses the original order for the
+//! final slice. A rounding remainder forms an extra final slice unless it falls
+//! below the instrument minimum, in which case it joins the last regular slice.
 //!
-//! # Parameters
+//! TWAP requires two strings in `exec_algorithm_params`. Both must represent
+//! positive, finite numbers of seconds. The execution horizon (`horizon_secs`)
+//! must be at least the time between submissions (`interval_secs`).
 //!
-//! Orders submitted to this algorithm must include `exec_algorithm_params` with:
-//! - `horizon_secs`: Total execution horizon in seconds.
-//! - `interval_secs`: Interval between child orders in seconds.
-//!
-//! # Example
-//!
-//! An order with `horizon_secs=60` and `interval_secs=10` will spawn 6 child
-//! orders over 60 seconds, one every 10 seconds.
+//! For example, `horizon_secs="60"` and `interval_secs="10"` give six regular
+//! slices, ten seconds apart. If a regular slice would be too small, TWAP submits
+//! the whole order immediately.
 
 use std::time::Duration;
 
@@ -51,6 +49,7 @@ use ustr::Ustr;
 
 use super::{
     ExecutionAlgorithm, ExecutionAlgorithmConfig, ExecutionAlgorithmCore, ExecutionAlgorithmNative,
+    reset_state_if_needed,
 };
 use crate::nautilus_execution_algorithm;
 
@@ -114,6 +113,28 @@ impl DataActor for TwapAlgorithm {
 }
 
 nautilus_execution_algorithm!(TwapAlgorithm, {
+    fn check_shutdown(&self) -> anyhow::Result<()> {
+        if self.scheduled_orders.is_empty() {
+            return Ok(());
+        }
+
+        let cache = self.core.try_cache_ref()?;
+        let mut pending = Vec::new();
+        for (id, schedule) in &self.scheduled_orders {
+            if !schedule.remaining_sizes.is_empty()
+                && !cache.order(id).is_some_and(|order| order.is_closed())
+            {
+                let remaining: Quantity = schedule.remaining_sizes.iter().sum();
+                pending.push(format!("{id} remaining quantity={remaining}"));
+            }
+        }
+        if !pending.is_empty() {
+            pending.sort_unstable();
+            anyhow::bail!("Unfinished TWAP schedules: {}", pending.join(", "));
+        }
+        Ok(())
+    }
+
     fn on_order(&mut self, order: OrderAny) -> anyhow::Result<()> {
         let primary_id = order.client_order_id();
 
@@ -317,8 +338,7 @@ nautilus_execution_algorithm!(TwapAlgorithm, {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.unsubscribe_all_strategy_events();
-        ExecutionAlgorithmNative::exec_algorithm_core_mut(self).reset();
+        reset_state_if_needed(self);
         self.scheduled_orders.clear();
         Ok(())
     }
@@ -623,7 +643,7 @@ mod tests {
     use nautilus_common::{
         cache::Cache,
         clock::{Clock, VirtualClock},
-        component::Component,
+        component::{Component, ComponentAccessError},
         enums::ComponentTrigger,
         messages::execution::{ModifyOrder, SubmitOrder, TradingCommand},
         msgbus::{self, MessagingSwitchboard, TypedHandler},
@@ -1155,8 +1175,12 @@ mod tests {
     #[rstest]
     fn test_twap_reset_clears_scheduled_sizes() {
         let mut algo = create_twap_algorithm();
+        let primary_id = ClientOrderId::new("O-001");
+        let strategy_id = StrategyId::from("STRAT-001");
+        let _ = algo.core.spawn_client_order_id(&primary_id);
+        algo.subscribe_to_strategy_events(strategy_id);
         algo.scheduled_orders.insert(
-            ClientOrderId::new("O-001"),
+            primary_id,
             TwapSchedule {
                 remaining_sizes: vec![Quantity::from("1.0")],
                 interval: Duration::from_secs(1),
@@ -1178,6 +1202,8 @@ mod tests {
         DataActor::on_reset(&mut algo).unwrap();
 
         assert!(algo.scheduled_orders.is_empty());
+        assert_eq!(algo.core.spawn_sequence(&primary_id), None);
+        assert!(!algo.core.is_strategy_subscribed(&strategy_id));
     }
 
     #[rstest]
@@ -2004,6 +2030,25 @@ mod tests {
         let primary_id = order.client_order_id();
 
         algo.on_order(order).unwrap();
+
+        let cache = algo.core.cache_rc();
+        let borrow = cache.borrow_mut();
+        assert_eq!(
+            algo.check_shutdown()
+                .unwrap_err()
+                .downcast::<ComponentAccessError>()
+                .unwrap(),
+            ComponentAccessError::ReadConflict {
+                resource: "cache",
+                operation: "cache_ref"
+            }
+        );
+        drop(borrow);
+
+        assert_eq!(
+            algo.check_shutdown().unwrap_err().to_string(),
+            format!("Unfinished TWAP schedules: {primary_id} remaining quantity=0.667")
+        );
 
         // Verify timer is set
         assert!(

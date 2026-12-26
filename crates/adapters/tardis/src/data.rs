@@ -83,7 +83,7 @@ use crate::{
 pub struct TardisDataClient {
     client_id: ClientId,
     config: TardisDataClientConfig,
-    is_connected: Arc<AtomicBool>,
+    stream_active: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -110,7 +110,7 @@ impl TardisDataClient {
         Ok(Self {
             client_id,
             config,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            stream_active: Arc::new(AtomicBool::new(false)),
             cancellation_token: tasks.cancellation_token(),
             tasks,
             data_sender,
@@ -174,7 +174,7 @@ impl TardisDataClient {
     ) -> anyhow::Result<()> {
         let sender = self.data_sender.clone();
         let cancel = self.cancellation_token.clone();
-        let connected = self.is_connected.clone();
+        let stream_active = self.stream_active.clone();
 
         let future = async move {
             let mut reconnect_delay = Duration::from_secs(WS_INITIAL_RECONNECT_DELAY_SECS);
@@ -192,12 +192,12 @@ impl TardisDataClient {
             .await;
 
             if !should_reconnect || !is_stream_mode || cancel.is_cancelled() {
-                connected.store(false, Ordering::Release);
+                stream_active.store(false, Ordering::Release);
                 return;
             }
 
             // Mark disconnected while reconnecting so health checks see the outage
-            connected.store(false, Ordering::Release);
+            stream_active.store(false, Ordering::Release);
 
             // Reconnection loop (stream mode only)
             loop {
@@ -240,7 +240,7 @@ impl TardisDataClient {
                 match ws_result {
                     Ok((ws_stream, _)) => {
                         log::info!("Reconnected to Tardis Machine");
-                        connected.store(true, Ordering::Release);
+                        stream_active.store(true, Ordering::Release);
                         reconnect_delay = Duration::from_secs(WS_INITIAL_RECONNECT_DELAY_SECS);
 
                         let should_reconnect = Self::run_ws_session(
@@ -257,7 +257,7 @@ impl TardisDataClient {
                             break;
                         }
 
-                        connected.store(false, Ordering::Release);
+                        stream_active.store(false, Ordering::Release);
                     }
                     Err(_) => {
                         if cancel.is_cancelled() {
@@ -273,7 +273,7 @@ impl TardisDataClient {
                 }
             }
 
-            connected.store(false, Ordering::Release);
+            stream_active.store(false, Ordering::Release);
         };
 
         self.tasks
@@ -496,13 +496,13 @@ impl DataClient for TardisDataClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         log::info!("Stopping {}", self.client_id);
         self.tasks.begin_shutdown();
-        self.is_connected.store(false, Ordering::Release);
+        self.stream_active.store(false, Ordering::Release);
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
-        self.is_connected.store(false, Ordering::Release);
+        self.stream_active.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -511,7 +511,7 @@ impl DataClient for TardisDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.stream_active.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -629,7 +629,7 @@ impl DataClient for TardisDataClient {
 
         log::info!("Connected to Tardis Machine");
 
-        self.is_connected.store(true, Ordering::Release);
+        self.stream_active.store(true, Ordering::Release);
 
         if let Err(e) = self.spawn_ws_task(
             ws_stream,
@@ -639,7 +639,7 @@ impl DataClient for TardisDataClient {
             extract_bbo_as_quotes,
             is_stream_mode,
         ) {
-            self.is_connected.store(false, Ordering::Release);
+            self.stream_active.store(false, Ordering::Release);
             self.tasks.begin_shutdown();
 
             if let Err(teardown_error) = self
@@ -669,7 +669,7 @@ impl DataClient for TardisDataClient {
             log::info!("Disconnected: {}", self.client_id);
         }
 
-        self.is_connected.store(false, Ordering::Release);
+        self.stream_active.store(false, Ordering::Release);
 
         tasks_result
     }
@@ -827,12 +827,9 @@ mod tests {
     }
 
     #[rstest]
+    #[case("Real-time streaming is not supported for exchange coinflex", false)]
     #[case(
-        "Error: Real-time streaming is not supported for exchange bitmex",
-        false
-    )]
-    #[case(
-        "Error: Real-time streaming is not supported for exchange coinflex",
+        "Error: Real-time streaming is not supported for exchange serum",
         false
     )]
     #[case("Too many subsequent errors when connecting to deribit WS API", true)]
@@ -889,7 +886,7 @@ mod tests {
             websocket
                 .close(Some(tungstenite::protocol::CloseFrame {
                     code: tungstenite::protocol::frame::coding::CloseCode::Error,
-                    reason: "Error: Real-time streaming is not supported for exchange bitmex"
+                    reason: "Error: Real-time streaming is not supported for exchange coinflex"
                         .into(),
                 }))
                 .await
@@ -901,7 +898,7 @@ mod tests {
         let (websocket, _) = connect_async(&url).await.unwrap();
         let client =
             TardisDataClient::new(*TARDIS_CLIENT_ID, TardisDataClientConfig::default()).unwrap();
-        client.is_connected.store(true, Ordering::Release);
+        client.stream_active.store(true, Ordering::Release);
         client
             .spawn_ws_task(
                 websocket,
@@ -1007,7 +1004,7 @@ mod tests {
 
         let mut client =
             TardisDataClient::new(*TARDIS_CLIENT_ID, TardisDataClientConfig::default()).unwrap();
-        client.is_connected.store(true, Ordering::Release);
+        client.stream_active.store(true, Ordering::Release);
 
         client.stop().unwrap();
 
@@ -1020,7 +1017,7 @@ mod tests {
 
         let mut client =
             TardisDataClient::new(*TARDIS_CLIENT_ID, TardisDataClientConfig::default()).unwrap();
-        client.is_connected.store(true, Ordering::Release);
+        client.stream_active.store(true, Ordering::Release);
 
         client.reset().unwrap();
 

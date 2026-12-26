@@ -312,6 +312,7 @@ async fn serve_unsubscribe_peer(
             Message::Text(text) => {
                 let payload: Value = serde_json::from_str(&text).unwrap();
                 let unsubscribe = payload["op"] == "unsubscribe";
+
                 for arg in payload["args"].as_array().unwrap() {
                     let response = subscription_acknowledgment(
                         payload["op"].as_str().unwrap(),

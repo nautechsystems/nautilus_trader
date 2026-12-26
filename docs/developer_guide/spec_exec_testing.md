@@ -19,6 +19,12 @@ options, actions, and flags it supports.
 
 ## Prerequisites
 
+:::warning[Verify the venue environment before running]
+`ExecTester` sends orders by default. The setup below bypasses the risk engine. Setting
+`Environment.SANDBOX` on the node does not select a venue testnet. Configure both adapter clients
+explicitly and verify their endpoints, credentials, and account before you run the node.
+:::
+
 Before running execution tests:
 
 - Demo/testnet account with valid API credentials (preferred, not required).
@@ -33,8 +39,18 @@ Before running execution tests:
 
 **Python node setup**:
 
-Use `nautilus_trader.live.LiveNode`. Call `LiveNode.builder(...)` when you need to
-register adapter client factories before the node is built.
+Register both client factories on `LiveNode.builder(...)` before you build the node. Use the
+tester's `ClientId` value as the registration name for both clients. Custom Python clients
+require an explicit name. The tester uses the data client for instruments and market data.
+
+With native factories, `add_data_client(None, adapter_data_client_factory, data_client_config)`
+and `add_exec_client(None, adapter_exec_client_factory, exec_client_config)` use the factory
+names. If you specify a tester `client_id`, its value must match both resolved names.
+
+The setup uses `dry_run=True` to skip order submission, cancellation, and position closing.
+Apply each case's settings to the tester config before registering the strategy. For cases that
+require orders, verify the environment first, then set `dry_run=False` in Python or
+`.dry_run(false)` in Rust.
 
 ```python
 from nautilus_trader.common import Environment
@@ -48,7 +64,8 @@ node = (
     LiveNode.builder("TESTER-001", TraderId("TESTER-001"), Environment.SANDBOX)
     .with_risk_engine_config(LiveRiskEngineConfig(bypass=True))
     .with_exec_engine_config(LiveExecutionEngineConfig(reconciliation=True))
-    .add_exec_client(None, adapter_exec_client_factory, exec_client_config)
+    .add_data_client(client_id.value, adapter_data_client_factory, data_client_config)
+    .add_exec_client(client_id.value, adapter_exec_client_factory, exec_client_config)
     .build()
 )
 
@@ -56,9 +73,10 @@ tester_config = ExecTesterConfig(
     instrument_id=instrument_id,
     client_id=client_id,
     order_qty=order_qty,
+    dry_run=True,
 )
 node.add_builtin_strategy("ExecTester", tester_config)
-# Register remaining components, then start or run
+# Register remaining components, then call node.run() or await node.run_async()
 ```
 
 **Rust node setup** (reference: `crates/adapters/{adapter}/examples/node_exec_tester.rs`):
@@ -75,6 +93,7 @@ let tester_config = ExecTesterConfig::builder()
     .instrument_id(instrument_id)
     .client_id(client_id)
     .order_qty(order_qty)
+    .dry_run(true)
     .build()?;
 let tester = ExecTester::new(tester_config);
 node.add_strategy(tester)?;
@@ -103,10 +122,13 @@ seconds, milliseconds, or microseconds on any execution message as a failure.
 
 ## Basic smoke test
 
-A quick sanity check that can run at any time, for example after adapter changes or between
-development iterations. The tester opens a position with a market order on start, places a
-buy and sell post-only limit order, waits 30 seconds, then stops (cancelling open orders and
-closing the position).
+Use this check after adapter changes or between development iterations. `ExecTester` has no
+automatic stop timer. Stop the node manually or schedule a stop through the node handle.
+
+Before starting the node, set a deadline for startup, the opening fill, and both limit order
+acknowledgements. Allow time for connection and reconciliation. If an order fails, a client
+disconnects, or the deadline expires with any event missing, fail the test and stop the node
+immediately. Verify on the venue that no test orders or positions remain open, even on failure.
 
 **Python config**:
 
@@ -141,10 +163,13 @@ ExecTesterConfig::builder()
 
 **Expected behavior**:
 
-1. On start: market order fills, opening a position.
-2. Two limit orders placed at `tob_offset_ticks` away from best bid/ask (default 500 ticks).
-3. Strategy idles for 30 seconds. Check logs for errors, rejected orders, or disconnections.
-4. On stop: open limit orders cancelled, position closed with a market order.
+1. The tester submits a market order on start to open a position.
+1. On a quote, the tester places post-only limit orders `tob_offset_ticks` (default 500 ticks)
+   below the best bid and above the best ask. The market order can fill before or after this step.
+1. Once the market order fills and the venue acknowledges both limit orders, observe the
+   strategy for 30 seconds. Check the logs for errors, rejected orders, or disconnections.
+1. Stop the node. Verify that the tester cancels the open limit orders and closes the position
+   with a market order.
 
 **Pass criteria**: No errors in logs, position opened and closed cleanly, and limit orders
 acknowledged by the venue.
@@ -584,8 +609,12 @@ ExecTesterConfig::builder()
 
 **Considerations**:
 
-- This test requires manual order creation or adapter-specific configuration, as the ExecTester's
-  default limit order placement uses GTC TIF.
+- Start with the [TC-E10](#tc-e10-limit-buy-gtc---submit-and-accept) buy-only config. To override
+  the default GTC time in force and cross the spread, set
+  `limit_time_in_force=TimeInForce.IOC` and `limit_aggressive=True` in Python, or
+  `.limit_time_in_force(TimeInForce::Ioc)` and `.limit_aggressive(true)` in Rust.
+  Choose `tob_offset_ticks` for the instrument. An aggressive buy adds this offset to the best ask.
+- Alternatively, omit `ExecTester` and submit the aggressive IOC limit buy manually through the adapter.
 - The venue cancels IOC orders that do not fill immediately.
 
 ### TC-E14: Limit IOC passive - no fill
@@ -1194,6 +1223,8 @@ ExecTesterConfig::builder()
 ExecTesterConfig(
     instrument_id=instrument_id,
     order_qty=Quantity.from_str("0.01"),
+    enable_limit_buys=False,
+    enable_limit_sells=False,
     enable_stop_buys=True,
     modify_stop_orders_to_maintain_offset=True,
 )
@@ -1210,6 +1241,8 @@ ExecTesterConfig::builder()
     .instrument_id(instrument_id)
     .client_id(client_id)
     .order_qty(Quantity::from("0.01"))
+    .enable_limit_buys(false)
+    .enable_limit_sells(false)
     .enable_stop_buys(true)
     .modify_stop_orders_to_maintain_offset(true)
     .build()?
@@ -1240,6 +1273,8 @@ ExecTesterConfig::builder()
 ExecTesterConfig(
     instrument_id=instrument_id,
     order_qty=Quantity.from_str("0.01"),
+    enable_limit_buys=False,
+    enable_limit_sells=False,
     enable_stop_buys=True,
     cancel_replace_stop_orders_to_maintain_offset=True,
 )
@@ -1256,6 +1291,8 @@ ExecTesterConfig::builder()
     .instrument_id(instrument_id)
     .client_id(client_id)
     .order_qty(Quantity::from("0.01"))
+    .enable_limit_buys(false)
+    .enable_limit_sells(false)
     .enable_stop_buys(true)
     .cancel_replace_stop_orders_to_maintain_offset(true)
     .build()?
@@ -1949,13 +1986,16 @@ TC-E88 and TC-E89 run offline as deterministic adapter unit or integration tests
 
 ### TC-E80: Open position on start
 
-| Field              | Value                                                                                              |
-| ------------------ | -------------------------------------------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected, instrument loaded, no existing position.                                        |
-| **Action**         | Strategy starts with `open_position_on_start_qty` set.                                             |
-| **Event sequence** | `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted` -> `OrderFilled`.                        |
-| **Pass criteria**  | Position opened on start. Market order submitted and filled before limit order maintenance begins. |
-| **Skip when**      | Adapter does not support market orders.                                                            |
+| Field              | Value                                                                       |
+| ------------------ | --------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, instrument loaded, no existing position.                 |
+| **Action**         | Strategy starts with `open_position_on_start_qty` set.                      |
+| **Event sequence** | `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted` -> `OrderFilled`. |
+| **Pass criteria**  | The tester submits the market order on start. Its fill opens the position.  |
+| **Skip when**      | Adapter does not support market orders.                                     |
+
+Disable both limit sides to isolate the opening order. If you enable them, the tester can
+maintain limit orders as soon as quotes arrive, before the market order fills.
 
 **Python config**:
 
@@ -1964,6 +2004,8 @@ ExecTesterConfig(
     instrument_id=instrument_id,
     order_qty=Quantity.from_str("0.01"),
     open_position_on_start_qty=Decimal("0.01"),
+    enable_limit_buys=False,
+    enable_limit_sells=False,
 )
 ```
 
@@ -1979,6 +2021,8 @@ ExecTesterConfig::builder()
     .client_id(client_id)
     .order_qty(Quantity::from("0.01"))
     .open_position_on_start_qty(Decimal::new(1, 2))
+    .enable_limit_buys(false)
+    .enable_limit_sells(false)
     .build()?
 ```
 
@@ -2007,13 +2051,24 @@ for cancellation scope.
 
 ### TC-E83: Unsubscribe on stop
 
-| Field              | Value                                                            |
-| ------------------ | ---------------------------------------------------------------- |
-| **Prerequisite**   | Active data subscriptions (quotes, trades, book).                |
-| **Action**         | Stop the strategy with `can_unsubscribe=True` (default).         |
-| **Event sequence** | Data subscriptions removed.                                      |
-| **Pass criteria**  | No further data events received after stop. Clean disconnection. |
-| **Skip when**      | Adapter does not support unsubscribe.                            |
+| Field              | Value                                                       |
+| ------------------ | ----------------------------------------------------------- |
+| **Prerequisite**   | The tester is the sole subscriber to each feed under test.  |
+| **Action**         | Stop the strategy with `can_unsubscribe=True` (default).    |
+| **Event sequence** | Data subscriptions removed.                                 |
+| **Pass criteria**  | The adapter removes each subscription before disconnecting. |
+| **Skip when**      | Adapter does not support unsubscribe.                       |
+
+Enable the quote, trade, and book feeds the adapter supports. Confirm each subscription is active.
+The engine can keep a shared feed open until the last subscriber leaves. Keep dry-run mode on so
+the tester unsubscribes without submitting orders, canceling orders, or closing positions.
+
+Stop the strategy while the client remains connected, for example with `Controller.stop_strategy`.
+For each feed, including the book when enabled, require a venue acknowledgement or adapter
+evidence that the subscription was removed. A log of the unsubscribe attempt alone is insufficient.
+Check that callbacks stop. A stopped strategy ignores incoming data even if the feed stays active,
+so callback silence alone cannot prove unsubscription. Then stop the node and verify that the
+client disconnects cleanly.
 
 **Python config**:
 
@@ -2021,6 +2076,10 @@ for cancellation scope.
 ExecTesterConfig(
     instrument_id=instrument_id,
     order_qty=Quantity.from_str("0.01"),
+    subscribe_book=True,
+    enable_limit_buys=False,
+    enable_limit_sells=False,
+    dry_run=True,
     can_unsubscribe=True,
 )
 ```
@@ -2036,23 +2095,32 @@ ExecTesterConfig::builder()
     .instrument_id(instrument_id)
     .client_id(client_id)
     .order_qty(Quantity::from("0.01"))
+    .subscribe_book(true)
+    .enable_limit_buys(false)
+    .enable_limit_sells(false)
+    .dry_run(true)
     .can_unsubscribe(true)
     .build()?
 ```
 
 ### TC-E84: Reconcile open orders
 
-| Field              | Value                                                                                                                           |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Prerequisite**   | One or more open limit orders on the venue from a prior session.                                                                |
-| **Action**         | Start the node with `reconciliation=True`.                                                                                      |
-| **Event sequence** | `OrderStatusReport` generated for each open order.                                                                              |
-| **Pass criteria**  | Each open order is loaded into the cache with correct `venue_order_id`, status=ACCEPTED, price, quantity, side, and order type. |
-| **Skip when**      | Never.                                                                                                                          |
+| Field              | Value                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | One or more open limit orders on the venue from a prior session.                                                 |
+| **Action**         | Start the node with `reconciliation=True`.                                                                       |
+| **Event sequence** | `OrderStatusReport` generated for each open order.                                                               |
+| **Pass criteria**  | Cached `venue_order_id`, status, price, quantity, side, and order type match current venue state for each order. |
+| **Skip when**      | Never.                                                                                                           |
 
 **Considerations**:
 
-- Leave limit orders open from a prior test session (do not cancel on stop).
+- To leave orders open with `ExecTester`, set `cancel_orders_on_stop=False` and
+  `close_positions_on_stop=False` in the prior session. Otherwise, a partial fill can trigger
+  a closing order on shutdown. Set `dry_run=True` for the reconciliation session.
+- Expect `ACCEPTED` for a resting unfilled order and `PARTIALLY_FILLED` for an order with a partial
+  fill and remaining open quantity. Verify the filled quantity against venue fills. If the
+  startup report predates a confirmed amendment, check the latest venue price and quantity.
 - Configure `external_order_instrument_ids` so strategy registration creates the active claim used
   to assign reconciled orders.
 - Verify that the reconciled order count matches the venue-reported count.

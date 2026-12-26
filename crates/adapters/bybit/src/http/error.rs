@@ -95,9 +95,19 @@ pub enum BybitHttpError {
     UnexpectedStatus { status: u16, body: String },
 }
 
+#[derive(Debug, Error)]
+#[error("Bybit Demo terminal order history is unavailable")]
+pub(crate) struct BybitDemoTerminalHistoryUnavailable;
+
 /// Error raised while submitting a Bybit order.
 #[derive(Debug, Error)]
 pub enum BybitSubmitOrderError {
+    /// Local validation failed before transmission.
+    #[error("{reason}")]
+    NotSent {
+        /// Local validation failure reason.
+        reason: String,
+    },
     /// Bybit accepted the request envelope, but did not return an order ID.
     #[error("No order_id in response")]
     MissingOrderId,

@@ -2672,11 +2672,17 @@ fn test_generic_query_quotes() {
 }
 
 #[rstest]
-fn test_generic_query_bars() {
+fn test_generic_query_bars(
+    #[values(AggregationSource::External, AggregationSource::Internal)] source: AggregationSource,
+) {
     let (_temp_dir, mut catalog) = create_temp_catalog();
 
-    // Create test data
-    let bars = vec![create_bar(1000), create_bar(2000)];
+    let mut bars = [create_bar(1000), create_bar(2000)];
+    for bar in &mut bars {
+        bar.bar_type = BarType::new(bar.bar_type.instrument_id(), bar.bar_type.spec(), source);
+        bar.ts_event = UnixNanos::from(bar.ts_init.as_u64() - 100);
+    }
+
     catalog.write_to_parquet(&bars, None, None, None).unwrap();
 
     // query using generic typed data function
@@ -2688,12 +2694,39 @@ fn test_generic_query_bars() {
         .optimize_file_loading(true)
         .execute()
         .unwrap();
-    assert_eq!(result.len(), 2);
+    assert_eq!(result, bars);
+}
 
-    // Verify the data is correct
-    let b = &result[0];
-    assert_eq!(b.bar_type.instrument_id().to_string(), "AUD/USD.SIM");
-    assert_eq!(b.ts_init, UnixNanos::from(1000));
+#[rstest]
+fn test_write_data_enum_instrument_and_quote_round_trip() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let mut currency_pair = audusd_sim();
+    currency_pair.ts_event = UnixNanos::from(1_499);
+    currency_pair.ts_init = UnixNanos::from(1_500);
+    let instrument = InstrumentAny::CurrencyPair(currency_pair);
+    let quote = create_quote_tick(1_000);
+
+    let data = [
+        Data::Instrument(Box::new(instrument.clone())),
+        Data::Quote(quote),
+    ];
+
+    catalog
+        .write_data_enum(&data, Some(500.into()), Some(2_000.into()), None)
+        .unwrap();
+
+    let instruments = catalog.query_instruments(None).unwrap();
+    let quotes = catalog.query::<QuoteTick>().execute().unwrap();
+    let instrument_intervals = catalog
+        .get_intervals(&NautilusInstrumentType::CurrencyPair.into(), None)
+        .unwrap();
+
+    assert_eq!(
+        serde_json::to_value(instruments).unwrap(),
+        serde_json::to_value([instrument]).unwrap()
+    );
+    assert_eq!(quotes, [quote]);
+    assert_eq!(instrument_intervals, vec![(1_500, 1_500)]);
 }
 
 #[rstest]
@@ -2772,6 +2805,42 @@ fn test_write_data_enum_groups_mixed_bar_types() {
 
     assert_eq!(audusd_result, audusd_bars);
     assert_eq!(index_result, index_bars);
+}
+
+#[rstest]
+fn test_parquet_preserves_last_mark_and_index_at_same_timestamp() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+
+    let input = [
+        ("LAST", "1.00001"),
+        ("MARK", "1.00002"),
+        ("INDEX", "1.00003"),
+    ]
+    .map(|(source, close)| {
+        let price = Price::from(close);
+
+        Bar {
+            bar_type: BarType::from(format!("AUD/USD.SIM-1-MINUTE-{source}-EXTERNAL").as_str()),
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            ..create_bar(1_000)
+        }
+    });
+
+    catalog
+        .write_data_enum(&input.map(Data::Bar), None, None, Some(false))
+        .unwrap();
+
+    for bar in input {
+        let result = catalog
+            .bars()
+            .identifiers(vec![bar.bar_type.to_string()])
+            .execute()
+            .unwrap();
+        assert_eq!(result, vec![bar]);
+    }
 }
 
 #[rstest]

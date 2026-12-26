@@ -62,6 +62,8 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import MarkPriceUpdate
+from nautilus_trader.model import OptionChainLegSource
+from nautilus_trader.model import OptionChainReference
 from nautilus_trader.model import OptionChainSlice
 from nautilus_trader.model import OptionGreeks
 from nautilus_trader.model import OptionSeriesId
@@ -76,6 +78,7 @@ from nautilus_trader.model import PoolLiquidityUpdate
 from nautilus_trader.model import PoolLiquidityUpdateType
 from nautilus_trader.model import PoolSwap
 from nautilus_trader.model import Price
+from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrikeRange
@@ -263,6 +266,8 @@ OPTION_CHAIN_SUBSCRIPTION_PARAMETERS = (
     "strike_range",
     "snapshot_interval_ms",
     "client_id",
+    "leg_source",
+    "atm_reference",
     "params",
 )
 
@@ -1651,5 +1656,37 @@ def test_option_chain_snapshot_interval_validation(
                 )
                 is None
             )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("component_type", [DataActor, Strategy])
+def test_option_chain_subscription_sources(component_type: type) -> None:
+    """
+    Accept independent leg and ATM sources with params last.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    component = component_type()
+    if component_type is Strategy:
+        engine.add_strategy(component)
+    else:
+        engine.add_actor(component)
+
+    series_id = OptionSeriesId.from_expiry("DERIBIT", "BTC", "USD", "2027-03-26")
+    instrument_id = InstrumentId.from_str("BTC-INDEX.DERIBIT")
+    try:
+        engine.run(streaming=True)
+        component.subscribe_option_chain(
+            series_id,
+            StrikeRange.atm_relative(strikes_above=2, strikes_below=1),
+            leg_source=OptionChainLegSource.TRADES,
+            atm_reference=OptionChainReference.price(instrument_id, PriceType.INDEX),
+            params={"greeks_convention": "BLACK_SCHOLES"},
+        )
+
+        signature = inspect.signature(component.subscribe_option_chain)
+        assert tuple(signature.parameters) == OPTION_CHAIN_SUBSCRIPTION_PARAMETERS
+        assert signature.parameters["leg_source"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert signature.parameters["params"].kind is inspect.Parameter.KEYWORD_ONLY
     finally:
         engine.dispose()

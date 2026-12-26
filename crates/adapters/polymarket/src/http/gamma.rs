@@ -192,7 +192,10 @@ impl PolymarketGammaRawHttpClient {
                             *retry_after.lock() = None;
 
                             if self.limit_tracked_refresh {
-                                self.client.await_rate_limits(Some(&["gamma".into()])).await;
+                                self.client
+                                    .await_rate_limits(Some(&["gamma".into()]))
+                                    .await
+                                    .map_err(|e| Error::BadRequest(e.to_string()))?;
                             }
 
                             let response = response.await.map_err(Error::from_http_client)?;

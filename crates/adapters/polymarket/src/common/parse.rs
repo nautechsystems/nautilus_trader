@@ -15,7 +15,8 @@
 
 //! Parsing utilities for the Polymarket adapter.
 
-use alloy_primitives::{U256, hex::Buffer};
+use ahash::AHashMap;
+use alloy_primitives::U256;
 pub(crate) use nautilus_core::serialization::decimal::parse as parse_decimal_exact;
 pub use nautilus_core::serialization::{
     decimal::{
@@ -229,13 +230,11 @@ where
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
-/// Derives a deterministic [`TradeId`] for a Polymarket market data trade.
+/// Assigns a [`TradeId`] from the public trade fields and their occurrence in the stream.
 ///
-/// Polymarket does not publish a trade ID with `last_trade_price` events, so
-/// one is derived from the trade's identifying fields. FNV-1a is stable across
-/// architectures and crate versions, and the 0x1f delimiter prevents
-/// variable-length fields from colliding (e.g. `"0.12"` + `"34"` vs `"0.1"` +
-/// `"234"`).
+/// FNV-1a is stable across architectures and crate versions. The 0x1f delimiter distinguishes
+/// field boundaries (e.g. `"0.12"` + `"34"` vs `"0.1"` + `"234"`).
+/// The first occurrence of each hash has suffix `0`.
 #[must_use]
 pub fn determine_trade_id(
     asset_id: &str,
@@ -243,13 +242,14 @@ pub fn determine_trade_id(
     price: &str,
     size: &str,
     timestamp: &str,
+    trade_id_suffixes: &mut AHashMap<u64, u32>,
 ) -> TradeId {
     let side_byte: &[u8] = match side {
         PolymarketOrderSide::Buy => b"B",
         PolymarketOrderSide::Sell => b"S",
     };
 
-    let mut h: u64 = FNV_OFFSET_BASIS;
+    let mut hash = FNV_OFFSET_BASIS;
 
     for bytes in [
         asset_id.as_bytes(),
@@ -263,13 +263,16 @@ pub fn determine_trade_id(
         timestamp.as_bytes(),
     ] {
         for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
 
-    let encoded = Buffer::<8>::new().const_format(&h.to_be_bytes());
-    TradeId::new(encoded.as_str())
+    let suffix = trade_id_suffixes
+        .entry(hash)
+        .and_modify(|suffix| *suffix += 1)
+        .or_default();
+    TradeId::new(format!("{hash:016x}-{suffix}"))
 }
 
 #[cfg(test)]
@@ -436,31 +439,77 @@ mod tests {
 
     #[rstest]
     fn test_determine_trade_id_is_deterministic() {
-        let id1 = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
-        let id2 = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
+        let make_id = || {
+            determine_trade_id(
+                "asset-1",
+                PolymarketOrderSide::Buy,
+                "0.5",
+                "10",
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let id1 = make_id();
+        let id2 = make_id();
         assert_eq!(id1, id2);
     }
 
     #[rstest]
     fn test_determine_trade_id_differentiates_sides() {
-        let buy = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
-        let sell = determine_trade_id("asset-1", PolymarketOrderSide::Sell, "0.5", "10", "1700000");
+        let make_id = |side| {
+            determine_trade_id(
+                "asset-1",
+                side,
+                "0.5",
+                "10",
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let buy = make_id(PolymarketOrderSide::Buy);
+        let sell = make_id(PolymarketOrderSide::Sell);
         assert_ne!(buy, sell);
     }
 
     #[rstest]
     fn test_determine_trade_id_field_delimiter_prevents_collision() {
         // "0.12" + "34" would collide with "0.1" + "234" if fields were concatenated
-        let a = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.12", "34", "1700000");
-        let b = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.1", "234", "1700000");
+        let make_id = |price, size| {
+            determine_trade_id(
+                "asset-1",
+                PolymarketOrderSide::Buy,
+                price,
+                size,
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let a = make_id("0.12", "34");
+        let b = make_id("0.1", "234");
         assert_ne!(a, b);
     }
 
     #[rstest]
     fn test_determine_trade_id_format() {
         let side = PolymarketOrderSide::Sell;
-        let id = determine_trade_id("asset-225", side, "0.01", "123.45", "1700000000000");
-        assert_eq!(id.as_str(), "007f43ec998548a8");
+        let mut trade_id_suffixes = AHashMap::new();
+
+        let mut make_id = || {
+            determine_trade_id(
+                "asset-225",
+                side,
+                "0.01",
+                "123.45",
+                "1700000000000",
+                &mut trade_id_suffixes,
+            )
+        };
+
+        assert_eq!(make_id().as_str(), "007f43ec998548a8-0");
+        assert_eq!(make_id().as_str(), "007f43ec998548a8-1");
     }
 
     #[rstest]

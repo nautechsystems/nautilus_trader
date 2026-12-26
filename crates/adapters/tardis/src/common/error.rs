@@ -55,7 +55,7 @@ mod tests {
 
     #[rstest]
     #[case(
-        "Error: Real-time streaming is not supported for exchange bitmex",
+        "Error: Real-time streaming is not supported for exchange serum",
         false
     )]
     #[case("Real-time streaming is not supported for exchange coinflex", false)]

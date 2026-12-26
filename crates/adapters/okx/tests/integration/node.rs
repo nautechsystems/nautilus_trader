@@ -182,8 +182,10 @@ async fn serve_socket(mut socket: WebSocket, state: Arc<VenueState>) {
             if socket.send(Message::Text("pong".into())).await.is_err() {
                 break;
             }
+
             continue;
         }
+
         let request: Value = serde_json::from_str(&message).unwrap();
         let response = match request["op"].as_str().unwrap() {
             "login" => json!({"event": "login", "code": "0", "msg": "", "connId": "test"}),
@@ -199,14 +201,17 @@ async fn serve_socket(mut socket: WebSocket, state: Arc<VenueState>) {
                         .await
                         .unwrap();
                 }
+
                 continue;
             }
             "amend-order" => continue,
             "order" => {
                 state.submissions.lock().await.push(request.clone());
+
                 let Some(code) = state.submit_code else {
                     continue;
                 };
+
                 json!({
                     "id": request["id"], "op": "order", "code": "1", "msg": "",
                     "data": [{"clOrdId": request["args"][0]["clOrdId"], "ordId": "", "tag": "", "sCode": code, "sMsg": "test response"}]
@@ -227,6 +232,7 @@ async fn serve_socket(mut socket: WebSocket, state: Arc<VenueState>) {
 
 async fn start_venue(code: Option<&'static str>) -> (SocketAddr, Arc<VenueState>) {
     let (updates, _) = tokio::sync::broadcast::channel(16);
+
     let state = Arc::new(VenueState {
         submit_code: code,
         balance_response: tokio::sync::Mutex::new(None),
@@ -240,6 +246,7 @@ async fn start_venue(code: Option<&'static str>) -> (SocketAddr, Arc<VenueState>
         fill_queries: tokio::sync::Mutex::new(Vec::new()),
         updates,
     });
+
     let router = Router::new()
         .route("/ws/private", get(websocket))
         .route("/ws/business", get(websocket))
@@ -291,11 +298,13 @@ async fn start_venue(code: Option<&'static str>) -> (SocketAddr, Arc<VenueState>
         .route("/api/v5/trade/fills", get(order_fills))
         .route("/api/v5/trade/fills-history", get(order_fills))
         .with_state(Arc::clone(&state));
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
+
     (addr, state)
 }
 
@@ -464,6 +473,7 @@ async fn submission_exhaustion_and_late_evidence(
     let (handler, diagnostics) = get_any_saving_handler::<SubmissionRecoveryExhausted>(None);
     let topic = MessagingSwitchboard::submission_recovery_exhausted_topic();
     msgbus::subscribe_any(topic.into(), handler.clone(), None);
+
     let driver = async {
         wait_until_async(
             || async {
@@ -479,11 +489,13 @@ async fn submission_exhaustion_and_late_evidence(
             DEADLINE,
         )
         .await;
+
         let expected = if retain {
             OrderStatus::Submitted
         } else {
             OrderStatus::Rejected
         };
+
         assert_eq!(
             cache
                 .borrow()
@@ -520,6 +532,7 @@ async fn submission_exhaustion_and_late_evidence(
             )
             .await;
         }
+
         let fill = venue_update(true, submitted_ms);
         venue.updates.send(fill.clone()).unwrap();
 
@@ -535,6 +548,7 @@ async fn submission_exhaustion_and_late_evidence(
             )
             .await;
         }
+
         venue.updates.send(fill).unwrap();
         // A following account update on the same private stream proves the duplicate was consumed
         let sentinel_ms = get_atomic_clock_realtime().get_time_ms();
@@ -559,13 +573,16 @@ async fn submission_exhaustion_and_late_evidence(
             DEADLINE,
         )
         .await;
+
         handle.stop();
     };
+
     let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(node.run(), driver)
     })
     .await
     .unwrap();
+
     result.unwrap();
     msgbus::unsubscribe_any(topic.into(), &handler);
     let diagnostics = diagnostics.get_messages();
@@ -583,6 +600,7 @@ async fn submission_exhaustion_and_late_evidence(
         assert_eq!(diagnostic.source, SubmissionRecoverySource::Inflight);
         assert_eq!(diagnostic.retry_count, 2);
     }
+
     let submissions = venue.submissions.lock().await;
     assert_eq!(submissions.len(), 1);
     assert_eq!(submissions[0]["args"][0]["clOrdId"], CLIENT_ORDER_ID);
@@ -653,6 +671,7 @@ async fn submission_exhaustion_at_shutdown(#[values(false, true)] retain: bool) 
     let (handler, diagnostics) = get_any_saving_handler::<SubmissionRecoveryExhausted>(None);
     let topic = MessagingSwitchboard::submission_recovery_exhausted_topic();
     msgbus::subscribe_any(topic.into(), handler.clone(), None);
+
     let driver = async {
         wait_until_async(
             || async {
@@ -668,13 +687,16 @@ async fn submission_exhaustion_at_shutdown(#[values(false, true)] retain: bool) 
             DEADLINE,
         )
         .await;
+
         handle.stop();
     };
+
     let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(node.run(), driver)
     })
     .await
     .unwrap();
+
     msgbus::unsubscribe_any(topic.into(), &handler);
 
     if retain {
@@ -684,6 +706,7 @@ async fn submission_exhaustion_at_shutdown(#[values(false, true)] retain: bool) 
     } else {
         result.unwrap();
     }
+
     assert_eq!(node.state(), NodeState::Stopped);
     assert!(node.kernel().check_engines_disconnected());
     assert_eq!(venue.submissions.lock().await.len(), 1);
@@ -723,6 +746,7 @@ async fn authoritative_submit_rejection(#[values(false, true)] retain: bool) {
     let events = Rc::new(RefCell::new(Vec::new()));
     let mut node = build_node(addr, retain, Rc::clone(&events), None);
     let handle = node.handle();
+
     let driver = async {
         wait_until_async(
             || async {
@@ -734,14 +758,17 @@ async fn authoritative_submit_rejection(#[values(false, true)] retain: bool) {
             DEADLINE,
         )
         .await;
+
         tokio::time::sleep(Duration::from_millis(250)).await;
         handle.stop();
     };
+
     let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(node.run(), driver)
     })
     .await
     .unwrap();
+
     result.unwrap();
     assert_eq!(venue.submissions.lock().await.len(), 1);
     assert!(venue.queries.lock().await.is_empty());

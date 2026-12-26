@@ -46,15 +46,18 @@ use ustr::Ustr;
 
 use crate::{
     actor::{
-        DataActor, DataActorNative, ResponseScope, callbacks_queued,
+        BarWarmupBuffer, DataActor, DataActorNative, ResponseScope, callbacks_queued,
+        data_actor::queue_released_bars,
         indicators::Indicators,
-        registry::{ActorEntry, DetachedCallback, try_get_actor_unchecked},
+        registry::{
+            ActorEntry, DetachedCallback, actor_lifecycle_generation, try_get_actor_unchecked,
+        },
     },
     component::ComponentAccessError,
     messages::data::{DataResponse, DataResponseEnvelope},
     msgbus::TypedHandler,
     python::{
-        delivery::{HookOwner, call_current_hook, queue},
+        delivery::{DataDelivery, HookOwner, call_current_hook, queue},
         logging::format_exception,
     },
 };
@@ -175,9 +178,10 @@ where
             return;
         }
 
-        let Some((mut scope, instance)) = prepare_response::<T>(actor_id, envelope) else {
+        let Some((mut scope, instance, failure)) = prepare_response::<T>(actor_id, envelope) else {
             return;
         };
+        let envelope = failure.as_ref().unwrap_or(envelope);
 
         Python::attach(|py| {
             let wrapper = PyDataResponse::new(envelope.clone());
@@ -191,16 +195,30 @@ where
                 );
             }
 
-            let current = try_get_actor_unchecked::<T>(&actor_id)
-                .is_some_and(|actor| actor.core().complete_request(envelope, &scope));
+            let mut overflow = None;
+            let current = try_get_actor_unchecked::<T>(&actor_id).is_some_and(|actor| {
+                let core = actor.core();
+                overflow = core.bar_warmup().failure_after_history(envelope);
+                core.complete_request(overflow.as_ref().unwrap_or(envelope), &scope)
+            });
 
             if current {
+                let envelope = overflow.as_ref().unwrap_or(envelope);
+                let wrapper = if overflow.is_some() {
+                    PyDataResponse::new(envelope.clone())
+                } else {
+                    wrapper
+                };
                 dispatch_completion(py, instance.as_ref(), wrapper, None);
                 dispatch_callback::<T>(actor_id, &scope, envelope, callback.as_ref());
             }
 
+            if scope.is_outermost() {
+                replay_released_bars::<T>(actor_id);
+            }
             scope.leave();
-            drain_groups::<T>(py, actor_id, instance.as_ref(), &scope);
+            let request_id = *envelope.correlation_id();
+            drain_groups::<T>(py, actor_id, instance.as_ref(), scope, request_id);
         });
     })
 }
@@ -227,13 +245,21 @@ fn drain_groups<T>(
     py: Python<'_>,
     actor_id: Ustr,
     instance: Option<&Py<PyAny>>,
-    origin: &ResponseScope,
+    origin: ResponseScope,
+    request_id: UUID4,
 ) where
-    T: DataActor + DataActorNative + Debug + 'static,
+    T: DataActor + HookOwner + Debug + 'static,
 {
+    let mut origin = Some(origin);
+
     loop {
         let prepared = read_actor::<T, _>(actor_id, |actor| {
-            if !actor.core().is_response_current(origin) {
+            if !actor.core().is_response_current(origin.as_ref()?) {
+                return None;
+            }
+
+            if actor.core().groups_await_replay() {
+                queue_groups(actor, origin.take()?, request_id);
                 return None;
             }
 
@@ -253,6 +279,11 @@ fn drain_groups<T>(
         let wrapper = PyDataResponse::new(envelope.clone());
         dispatch_completion(py, instance, wrapper, None);
         dispatch_callback::<T>(actor_id, &scope, &envelope, callback.as_ref());
+        drop(callback);
+
+        if !callbacks_queued() && scope.is_outermost() {
+            replay_released_bars::<T>(actor_id);
+        }
     }
 }
 
@@ -353,7 +384,7 @@ where
     let (id, mut scope) = registered??;
 
     scope.leave();
-    drain_groups::<T>(py, actor_id, instance.as_ref(), &scope);
+    drain_groups::<T>(py, actor_id, instance.as_ref(), scope, id);
     Ok(id.to_string())
 }
 
@@ -453,10 +484,15 @@ fn dispatch_completion(
     }
 }
 
+// Also returns the hold failure that replaces a successful final `envelope`
 fn prepare_response<T>(
     actor_id: Ustr,
     envelope: &DataResponseEnvelope,
-) -> Option<(ResponseScope, Option<Py<PyAny>>)>
+) -> Option<(
+    ResponseScope,
+    Option<Py<PyAny>>,
+    Option<DataResponseEnvelope>,
+)>
 where
     T: DataActor + HookOwner + Debug + 'static,
 {
@@ -465,17 +501,62 @@ where
         return None;
     };
 
-    let scope = actor.core().begin_response(envelope.correlation_id())?;
-    update_indicators(actor.core().indicators(), envelope);
-    let instance = upgrade_instance(actor.instance().as_deref(), actor_id);
-    Some((scope, instance))
+    let core = actor.core();
+    let failure = core.bar_warmup().failure(envelope);
+    let envelope = failure.as_ref().unwrap_or(envelope);
+    let scope = core.begin_response(envelope.correlation_id())?;
+    let updates = updates_indicators(envelope)
+        .then(|| (core.indicators().clone(), core.bar_warmup().clone()));
+    let instance = actor.instance();
+    drop(actor);
+
+    if let Some((indicators, warmup)) = updates {
+        update_indicators(&indicators, &warmup, envelope);
+    }
+    let instance = upgrade_instance(instance.as_deref(), actor_id);
+    Some((scope, instance, failure))
 }
 
-fn update_indicators(indicators: &Indicators, envelope: &DataResponseEnvelope) {
+fn replay_released_bars<T: DataActor + HookOwner + Debug + 'static>(actor_id: Ustr) {
+    let Some(actor) = ActorEntry::<T>::find(&actor_id) else {
+        return;
+    };
+
+    while let Ok(Some((bar, current, _replay))) =
+        actor.read(|actor| actor.core().bar_warmup().next_released())
+    {
+        let generation = actor_lifecycle_generation(&actor_id);
+        let is_current = || {
+            current && generation.is_some() && actor_lifecycle_generation(&actor_id) == generation
+        };
+        let mut delivery = DataDelivery::new(&bar).expect("bars have a data delivery");
+        while let Ok(Some(invocation)) =
+            actor.step(|actor| delivery.prepare(actor, is_current(), |_, _| false))
+        {
+            delivery.invoke(invocation, is_current);
+        }
+    }
+}
+
+fn updates_indicators(envelope: &DataResponseEnvelope) -> bool {
+    matches!(
+        envelope.response(),
+        Some(DataResponse::Quotes(_) | DataResponse::Trades(_) | DataResponse::Bars(_))
+    )
+}
+
+fn update_indicators(
+    indicators: &Indicators,
+    warmup: &BarWarmupBuffer,
+    envelope: &DataResponseEnvelope,
+) {
     let result = match envelope.response() {
         Some(DataResponse::Quotes(r)) => indicators.handle_quotes(&r.data),
         Some(DataResponse::Trades(r)) => indicators.handle_trades(&r.data),
-        Some(DataResponse::Bars(r)) => indicators.handle_bars(&r.data),
+        Some(DataResponse::Bars(r)) => {
+            let _history = warmup.history(*envelope.correlation_id());
+            warmup.handle_history(indicators, &r.data)
+        }
         _ => Ok(()),
     };
 
@@ -522,7 +603,36 @@ fn queue_response<T>(
     }
 }
 
-// A queued envelope that reaches a Python component in the steps of the synchronous handler.
+// Queues the delivery of the ready groups behind the replay they wait for, unless a group step
+// pending behind that replay delivers them. The terminal envelope only names the origin request
+// and reaches no hook
+fn queue_groups<T>(actor: &T, origin: ResponseScope, request_id: UUID4)
+where
+    T: DataActor + HookOwner + Debug + 'static,
+{
+    if !actor.core().claim_group_step() {
+        return;
+    }
+    let actor_id = actor.core().actor_id().inner();
+    let instance = actor.instance();
+    let envelope = DataResponseEnvelope::terminal(request_id, None);
+
+    queue::<T, _, _>(actor_id, &envelope, |envelope| {
+        Some(ResponseCallback {
+            actor_id,
+            envelope: envelope.clone(),
+            callback: None,
+            stage: ResponseStage::Groups,
+            instance,
+            scope: Some(origin),
+            wrapper: None,
+            group: None,
+        })
+    });
+}
+
+// A queued envelope that reaches a Python component in the steps of the synchronous handler, or
+// the group step of a response whose groups waited for a replay.
 // A step never destroys a callback or a Python object during preparation.
 struct ResponseCallback {
     actor_id: Ustr,
@@ -553,7 +663,7 @@ enum ResponseStage {
 }
 
 enum ResponseInvocation {
-    Indicators(Box<Indicators>),
+    Indicators(Box<Indicators>, BarWarmupBuffer),
     Payload,
     Completion,
     Callback,
@@ -577,20 +687,18 @@ where
         loop {
             match self.stage {
                 ResponseStage::Begin => {
+                    // A request whose hold filled completes with that failure
+                    if let Some(failure) = core.bar_warmup().failure(&self.envelope) {
+                        self.envelope = failure;
+                    }
                     self.scope = Some(core.begin_response(self.envelope.correlation_id())?);
                     self.instance = actor.instance();
                     self.stage = ResponseStage::Payload;
 
-                    if matches!(
-                        self.envelope.response(),
-                        Some(
-                            DataResponse::Quotes(_)
-                                | DataResponse::Trades(_)
-                                | DataResponse::Bars(_)
-                        )
-                    ) {
+                    if updates_indicators(&self.envelope) {
                         let indicators = Box::new(core.indicators().clone());
-                        return Some(ResponseInvocation::Indicators(indicators));
+                        let warmup = core.bar_warmup().clone();
+                        return Some(ResponseInvocation::Indicators(indicators, warmup));
                     }
                 }
                 ResponseStage::Payload => {
@@ -603,8 +711,12 @@ where
                     }
                 }
                 ResponseStage::Completion => {
+                    if let Some(failure) = core.bar_warmup().failure(&self.envelope) {
+                        self.envelope = failure;
+                    }
                     let scope = self.scope.as_ref()?;
                     if core.complete_request(&self.envelope, scope) {
+                        queue_released_bars(&*actor);
                         self.stage = ResponseStage::Callback;
                         return Some(ResponseInvocation::Completion);
                     }
@@ -626,6 +738,12 @@ where
                     let origin = self.scope.as_mut()?;
                     origin.leave();
                     if !core.is_response_current(origin) {
+                        return None;
+                    }
+
+                    if core.groups_await_replay() {
+                        let origin = self.scope.take()?;
+                        queue_groups(&*actor, origin, *self.envelope.correlation_id());
                         return None;
                     }
 
@@ -671,9 +789,9 @@ where
         };
 
         Python::attach(|py| match invocation {
-            ResponseInvocation::Indicators(indicators) => {
+            ResponseInvocation::Indicators(indicators, warmup) => {
                 if request_current() {
-                    update_indicators(&indicators, &self.envelope);
+                    update_indicators(&indicators, &warmup, &self.envelope);
                 }
             }
             ResponseInvocation::Payload => {
@@ -698,6 +816,9 @@ where
                 let wrapper = self
                     .wrapper
                     .take()
+                    .filter(|wrapper| {
+                        wrapper.envelope.failure_reason() == self.envelope.failure_reason()
+                    })
                     .unwrap_or_else(|| PyDataResponse::new(self.envelope.clone()));
                 dispatch_completion(py, instance.as_ref(), wrapper, Some(&request_current));
             }

@@ -1,0 +1,28 @@
+[
+  {
+    "algoId": 9007199254741001,
+    "clientAlgoId": "eth-close-304",
+    "algoType": "CONDITIONAL",
+    "orderType": "STOP_MARKET",
+    "symbol": "ETHUSDT",
+    "side": "BUY",
+    "positionSide": "BOTH",
+    "timeInForce": "GTC",
+    "quantity": "0",
+    "algoStatus": "CANCELED",
+    "actualOrderId": "",
+    "actualPrice": "0.00000",
+    "triggerPrice": "2175.12",
+    "price": "0",
+    "selfTradePreventionMode": "EXPIRE_BOTH",
+    "workingType": "MARK_PRICE",
+    "priceMatch": "NONE",
+    "closePosition": true,
+    "priceProtect": true,
+    "reduceOnly": false,
+    "createTime": 1783123103011,
+    "updateTime": 1783123104670,
+    "triggerTime": 0,
+    "goodTillDate": 0
+  }
+]

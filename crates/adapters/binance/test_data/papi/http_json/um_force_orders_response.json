@@ -1,0 +1,21 @@
+[
+  {
+    "orderId": 9007199254741117,
+    "symbol": "ETHUSDT",
+    "status": "EXPIRED",
+    "clientOrderId": "autoclose-1790810400123000023",
+    "price": "3625.50",
+    "avgPrice": "3624.75",
+    "origQty": "0.081",
+    "executedQty": "0.034",
+    "cumQuote": "123.241500000000000019",
+    "timeInForce": "IOC",
+    "type": "LIMIT",
+    "reduceOnly": true,
+    "side": "BUY",
+    "positionSide": "BOTH",
+    "origType": "LIMIT",
+    "time": 1790810400126,
+    "updateTime": 1790810400158
+  }
+]

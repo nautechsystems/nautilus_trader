@@ -26,7 +26,7 @@ pub use nautilus_core::serialization::{
 };
 use nautilus_model::{
     data::BarType,
-    enums::{AggregationSource, BarAggregation},
+    enums::{AggregationSource, BarAggregation, PriceType},
 };
 use serde::{
     Deserialize,
@@ -114,17 +114,26 @@ pub fn format_rfc3339_from_nanos(timestamp: UnixNanos) -> anyhow::Result<String>
         .to_string())
 }
 
-/// Converts a Nautilus [`BarType`] to a [`CoinbaseGranularity`].
+/// Converts a Nautilus [`BarType`] to a [`CoinbaseGranularity`] for historical candles.
 ///
 /// # Errors
 ///
-/// Returns an error if the bar type uses an unsupported aggregation or step value.
+/// Returns an error if:
+/// - The aggregation source differs from `EXTERNAL`.
+/// - The price type differs from `LAST`.
+/// - The aggregation or step has no matching [`CoinbaseGranularity`].
+/// - A four-hour bar type is composite.
 pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGranularity> {
     let spec = bar_type.spec();
 
     anyhow::ensure!(
         bar_type.aggregation_source() == AggregationSource::External,
         "Only EXTERNAL aggregation is supported"
+    );
+    anyhow::ensure!(
+        spec.price_type == PriceType::Last,
+        "Coinbase candles do not support {} bars",
+        spec.price_type
     );
 
     let step = spec.step.get();
@@ -140,6 +149,13 @@ pub fn bar_type_to_granularity(bar_type: &BarType) -> anyhow::Result<CoinbaseGra
         BarAggregation::Hour => match step {
             1 => Ok(CoinbaseGranularity::OneHour),
             2 => Ok(CoinbaseGranularity::TwoHour),
+            4 => {
+                anyhow::ensure!(
+                    bar_type.is_standard(),
+                    "Coinbase four-hour candles require a standard 4-HOUR-LAST-EXTERNAL bar type, received {bar_type}",
+                );
+                Ok(CoinbaseGranularity::FourHour)
+            }
             6 => Ok(CoinbaseGranularity::SixHour),
             _ => anyhow::bail!("Unsupported hour step: {step}"),
         },
@@ -178,6 +194,7 @@ mod tests {
     #[case("BTC-USD.COINBASE-2-HOUR-LAST-EXTERNAL", CoinbaseGranularity::TwoHour)]
     #[case("BTC-USD.COINBASE-6-HOUR-LAST-EXTERNAL", CoinbaseGranularity::SixHour)]
     #[case("BTC-USD.COINBASE-1-DAY-LAST-EXTERNAL", CoinbaseGranularity::OneDay)]
+    #[case("BTC-USD.COINBASE-4-HOUR-LAST-EXTERNAL", CoinbaseGranularity::FourHour)]
     fn test_bar_type_to_granularity(
         #[case] bar_type_str: &str,
         #[case] expected: CoinbaseGranularity,
@@ -189,8 +206,12 @@ mod tests {
 
     #[rstest]
     #[case("BTC-USD.COINBASE-3-MINUTE-LAST-EXTERNAL")]
-    #[case("BTC-USD.COINBASE-4-HOUR-LAST-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-3-HOUR-LAST-EXTERNAL")]
     #[case("BTC-USD.COINBASE-2-DAY-LAST-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-4-HOUR-BID-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-1-MINUTE-MARK-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-1-MINUTE-INDEX-EXTERNAL")]
+    #[case("BTC-USD.COINBASE-4-HOUR-LAST-EXTERNAL@1-HOUR-EXTERNAL")]
     fn test_bar_type_to_granularity_unsupported(#[case] bar_type_str: &str) {
         let bar_type = BarType::from(bar_type_str);
         assert!(bar_type_to_granularity(&bar_type).is_err());

@@ -16,6 +16,7 @@
 //! Integration tests for the Deribit WebSocket client using a mock Axum server.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -57,8 +58,10 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::Data,
-    enums::{BookType, OrderSide},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId},
+    enums::{AggressorSide, BookType, OrderSide},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId,
+    },
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
@@ -69,6 +72,7 @@ use nautilus_network::websocket::{
 use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
@@ -110,29 +114,33 @@ fn load_test_instruments() -> Vec<InstrumentAny> {
     vec![create_btc_perpetual()]
 }
 
-/// Book frames for gap-recovery tests: the first subscribe sends a snapshot, a contiguous
+/// Book frames for gap-recovery tests: the first subscribe sends a snapshot, a linked
 /// delta, then a gapped delta; every resubscribe sends a fresh snapshot episode.
-fn book_gap_frames(n: usize, snapshot: &Value, delta: &Value) -> Vec<Value> {
-    fn with_ids(frame: &Value, change_id: u64, prev_change_id: Option<u64>) -> Value {
+fn book_gap_frames(n: usize, channel: &str, snapshot: &Value, delta: &Value) -> Vec<Value> {
+    let with_ids = |frame: &Value, change_id: u64, prev_change_id: Option<u64>| {
         let mut frame = frame.clone();
+        frame["params"]["channel"] = json!(channel);
         frame["params"]["data"]["change_id"] = json!(change_id);
         if let Some(prev) = prev_change_id {
             frame["params"]["data"]["prev_change_id"] = json!(prev);
         }
 
         frame
-    }
+    };
+
+    let mut delta = delta.clone();
+    delta["params"]["data"]["bids"][1][1] = json!(42497.5);
 
     if n == 0 {
         vec![
             with_ids(snapshot, 100, None),
-            with_ids(delta, 101, Some(100)),
-            with_ids(delta, 105, Some(104)),
+            with_ids(&delta, 103, Some(100)),
+            with_ids(&delta, 105, Some(104)),
         ]
     } else {
         vec![
             with_ids(snapshot, 200, None),
-            with_ids(delta, 201, Some(200)),
+            with_ids(&delta, 201, Some(200)),
         ]
     }
 }
@@ -140,12 +148,12 @@ fn book_gap_frames(n: usize, snapshot: &Value, delta: &Value) -> Vec<Value> {
 async fn send_book_gap_frames(
     socket: &mut WebSocket,
     state: &TestServerState,
+    channel: &str,
     snapshot: &Value,
     delta: &Value,
 ) {
     let n = state.book_subscribe_count.fetch_add(1, Ordering::Relaxed);
-    let frames = book_gap_frames(n, snapshot, delta);
-
+    let frames = book_gap_frames(n, channel, snapshot, delta);
     for frame in frames {
         if socket
             .send(Message::Text(frame.to_string().into()))
@@ -153,6 +161,36 @@ async fn send_book_gap_frames(
             .is_err()
         {
             break;
+        }
+    }
+}
+
+async fn send_raw_market_data(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    channels: &[String],
+    book_snapshot: &Value,
+    book_delta: &Value,
+    trades: &Value,
+) {
+    for channel in channels {
+        match channel.as_str() {
+            "book.BTC-PERPETUAL.raw" if state.book_gap_mode.load(Ordering::Relaxed) => {
+                send_book_gap_frames(socket, state, channel, book_snapshot, book_delta).await;
+            }
+            "trades.BTC-PERPETUAL.raw" => {
+                let mut payload = trades.clone();
+                payload["params"]["channel"] = json!(channel);
+
+                if socket
+                    .send(Message::Text(payload.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -191,6 +229,18 @@ impl TestServerState {
         self.subscription_events.lock().await.clone()
     }
 
+    async fn subscription_methods(&self, channel: &str) -> Vec<String> {
+        let channels = json!([channel]);
+        self.requests
+            .lock()
+            .await
+            .iter()
+            .map(|(_, request)| serde_json::from_str::<Value>(request).unwrap())
+            .filter(|request| request["params"]["channels"] == channels)
+            .map(|request| request["method"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     async fn clear_subscription_events(&self) {
         self.subscription_events.lock().await.clear();
     }
@@ -206,6 +256,7 @@ async fn handle_ws_upgrade(
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
     let connection = state.connection_total.fetch_add(1, Ordering::Relaxed) + 1;
+
     {
         let mut count = state.connection_count.lock().await;
         *count += 1;
@@ -276,7 +327,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                         .lock()
                                         .await
                                         .push((channel_str.to_string(), !should_fail));
-
                                     if !should_fail {
                                         subscribed_channels.push(channel_str.to_string());
                                         state
@@ -316,6 +366,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                         send_book_gap_frames(
                                             &mut socket,
                                             &state,
+                                            channel,
                                             &book_snapshot_payload,
                                             &book_delta_payload,
                                         )
@@ -349,6 +400,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     {
                                         break;
                                     }
+
                                     Some(&chart_payload_next)
                                 } else if channel.starts_with("deribit_volatility_index.") {
                                     Some(&volatility_index_payload)
@@ -473,6 +525,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
                             continue;
                         }
 
@@ -601,7 +654,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                         .lock()
                                         .await
                                         .push((channel_str.to_string(), !should_fail));
-
                                     if !should_fail {
                                         subscribed_channels.push(channel_str.to_string());
                                         state
@@ -630,6 +682,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
+                            send_raw_market_data(
+                                &mut socket,
+                                &state,
+                                &subscribed_channels,
+                                &book_snapshot_payload,
+                                &book_delta_payload,
+                                &trades_payload,
+                            )
+                            .await;
                         }
                     }
                     _ => {}
@@ -664,7 +726,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .await
         .expect("failed to bind websocket listener");
     let addr = listener.local_addr().expect("missing local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, router)
             .await
@@ -788,6 +849,7 @@ async fn test_order_command_send_failure_emits_one_rejection() {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+
     let mut handler = DeribitWsFeedHandler::new(
         signal.clone(),
         cmd_rx,
@@ -889,26 +951,40 @@ async fn test_is_active_and_is_closed_states() {
     assert!(client.is_closed());
 }
 
+#[rstest]
+#[case::raw(
+    Some(DeribitUpdateInterval::Raw),
+    "trades.BTC-PERPETUAL.raw",
+    "private/subscribe"
+)]
+#[case::aggregated(None, "trades.BTC-PERPETUAL.100ms", "public/subscribe")]
 #[tokio::test]
-async fn test_trades_subscription_flow() {
+async fn test_trades_subscription_flow(
+    #[case] interval: Option<DeribitUpdateInterval>,
+    #[case] channel: &'static str,
+    #[case] subscribe: &'static str,
+) {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws/api/v2");
 
     let instruments = load_test_instruments();
 
-    let mut client = create_test_client(&ws_url);
+    let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
     connect_and_wait(&mut client).await;
+    if interval == Some(DeribitUpdateInterval::Raw) {
+        client.authenticate(None).await.unwrap();
+    }
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
-        .subscribe_trades(instrument_id, None)
+        .subscribe_trades(instrument_id, interval)
         .await
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_for_subscription_event(&state, "trades.", true).await;
+    wait_for_subscription_event(&state, channel, true).await;
 
     // Receive trade data from stream
     let stream = client.stream().unwrap();
@@ -918,12 +994,27 @@ async fn test_trades_subscription_flow() {
         .expect("no message received")
         .expect("stream ended unexpectedly");
 
-    match message {
-        NautilusWsMessage::Data(data) => {
-            assert!(!data.is_empty(), "expected trade payload");
-        }
-        other => panic!("unexpected message: {other:?}"),
-    }
+    let NautilusWsMessage::Data(data) = message else {
+        panic!("expected trade data, was {message:?}");
+    };
+
+    let [Data::Trade(first), Data::Trade(second)] = data.as_slice() else {
+        panic!("expected both trades, was {data:?}");
+    };
+
+    assert_eq!(first.instrument_id, instrument_id);
+    assert_eq!(first.trade_id, TradeId::from("403691824"));
+    assert_eq!(first.price, Price::from("92294.5"));
+    assert_eq!(first.size, Quantity::from(10));
+    assert_eq!(first.aggressor_side, AggressorSide::Sell);
+    assert_eq!(first.ts_event, UnixNanos::from(1_765_531_356_452_000_000));
+    assert_eq!(second.instrument_id, instrument_id);
+    assert_eq!(second.trade_id, TradeId::from("403691825"));
+    assert_eq!(second.price, Price::from("92288.5"));
+    assert_eq!(second.size, Quantity::from(750));
+    assert_eq!(second.aggressor_side, AggressorSide::Sell);
+    assert_eq!(second.ts_event, UnixNanos::from(1_765_531_356_452_000_000));
+    assert_eq!(state.subscription_methods(channel).await, [subscribe]);
 
     client.close().await.expect("close failed");
 }
@@ -967,8 +1058,23 @@ async fn test_book_subscription_snapshot() {
     client.close().await.expect("close failed");
 }
 
+#[rstest]
+#[case::raw(
+    Some(DeribitUpdateInterval::Raw),
+    "book.BTC-PERPETUAL.raw",
+    ["private/subscribe", "private/unsubscribe", "private/subscribe"],
+)]
+#[case::aggregated(
+    None,
+    "book.BTC-PERPETUAL.100ms",
+    ["public/subscribe", "public/unsubscribe", "public/subscribe"],
+)]
 #[tokio::test]
-async fn test_book_gap_recovery_emits_valid_stream() {
+async fn test_book_gap_recovery_emits_valid_stream(
+    #[case] interval: Option<DeribitUpdateInterval>,
+    #[case] channel: &'static str,
+    #[case] methods: [&'static str; 3],
+) {
     let state = Arc::new(TestServerState::default());
     state.book_gap_mode.store(true, Ordering::Relaxed);
     let addr = start_ws_server(state.clone()).await;
@@ -976,13 +1082,16 @@ async fn test_book_gap_recovery_emits_valid_stream() {
 
     let instruments = load_test_instruments();
 
-    let mut client = create_test_client(&ws_url);
+    let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
     connect_and_wait(&mut client).await;
+    if interval == Some(DeribitUpdateInterval::Raw) {
+        client.authenticate(None).await.unwrap();
+    }
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
-        .subscribe_book(instrument_id, None)
+        .subscribe_book(instrument_id, interval)
         .await
         .expect("subscribe failed");
 
@@ -991,6 +1100,26 @@ async fn test_book_gap_recovery_emits_valid_stream() {
 
     let stream = client.stream().unwrap();
     pin_mut!(stream);
+
+    let snapshot_bids = BTreeMap::from([
+        (dec!(42500.0), dec!(1000)),
+        (dec!(42499.5), dec!(500)),
+        (dec!(42499.0), dec!(750)),
+        (dec!(42498.5), dec!(1200)),
+        (dec!(42498.0), dec!(800)),
+    ]);
+    let snapshot_asks = BTreeMap::from([
+        (dec!(42501.0), dec!(800)),
+        (dec!(42501.5), dec!(600)),
+        (dec!(42502.0), dec!(400)),
+        (dec!(42502.5), dec!(900)),
+        (dec!(42503.0), dec!(550)),
+    ]);
+    let mut bids = snapshot_bids.clone();
+    bids.extend([(dec!(42500.0), dec!(950)), (dec!(42497.5), dec!(300))]);
+    let mut asks = snapshot_asks.clone();
+    asks.remove(&dec!(42501.0));
+    asks.insert(dec!(42501.5), dec!(700));
 
     let mut sequences = Vec::new();
     while sequences.len() < 4 {
@@ -1006,13 +1135,26 @@ async fn test_book_gap_recovery_emits_valid_stream() {
         checker
             .apply(&deltas)
             .expect("book stream broke the contract");
+
+        let (expected_bids, expected_asks) = match deltas.sequence {
+            100 | 200 => (&snapshot_bids, &snapshot_asks),
+            103 | 201 => (&bids, &asks),
+            sequence => panic!("unexpected book sequence {sequence}"),
+        };
+
+        checker
+            .verify(instrument_id, 10, expected_bids, expected_asks)
+            .unwrap();
+
         sequences.push(deltas.sequence);
     }
 
-    assert_eq!(sequences, vec![100, 101, 200, 201]);
+    assert_eq!(sequences, vec![100, 103, 200, 201]);
+    assert_eq!(checker.coverage(), (2, 2));
+    assert_eq!(state.subscription_methods(channel).await, methods);
 
     client
-        .unsubscribe_book(instrument_id, None)
+        .unsubscribe_book(instrument_id, interval)
         .await
         .expect("unsubscribe failed");
     checker.close(instrument_id);
@@ -1142,12 +1284,20 @@ async fn test_quote_subscription_flow() {
         .expect("no message received")
         .expect("stream ended unexpectedly");
 
-    match message {
-        NautilusWsMessage::Data(data) => {
-            assert!(!data.is_empty(), "expected quote payload");
-        }
-        other => panic!("unexpected message: {other:?}"),
-    }
+    let NautilusWsMessage::Data(data) = message else {
+        panic!("expected quote data, was {message:?}");
+    };
+
+    let [Data::Quote(quote)] = data.as_slice() else {
+        panic!("expected one top-of-book snapshot, was {data:?}");
+    };
+
+    assert_eq!(quote.instrument_id, instrument_id);
+    assert_eq!(quote.bid_price, Price::from("92288.0"));
+    assert_eq!(quote.ask_price, Price::from("92288.5"));
+    assert_eq!(quote.bid_size, Quantity::from(133_440));
+    assert_eq!(quote.ask_size, Quantity::from(99_470));
+    assert_eq!(quote.ts_event, UnixNanos::from(1_765_541_767_174_000_000));
 
     client.close().await.expect("close failed");
 }
@@ -1190,6 +1340,7 @@ async fn test_volatility_index_subscription_flow() {
                     }
                 })
                 .expect("expected custom data payload");
+
             let dvol = custom
                 .data
                 .as_any()
@@ -1452,6 +1603,7 @@ async fn test_heartbeat_test_request_response() {
 #[tokio::test]
 async fn test_subscription_failure_handling() {
     let state = Arc::new(TestServerState::default());
+
     {
         let mut pending = state.fail_next_subscriptions.lock().await;
         pending.push("trades.BTC-PERPETUAL.100ms".to_string());
@@ -1507,6 +1659,7 @@ async fn test_reconnection_after_disconnect() {
     wait_until_async(
         || {
             let state = state.clone();
+
             async move {
                 // Should have at least 2 subscriptions total (initial + reconnect)
                 state.subscriptions.lock().await.len() >= 2
@@ -1915,6 +2068,7 @@ async fn test_reconnection_with_reauthentication() {
     wait_until_async(
         || {
             let state = state.clone();
+
             async move {
                 // Should have 2 auth requests (initial + reconnect)
                 state.auth_request_count.load(Ordering::Relaxed) >= 2
@@ -2297,6 +2451,7 @@ async fn test_adjacent_subscription_burst_reduces_wire_requests() {
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
     let channels: Vec<String> = (0..1500)
         .map(|i| format!("ticker.BTC-27DEC30-{}-C.100ms", 100_000 + i))
@@ -2403,6 +2558,7 @@ async fn test_close_during_subscription_batches_sends_close_frame() {
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
     let channels: Vec<String> = (0..15000)
         .map(|i| format!("user.changes.BTC-27DEC30-{}-C.100ms", 100_000 + i))
@@ -2483,6 +2639,7 @@ async fn test_subscription_batches_exhaust_named_quota(
         true,
         Arc::new(Mutex::new(Vec::new())),
     );
+
     cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
 
     let channels: Vec<String> = (0..11000)

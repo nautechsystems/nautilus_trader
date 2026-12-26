@@ -81,7 +81,7 @@ impl Indicator for ZScore {
     }
 
     fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.update_raw(quote.extract_price(self.price_type)?.into());
+        self.update_raw(quote.extract_price_f64(self.price_type)?);
         Ok(())
     }
 

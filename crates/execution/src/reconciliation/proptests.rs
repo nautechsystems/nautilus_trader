@@ -37,8 +37,8 @@ use nautilus_model::{
     },
     events::OrderEventAny,
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
-    instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
-    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    instruments::{Instrument, InstrumentAny},
+    orders::{Order, OrderAny, OrderTestBuilder},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
@@ -47,40 +47,15 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use super::{ids::*, orders::*, positions::*, tests::venue_position_snapshot, types::*};
-
-fn instrument() -> InstrumentAny {
-    InstrumentAny::CurrencyPair(audusd_sim())
-}
-
-fn submit_accept(order: &mut OrderAny, account_id: AccountId, venue_order_id: VenueOrderId) {
-    let submitted = TestOrderEventStubs::submitted(order, account_id);
-    order.apply(submitted).unwrap();
-    let accepted = TestOrderEventStubs::accepted(order, account_id, venue_order_id);
-    order.apply(accepted).unwrap();
-}
-
-fn apply_fill(
-    order: &mut OrderAny,
-    instrument: &InstrumentAny,
-    trade_id: TradeId,
-    last_qty: Quantity,
-    last_px: Price,
-) {
-    let fill = TestOrderEventStubs::filled(
-        order,
-        instrument,
-        Some(trade_id),
-        None,
-        Some(last_px),
-        Some(last_qty),
-        Some(LiquiditySide::Taker),
-        None,
-        None,
-        None,
-    );
-    order.apply(fill).unwrap();
-}
+use super::{
+    ids::*,
+    orders::*,
+    positions::*,
+    tests::{
+        apply_fill, instrument, submit_accept, venue_position_snapshot, zero_crossing_timestamps,
+    },
+    types::*,
+};
 
 fn order_side_strategy() -> impl Strategy<Value = OrderSide> {
     prop_oneof![Just(OrderSide::Buy), Just(OrderSide::Sell)]
@@ -216,7 +191,7 @@ proptest! {
 
     #[rstest]
     fn prop_detect_zero_crossings_within_fills(fills in fill_sequence_strategy(0, 20)) {
-        let crossings = detect_zero_crossings(&fills);
+        let crossings = zero_crossing_timestamps(&fills);
         let fill_ts: ahash::AHashSet<u64> = fills.iter().map(|f| f.ts_event).collect();
         for ts in &crossings {
             prop_assert!(fill_ts.contains(ts));
@@ -233,7 +208,7 @@ proptest! {
             .enumerate()
             .map(|(i, q)| FillSnapshot::new(voi, OrderSide::Buy, *q, dec!(100), (i as u64) + 1))
             .collect();
-        let crossings = detect_zero_crossings(&fills);
+        let crossings = zero_crossing_timestamps(&fills);
         prop_assert!(crossings.is_empty());
     }
 
@@ -550,7 +525,7 @@ proptest! {
             FillSnapshot::new(voi, OrderSide::Buy, qty, buy_px, 1),
             FillSnapshot::new(voi, OrderSide::Sell, qty, sell_px, 2),
         ];
-        let crossings = detect_zero_crossings(&fills);
+        let crossings = zero_crossing_timestamps(&fills);
         prop_assert_eq!(crossings.len(), 1);
         prop_assert_eq!(crossings[0], 2);
     }

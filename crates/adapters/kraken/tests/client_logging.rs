@@ -23,6 +23,7 @@ use nautilus_kraken::{
 };
 use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
+use tokio::net::TcpSocket;
 use tokio_util::sync::CancellationToken;
 
 #[path = "../../../network/tests/integration/common/client_logging.rs"]
@@ -169,7 +170,10 @@ async fn test_futures_http_auth_logging() {
     let result = tokio::time::timeout(Duration::from_secs(5), client.get_accounts())
         .await
         .unwrap();
-    let request = task.await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
     let logs = messages();
     assert!(result.is_err());
     assert!(request.starts_with("GET /URL_SECRET_PATH/derivatives/api/v3/accounts HTTP/1.1\r\n"));
@@ -197,9 +201,9 @@ async fn test_futures_http_transport_error_retains_origin() {
         common::enums::KrakenEnvironment, http::futures::client::KrakenFuturesRawHttpClient,
     };
     let _capture = capture_logs().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let url = format!("http://URL_SECRET_USER:URL_SECRET_PASSWORD@{addr}/URL_SECRET_PATH");
     let client = KrakenFuturesRawHttpClient::with_credentials(
         "fake-api-key".to_string(),
@@ -274,7 +278,10 @@ async fn test_spot_http_logging_and_wire_url() {
         .await
         .unwrap()
         .unwrap();
-    let request = task.await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(client.base_url(), url);
     assert_eq!(result.unixtime, 1_700_000_001);
     assert_eq!(result.rfc1123, "Tue, 14 Nov 2023 22:13:21 GMT");
@@ -294,9 +301,9 @@ async fn test_spot_http_transport_error_retains_origin() {
         common::enums::KrakenEnvironment, http::spot::client::KrakenSpotRawHttpClient,
     };
     let _capture = capture_logs().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let url = format!("http://URL_SECRET_USER:URL_SECRET_PASSWORD@{addr}/URL_SECRET_PATH");
     let client = KrakenSpotRawHttpClient::with_credentials(
         "fake-api-key".to_string(),

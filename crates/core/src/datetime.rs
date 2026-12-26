@@ -405,8 +405,7 @@ pub fn unix_nanos_to_iso8601(unix_nanos: UnixNanos) -> String {
 /// - The date/time values are invalid.
 #[inline]
 pub fn iso8601_to_unix_nanos(date_string: &str) -> anyhow::Result<UnixNanos> {
-    date_string
-        .parse::<UnixNanos>()
+    UnixNanos::parse_iso8601(date_string)
         .map_err(|e| anyhow::anyhow!("Failed to parse ISO 8601 string '{date_string}': {e}"))
 }
 
@@ -1187,6 +1186,9 @@ mod tests {
     #[case("2024-02-30")] // Invalid date
     #[case("2024-13-01")] // Invalid month
     #[case("not a timestamp")] // Random string
+    #[case("20241201")]
+    #[case("123.45")]
+    #[case("1e3")]
     fn test_iso8601_to_unix_nanos_invalid(#[case] input: &str) {
         let result = iso8601_to_unix_nanos(input);
         assert!(result.is_err());

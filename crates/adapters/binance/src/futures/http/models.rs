@@ -1312,22 +1312,13 @@ impl BinanceUserTrade {
             LiquiditySide::Taker
         };
 
+        let commission = parse_futures_fill_commission(
+            self.commission.as_deref(),
+            self.commission_asset.as_deref(),
+            bnfcr_currency,
+        )?;
         let last_qty: Decimal = self.qty.parse().context("invalid qty")?;
         let last_px: Decimal = self.price.parse().context("invalid price")?;
-
-        let commission_currency = self
-            .commission_asset
-            .as_ref()
-            .map_or(bnfcr_currency, |asset| {
-                normalize_futures_asset(asset, bnfcr_currency)
-            });
-        let commission = match self.commission.as_ref() {
-            Some(raw) => {
-                let decimal = parse_required_decimal(raw, "commission")?;
-                Money::from_decimal(decimal, commission_currency)?
-            }
-            None => Money::zero(commission_currency),
-        };
 
         Ok(FillReport::new(
             account_id,
@@ -1346,6 +1337,28 @@ impl BinanceUserTrade {
             Some(UUID4::new()),
         ))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid Binance Futures fill commission: {0}")]
+pub(crate) struct BinanceFuturesFillCommissionError(#[source] pub(crate) anyhow::Error);
+
+pub(crate) fn parse_futures_fill_commission(
+    amount: Option<&str>,
+    asset: Option<&str>,
+    bnfcr_currency: Currency,
+) -> anyhow::Result<Money> {
+    let currency = asset.map_or(bnfcr_currency, |asset| {
+        normalize_futures_asset(asset, bnfcr_currency)
+    });
+
+    let Some(amount) = amount else {
+        return Ok(Money::zero(currency));
+    };
+
+    parse_required_decimal(amount, "commission")
+        .and_then(|amount| Ok(Money::from_decimal(amount, currency)?))
+        .map_err(|e| BinanceFuturesFillCommissionError(e).into())
 }
 
 /// Result of a single order in a batch operation.

@@ -7,3 +7,13 @@
    :members:
    :member-order: bysource
 ```
+
+## Constants
+
+```{eval-rst}
+.. autodata:: nautilus_trader.adapters.architect_ax.AX
+
+.. autodata:: nautilus_trader.adapters.architect_ax.AX_CLIENT_ID
+
+.. autodata:: nautilus_trader.adapters.architect_ax.AX_VENUE
+```

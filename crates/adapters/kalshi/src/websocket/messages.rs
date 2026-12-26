@@ -175,6 +175,7 @@ pub enum KalshiWsMessage {
     MarketLifecycleV2(KalshiDataMessage),
     EventLifecycle(KalshiDataMessage),
     EventFeeUpdate(KalshiDataMessage),
+    EventFinalized(KalshiDataMessage),
     UserOrder(KalshiDataMessage),
     MultivariateMarketLifecycle(KalshiDataMessage),
     OrderGroupUpdates(KalshiDataMessage),
@@ -250,7 +251,8 @@ impl KalshiWsMessage {
             Self::MarketPosition(data) => Some((KalshiChannel::MarketPositions, data)),
             Self::MarketLifecycleV2(data)
             | Self::EventLifecycle(data)
-            | Self::EventFeeUpdate(data) => Some((KalshiChannel::MarketLifecycleV2, data)),
+            | Self::EventFeeUpdate(data)
+            | Self::EventFinalized(data) => Some((KalshiChannel::MarketLifecycleV2, data)),
             Self::UserOrder(data) => Some((KalshiChannel::UserOrders, data)),
             Self::MultivariateMarketLifecycle(data) => {
                 Some((KalshiChannel::MultivariateMarketLifecycle, data))
@@ -287,6 +289,25 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::websocket::parse::decode_frame;
+
+    #[rstest]
+    fn event_finalized_decodes_on_market_lifecycle_channel() {
+        let message = decode_frame(include_bytes!("../../test_data/event_finalized.json")).unwrap();
+        let KalshiWsMessage::EventFinalized(data) = &message else {
+            panic!("expected event_finalized frame: {message:?}");
+        };
+
+        assert_eq!(
+            message.data(),
+            Some((KalshiChannel::MarketLifecycleV2, data))
+        );
+        assert_eq!(data.sid, 5);
+        assert_eq!(data.seq, Some(11));
+        assert_eq!(data.sending_ts_ms, Some(1_669_149_841_234));
+        assert_eq!(data.msg["event_ticker"], "KXBTCD-26MAY2018");
+        assert_eq!(data.msg["finalized_ts"], 1_669_149_841);
+    }
 
     #[rstest]
     #[case(KalshiChannel::MultivariateMarketLifecycle)]

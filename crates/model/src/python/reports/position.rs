@@ -100,12 +100,6 @@ impl PositionStatusReport {
     }
 
     #[getter]
-    #[pyo3(name = "strategy_id")]
-    const fn py_strategy_id(&self) -> InstrumentId {
-        self.instrument_id
-    }
-
-    #[getter]
     #[pyo3(name = "venue_position_id")]
     const fn py_venue_position_id(&self) -> Option<PositionId> {
         self.venue_position_id
@@ -282,6 +276,16 @@ mod tests {
             assert_eq!(report.avg_px_open_precision, Some(4));
             assert_eq!(report.py_liquidation_price(), liquidation_price);
             assert_eq!(restored, report);
+            let object = Bound::new(py, report).unwrap();
+            assert!(!object.hasattr("strategy_id").unwrap());
+            assert_eq!(
+                object
+                    .getattr("instrument_id")
+                    .unwrap()
+                    .extract::<InstrumentId>()
+                    .unwrap(),
+                InstrumentId::from("AUDUSD.SIM")
+            );
         });
     }
 }

@@ -24,6 +24,33 @@ and sizes at a specific event time.
 - `MID` results carry one extra digit of precision, capped at `FIXED_PRECISION`.
 - Quote bars can use `BID`, `ASK`, or `MID` price types.
 
+## Spread quotes
+
+For an aggregated spread, each leg contributes its price multiplied by its signed ratio.
+A positive ratio uses the leg bid for the spread bid and the leg ask for the spread ask.
+A negative ratio reverses those execution sides.
+
+Net leg prices use exact fixed-point arithmetic, preserving precision when large opposing leg
+contributions cancel. The spread bid rounds down and the ask rounds up, including for negative
+spread prices. Aggregation uses the spread price precision when no tick-scheme rounder is supplied.
+A fixed tick rounder requires a tick representable at the spread price precision.
+
+Vega-weighted prices round outward to the next eligible tick. A calculated price that differs from
+a price at the spread price precision only by floating-point error counts as that price. This applies
+only while a double resolves the price step with a wide margin. If the rounded vega bid and ask are
+equal, the aggregator keeps the bid at the locked price and moves the ask up one tick.
+
+A missing, zero, or non-finite vega on any leg, zero-width quotes on every leg, or a non-finite
+calculated price uses net leg pricing and starts the vega pricing timeout at the quote's `ts_event`.
+Vega pricing resumes for a quote whose `ts_event` is at or after the end of the timeout.
+
+Aggregation suppresses a quote if a finite price cannot be represented or a leg size is undefined.
+It logs a warning when the failure reason changes and a message once when construction recovers.
+
+The executable spread size on each side is the smallest available leg size on its execution side
+divided by the absolute leg ratio. The aggregator rounds that quantity down to the spread's size
+precision. A spread with zero size precision reports only whole packages.
+
 ## Example
 
 ```rust tab="Rust"

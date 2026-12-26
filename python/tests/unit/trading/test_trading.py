@@ -1522,6 +1522,8 @@ OPTION_CHAIN_SUBSCRIPTION_PARAMETERS = (
     "strike_range",
     "snapshot_interval_ms",
     "client_id",
+    "leg_source",
+    "atm_reference",
     "params",
 )
 

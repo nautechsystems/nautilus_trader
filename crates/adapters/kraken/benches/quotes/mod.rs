@@ -93,6 +93,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
             timestamp,
             timestamp,
         );
+
         let book = stream.books.get(&instrument_id).unwrap();
         assert_eq!(
             (
@@ -182,6 +183,7 @@ pub(crate) fn bench_snapshots(c: &mut Criterion) {
             timestamp,
             timestamp,
         );
+
         assert_eq!(
             stream.quotes.get(&instrument_id).map(|quote| *quote),
             Some(expected)

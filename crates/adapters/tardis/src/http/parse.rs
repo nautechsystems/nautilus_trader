@@ -743,33 +743,52 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_instrument_perpetual() {
+    #[case::captured(None, 10)]
+    #[case::simulated_amount_change(Some(5.0), 5)]
+    fn test_parse_instrument_perpetual(
+        #[case] previous_amount_increment: Option<f64>,
+        #[case] expected_size_increment: u64,
+    ) {
         let json_data = load_test_json("instrument_perpetual.json");
-        let info: TardisInstrumentInfo = serde_json::from_str(&json_data).unwrap();
+        let mut info: TardisInstrumentInfo = serde_json::from_str(&json_data).unwrap();
+        if let Some(amount_increment) = previous_amount_increment {
+            let changes = info.changes.as_mut().unwrap();
+            let mut size_change = changes[0].clone();
+            size_change.until = "2019-06-08T12:00:00Z".parse().unwrap();
+            size_change.price_increment = None;
+            size_change.amount_increment = Some(amount_increment);
+            changes.push(size_change);
+        }
 
-        let effective = UnixNanos::from("2020-08-01T08:00:00+00:00");
+        let effective = UnixNanos::from("2019-06-01T00:00:00Z");
         let instrument =
             parse_instrument_any(&info, Some(effective), Some(UnixNanos::default()), false)
                 .first()
                 .unwrap()
                 .clone();
 
-        assert_eq!(instrument.id(), InstrumentId::from("XBTUSD.BITMEX"));
-        assert_eq!(instrument.raw_symbol(), Symbol::from("XBTUSD"));
+        assert_eq!(instrument.id(), InstrumentId::from("BTC-PERPETUAL.DERIBIT"));
+        assert_eq!(instrument.raw_symbol(), Symbol::from("BTC-PERPETUAL"));
         assert_eq!(instrument.underlying(), None);
         assert_eq!(instrument.base_currency(), Some(Currency::BTC()));
         assert_eq!(instrument.quote_currency(), Currency::USD());
         assert_eq!(instrument.settlement_currency(), Currency::BTC());
         assert!(instrument.is_inverse());
-        assert_eq!(instrument.price_precision(), 1);
+        assert_eq!(instrument.price_precision(), 2);
         assert_eq!(instrument.size_precision(), 0);
-        assert_eq!(instrument.price_increment(), Price::from("0.5"));
-        assert_eq!(instrument.size_increment(), Quantity::from(1));
+        assert_eq!(instrument.price_increment(), Price::from("0.25"));
+        assert_eq!(
+            instrument.size_increment(),
+            Quantity::from(expected_size_increment)
+        );
         assert_eq!(instrument.multiplier(), Quantity::from(1));
         assert_eq!(instrument.activation_ns(), None);
         assert_eq!(instrument.expiration_ns(), None);
-        assert_eq!(instrument.lot_size(), Some(Quantity::from(1)));
-        assert_eq!(instrument.min_quantity(), Some(Quantity::from(100)));
+        assert_eq!(
+            instrument.lot_size(),
+            Some(Quantity::from(expected_size_increment))
+        );
+        assert_eq!(instrument.min_quantity(), Some(Quantity::from(10)));
         assert_eq!(instrument.max_quantity(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_notional(), None);
@@ -822,11 +841,12 @@ mod tests {
             .unwrap()
             .clone();
 
-        assert_eq!(instrument.id(), InstrumentId::from("XBTUSD.BITMEX"));
-        assert_eq!(instrument.raw_symbol(), Symbol::from("XBTUSD"));
-        assert_eq!(instrument.size_increment(), Quantity::from(100));
-        assert_eq!(instrument.lot_size(), Some(Quantity::from(100)));
-        assert_eq!(instrument.min_quantity(), Some(Quantity::from(100)));
+        assert_eq!(instrument.id(), InstrumentId::from("BTC-PERPETUAL.DERIBIT"));
+        assert_eq!(instrument.raw_symbol(), Symbol::from("BTC-PERPETUAL"));
+        assert_eq!(instrument.price_increment(), Price::from("0.5"));
+        assert_eq!(instrument.size_increment(), Quantity::from(10));
+        assert_eq!(instrument.lot_size(), Some(Quantity::from(10)));
+        assert_eq!(instrument.min_quantity(), Some(Quantity::from(10)));
     }
 
     #[rstest]
@@ -974,15 +994,15 @@ mod tests {
         assert!(info_params.get("quoteCurrency").is_some());
 
         // Extra (unmodeled) fields preserved via #[serde(flatten)]
-        assert_eq!(info_params.get_str("datasetId"), Some("XBTUSD"),);
+        assert_eq!(info_params.get_str("datasetId"), Some("BTC-PERPETUAL"),);
         assert_eq!(
             info_params.get_str("contractType"),
             Some("inverse_perpetual"),
         );
-        assert_eq!(info_params.get_str("underlyingIndex"), Some(".BXBT"),);
+        assert_eq!(info_params.get_str("underlyingIndex"), Some("btc_usd"),);
 
-        // Absent optional fields omitted (not null)
-        assert!(info_params.get("listing").is_none());
+        assert_eq!(info_params.get_str("listing"), Some("2018-08-14T10:24:47Z"));
+        assert!(info_params.get("availableTo").is_none());
         assert!(info_params.get("expiry").is_none());
     }
 

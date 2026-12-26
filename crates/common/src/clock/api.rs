@@ -106,17 +106,17 @@ impl<'a> ClockApi<'a> {
         CancelTimers: Fn() + 'a,
     {
         Self {
-            backing: ClockApiBacking::Handlers(ClockApiHandlers {
-                timestamp_ns: Box::new(timestamp_ns),
-                set_time_alert_ns: Box::new(set_time_alert_ns),
-                set_timer_ns: Box::new(set_timer_ns),
-                timer_names: Box::new(timer_names),
-                timer_count: Box::new(timer_count),
-                timer_exists: Box::new(timer_exists),
-                next_time_ns: Box::new(next_time_ns),
-                cancel_timer: Box::new(cancel_timer),
-                cancel_timers: Box::new(cancel_timers),
-            }),
+            backing: ClockApiBacking::Handlers(Box::new(ClockApiHandlers {
+                timestamp_ns,
+                set_time_alert_ns,
+                set_timer_ns,
+                timer_names,
+                timer_count,
+                timer_exists,
+                next_time_ns,
+                cancel_timer,
+                cancel_timers,
+            })),
         }
     }
 
@@ -129,7 +129,7 @@ impl<'a> ClockApi<'a> {
     pub fn timestamp_ns(&self) -> UnixNanos {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "timestamp_ns").timestamp_ns(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timestamp_ns)(),
+            ClockApiBacking::Handlers(handlers) => handlers.timestamp_ns(),
         }
     }
 
@@ -142,7 +142,7 @@ impl<'a> ClockApi<'a> {
     pub fn timestamp_us(&self) -> u64 {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "timestamp_us").timestamp_us(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timestamp_ns)().as_micros(),
+            ClockApiBacking::Handlers(handlers) => handlers.timestamp_ns().as_micros(),
         }
     }
 
@@ -155,7 +155,7 @@ impl<'a> ClockApi<'a> {
     pub fn timestamp_ms(&self) -> u64 {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "timestamp_ms").timestamp_ms(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timestamp_ns)().as_millis(),
+            ClockApiBacking::Handlers(handlers) => handlers.timestamp_ns().as_millis(),
         }
     }
 
@@ -169,7 +169,7 @@ impl<'a> ClockApi<'a> {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "timestamp").timestamp(),
             ClockApiBacking::Handlers(handlers) => {
-                (handlers.timestamp_ns)().as_f64() / (NANOSECONDS_IN_SECOND as f64)
+                handlers.timestamp_ns().as_f64() / (NANOSECONDS_IN_SECOND as f64)
             }
         }
     }
@@ -183,7 +183,7 @@ impl<'a> ClockApi<'a> {
     pub fn utc_now(&self) -> Timestamp {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "utc_now").utc_now(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timestamp_ns)().to_datetime_utc(),
+            ClockApiBacking::Handlers(handlers) => handlers.timestamp_ns().to_datetime_utc(),
         }
     }
 
@@ -207,7 +207,7 @@ impl<'a> ClockApi<'a> {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_mut(clock, "set_time_alert")?
                 .set_time_alert(name, alert_time, callback, allow_past),
-            ClockApiBacking::Handlers(handlers) => (handlers.set_time_alert_ns)(
+            ClockApiBacking::Handlers(handlers) => handlers.set_time_alert_ns(
                 name,
                 try_datetime_to_unix_nanos(alert_time)?,
                 callback,
@@ -236,7 +236,7 @@ impl<'a> ClockApi<'a> {
             ClockApiBacking::Native(clock) => clock_mut(clock, "set_time_alert_ns")?
                 .set_time_alert_ns(name, alert_time_ns, callback, allow_past),
             ClockApiBacking::Handlers(handlers) => {
-                (handlers.set_time_alert_ns)(name, alert_time_ns, callback, allow_past)
+                handlers.set_time_alert_ns(name, alert_time_ns, callback, allow_past)
             }
         }
     }
@@ -272,7 +272,7 @@ impl<'a> ClockApi<'a> {
                 allow_past,
                 fire_immediately,
             ),
-            ClockApiBacking::Handlers(handlers) => (handlers.set_timer_ns)(
+            ClockApiBacking::Handlers(handlers) => handlers.set_timer_ns(
                 name,
                 duration_to_nanos(interval)?,
                 start_time.map(try_datetime_to_unix_nanos).transpose()?,
@@ -314,7 +314,7 @@ impl<'a> ClockApi<'a> {
                 allow_past,
                 fire_immediately,
             ),
-            ClockApiBacking::Handlers(handlers) => (handlers.set_timer_ns)(
+            ClockApiBacking::Handlers(handlers) => handlers.set_timer_ns(
                 name,
                 interval_ns,
                 start_time_ns,
@@ -408,7 +408,7 @@ impl<'a> ClockApi<'a> {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timer_names)(),
+            ClockApiBacking::Handlers(handlers) => handlers.timer_names(),
         }
     }
 
@@ -421,7 +421,7 @@ impl<'a> ClockApi<'a> {
     pub fn timer_count(&self) -> usize {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "timer_count").timer_count(),
-            ClockApiBacking::Handlers(handlers) => (handlers.timer_count)(),
+            ClockApiBacking::Handlers(handlers) => handlers.timer_count(),
         }
     }
 
@@ -436,7 +436,7 @@ impl<'a> ClockApi<'a> {
             ClockApiBacking::Native(clock) => {
                 clock_ref(clock, "timer_exists").timer_exists(&Ustr::from(name))
             }
-            ClockApiBacking::Handlers(handlers) => (handlers.timer_exists)(name),
+            ClockApiBacking::Handlers(handlers) => handlers.timer_exists(name),
         }
     }
 
@@ -451,7 +451,7 @@ impl<'a> ClockApi<'a> {
     pub fn next_time_ns(&self, name: &str) -> Option<UnixNanos> {
         match &self.backing {
             ClockApiBacking::Native(clock) => clock_ref(clock, "next_time_ns").next_time_ns(name),
-            ClockApiBacking::Handlers(handlers) => (handlers.next_time_ns)(name),
+            ClockApiBacking::Handlers(handlers) => handlers.next_time_ns(name),
         }
     }
 
@@ -465,7 +465,7 @@ impl<'a> ClockApi<'a> {
             ClockApiBacking::Native(clock) => clock_mut(clock, "cancel_timer")
                 .unwrap_or_else(|e| panic!("{e}"))
                 .cancel_timer(name),
-            ClockApiBacking::Handlers(handlers) => (handlers.cancel_timer)(name),
+            ClockApiBacking::Handlers(handlers) => handlers.cancel_timer(name),
         }
     }
 
@@ -479,26 +479,61 @@ impl<'a> ClockApi<'a> {
             ClockApiBacking::Native(clock) => clock_mut(clock, "cancel_timers")
                 .unwrap_or_else(|e| panic!("{e}"))
                 .cancel_timers(),
-            ClockApiBacking::Handlers(handlers) => (handlers.cancel_timers)(),
+            ClockApiBacking::Handlers(handlers) => handlers.cancel_timers(),
         }
     }
 }
 
 enum ClockApiBacking<'a> {
     Native(&'a RefCell<dyn Clock>),
-    Handlers(ClockApiHandlers<'a>),
+    Handlers(Box<dyn Handlers + 'a>),
 }
 
-struct ClockApiHandlers<'a> {
-    timestamp_ns: Box<dyn Fn() -> UnixNanos + 'a>,
-    set_time_alert_ns: Box<SetTimeAlertNsHandler<'a>>,
-    set_timer_ns: Box<SetTimerNsHandler<'a>>,
-    timer_names: Box<dyn Fn() -> Vec<String> + 'a>,
-    timer_count: Box<dyn Fn() -> usize + 'a>,
-    timer_exists: Box<dyn Fn(&str) -> bool + 'a>,
-    next_time_ns: Box<NextTimeNsHandler<'a>>,
-    cancel_timer: Box<dyn Fn(&str) + 'a>,
-    cancel_timers: Box<dyn Fn() + 'a>,
+macro_rules! clock_handlers {
+    ($($name:ident: $handler:ident($($param:ident: $ty:ty),*) $(-> $result:ty)?;)+) => {
+        #[expect(clippy::too_many_arguments, reason = "timer scheduling mirrors Clock")]
+        trait Handlers {
+            $(fn $name(&self, $($param: $ty),*) $(-> $result)?;)+
+        }
+
+        struct ClockApiHandlers<$($handler),+> {
+            $($name: $handler,)+
+        }
+
+        impl<$($handler),+> Handlers for ClockApiHandlers<$($handler),+>
+        where
+            $($handler: Fn($($ty),*) $(-> $result)?,)+
+        {
+            $(fn $name(&self, $($param: $ty),*) $(-> $result)? {
+                (self.$name)($($param),*)
+            })+
+        }
+    };
+}
+
+clock_handlers! {
+    timestamp_ns: TimestampNs() -> UnixNanos;
+    set_time_alert_ns: SetTimeAlertNs(
+        name: &str,
+        alert_time_ns: UnixNanos,
+        callback: Option<TimeEventCallback>,
+        allow_past: Option<bool>
+    ) -> anyhow::Result<()>;
+    set_timer_ns: SetTimerNs(
+        name: &str,
+        interval_ns: DurationNanos,
+        start_time_ns: Option<UnixNanos>,
+        stop_time_ns: Option<UnixNanos>,
+        callback: Option<TimeEventCallback>,
+        allow_past: Option<bool>,
+        fire_immediately: Option<bool>
+    ) -> anyhow::Result<()>;
+    timer_names: TimerNames() -> Vec<String>;
+    timer_count: TimerCount() -> usize;
+    timer_exists: TimerExists(name: &str) -> bool;
+    next_time_ns: NextTimeNs(name: &str) -> Option<UnixNanos>;
+    cancel_timer: CancelTimer(name: &str);
+    cancel_timers: CancelTimers();
 }
 
 impl Debug for ClockApiBacking<'_> {
@@ -509,20 +544,6 @@ impl Debug for ClockApiBacking<'_> {
         }
     }
 }
-
-type SetTimeAlertNsHandler<'a> =
-    dyn Fn(&str, UnixNanos, Option<TimeEventCallback>, Option<bool>) -> anyhow::Result<()> + 'a;
-type NextTimeNsHandler<'a> = dyn Fn(&str) -> Option<UnixNanos> + 'a;
-type SetTimerNsHandler<'a> = dyn Fn(
-        &str,
-        DurationNanos,
-        Option<UnixNanos>,
-        Option<UnixNanos>,
-        Option<TimeEventCallback>,
-        Option<bool>,
-        Option<bool>,
-    ) -> anyhow::Result<()>
-    + 'a;
 
 fn clock_ref<'a>(clock: &'a RefCell<dyn Clock>, operation: &'static str) -> Ref<'a, dyn Clock> {
     clock.try_borrow().unwrap_or_else(|_| {

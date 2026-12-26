@@ -55,6 +55,9 @@ pub const OKX_RECONCILIATION_LOOKBACK_DEFAULT_MINS: u64 = 3 * 24 * 60;
 /// history endpoints used for reconciliation.
 pub const OKX_RECONCILIATION_LOOKBACK_MAX_MINS: u64 = 7 * 24 * 60;
 
+/// Maximum number of regular orders per HTTP batch cancel request.
+pub const OKX_HTTP_CANCEL_BATCH_SIZE: usize = 20;
+
 // Use the canonical host with www to avoid cross-domain redirects which may
 // strip authentication headers in some HTTP clients and middleboxes.
 pub const OKX_HTTP_URL: &str = "https://www.okx.com";
@@ -470,6 +473,7 @@ pub fn spot_trade_quote_ccy_wire_value(
     let Some(ccy) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
+
     let ccy = Ustr::from(ccy);
 
     if available.is_empty() {

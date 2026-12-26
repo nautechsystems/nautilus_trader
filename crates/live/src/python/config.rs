@@ -873,6 +873,7 @@ impl InstrumentProviderConfig {
     #[getter]
     fn filters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = pyo3::types::PyDict::new(py);
+
         for (k, v) in &self.filters {
             let py_val = json_value_to_py(py, v)?;
             dict.set_item(k, py_val)?;

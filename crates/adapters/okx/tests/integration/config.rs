@@ -481,6 +481,7 @@ fn test_exec_config_validates_order_request_ttl(
         else {
             panic!("Expected a range error")
         };
+
         assert_eq!(field, "order_request_ttl_ms");
     }
 }

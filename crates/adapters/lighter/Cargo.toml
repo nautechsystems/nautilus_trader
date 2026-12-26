@@ -254,6 +254,20 @@ path = "examples/node_exec_tester.rs"
 required-features = ["examples"]
 doc = false
 
+# Run with `cargo run --example lighter-binary-options-data-tester --package nautilus-lighter --features examples`.
+[[example]]
+name = "lighter-binary-options-data-tester"
+path = "examples/node_binary_options_data_tester.rs"
+required-features = ["examples"]
+doc = false
+
+# Run with `cargo run --example lighter-binary-options-exec-tester --package nautilus-lighter --features examples`.
+[[example]]
+name = "lighter-binary-options-exec-tester"
+path = "examples/node_binary_options_exec_tester.rs"
+required-features = ["examples"]
+doc = false
+
 # Public market-data validation; explicitly connects to Lighter mainnet.
 # Run with `cargo test --package nautilus-lighter --features examples --test lighter-book-stress -- --timeout 10 --rounds 12`
 [[test]]

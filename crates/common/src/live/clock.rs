@@ -637,8 +637,9 @@ mod tests {
 
         let name = Ustr::from("expiring");
         let interval_ns = DurationNanos::from_millis(10);
-        let start_time = clock.timestamp_ns();
-        let stop_time = start_time + DurationNanos::from_millis(30);
+        // A late start preserves a first tick at the inclusive stop boundary
+        let stop_time = clock.timestamp_ns();
+        let start_time = stop_time - interval_ns;
 
         clock
             .set_timer_ns(
@@ -647,7 +648,7 @@ mod tests {
                 Some(start_time),
                 Some(stop_time),
                 None,
-                None,
+                Some(true),
                 None,
             )
             .unwrap();
@@ -659,8 +660,11 @@ mod tests {
         assert!(clock.timer_exists(&name));
         release_tx.send(()).expect("timer send should release");
 
-        // Wait for the timer task to run past its stop time and finish
         wait_until(|| clock.timer_count() == 0, Duration::from_secs(2));
+
+        let events = events.lock();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0.ts_event, stop_time);
 
         // An expired timer is purged only lazily on the next set/cancel call,
         // so the entry still sits in the map; the introspection surfaces

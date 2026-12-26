@@ -23,8 +23,8 @@ Two scenarios:
 - **No cached state**: all orders and positions at the venue are generated from scratch.
 
 :::info[Position reports at startup]
-**During startup reconciliation, the engine aligns to an explicit position report within
-reconciliation tolerances or fails closed.**
+**The node blocks startup if the local position differs from an explicit position report
+by more than the reconciliation tolerances.**
 
 Authoritative position reports:
 
@@ -40,7 +40,7 @@ Not evidence of a flat position:
 The fill window does not decide whether the report is authoritative. See
 [Missing position reports](reconciliation_runtime.md#missing-position-reports) for the runtime rule.
 
-By default, `generate_missing_orders` is enabled. The engine generates the
+By default, `generate_missing_orders` is enabled. The manager generates the
 orders and fills needed to align local state to the report. Disabling generation
 does not allow an unresolved report through startup.
 
@@ -55,40 +55,51 @@ and gives reconciliation the retained order and position state needed to interpr
 
 ### Component responsibilities
 
-`LiveNode` owns the `ExecutionManager` and schedules recurring reconciliation. The manager tracks
-activity, retries, and fill identities, interprets cached state, and prepares reconciliation events.
-`ExecutionEngine` applies events to orders and positions and handles individual execution reports.
+Live trading and backtesting use the same engine to apply order events.
 
-The UML diagram shows ownership and dependencies. A filled diamond denotes ownership. Dashed arrows point from
-a caller to a component it uses. The kernel owns the engine and shared cache. It is omitted here to focus on
-reconciliation.
+```text
+Streamed order and fill reports
+          |
+          v
+   ExecutionManager     Tracks live reconciliation state
+          |
+          v
+   ReportReconciler     Turns reports into order events
+          |
+          v
+   ExecutionEngine <--- SimulatedExchange (backtest events)
+          |
+          v
+   Order and position updates
+```
+
+- `LiveNode` owns the `ExecutionManager` and schedules report requests.
+- `ExecutionManager` compares reports with the cache, registers external orders, and tracks activity,
+  retries, and fill identities. It also tracks
+  [fills missing from orders pending cancellation](reconciliation_startup.md#orders-pending-cancellation).
+- `ReportReconciler` turns streamed reports into events. It applies reported trades before inferring
+  any remaining quantity.
+- `ExecutionEngine` routes commands and report requests to clients, validates events, updates the cache,
+  and publishes the results. The kernel owns the engine and cache.
+
+### Report and event dispatch
+
+Ordinary live order events and backtest events go to the same engine without passing through `ReportReconciler`.
+While startup records remain, the manager passes streamed reports and reconciliation fills directly to
+`ReportReconciler`, which borrows the records for that dispatch.
 
 ```mermaid
-classDiagram
-    direction LR
-
-    namespace nautilus_live {
-        class LiveNode
-        class ExecutionManager
-    }
-    namespace nautilus_execution {
-        class ExecutionEngine
-    }
-    namespace nautilus_common {
-        class ExecutionClient {
-            <<interface>>
-        }
-        class Cache
-    }
-
-    LiveNode *-- ExecutionManager : owns
-    LiveNode ..> ExecutionClient : requests recurring reports
-    LiveNode ..> ExecutionEngine : dispatches through kernel
-    ExecutionManager ..> ExecutionClient : polls reports for standalone checks
-    ExecutionManager ..> ExecutionEngine : applies startup events
-    ExecutionManager ..> Cache : reads state and registers external orders
-    ExecutionEngine ..> ExecutionClient : routes commands and requests reports
-    ExecutionEngine ..> Cache : updates orders and positions
+flowchart TD
+    Client[ExecutionClient] -->|Reports and order events| Node[LiveNode]
+    Node -->|Startup, streaming, and polling| Manager[ExecutionManager]
+    Manager -->|Default dispatch| Bus[Message bus]
+    Bus -->|Order events| Engine[ExecutionEngine]
+    Bus -->|Reports| Reports[ReportReconciler]
+    Manager -->|Reconciliation events and reports with startup records| Reports
+    Manager -->|Historical fill projections| Engine
+    Reports -->|Order events| Engine
+    Exchange[SimulatedExchange] -->|Backtest events| Engine
+    Engine -->|Order and position updates| Cache[Cache]
 ```
 
 The live client facade shares one adapter instance between the node and engine. Pending report requests can
@@ -104,8 +115,8 @@ Within `nautilus-live`, the source modules divide these responsibilities as foll
 | `execution/manager.rs`        | Reconciliation state, decisions, and individual reconciliation checks.   |
 | `execution/reconciliation.rs` | Shared types, state-independent decisions, and targeted report requests. |
 
-The separate `nautilus_execution::reconciliation` module supplies report-to-event and arithmetic
-operations shared with the execution engine.
+`ExecutionManager` and `ReportReconciler` share the event generation and pricing functions in
+`nautilus_execution::reconciliation`.
 
 Reconciliation follows different paths at startup and during continuous checks:
 
@@ -122,9 +133,17 @@ and account, so each refused fill delays the fallback by at least one check. If 
 through another path (such as the execution stream), it can add to the synthetic correction. The next position
 check reconciles the difference.
 
-The manager stays available without the `node` feature. Standalone callers can use its individual polling
-methods and apply the returned events themselves. Standalone position polling directly returns synthetic
-discrepancy events. The node adds the authoritative-fill recovery sequence.
+Without the `node` feature, use the same `ExecutionManager` for startup and subsequent updates.
+Direct engine calls and the default message bus handlers bypass the manager's startup records.
+This can count a fill twice when a cancellation arrives.
+
+- At startup, call `try_reconcile_execution_mass_status` and stop startup if it returns an error.
+  `reconcile_execution_mass_status` logs an origin conflict and returns an empty result.
+- Pass streamed reports to `reconcile_execution_report`.
+- Pass order events, including those from polling, to `process_order_event`.
+
+The manager can poll clients directly. Standalone position polling returns synthetic discrepancy events.
+The node adds the authoritative-fill recovery sequence.
 
 ### Execution-client origins
 
@@ -150,12 +169,17 @@ The built-in cache backends attempt to enqueue a resolved origin for persistence
 Enqueue failures are logged without blocking transport. These writes are asynchronous, so enqueue order
 does not guarantee that the origin is durable before the order reaches the client.
 
-At startup, each client's mass status is checked against the cached origins. An order the client reports is
-expected to be bound to that same client.
+At startup, the node compares each client's order and fill reports with cached origins. It looks up
+cached orders by the client order ID and venue order ID in each report.
+The node validates origins before applying reconciliation filters or skipping pending-cancel reports
+for other accounts. A venue order ID collision across accounts can stop startup.
 
 - **Missing origin**: logs an aggregated warning and stays compatible with existing cache data.
-- **Conflicting origin**: logs an aggregated deprecation warning and reconciles for compatibility.
-  A future release rejects the conflict as a startup error.
+- **Conflicting origin**: stops node startup before applying the client's mass status. The error gives
+  the conflict count, the reporting client ID, and sample client order IDs with their cached client IDs.
+
+Check cached order ownership and execution client configuration before you restart. If you renamed
+an execution client, restore the cached client ID shown after `->` in the error.
 
 See the origin rows in [Startup scenarios](reconciliation_startup.md#startup-scenarios).
 
@@ -164,16 +188,18 @@ venue-sourced orders to a *strategy*. The execution-client origin records which 
 
 ### Reconciliation reports
 
-The execution engine consumes four reconciliation report variants from live adapters. Each variant
-has a different normal role when its matching order is absent from the cache. Explicitly bounded
-history can instead use [order-only fill projection](#order-only-fill-projection).
+Live adapters can send five `ExecutionReport` variants. The `MassStatus` variant carries a batch of
+reports in an `ExecutionMassStatus`. The table shows how reconciliation normally handles missing orders.
+Explicitly bounded history can instead use
+[order-only fill projection](#order-only-fill-projection).
 
-| Variant                | Purpose                  | Missing-order action                                 |
+| Report                 | Purpose                  | Missing-order action                                 |
 | ---------------------- | ------------------------ | ---------------------------------------------------- |
 | `OrderStatusReport`    | Order state update.      | Creates an order and infers any reported fill.       |
 | `FillReport`           | Standalone fill.         | Creates a market order, then applies fill metadata.  |
 | `OrderWithFills`       | Order state plus fills.  | Creates an order, applies fills, and infers residue. |
 | `PositionStatusReport` | Venue position snapshot. | Logs the report. Positions stay fill-derived.        |
+| `ExecutionMassStatus`  | Batch of venue reports.  | Pairs orders and fills, then handles unpaired fills. |
 
 When a `FillReport` has no cached order, the execution engine creates a market order tagged `FILL_REPORT`.
 Each distinct trade can increase its quantity, including after an earlier fill closes the order.
@@ -252,7 +278,7 @@ During startup reconciliation, a bounded historical fill normally updates only o
 instrument has no in-scope explicit position report. Omission is not a flat report. Explicit closing fills
 can reduce a retained position under the [retained closing recovery](reconciliation_startup.md#retained-closing-recovery) rules.
 
-An explicit position report, open or flat, is the quantity target. The engine applies the available fills,
+An explicit position report, open or flat, is the quantity target. Reconciliation applies the available fills,
 generates the difference when configured, or leaves the position unresolved.
 
 This projection applies only to reconciliation recovery. Raw reports stay available. Setting
@@ -377,7 +403,7 @@ report is still the quantity target.
 :::
 
 For all live trading options, see the `LiveExecutionEngineConfig`
-[API reference](/docs/python-api-latest/config.html#nautilus_trader.live.LiveExecutionEngineConfig).
+[API reference](/docs/python-api-latest/config.html#nautilus_trader.config.LiveExecutionEngineConfig).
 
 ### Order ownership and tags
 
@@ -406,9 +432,10 @@ fills still follow the [bounded history safety](reconciliation_startup.md#bounde
 Adapters parse reconciliation reports using the instrument, so each instrument a report references must
 already be loaded. Adapters do not fetch missing instruments from the venue during reconciliation.
 
-Instrument scope comes from the adapter's provider config rather than the engine.
-`InstrumentProviderConfig.load_ids` decides which instruments the adapter holds, while
-`reconciliation_instrument_ids` filters reports only after the adapter has produced them.
+`InstrumentProviderConfig.load_ids` controls which instruments the adapter loads.
+The execution manager filters reports by `reconciliation_instrument_ids`. At startup, the node
+also passes the list to execution clients. [Lighter](../../integrations/lighter.md#startup-position-checks)
+applies it during report collection.
 
 Reports for instruments outside an explicit `load_ids` scope are expected and dropped at debug level. Thus, a
 node scoped to one instrument stays quiet about the rest of the venue. An in-scope instrument that does not
@@ -486,7 +513,7 @@ The reconciliation path preserves these invariants for the reports and positions
 
 1. **Order state**: authoritative reports recover the exact order status and filled quantity even
    when historical fills apply only to order state.
-1. **Explicit position report**: an explicit open or flat report is the quantity target. The engine
+1. **Explicit position report**: an explicit open or flat report is the quantity target. Reconciliation
    aligns to it, generating orders and fills when configured, or leaves it unresolved.
 1. **Missing position report at startup**: an omission leaves the venue quantity unknown.
    Bounded fills update order state only unless they qualify for

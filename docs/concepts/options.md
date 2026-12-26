@@ -12,9 +12,9 @@ The platform defines several option instrument types:
 | -------------------- | ---------------------------------------------------------------------------- |
 | `OptionContract`     | Exchange-traded option on an underlying with strike and expiry.              |
 | `OptionSpread`       | Exchange-defined multi-leg option strategy as one line.                      |
-| `CryptoOption`       | Crypto option with crypto quote/settlement, with inverse or quanto style.    |
+| `CryptoOption`       | Linear, inverse, or quanto option on a crypto underlying.                    |
 | `CryptoOptionSpread` | Crypto option spread with inverse, settlement currency, and fractional size. |
-| `BinaryOption`       | Fixed-payout option that settles to 0 or 1.                                  |
+| `BinaryOption`       | Binary outcome contract with venue-defined settlement rules.                 |
 
 Greeks-relevant metadata varies by instrument type:
 
@@ -249,8 +249,8 @@ values, message bus topics, and handler IDs.
 
 Rust struct literals require `underlying_instrument_id`. Derivation rejects empty or whitespace-only underlyings.
 
-Local chain discovery and ATM bootstrap require derived references. The local engine rejects other
-references and does not subscribe to the reference instrument. External-client commands are forwarded.
+The local engine requires a derived `OptionSeriesId` for chain discovery. Select a separate price feed
+with `subscribe_option_chain(atm_reference=...)`. External-client commands are forwarded.
 
 ### Computed contract IDs
 
@@ -325,11 +325,10 @@ self.unsubscribe_option_greeks(instrument_id, client_id=client_id)
 
 ### Option chain subscriptions
 
-An option chain subscription aggregates quotes and Greeks across all strikes in an option series into
-`OptionChainSlice` snapshots. The `DataEngine` creates an `OptionChainManager` for each actor's subscription.
-Actors subscribing to the same series keep independent strike ranges and snapshot intervals.
-The engine routes incoming data, runs snapshot timers, and manages quote, Greeks, and instrument status
-subscriptions to data clients.
+An option chain subscription collects market data for active strikes into `OptionChainSlice` snapshots.
+The `DataEngine` creates an `OptionChainManager` for each actor's subscription. Actors subscribing to the
+same series can set independent ranges, snapshot intervals, leg price sources, and ATM references.
+The engine routes market data, runs snapshot timers, and owns each subscription's feeds.
 
 ```python
 from nautilus_trader.model import OptionSeriesId
@@ -358,12 +357,13 @@ def on_option_chain(self, chain) -> None:
 ```
 
 - **Repeated subscribe**: Calls from the same actor for the same series retain the first configuration.
-  Unsubscribe before changing the range, interval, client, or `params`.
-- **Shared feeds**: Quote, Greeks, and instrument status feeds share ownership with other chains and direct
-  subscriptions. The first physical subscription determines `params` until the last owner releases it.
-- **Routing**: Wire subscription commands retain the selected client and venue parameters. Chain-owned
-  Greeks feeds use the client's default convention coverage. Incoming data uses instrument-based topics
-  and is not isolated by client.
+  Unsubscribe before changing its settings.
+- **Shared feeds**: Leg and reference feeds share ownership with other chains and direct subscriptions.
+  The first physical subscription determines `params` until the last owner releases it.
+- **Routing**: Leg subscriptions use the chain's `client_id` and applicable `params`. Chain-owned
+  Greeks feeds use the client's default convention coverage. The engine routes explicit references by
+  the reference instrument's venue and omits the chain's `client_id` and `params` for that feed.
+  Incoming data uses instrument-based topics shared by clients.
 - **Actor cleanup**: Actor unsubscribe, reset, fault, and disposal release only that actor's chain.
 - **Engine cleanup**: Client removal releases that client's chains and pending reference-price requests before
   removing the adapter. Engine reset, disposal, and explicit disconnect remove all chain managers, handlers,
@@ -375,8 +375,9 @@ def on_option_chain(self, chain) -> None:
 Streamed `Close` and `NotAvailableForTrading` statuses retire contracts for all owners, including in
 backtests. Statuses from historical requests leave chain membership unchanged.
 
-The series expiry timer retires the series for all owners. At expiry, a quote or Greeks tick received by a
-delta chain also retires the series for all owners. For other ranges, the tick retires the contract for all owners.
+The series expiry timer retires the series for all owners. At expiry, an explicit reference update
+for any range also retires the series. An option leg update retires the series for a delta chain and
+the contract for other ranges.
 
 Retirements survive client replacement and disconnect. Engine reset or disposal clears them.
 A streamed `Trading` status restores eligibility for later definitions or subscriptions.
@@ -396,11 +397,6 @@ A streamed `Trading` status restores eligibility for later definitions or subscr
 `target` and `tolerance` values in [0, 1]. These Rust constructors return `Result`; the corresponding
 Python factories raise `ValueError` for invalid values.
 
-For dynamic strike ranges, subscriptions are **deferred until the ATM price is determined**. ATM is derived
-from `OptionGreeks.underlying_price` updates in the selected convention. The engine can also seed ATM
-from a reference price fetched over HTTP, before WebSocket updates arrive. As ATM shifts, the active strike
-set rebalances automatically.
-
 #### Delta discovery and selection
 
 `Delta` uses venue-provided Greeks. A strike matches when the absolute call or put delta is within
@@ -410,8 +406,9 @@ Once ATM is known, the chain subscribes to the nearest cached strike and up to t
 It keeps at most one call and one put per strike, up to 42 contracts. It chooses the lowest instrument ID
 when contracts share a strike and option kind.
 
-The discovery window follows the nearest ATM strike with a five-second cooldown. Listings and retirements
-can update it immediately. The reported ATM strike can move before the window does.
+With the default ATM source, the discovery window follows the nearest ATM strike with a five-second
+cooldown. The reported ATM strike can move before the window does. An explicit reference updates
+the window as its price changes. Listings and retirements can also update the discovery window.
 
 The chain subscribes to incoming contracts before releasing outgoing contracts to keep shared feeds active.
 
@@ -419,7 +416,7 @@ If any fallback leg lacks Greeks in the selected convention, or if no strike mat
 the window's center strike and up to five on each side.
 
 When all fallback legs have Greeks and a strike matches, the slice includes the matching strikes in
-the window. The slice includes both quoted legs at each strike, so one can have an out-of-band delta
+the window. The slice includes both legs with price observations at each strike, so one can have an out-of-band delta
 or `greeks=None`.
 
 ### Greeks convention
@@ -430,33 +427,115 @@ parameter accepts `BLACK_SCHOLES` or `PRICE_ADJUSTED` as a case-insensitive stri
 of supported strings. Listing both selects Black-Scholes. For JSON-serializable values, Python
 raises `ValueError` if the parameter is invalid.
 
-When the selected convention is unavailable, quoted legs show `greeks=None` and delta selection uses
-the ATM fallback if the reference price is known. Without a reference price, a dynamic chain waits for
-a forward price from a Greeks update in the selected convention.
+When the selected convention is unavailable, legs show `greeks=None` and delta selection uses
+the ATM fallback if the reference price is known.
 
 When a chain opens the shared OKX Greeks feed, OKX's data client emits both conventions. A direct
 `subscribe_option_greeks` call that opens the feed can limit it to a single convention. Omit
 `greeks_convention` on that call to make both available. See [OKX option Greeks](../integrations/okx.md#option-greeks).
 
+### Leg prices and ATM reference
+
+The `leg_source` defaults to `QUOTES`. Use `TRADES` for trade-only legs or `QUOTES_AND_TRADES`
+to collect both. A trade-only strike has no bid or ask. The chain attaches venue Greeks when available.
+When multiple contracts share a strike and option kind, the slice shows the contract from the last
+accepted quote or trade and uses only that contract's observations.
+
+The engine waits for an ATM price before activating a dynamic range. Omitting `atm_reference` uses
+the venue's default. An HTTP reference price can seed ATM, and updates use
+`OptionGreeks.underlying_price` in the selected convention. On venues such as Deribit, that field
+can be the forward for the option expiry. An explicit `INDEX` reference uses the selected index
+feed. For a spot index, the difference between spot and forward can shift the ATM strike and the
+selected range. A fixed range can publish with `atm_strike=None` until the first reference arrives.
+
+- `OptionChainReference.price(instrument_id, price_type)` reads the selected instrument feed.
+  For live spot index updates, pass the index instrument ID and `PriceType.INDEX`.
+  `LAST` reads trades and `MARK` reads mark price updates. `BID`, `ASK`, and `MID` read quotes.
+  `MID` requires positive bid and ask prices.
+- `OptionChainReference.bar(bar_type)` uses the close of each completed bar of the selected type.
+  For a continuous future, start the bar subscription with the roll configuration before attaching
+  the option chain. Use the same `BarType` for the ATM reference. An ordinary aggregation that
+  starts first from a cached target instrument prevents the continuous-future subscription from
+  starting.
+  When an internal time bar closes on a timer, the chain updates its ATM immediately and sends
+  any resulting leg subscription changes on the next data-engine operation that drains them.
+  If the bar's upstream client is removed, the chain can retain the last ATM price until the
+  reference publishes again.
+
+A reference must be a defined, positive price. The chain discards observations older than the last
+accepted one, comparing `ts_event` first and `ts_init` second. For equal timestamp pairs, the last
+arrival wins. A missing or invalid update leaves the last usable price in effect.
+
+If the engine rejects an explicit reference subscription, it logs an error. A dynamic range
+stays inactive. To retry, unsubscribe the chain and subscribe again after correcting the reference.
+When no data client routes the reference, the chain can still use matching updates supplied to
+the engine, such as from replay.
+
+This Python subscription takes the ATM price from completed one-minute index bars and uses trades
+for the option legs.
+
+```python
+from nautilus_trader.model import BarType
+from nautilus_trader.model import OptionChainLegSource
+from nautilus_trader.model import OptionChainReference
+from nautilus_trader.model import StrikeRange
+
+self.subscribe_option_chain(
+    series_id,
+    StrikeRange.atm_relative(strikes_above=2, strikes_below=2),
+    leg_source=OptionChainLegSource.TRADES,
+    atm_reference=OptionChainReference.bar(
+        BarType.from_str("NIFTY50.NSE-1-MINUTE-INDEX-EXTERNAL"),
+    ),
+)
+```
+
+This Rust subscription follows trades on the selected future and collects quotes and
+trades for each active option leg.
+
+```rust
+use nautilus_model::{
+    data::{OptionChainLegSource, OptionChainReference, StrikeRange},
+    enums::PriceType,
+};
+
+self.subscribe_option_chain(
+    series_id,
+    StrikeRange::AtmRelative { strikes_above: 2, strikes_below: 2 },
+    None,
+    None,
+    OptionChainLegSource::QuotesAndTrades,
+    Some(OptionChainReference::Price {
+        instrument_id: future_id,
+        price_type: PriceType::Last,
+    }),
+    None,
+)?;
+```
+
+### Migrate a quote-based subscription
+
+- In Rust, pass `OptionChainLegSource::Quotes` and `None` for the two arguments before `params`
+  to retain quote legs and the default ATM source.
+- In Python, pass `params` by keyword. Omit `leg_source` and `atm_reference` to retain the defaults.
+- In both languages, check for an absent `OptionStrikeData.quote` before reading the bid or ask.
+  Rust literals for a quote-only strike set `quote: Some(quote)` and `trade: None`.
+
 ### Snapshot vs. raw mode
 
-The `snapshot_interval_ms` parameter controls publishing behavior:
+- **Snapshot mode** publishes accumulated observations on a timer when `snapshot_interval_ms` is positive.
+- **Raw mode** uses `snapshot_interval_ms=None`. An active leg quote, trade, or Greeks update in the
+  selected convention can publish a slice, as can a change in the explicit reference price.
+  A delta discovery update can trigger a slice with the same strikes and values as the previous slice.
 
-- **Snapshot mode** (`snapshot_interval_ms=1000`): Quotes and Greeks accumulate in a
-  buffer and publish as an `OptionChainSlice` on a timer. Suitable for periodic
-  portfolio rebalancing or UI display.
-- **Raw mode** (`snapshot_interval_ms=None`): A quote or selected-convention Greeks update for a
-  subscribed instrument triggers publication if the slice has quotes. For `Delta`, updates from any
-  discovery contract can trigger a slice with the same strikes and leg values as the previous slice.
-
-`subscribe_option_chain` raises `ValueError` for `snapshot_interval_ms=0`. Use `None` for raw mode.
+Both modes require at least one leg quote or trade to publish a slice.
+`subscribe_option_chain` raises `ValueError` for `snapshot_interval_ms=0`.
 
 ## Backtesting option chains
 
-Option-chain backtests use the same `OptionChainManager` and `OptionChainAggregator`
-path as live subscriptions. The prerequisite is a Nautilus Parquet catalog that
-already contains the option instruments and the per-instrument data needed for the
-chain:
+Option-chain backtests use the same `OptionChainManager` and `OptionChainAggregator` as live
+subscriptions. A quote-based backtest with venue Greeks uses these inputs from the Nautilus Parquet
+catalog.
 
 - `QuoteTick` records for each option contract, carrying the replayed best bid and offer.
 - `OptionGreeks` records for each option contract, carrying delta, implied volatility,
@@ -503,9 +582,14 @@ self.subscribe_option_chain(
 Use an integer interval to reduce publication volume for large chains. See
 [Snapshot vs. raw mode](#snapshot-vs-raw-mode).
 
-Each `OptionChainSlice` joins the latest BBO and Greeks by instrument, then groups the result by strike and
-option kind. A quote can arrive before Greeks, and Greeks can arrive before a quote. The aggregator keeps
-latest state and attaches both when available. The `underlying_price` in `OptionGreeks` drives ATM detection.
+For trade-based leg prices, replay actual trades or convert completed option LAST bars with
+`Bar.to_trade_ticks(size_increment)`. Set `ts_init` to the close's availability time before
+conversion. The synthetic trades inherit that timestamp. See [Replaying LAST bars as trades](backtesting/bar-execution.md#replay-last-bars-as-trades).
+
+For an explicit ATM reference, load the stream selected by `atm_reference`. A bar reference reads
+completed bars directly, including zero-volume INDEX bars and historical zero-volume LAST bars.
+Set the reference bar's `ts_init` to the close's availability time, even when `ts_event` labels the
+open. Reading the reference close does not emit a trade or change the cached index update.
 
 Selection can happen either in the subscription range or inside the strategy:
 
@@ -515,10 +599,11 @@ Selection can happen either in the subscription range or inside the strategy:
 - Strike: use `StrikeRange.fixed([...])`, or read `chain.get_call(strike)` and
   `chain.get_put(strike)`.
 
-Matching is quote-driven for options. Market orders and marketable limits fill as
-takers against the opposing replayed BBO. Passive limit orders rest on the simulated
-book and can fill as makers when later BBO updates trade through the limit price.
-The model does not simulate L2 queue position for options.
+`leg_source` controls the contents of the slice. The replay inputs and venue configuration control
+matching. With quote replay, market orders and marketable limits can fill against the opposing BBO, and
+later quotes can fill resting limits as makers. Replayed trades can drive matching when the venue
+enables `trade_execution`. The model does not simulate L2 queue position for options.
+See [Trade-based execution](backtesting/trade-execution.md).
 
 ### Configure option fees
 
@@ -593,10 +678,10 @@ flowchart TD
         TMR[SnapshotTimer]
     end
 
-    DC[DataClient] -- QuoteTick --> DE
-    DC -- OptionGreeks --> DE
-    DE -- "handle_quote()" --> MGR
-    DE -- "handle_greeks()" --> MGR
+    DC[DataClient] -- "Option quotes, trades, and Greeks" --> DE
+    DC -- "Reference market data" --> DE
+    DE -- "Leg observations" --> MGR
+    DE -- "Selected reference prices" --> MGR
     MGR --> AGG
     MGR --> ATM
     ATM -- "reference price" --> AGG
@@ -612,43 +697,38 @@ flowchart TD
 
 Tracks subscription owners within each `OptionSeriesId`:
 
-- **Subscription**: on `SubscribeOptionChain`, it resolves instruments from the cache and requests a series
-  reference price for dynamic strike ranges. It creates the manager, subscribes active instruments to the data
-  client, and sets up the snapshot timer.
-- **Timer tick**: the manager checks for rebalances, publishes a snapshot, and queues any wire subscription
-  changes for the engine to drain.
-- **Teardown**: owner unsubscribe, series expiry, or expiry of the last contract removes the manager,
+- **Subscription**: On `SubscribeOptionChain`, the engine resolves instruments from the cache and creates the
+  manager. It subscribes to the explicit reference when configured. For a dynamic range using
+  the default source, it can request a series reference price before creating the manager.
+- **Timer tick**: With the default ATM source, the manager checks for a rebalance before publishing the
+  slice. The engine drains queued wire subscription changes.
+- **Teardown**: Owner unsubscribe, series expiry, or expiry of the last contract removes the manager,
   handlers, timer, and wire subscription ownership. Client and engine cleanup use the same ownership-release
   rules.
 
 #### OptionChainManager
 
-The `DataEngine` feeds the manager market data through `handle_quote()` and `handle_greeks()`. The manager
-bootstraps the active instrument set internally on the first ATM price.
-
-- **Snapshot mode**: timer callbacks call `publish_slice()`.
-- **Raw mode**: each active quote or Greeks update in the selected convention calls `publish_slice()`
-  immediately.
+The manager registers market data handlers for the selected feeds. It uses the first ATM price
+to activate a dynamic strike range and publishes the slice through `publish_slice()`.
 
 #### OptionChainAggregator
 
-Accumulates quotes and Greeks into call/put buffers using **keep-latest semantics**. Instruments that did not
-update since the last snapshot are still included.
-
-Greeks that arrive before any quote for an instrument are held in a `pending_greeks` buffer and attached when
-the first quote arrives. On each `snapshot()` call, the aggregator produces an immutable `OptionChainSlice`.
+Keeps the latest quote, trade, and Greeks for each active strike and option kind across snapshots.
+Greeks received before the first price observation wait in `pending_greeks`. The first quote or trade
+includes those Greeks in the immutable `OptionChainSlice`.
 
 #### AtmTracker
 
-Derives the ATM price reactively from the `underlying_price` field in incoming
-`OptionGreeks` events. It can be pre-seeded from an HTTP reference price for the
-option series, allowing instant bootstrap without waiting for WebSocket ticks.
+Stores the ATM price. With an explicit reference, it uses only accepted prices from that source.
+In the default mode it tracks `OptionGreeks.underlying_price` and can start with an HTTP reference price.
 
 ### Bootstrap and rebalancing
 
 Dynamic strike ranges (`AtmRelative`, `AtmPercent`, and `Delta`) need an ATM price to select instruments.
+With an explicit reference, bootstrap uses the first accepted observation. The steps below describe
+bootstrap with the default ATM source.
 
-#### Bootstrap with a reference price
+#### Bootstrap with a fetched reference price
 
 1. On `SubscribeOptionChain`, `DataEngine` finds eligible cached instruments for the series, excludes
    retired contracts, and requests a reference price from the data client.
@@ -656,9 +736,9 @@ Dynamic strike ranges (`AtmRelative`, `AtmPercent`, and `Delta`) need an ATM pri
    the active strikes during construction.
 1. The engine subscribes the active instruments immediately.
 
-#### Bootstrap without a reference price
+#### Bootstrap without a fetched reference price
 
-Without a reference price, the manager starts with an empty active set and no ATM price. This can
+Without a fetched price, the manager starts with an empty active set and no ATM price. This can
 happen when there is no matching client or cached option, the client returns no price, or the request
 fails or times out after 30 seconds.
 
@@ -671,10 +751,15 @@ The sample subscription joins the active set or the manager releases it.
 
 #### Rebalancing
 
-Once bootstrapped, the manager checks for an ATM rebalance when preparing each slice.
-Price-based dynamic ranges use a hysteresis threshold and cooldown to limit churn near strike
-boundaries. `Delta` uses the cooldown for ATM moves and also updates discovery when the contract
-list changes.
+With the default ATM source, the manager checks for a rebalance when it prepares a slice.
+Price-based dynamic ranges use a hysteresis threshold and cooldown near strike boundaries. `Delta`
+uses the cooldown for ATM moves and refreshes discovery when the contract list changes.
+With an explicit reference, the manager recomputes the active set on accepted price changes and
+queues the subscription changes immediately. The explicit reference bypasses hysteresis and cooldown.
+A tick price that repeatedly crosses a strike boundary can repeatedly change leg subscriptions.
+When a leg leaves the range, its buffered observations can be removed. A trade-only leg that
+returns to the range may stay absent from slices until it trades again. A bar reference updates ATM
+at bar close, limiting how often price changes can move the range.
 
 ## OptionGreeks data type
 
@@ -704,23 +789,23 @@ single option contract:
 
 Properties:
 
-| Property     | Type             | Description                                                          |
-| ------------ | ---------------- | -------------------------------------------------------------------- |
-| `series_id`  | `OptionSeriesId` | The option series identifier.                                        |
-| `atm_strike` | `Price` or None  | Current ATM strike (if determined).                                  |
-| `ts_event`   | `int`            | Highest `ts_event` of accepted quotes and Greeks (UNIX nanoseconds). |
-| `ts_init`    | `int`            | Publication time as a UNIX timestamp (nanoseconds).                  |
+| Property     | Type             | Description                                                |
+| ------------ | ---------------- | ---------------------------------------------------------- |
+| `series_id`  | `OptionSeriesId` | The option series identifier.                              |
+| `atm_strike` | `Price` or None  | Current ATM strike (if determined).                        |
+| `ts_event`   | `int`            | Highest accepted observation timestamp (UNIX nanoseconds). |
+| `ts_init`    | `int`            | Publication time as a UNIX timestamp (nanoseconds).        |
 
-For engine-published slices, `ts_event` never decreases within a subscription. Greeks count while
-they wait for the first quote or when the chain uses them to set the ATM price. After a rebalance,
-`ts_event` can be later than every quote and Greek in the slice.
-Without new market data, a timer tick leaves `ts_event` unchanged.
+For engine-published slices, `ts_event` never decreases within a subscription. It includes accepted
+leg observations and explicit reference prices, along with Greeks waiting for a price or used to set ATM.
+After a rebalance, the timestamp can be later than every observation in the slice. A timer tick leaves
+it unchanged until the engine accepts new data.
 
 The engine uses its clock for `ts_init` in raw mode, timer mode, and replay.
 
-Call and put data are accessed through methods, not as direct properties.
-Each `OptionStrikeData` returned by these methods contains a `quote` (`QuoteTick`)
-and an optional `greeks` (`OptionGreeks`) for that strike.
+Use the lookup methods to access call and put data. Each `OptionStrikeData` has optional `quote`
+(`QuoteTick`), `trade` (`TradeTick`), and `greeks` (`OptionGreeks`) fields. A leg appears after its first
+quote or trade, and each populated field keeps the timestamps of its source observation.
 
 Methods:
 

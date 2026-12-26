@@ -122,7 +122,6 @@ impl BookSyncTracker {
 
         let mut books = self.books.lock();
         let book = books.entry(instrument_id).or_insert_with(|| Book::new(now));
-
         if book.is_send_pending() {
             return BookSequenceOutcome::Suppress;
         }
@@ -149,7 +148,6 @@ impl BookSyncTracker {
         }
 
         let mut expected = book.position().copied().flatten();
-
         for &(prev_seq_id, seq_id) in sequences {
             let linked = match (expected, prev_seq_id) {
                 (Some(expected), Some(previous)) => previous >= 0 && previous as u64 == expected,
@@ -174,7 +172,6 @@ impl BookSyncTracker {
     ) {
         let instrument_ids = scoped_instrument_ids(book_channels, scope);
         let mut books = self.books.lock();
-
         for instrument_id in instrument_ids {
             if let Some(book) = books.get_mut(&instrument_id) {
                 book.reset_on_reconnect();
@@ -192,7 +189,6 @@ impl BookSyncTracker {
         let deadline = now + timeout;
         let instrument_ids = scoped_instrument_ids(book_channels, scope);
         let mut books = self.books.lock();
-
         instrument_ids
             .into_iter()
             .filter(|instrument_id| {
@@ -266,7 +262,6 @@ impl BookSyncTracker {
     ) -> Vec<BookSyncSignal> {
         let instrument_ids = scoped_instrument_ids(book_channels, scope);
         let mut books = self.books.lock();
-
         let mut expired = instrument_ids
             .into_iter()
             .filter(|instrument_id| {
@@ -307,7 +302,6 @@ fn handle_sequence_gap(
 ) -> BookSequenceOutcome {
     let last_seq_id = book.position().copied().flatten();
     let outcome = book.gap();
-
     if outcome == BookSequenceOutcome::Recover {
         log::warn!(
             "Book sequence gap for {instrument_id}: last_seq_id={last_seq_id:?}, \
@@ -789,7 +783,6 @@ mod tests {
         channels.insert(instrument_id, OKXBookChannel::Book);
         tracker.record_subscription(instrument_id, now, SnapshotGate::default());
         let obsolete = tracker.claim_recovery(instrument_id).unwrap();
-
         match boundary {
             0 => tracker.remove(instrument_id),
             1 => {
@@ -936,7 +929,6 @@ mod tests {
             BookSequenceOutcome::Accept,
         );
         tracker.reset_sequences(&channels, BookChannelScope::Public);
-
         if !timeout.is_zero() {
             tracker.seed_pending_snapshots(&channels, BookChannelScope::Public, timeout, now);
         }
@@ -1079,6 +1071,7 @@ mod tests {
         );
 
         assert_eq!(outcome, BookSequenceOutcome::Suppress);
+
         {
             let mut books = tracker.books.lock();
             let book = books.get_mut(&id).unwrap();
@@ -1224,7 +1217,6 @@ mod tests {
         );
 
         tracker.reset_sequences(&book_channels, BookChannelScope::Public);
-
         if !timeout.is_zero() {
             tracker.seed_pending_snapshots(&book_channels, BookChannelScope::Public, timeout, now);
         }
@@ -1353,7 +1345,6 @@ mod tests {
             let mut pending = false;
             let mut accepted = false;
             let mut steps = trace;
-
             for step in 0..5 {
                 let event = steps % 6;
                 steps /= 6;

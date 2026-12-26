@@ -21,7 +21,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use nautilus_common::enums::LogLevel;
+use nautilus_common::{enums::LogLevel, messages::execution::ModifyOrder};
 use nautilus_core::UnixNanos;
 use nautilus_live::{ExecutionClientCore, task::TaskGroup};
 use nautilus_model::{
@@ -47,6 +47,22 @@ pub(crate) fn active_orders(core: &ExecutionClientCore) -> Vec<OrderAny> {
         })
         .map(|order| order.cloned())
         .collect()
+}
+
+pub(crate) fn order_to_modify(
+    order: Option<OrderAny>,
+    cmd: &ModifyOrder,
+) -> Result<OrderAny, &'static str> {
+    let order = order.ok_or("Order not found in cache for modify")?;
+
+    if cmd
+        .trigger_price
+        .is_some_and(|trigger_price| order.trigger_price() != Some(trigger_price))
+    {
+        return Err("Binance does not support modifying trigger prices in place");
+    }
+
+    Ok(order)
 }
 
 pub(crate) fn log_report_receipt(count: usize, report_type: &str, level: LogLevel) {

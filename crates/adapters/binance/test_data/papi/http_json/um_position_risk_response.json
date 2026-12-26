@@ -1,0 +1,15 @@
+[
+  {
+    "symbol": "ETHUSDT",
+    "positionSide": "BOTH",
+    "positionAmt": "-1.250000000000000001",
+    "entryPrice": "1731.125",
+    "markPrice": "1728.000000000000000003",
+    "unRealizedProfit": "3.90625",
+    "liquidationPrice": "1856.275",
+    "leverage": "8",
+    "notional": "-2160.000000000000001",
+    "maxNotionalValue": "47500",
+    "updateTime": 1730712345678
+  }
+]

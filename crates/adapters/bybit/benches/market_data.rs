@@ -25,5 +25,9 @@ mod adapter;
 pub use adapter::*;
 pub(crate) use adapter::{book, repay};
 
-criterion_group!(benches, data::tests::benchmarks::bench_quotes);
+criterion_group!(
+    benches,
+    data::tests::benchmarks::orderbook::bench_book_deltas,
+    data::tests::benchmarks::bench_quotes
+);
 criterion_main!(benches);

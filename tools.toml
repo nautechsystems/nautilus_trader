@@ -10,17 +10,17 @@
 
 # Nightly for the docs.rs compatibility check
 [nightly]
-version = "nightly-2026-12-05"
+version = "nightly-2026-12-12"
 
 [miri]
-version = "nightly-2026-12-05"
+version = "nightly-2026-12-12"
 rustc-version = "1.102.0"
 
 [pypi-attestations]
 version = "0.0.32"
 
 [socket-cli]
-version = "1.16.1"
+version = "1.23.0"
 
 [tokei]
 version = "15.0.0"

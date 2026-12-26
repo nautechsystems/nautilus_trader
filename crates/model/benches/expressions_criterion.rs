@@ -175,5 +175,59 @@ pub fn bench_eval_scaling(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_compile, bench_eval, bench_eval_scaling);
+fn bench_quote(c: &mut Criterion) {
+    let mut group = c.benchmark_group("expression/quote");
+
+    let ids = [
+        "A.SIM", "B.SIM", "C.SIM", "D.SIM", "E.SIM", "F.SIM", "G.SIM", "H.SIM",
+    ];
+
+    for n in [2, 4, 8] {
+        let components = &ids[..n];
+        let sum = components.join(" + ");
+        let rest = components[1..].join(" + ");
+        let inputs: Vec<_> = (0..n)
+            .map(|i| (100.0 + i as f64, 101.5 + i as f64))
+            .collect();
+
+        for (case, formula) in [
+            ("weighted", format!("({sum}) / {n}")),
+            ("local", format!("total = {sum}; total / {n}")),
+            ("spread", format!("A.SIM - ({rest})")),
+            ("ratio", format!("A.SIM / ({rest})")),
+            (
+                "conditional",
+                format!("if(A.SIM > B.SIM, {sum}, A.SIM - ({rest}))"),
+            ),
+        ] {
+            let synth = make_synth(components, &formula);
+            let mut prices = Vec::new();
+
+            for mask in 0..(1 << n) {
+                let sides: Vec<_> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(bid, ask))| if mask & (1 << i) == 0 { bid } else { ask })
+                    .collect();
+                prices.push(synth.calculate(&sides).unwrap());
+            }
+
+            let expected = (*prices.iter().min().unwrap(), *prices.iter().max().unwrap());
+            assert_eq!(synth.calculate_quote(&inputs).unwrap(), expected);
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| black_box(synth.calculate_quote(black_box(&inputs)).unwrap()));
+            });
+        }
+    }
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_compile,
+    bench_eval,
+    bench_eval_scaling,
+    bench_quote
+);
 criterion::criterion_main!(benches);

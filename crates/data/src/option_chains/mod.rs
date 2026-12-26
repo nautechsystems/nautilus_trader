@@ -21,6 +21,8 @@ pub mod constants;
 pub mod handlers;
 pub mod manager;
 
+mod reference;
+
 pub use aggregator::{OptionChainAggregator, RebalanceAction};
 pub use atm_tracker::AtmTracker;
 pub use handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher};

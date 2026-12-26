@@ -466,6 +466,8 @@ class CacheConfig:
     def persist_account_events(self) -> bool: ...
     @property
     def save_market_data(self) -> bool: ...
+    @property
+    def market_data_types(self) -> list[model.NautilusDataType] | None: ...
     def __new__(
         cls,
         encoding: SerializationEncoding | None = None,
@@ -480,6 +482,8 @@ class CacheConfig:
         bar_capacity: int | None = None,
         save_market_data: bool | None = None,
         persist_account_events: bool | None = None,
+        *,
+        market_data_types: typing.Sequence[model.NautilusDataType] | None = None,
     ) -> CacheConfig: ...
 
 @typing.final
@@ -750,6 +754,9 @@ class DataActor:
         strike_range: model.StrikeRange,
         snapshot_interval_ms: int | None = None,
         client_id: model.ClientId | None = None,
+        *,
+        leg_source: model.OptionChainLegSource | None = None,
+        atm_reference: model.OptionChainReference | None = None,
         params: dict | None = None,
     ) -> None: ...
     def unsubscribe_data(

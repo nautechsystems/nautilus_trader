@@ -71,6 +71,7 @@ ANNOTATED_ADAPTER_CRATES = [
     "derive",
     "dydx",
     "finfeed",
+    "gridnews",
     "hyperliquid",
     "kalshi",
     "kraken",
@@ -89,6 +90,9 @@ TYPE_DOC_SOURCES = {
     "FinFeedDataClientConfig": "FinFeedDataClientConfig",
     "FinFeedDataClientFactory": "FinFeedDataClientFactory",
     "FinFeedInstrumentSelection": "FinFeedInstrumentSelection",
+    "GridNewsDataClientConfig": "GridNewsDataClientConfig",
+    "GridNewsEvent": "GridNewsEvent",
+    "GridNewsSource": "GridNewsSource",
     "ListingsQuery": "ListingsQuery",
     "ActiveQuery": "ActiveQuery",
     "ActivityQuery": "ActivityQuery",
@@ -176,6 +180,7 @@ METHOD_DOC_SOURCES = {
         "PolymarketPositionClient",
         "approve_v2_trading",
     ),
+    ("PyStrategy", "modify_order"): ("Strategy", "modify_order"),
 }
 
 BANNER_RE = re.compile(r"^-{3,}.*-{3,}$")
@@ -223,6 +228,7 @@ def collect_source_docs(  # noqa: C901
 
     """
     docs: dict[tuple[str | None, str], list[str]] = {}
+    mapped_source_types = {source_type for source_type, _ in METHOD_DOC_SOURCES.values()}
 
     for rs_file in sorted(src_dir.rglob("*.rs")):
         rel = rs_file.relative_to(src_dir)
@@ -232,11 +238,12 @@ def collect_source_docs(  # noqa: C901
         lines = rs_file.read_text(encoding="utf-8").splitlines()
         doc_block: list[str] = []
         in_multiline_attr = False
-        current_impl: str | None = None
+        current_scope: str | None = None
+        in_trait = False
         current_type: str | None = None
         type_depth = 0
         brace_depth = 0
-        impl_depth = 0
+        scope_depth = 0
 
         for line in lines:
             stripped = line.strip()
@@ -259,22 +266,27 @@ def collect_source_docs(  # noqa: C901
                 doc_block = []
                 continue
 
-            impl_m = re.match(
-                r"\s*impl(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?(\w+)",
+            scope_m = re.match(
+                r"(?:impl(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?"
+                r"|(?P<trait>pub\s+trait)\s+)(?P<name>\w+)",
                 stripped,
             )
 
-            if impl_m:
-                current_impl = impl_m.group(1)
-                impl_entered = False
+            if scope_m and (
+                scope_m.group("trait") is None or scope_m.group("name") in mapped_source_types
+            ):
+                current_scope = scope_m.group("name")
+                in_trait = scope_m.group("trait") is not None
+                scope_entered = False
 
             brace_depth += stripped.count("{") - stripped.count("}")
-            if current_impl is not None:
-                if not impl_entered and "{" in stripped:
-                    impl_depth = brace_depth
-                    impl_entered = True
-                elif impl_entered and brace_depth < impl_depth:
-                    current_impl = None
+            if current_scope is not None:
+                if not scope_entered and "{" in stripped:
+                    scope_depth = brace_depth
+                    scope_entered = True
+                elif scope_entered and brace_depth < scope_depth:
+                    current_scope = None
+                    in_trait = False
 
             type_m = re.match(r"pub\s+(?:struct|enum)\s+(\w+)\s*\{", stripped)
             if type_m:
@@ -293,11 +305,13 @@ def collect_source_docs(  # noqa: C901
                 )
 
                 if fn_m and (
-                    current_impl in TYPE_DOC_SOURCES.values() or stripped.startswith("pub")
+                    current_scope in TYPE_DOC_SOURCES.values()
+                    or stripped.startswith("pub")
+                    or (in_trait and (current_scope, fn_m.group(1)) in METHOD_DOC_SOURCES.values())
                 ):
                     name = fn_m.group(1)
                     if not is_banner:
-                        docs[(current_impl, name)] = list(doc_block)
+                        docs[(current_scope, name)] = list(doc_block)
                 else:
                     type_m = re.match(
                         r"\s*pub(?:\([^)]*\))?\s+(?:struct|enum)\s+(\w+)",

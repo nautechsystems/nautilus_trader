@@ -149,9 +149,28 @@ pub fn ensure_logging_initialized() -> bool {
     crate::logging::logger::is_running()
 }
 
-/// Sets the logging subsystem to bypass mode.
+/// Suppresses new log output without stopping the writer.
+///
+/// Use [`logging_sync_to_disk`] to flush queued records during bypass. Calls to
+/// `log::logger().flush()` skip the flush while bypass is active. Armed shutdown-on-error
+/// handling can still trigger.
+///
+/// To start muted, call this before logger initialization with `LoggerConfig::bypass_logging`
+/// set to `false` so the writer starts. Initializing with `bypass_logging` set to `true` skips
+/// writer creation, so [`logging_clear_bypass`] cannot resume output. A failed initialization
+/// leaves bypass set.
 pub fn logging_set_bypass() {
     LOGGING_BYPASSED.store(true, Ordering::Relaxed);
+}
+
+/// Clears bypass and resumes output through the configured log writer and filters.
+///
+/// Returns `true` if the logger has a running writer in this process, even if bypass is already
+/// clear. Returns `false` without changing bypass before initialization, for a logger without a
+/// local writer, or after [`logging_shutdown`].
+#[must_use]
+pub fn logging_clear_bypass() -> bool {
+    logger::clear_bypass()
 }
 
 /// Shuts down the logging subsystem.

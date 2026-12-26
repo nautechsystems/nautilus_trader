@@ -18,6 +18,7 @@ use nautilus_model::{
     events::OrderDeniedReason,
     instruments::{Instrument, InstrumentAny},
     orders::Order,
+    types::Currency,
 };
 
 pub(crate) const IS_CBE_ROUTED: &str = "is_cbe_routed";
@@ -53,17 +54,22 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
         );
     }
 
-    if !is_routed_spot(instrument) {
+    let routed_spot = is_routed_spot(instrument);
+    anyhow::ensure!(
+        !routed_spot
+            || matches!(
+                order_type,
+                OrderType::Limit | OrderType::Market | OrderType::StopLimit
+            ),
+        unsupported_type
+    );
+
+    validate_order_qty(instrument, order)?;
+
+    if !routed_spot {
         return Ok(());
     }
 
-    anyhow::ensure!(
-        matches!(
-            order_type,
-            OrderType::Limit | OrderType::Market | OrderType::StopLimit
-        ),
-        unsupported_type
-    );
     anyhow::ensure!(
         matches!(
             order.time_in_force(),
@@ -75,10 +81,6 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
     anyhow::ensure!(
         !order.is_reduce_only(),
         "Deribit routed spot does not support reduce_only"
-    );
-    anyhow::ensure!(
-        order.display_qty().is_none(),
-        "Deribit routed spot does not support iceberg orders"
     );
     anyhow::ensure!(
         order.contingency_type().is_none()
@@ -95,6 +97,28 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
             "Deribit routed spot stop-limit orders require last_price triggers"
         );
     }
+
+    Ok(())
+}
+
+fn validate_order_qty(instrument: &InstrumentAny, order: &dyn Order) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !order.is_quote_quantity()
+            || (matches!(
+                instrument,
+                InstrumentAny::CryptoFuture(_)
+                    | InstrumentAny::CryptoFuturesSpread(_)
+                    | InstrumentAny::CryptoPerpetual(_)
+            ) && instrument.is_inverse()
+                && instrument.quote_currency() == Currency::USD()),
+        OrderDeniedReason::unsupported_quote_quantity()
+    );
+    anyhow::ensure!(
+        order.display_qty().is_none(),
+        OrderDeniedReason::ValidationFailed {
+            detail: "Deribit does not support display_qty".to_string(),
+        }
+    );
 
     Ok(())
 }
@@ -129,9 +153,78 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::{parse::parse_deribit_instrument_any, testing::routed_spot_instrument},
+        common::{
+            parse::parse_deribit_instrument_any,
+            testing::{load_test_json, routed_spot_instrument},
+        },
         http::models::DeribitInstrument,
     };
+
+    #[rstest]
+    #[case::inverse_perpetual("http_get_instruments.json", "/result/0", None, true)]
+    #[case::inverse_future("http_get_instruments.json", "/result/1", None, true)]
+    #[case::linear_future("http_get_instruments.json", "/result/1", Some(("linear", "USD")), false)]
+    #[case::inverse_non_usd("http_get_instruments.json", "/result/1", Some(("reversed", "USDC")), false)]
+    #[case::inverse_option("http_get_instruments.json", "/result/2", None, false)]
+    #[case::inverse_usd_option(
+        "http_get_instruments.json",
+        "/result/2",
+        Some(("reversed", "USD")),
+        false
+    )]
+    #[case::inverse_future_combo("http_get_instruments_future_combo.json", "/result/0", None, true)]
+    #[case::inverse_option_combo(
+        "http_get_instruments_option_combo.json",
+        "/result/0",
+        None,
+        false
+    )]
+    #[case::inverse_usd_option_combo(
+        "http_get_instruments_option_combo.json",
+        "/result/0",
+        Some(("reversed", "USD")),
+        false
+    )]
+    #[case::spot("http_get_instrument_routed_spot.json", "", None, false)]
+    fn quote_qty_requires_usd_amount(
+        #[case] fixture: &str,
+        #[case] instrument_path: &str,
+        #[case] units: Option<(&str, &str)>,
+        #[case] quote_supported: bool,
+    ) {
+        let json: Value = serde_json::from_str(&load_test_json(fixture)).unwrap();
+        let json = json.pointer(instrument_path).unwrap().to_string();
+        let mut definition: DeribitInstrument = serde_json::from_str(&json).unwrap();
+        if let Some((instrument_type, quote_currency)) = units {
+            definition.instrument_type = Some(instrument_type.to_string());
+            definition.quote_currency = quote_currency.into();
+        }
+
+        let instrument =
+            parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap()
+                .unwrap();
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .instrument_id(instrument.id())
+            .quantity(Quantity::from("20"))
+            .price(Price::from("4500.25"));
+        let native_order = builder.build();
+        let quote_order = builder.quote_quantity(true).build();
+
+        let expected = if quote_supported {
+            Ok(())
+        } else {
+            Err(OrderDeniedReason::unsupported_quote_quantity())
+        };
+
+        validate_order(&instrument, &native_order).unwrap();
+        assert_eq!(
+            validate_order(&instrument, &quote_order)
+                .map_err(|e| e.downcast::<OrderDeniedReason>().unwrap()),
+            expected
+        );
+    }
 
     #[rstest]
     #[case(true, true)]
@@ -203,7 +296,12 @@ mod tests {
 
     #[rstest]
     #[case("reduce_only", "Deribit routed spot does not support reduce_only")]
-    #[case("iceberg", "Deribit routed spot does not support iceberg orders")]
+    #[case("iceberg", "VALIDATION_FAILED: Deribit does not support display_qty")]
+    #[case("hidden", "VALIDATION_FAILED: Deribit does not support display_qty")]
+    #[case(
+        "full_display",
+        "VALIDATION_FAILED: Deribit does not support display_qty"
+    )]
     #[case("oco", "Deribit routed spot does not support linked orders")]
     #[case("oto", "Deribit routed spot does not support linked orders")]
     #[case("linked_ids", "Deribit routed spot does not support linked orders")]
@@ -221,6 +319,12 @@ mod tests {
             }
             "iceberg" => {
                 builder.display_qty(Quantity::from("0.0011"));
+            }
+            "hidden" => {
+                builder.display_qty(Quantity::from("0.0000"));
+            }
+            "full_display" => {
+                builder.display_qty(Quantity::from("0.0042"));
             }
             "oco" => {
                 builder

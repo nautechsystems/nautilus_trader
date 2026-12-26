@@ -208,7 +208,7 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 # clippy reports it under this selection.
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
-	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic
+	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic -p nautilus-gridnews
 SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
@@ -216,6 +216,7 @@ SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	package(nautilus-network) + \
 	package(nautilus-execution) + \
 	package(nautilus-aperiodic) + \
+	package(nautilus-gridnews) + \
 	(package(nautilus-live) & test(test_startup_reconciliation_times_out_waiting_for_mass_status)) + \
 	(package(nautilus-live) & $(SIM_MODULE_FILTER)) + \
 	(package(nautilus-live) & test(~task::tests)) + \
@@ -286,8 +287,9 @@ CORE_CRATES := nautilus-analysis nautilus-backtest nautilus-common nautilus-core
 ADAPTER_CRATES := nautilus-aperiodic nautilus-architect-ax nautilus-betfair nautilus-binance \
     nautilus-blockchain nautilus-bybit nautilus-cli \
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
-    nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
-    nautilus-kraken nautilus-lighter nautilus-okx nautilus-polymarket nautilus-pyo3 \
+    nautilus-dydx nautilus-finfeed nautilus-gridnews nautilus-hyperliquid \
+    nautilus-interactive-brokers nautilus-kalshi nautilus-kraken nautilus-lighter \
+    nautilus-okx nautilus-polymarket nautilus-pyo3 \
     nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis pyo3-stub-gen pyo3-stub-gen-derive
 
 # Workspace members without Rust test functions:
@@ -1383,7 +1385,7 @@ CI_BENCH_CRATES := nautilus-core nautilus-model nautilus-common \
 # CodSpeed excludes iai, iter_custom, with_filter, OS-dependent, and concurrent benchmarks
 CODSPEED_BENCH_CRATES := nautilus-core nautilus-model nautilus-common nautilus-execution
 CODSPEED_BENCH_TARGETS := \
-	datetime stack_str identifier_comparison decimal_deserialization hash_map hex \
+	datetime math stack_str identifier_comparison decimal_deserialization hash_map hex \
 	to_snake_case urlencoding \
 	greeks_criterion black_scholes_criterion fixed_precision_criterion \
 	f64_vs_decimal_to_price_quantity money_criterion price_criterion quantity_criterion \

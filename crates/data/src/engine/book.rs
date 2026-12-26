@@ -29,6 +29,7 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::Instrument,
     orderbook::OrderBook,
+    types::{Price, fixed::FIXED_PRECISION, price::PriceRaw},
 };
 use ustr::Ustr;
 
@@ -1184,6 +1185,16 @@ impl BookUpdater {
             emit_quotes_from_book,
         }
     }
+
+    fn quote_size_precision(&self, cache: &Cache) -> Option<u8> {
+        if self.emit_quotes_from_book {
+            cache
+                .instrument(&self.instrument_id)
+                .map(Instrument::size_precision)
+        } else {
+            None
+        }
+    }
 }
 
 impl Handler<OrderBookDeltas> for BookUpdater {
@@ -1195,6 +1206,8 @@ impl Handler<OrderBookDeltas> for BookUpdater {
         let mut emit: Option<QuoteTick> = None;
         {
             let mut cache = self.cache.borrow_mut();
+            let size_precision = self.quote_size_precision(&cache);
+
             if let Some(book) = cache.order_book_mut(&deltas.instrument_id) {
                 if let Err(e) = book.apply_deltas(deltas) {
                     log::error!("Failed to apply deltas: {e}");
@@ -1202,7 +1215,7 @@ impl Handler<OrderBookDeltas> for BookUpdater {
                 }
 
                 if self.emit_quotes_from_book {
-                    emit = derive_quote_from_book(book, deltas.ts_init);
+                    emit = derive_quote_from_book(book, deltas.ts_init, size_precision);
                 }
             }
         }
@@ -1222,6 +1235,8 @@ impl Handler<OrderBookDepth> for BookUpdater {
         let mut emit: Option<QuoteTick> = None;
         {
             let mut cache = self.cache.borrow_mut();
+            let size_precision = self.quote_size_precision(&cache);
+
             if let Some(book) = cache.order_book_mut(&depth.instrument_id) {
                 if let Err(e) = book.apply_depth(depth) {
                     log::error!("Failed to apply depth: {e}");
@@ -1229,7 +1244,7 @@ impl Handler<OrderBookDepth> for BookUpdater {
                 }
 
                 if self.emit_quotes_from_book {
-                    emit = derive_quote_from_book(book, depth.ts_init);
+                    emit = derive_quote_from_book(book, depth.ts_init, size_precision);
                 }
             }
         }
@@ -1240,12 +1255,29 @@ impl Handler<OrderBookDepth> for BookUpdater {
     }
 }
 
-fn derive_quote_from_book(book: &OrderBook, ts_init: UnixNanos) -> Option<QuoteTick> {
-    let bid_price = book.best_bid_price()?;
-    let ask_price = book.best_ask_price()?;
-    let bid_size = book.best_bid_size()?;
-    let ask_size = book.best_ask_size()?;
+fn derive_quote_from_book(
+    book: &OrderBook,
+    ts_init: UnixNanos,
+    size_precision: Option<u8>,
+) -> Option<QuoteTick> {
+    let mut bid_price = book.best_bid_price()?;
+    let mut ask_price = book.best_ask_price()?;
+    if bid_price.precision != ask_price.precision {
+        let precision = bid_price.precision.max(ask_price.precision);
+        let lower = if bid_price.precision < ask_price.precision {
+            &mut bid_price
+        } else {
+            &mut ask_price
+        };
 
+        let shift = precision.max(FIXED_PRECISION) - lower.precision.max(FIXED_PRECISION);
+        let raw = lower
+            .raw()
+            .checked_mul(PriceRaw::checked_pow(10, u32::from(shift))?)?;
+        *lower = Price::from_raw_checked(raw, precision).ok()?;
+    }
+
+    let (bid_size, ask_size) = book.best_sizes(size_precision)?;
     if bid_size.is_zero() || ask_size.is_zero() {
         return None;
     }
@@ -1428,11 +1460,204 @@ mod tests {
     use nautilus_model::{
         data::BookOrder,
         enums::{BookType, OrderSide},
-        types::{Price, Quantity},
+        types::Quantity,
     };
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("100.00", "101.0", "100.00", "101.00")]
+    #[case("100", "101.25", "100.00", "101.25")]
+    #[cfg_attr(
+        feature = "defi",
+        case(
+            "100.00000000000000001",
+            "101.000000000000000002",
+            "100.000000000000000010",
+            "101.000000000000000002"
+        )
+    )]
+    fn book_updater_aligns_l1_depth_prices(
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] expected_bid: &str,
+        #[case] expected_ask: &str,
+    ) {
+        let id = InstrumentId::from("AAPL.XNAS");
+        let mut cache = Cache::default();
+        cache
+            .add_order_book(OrderBook::new(id, BookType::L1_MBP))
+            .unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let updater = BookUpdater::new(&id, Rc::clone(&cache), true);
+
+        let depth = OrderBookDepth::new(
+            id,
+            [BookOrder::new(
+                OrderSide::Buy,
+                Price::from(bid),
+                Quantity::from(2),
+                1,
+            )],
+            [
+                BookOrder::new(OrderSide::Sell, Price::from(ask), Quantity::from(3), 2),
+                BookOrder::new(OrderSide::Sell, Price::from("102.00"), Quantity::from(4), 3),
+            ],
+            [1],
+            [1, 1],
+            0,
+            5,
+            6.into(),
+            7.into(),
+        );
+
+        updater.handle(&depth);
+        let quote = *cache.borrow().quote(&id).unwrap();
+        assert_eq!(quote.bid_price.to_string(), expected_bid);
+        assert_eq!(quote.ask_price.to_string(), expected_ask);
+        assert_eq!(
+            (quote.bid_size, quote.ask_size),
+            (Quantity::from(2), Quantity::from(3))
+        );
+        assert_eq!(quote.instrument_id, id);
+        assert_eq!((quote.ts_event, quote.ts_init), (6.into(), 7.into()));
+    }
+
+    #[rstest]
+    #[case(None, "3.5", "7.25", "5.50", "7.25")]
+    #[cfg_attr(
+        feature = "defi",
+        case(
+            Some(0),
+            "3.000000000000000001",
+            "7",
+            "5.000000000000000001",
+            "7.000000000000000000"
+        )
+    )]
+    #[cfg_attr(
+        feature = "defi",
+        case(
+            None,
+            "3.000000000000000000",
+            "400000000000",
+            "5.00000000000000000",
+            "400000000000.00000000000000000"
+        )
+    )]
+    fn derive_quote_from_book_aligns_l3_sizes(
+        #[case] size_precision: Option<u8>,
+        #[case] second_bid: &str,
+        #[case] ask: &str,
+        #[case] expected_bid: &str,
+        #[case] expected_ask: &str,
+    ) {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+        for (id, side, price, size) in [
+            (1, OrderSide::Buy, "100", "2"),
+            (2, OrderSide::Buy, "100", second_bid),
+            (3, OrderSide::Sell, "101", ask),
+        ] {
+            book.add(
+                BookOrder::new(side, Price::from(price), Quantity::from(size), id),
+                0,
+                id,
+                id.into(),
+            );
+        }
+
+        let quote = derive_quote_from_book(&book, 4.into(), size_precision).unwrap();
+        assert_eq!(quote.bid_size.to_string(), expected_bid);
+        assert_eq!(quote.ask_size.to_string(), expected_ask);
+    }
+
+    #[rstest]
+    #[case("BID", "100.00", "3")]
+    #[case("ASK", "102.00", "7")]
+    #[case("MID", "101.000", "5.0")]
+    fn book_updater_preserves_bar_size_precision(
+        #[case] price_type: &str,
+        #[case] price: &str,
+        #[case] volume: &str,
+        #[values(true, false)] split_bid: bool,
+    ) {
+        use nautilus_model::{
+            data::BarType,
+            instruments::{InstrumentAny, stubs::equity_aapl},
+            types::fixed::check_fixed_precision,
+        };
+
+        use crate::aggregation::{BarAggregator, TickBarAggregator};
+
+        let instrument = equity_aapl();
+        let id = instrument.id();
+        let bar_type = BarType::from(format!("{id}-2-TICK-{price_type}-INTERNAL").as_str());
+
+        let mut aggregator = TickBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            |_| {},
+        );
+
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::Equity(instrument))
+            .unwrap();
+        cache
+            .add_order_book(OrderBook::new(id, BookType::L3_MBO))
+            .unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let updater = BookUpdater::new(&id, Rc::clone(&cache), true);
+
+        let precision = if check_fixed_precision(18).is_ok() {
+            18
+        } else {
+            0
+        };
+
+        let size = |value: i32| Quantity::from_decimal_dp(value.into(), precision).unwrap();
+
+        let orders = if split_bid {
+            vec![
+                (1, OrderSide::Buy, "100.00", Quantity::from(2)),
+                (2, OrderSide::Sell, "102.00", Quantity::from(7)),
+                (3, OrderSide::Buy, "100.00", size(1)),
+            ]
+        } else {
+            vec![
+                (1, OrderSide::Buy, "100.00", size(3)),
+                (2, OrderSide::Sell, "102.00", size(7)),
+            ]
+        };
+
+        let deltas = orders
+            .into_iter()
+            .map(|(seq, side, price, size)| {
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Add,
+                    BookOrder::new(side, Price::from(price), size, seq),
+                    0,
+                    seq,
+                    seq.into(),
+                    seq.into(),
+                )
+            })
+            .collect();
+
+        updater.handle(&OrderBookDeltas::new(id, deltas));
+        let quote = *cache.borrow().quote(&id).unwrap();
+        aggregator.handle_quote(quote);
+
+        let bar = aggregator.bar_forming().unwrap();
+        assert_eq!(quote.bid_size.precision, 0);
+        assert_eq!(quote.ask_size.precision, 0);
+        assert_eq!(bar.close.to_string(), price);
+        assert_eq!(bar.volume.to_string(), volume);
+    }
 
     #[rstest]
     fn snapshot_skips_missing_order_book() {

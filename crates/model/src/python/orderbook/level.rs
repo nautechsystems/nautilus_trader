@@ -37,8 +37,7 @@ impl BookLevel {
     }
 
     fn __str__(&self) -> String {
-        // TODO: Return debug string for now
-        format!("{self:?}")
+        self.__repr__()
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
@@ -138,4 +137,32 @@ pub(super) fn check_sizes_float_precision(level: &BookLevel) -> PyResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::types::Quantity;
+
+    #[rstest]
+    fn test_book_level_str_matches_repr() {
+        Python::initialize();
+
+        let level = BookLevel::from_order(BookOrder::new(
+            OrderSide::Buy,
+            Price::from("100.50"),
+            Quantity::from("10"),
+            17,
+        ));
+        let expected = format!("{level:?}");
+
+        Python::attach(|py| {
+            let level = Bound::new(py, level).unwrap();
+
+            assert_eq!(level.repr().unwrap().to_string(), expected);
+            assert_eq!(level.str().unwrap().to_string(), expected);
+        });
+    }
 }

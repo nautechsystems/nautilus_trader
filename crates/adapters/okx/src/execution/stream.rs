@@ -19,7 +19,10 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use nautilus_common::{
-    live::sender::EventSender,
+    live::{
+        dst::time::{self, Duration},
+        sender::EventSender,
+    },
     messages::{DataEvent, data::DataResponseEnvelope},
     msgbus::{self, MessagingSwitchboard, TypedHandler},
 };
@@ -27,14 +30,14 @@ use nautilus_core::{AtomicTime, UUID4};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::{
     enums::AccountType,
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    http::client::OKXHttpClient,
+    http::{client::OKXHttpClient, models::OKXOrderAlgo},
     websocket::{
         client::OKXWebSocketClient,
         dispatch::{WsDispatchState, dispatch_ws_message},
@@ -45,6 +48,10 @@ use crate::{
 
 const MAX_PENDING_MESSAGES: usize = 10_000;
 const MAX_CONCURRENT_RECOVERIES: usize = 64;
+const MAX_CONCURRENT_ALGO_PARENT_LOOKUPS: usize = 4;
+const ALGO_PARENT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+type AlgoParentLookup = BoxFuture<'static, (VenueOrderId, anyhow::Result<OKXOrderAlgo>)>;
 
 #[derive(Debug)]
 pub(super) struct StreamState {
@@ -148,6 +155,7 @@ impl StreamState {
         let cached = self.cache_latest_definition(instrument);
         let id = cached.id();
         registration.ready.insert(id);
+
         if registration
             .pending
             .get(&id)
@@ -296,6 +304,7 @@ pub(super) struct ExecutionStream {
     pending: AHashMap<InstrumentId, VecDeque<OKXWsMessage>>,
     recovery_pending: VecDeque<InstrumentId>,
     recovery: FuturesUnordered<BoxFuture<'static, (InstrumentId, anyhow::Result<()>)>>,
+    algo_parent_lookups: FuturesUnordered<AlgoParentLookup>,
     account_refreshes: FuturesUnordered<BoxFuture<'static, ()>>,
     buffered: usize,
     fee_cache: FeeCache,
@@ -325,6 +334,7 @@ impl ExecutionStream {
             pending: AHashMap::new(),
             recovery_pending: VecDeque::new(),
             recovery: FuturesUnordered::new(),
+            algo_parent_lookups: FuturesUnordered::new(),
             account_refreshes: FuturesUnordered::new(),
             buffered: 0,
             fee_cache: FeeCache::new(),
@@ -339,6 +349,7 @@ impl ExecutionStream {
         cancel: CancellationToken,
     ) {
         futures_util::pin_mut!(stream);
+        self.start_algo_parent_lookups();
 
         loop {
             tokio::select! {
@@ -356,13 +367,21 @@ impl ExecutionStream {
                     }
                     self.start_recoveries();
                 }
+                Some((parent, result)) = self.algo_parent_lookups.next() => {
+                    self.dispatch_recovered_algo_children(parent, result);
+                    self.start_algo_parent_lookups();
+                }
                 Some(()) = self.account_refreshes.next(), if !self.account_refreshes.is_empty() => {}
                 () = self.dispatch.wait_for_linked_child_route() => {
                     self.dispatch(OKXWsMessage::Orders(Vec::new()));
+                    self.start_algo_parent_lookups();
                 }
                 message = stream.next() => {
                     let Some(message) = message else {
-                        self.state.fail("execution streams closed unexpectedly".into());
+                        // Shutdown can start between the cancellation and stream polls.
+                        if !cancel.is_cancelled() {
+                            self.state.fail("execution streams closed unexpectedly".into());
+                        }
                         break;
                     };
 
@@ -460,6 +479,46 @@ impl ExecutionStream {
         }
     }
 
+    fn start_algo_parent_lookups(&self) {
+        let remaining = MAX_CONCURRENT_ALGO_PARENT_LOOKUPS - self.algo_parent_lookups.len();
+        let parents = self.dispatch.reserve_algo_parent_lookups(remaining);
+        for parent in parents {
+            let http = self.state.http.clone();
+            self.algo_parent_lookups.push(Box::pin(async move {
+                let result =
+                    time::timeout(ALGO_PARENT_LOOKUP_TIMEOUT, http.request_algo_parent(parent))
+                        .await
+                        .context("algo parent lookup timed out")
+                        .and_then(|result| result);
+                (parent, result)
+            }));
+        }
+    }
+
+    fn dispatch_recovered_algo_children(
+        &mut self,
+        parent: VenueOrderId,
+        result: anyhow::Result<OKXOrderAlgo>,
+    ) {
+        self.dispatch(OKXWsMessage::Orders(Vec::new()));
+
+        let parent_order = match result {
+            Ok(parent_order) => parent_order,
+            Err(e) => {
+                log::warn!("OKX linked children for {parent} require reconciliation: {e}");
+                return;
+            }
+        };
+
+        let children = self
+            .dispatch
+            .take_recovered_algo_children(parent, parent_order);
+
+        if !children.is_empty() {
+            self.dispatch(OKXWsMessage::Orders(children));
+        }
+    }
+
     fn dispatch(&mut self, message: OKXWsMessage) {
         if matches!(message, OKXWsMessage::Reconnected) {
             let http = self.state.http.clone();
@@ -511,21 +570,24 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use axum::{Json, Router, routing::get};
+    use axum::{Json, Router, extract::RawQuery, routing::get};
     use nautilus_common::{
         enums::Environment,
-        messages::ExecutionEvent,
+        messages::{ExecutionEvent, execution::ExecutionReport},
         msgbus::{stubs::get_typed_message_saving_handler, switchboard::get_instrument_topic},
         testing::wait_until_async,
     };
     use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-    use nautilus_live::{builder::LiveNodeBuilder, runner::AsyncRunner};
+    use nautilus_live::{
+        builder::LiveNodeBuilder, execution::context::OrderContext, runner::AsyncRunner,
+    };
     use nautilus_model::{
         data::Data,
-        enums::OmsType,
-        events::account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
-        identifiers::{ClientId, TraderId},
-        types::Price,
+        enums::{OmsType, OrderSide, OrderStatus, OrderType, TriggerType},
+        events::{OrderEventAny, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
+        identifiers::{ClientId, TradeId, TraderId},
+        orders::OrderTestBuilder,
+        types::{Price, Quantity},
     };
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
@@ -533,10 +595,373 @@ mod tests {
     use ustr::Ustr;
 
     use super::*;
-    use crate::common::{
-        enums::OKXEnvironment, models::OKXInstrument, parse::parse_instrument_any,
-        testing::load_test_json,
+    use crate::{
+        common::{
+            enums::{OKXAlgoOrderType, OKXEnvironment},
+            models::OKXInstrument,
+            parse::parse_instrument_any,
+            testing::load_test_json,
+        },
+        http::error::OKXHttpError,
+        websocket::{dispatch::AlgoOrderState, messages::OKXOrderMsg},
     };
+
+    fn assert_external_algo_fill(
+        event: &ExecutionEvent,
+        fill_only: bool,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        trade_id: TradeId,
+        quantity: Quantity,
+    ) {
+        let fill = match event {
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) if fill_only => fill,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
+                if !fill_only =>
+            {
+                assert_eq!(report.venue_order_id, venue_order_id);
+                assert_eq!(report.client_order_id, Some(client_order_id));
+
+                let [fill] = fills.as_slice() else {
+                    panic!("{fills:?}")
+                };
+
+                fill
+            }
+            _ => panic!("{event:?}"),
+        };
+
+        assert_eq!(fill.venue_order_id, venue_order_id);
+        assert_eq!(fill.client_order_id, Some(client_order_id));
+        assert_eq!(fill.trade_id, trade_id);
+        assert_eq!(fill.last_qty, quantity);
+    }
+
+    #[rstest]
+    #[case::tracked("OSTOPACK", "706620792746729999", false, "", false, false)]
+    #[case::external("OTHERORDER", "706620792746729999", false, "", false, false)]
+    #[case::external_parent_terminal("OTHERORDER", "706620792746729999", false, "", false, true)]
+    #[case::missing_owner("", "706620792746729999", false, "", false, false)]
+    #[case::wrong_child("OSTOPACK", "706620792746729000", false, "", false, false)]
+    #[case::missing_parent("OSTOPACK", "706620792746729999", true, "", false, false)]
+    #[case::conflicting_child_ids(
+        "OSTOPACK",
+        "706620792746729999",
+        false,
+        "706620792746729001",
+        false,
+        false
+    )]
+    #[case::conflicting_bound_owner("OPENDING", "706620792746729999", false, "", true, false)]
+    #[tokio::test]
+    async fn algo_submit_ack_recovers_linked_child_by_parent(
+        #[case] parent_client_id: &str,
+        #[case] linked_child_id: &str,
+        #[case] missing_parent: bool,
+        #[case] legacy_child_id: &str,
+        #[case] conflicting_owner: bool,
+        #[case] external_parent_terminal: bool,
+    ) {
+        let parent = VenueOrderId::from("706620792746729474");
+        let child_id = VenueOrderId::from("706620792746729999");
+        let trade_id = TradeId::from("1518905530");
+        let client_order_id = ClientOrderId::from("OSTOPACK");
+        let (requests, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut details: Value =
+            serde_json::from_str(&load_test_json("http_get_orders_algo_pending.json")).unwrap();
+        let row = &mut details["data"][0];
+        row["algoId"] = parent.as_str().into();
+        row["algoClOrdId"] = parent_client_id.into();
+        row["ordIdList"] = serde_json::json!([linked_child_id]);
+        row["ordId"] = legacy_child_id.into();
+        row["state"] = "effective".into();
+        row["side"] = "sell".into();
+
+        if missing_parent {
+            details =
+                serde_json::json!({"code": "51603", "msg": "Order does not exist", "data": []});
+        }
+
+        let router = Router::new().route(
+            "/api/v5/trade/order-algo",
+            get(move |RawQuery(query): RawQuery| async move {
+                requests.send(query).unwrap();
+                Json(details)
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = OKXHttpClient::with_credentials(
+            Some("test_key".into()),
+            Some("test_secret".into()),
+            Some("test_pass".into()),
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            5,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut stream, state, mut events) = stream_with_http(http);
+        let instruments: Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_swap.json")).unwrap();
+        let definition = instruments["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["instId"] == "BTC-USDT-SWAP")
+            .unwrap();
+        let raw: OKXInstrument = serde_json::from_value(definition.clone()).unwrap();
+        let instrument = parse_instrument_any(&raw, None, None, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+        state.cache_routed_definition(&instrument);
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("0.01"))
+            .price(Price::from("102900"))
+            .trigger_price(Price::from("95000"))
+            .trigger_type(TriggerType::LastPrice)
+            .build();
+        stream
+            .dispatch
+            .track_order_context(OrderContext::from(&order));
+        stream.dispatch.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last: UnixNanos::default(),
+                advance_ord_type: None,
+                submit_ack_ambiguous: false,
+            },
+        );
+
+        let _ = stream
+            .dispatch
+            .resolve_algo_submit_failure(client_order_id, &OKXHttpError::EmptyResponse);
+        let updates: Value =
+            serde_json::from_str(&load_test_json("ws_orders_trigger.json")).unwrap();
+        let mut child: OKXOrderMsg = serde_json::from_value(updates["data"][0].clone()).unwrap();
+        if parent_client_id == "OTHERORDER" {
+            child.state = crate::common::enums::OKXOrderStatus::PartiallyFilled;
+            child.sz = "0.03".into();
+            child.fill_sz = "0.01".into();
+            child.acc_fill_sz = Some("0.01".into());
+        }
+
+        let mut pending_submit = OrderContext::from(&order);
+        let pending_submit_id = ClientOrderId::from("OPENDING");
+        pending_submit.identity.client_order_id = pending_submit_id;
+        stream.dispatch.track_order_context(pending_submit);
+        if conflicting_owner {
+            stream.dispatch.algo_order_states.insert(
+                pending_submit_id,
+                AlgoOrderState {
+                    order_type: OKXAlgoOrderType::Trigger,
+                    ts_last: UnixNanos::default(),
+                    advance_ord_type: None,
+                    submit_ack_ambiguous: false,
+                },
+            );
+        }
+
+        let uncorroborated = TradeId::from("1518905560");
+
+        let tracked_with_sibling = parent_client_id == client_order_id.as_str()
+            && linked_child_id == child_id.as_str()
+            && !missing_parent
+            && legacy_child_id.is_empty();
+
+        if tracked_with_sibling {
+            child.state = crate::common::enums::OKXOrderStatus::PartiallyFilled;
+            child.sz = "0.02".into();
+            let mut sibling = child.clone();
+            sibling.ord_id = "706620792746729001".into();
+            sibling.trade_id = uncorroborated.to_string();
+            stream.dispatch(OKXWsMessage::Orders(vec![sibling]));
+        }
+
+        stream.dispatch(OKXWsMessage::Orders(vec![child]));
+        stream.start_algo_parent_lookups();
+        assert!(stream.algo_parent_lookups.is_empty());
+        assert!(events.try_recv().is_err());
+
+        stream
+            .dispatch
+            .bind_algo_submit(pending_submit_id, VenueOrderId::from("7000"));
+        stream.start_algo_parent_lookups();
+        stream.start_algo_parent_lookups();
+        assert_eq!(stream.algo_parent_lookups.len(), 1);
+        assert!(events.try_recv().is_err());
+        let (queried_parent, result) = stream.algo_parent_lookups.next().await.unwrap();
+        assert_eq!(queried_parent, parent);
+        assert_eq!(
+            request_rx.try_recv().unwrap().as_deref(),
+            Some("algoId=706620792746729474")
+        );
+
+        if external_parent_terminal {
+            let private: Value =
+                serde_json::from_str(&load_test_json("ws_orders_algo.json")).unwrap();
+            let mut update = private["data"][4].clone();
+            update["algoId"] = parent.as_str().into();
+            update["algoClOrdId"] = parent_client_id.into();
+            update["ordId"] = child_id.as_str().into();
+            stream.dispatch(OKXWsMessage::AlgoOrders(vec![
+                serde_json::from_value(update).unwrap(),
+            ]));
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Order(report))
+                    if report.client_order_id == Some(ClientOrderId::from(parent_client_id))
+                        && report.order_status == OrderStatus::Filled
+            ));
+        }
+
+        stream.dispatch_recovered_algo_children(parent, result);
+
+        if parent_client_id == "OTHERORDER" {
+            let foreign_id = ClientOrderId::from(parent_client_id);
+            assert_external_algo_fill(
+                &events.try_recv().unwrap(),
+                external_parent_terminal,
+                foreign_id,
+                child_id,
+                trade_id,
+                Quantity::from("0.01"),
+            );
+            assert_eq!(stream.dispatch.order_venue_binding(client_order_id), None);
+
+            let parents: Value =
+                serde_json::from_str(&load_test_json("ws_orders_algo.json")).unwrap();
+            let mut conflicting_parent = parents["data"][2].clone();
+            conflicting_parent["algoClOrdId"] = client_order_id.as_str().into();
+            stream.dispatch(OKXWsMessage::AlgoOrders(vec![
+                serde_json::from_value(conflicting_parent).unwrap(),
+            ]));
+            assert!(events.try_recv().is_err());
+            assert_eq!(stream.dispatch.order_venue_binding(client_order_id), None);
+
+            let mut follow_up = updates["data"][0].clone();
+            follow_up["sz"] = "0.03".into();
+            follow_up["fillSz"] = "0.02".into();
+            follow_up["accFillSz"] = "0.03".into();
+            follow_up["tradeId"] = "1518905531".into();
+            stream.dispatch(OKXWsMessage::Orders(vec![
+                serde_json::from_value(follow_up).unwrap(),
+            ]));
+            assert_external_algo_fill(
+                &events.try_recv().unwrap(),
+                false,
+                foreign_id,
+                child_id,
+                TradeId::from("1518905531"),
+                Quantity::from("0.02"),
+            );
+            assert!(events.try_recv().is_err());
+            stream.start_algo_parent_lookups();
+            assert!(stream.algo_parent_lookups.is_empty());
+
+            let mut split_child = updates["data"][0].clone();
+            split_child["ordId"] = "706620792746730001".into();
+            split_child["tradeId"] = "1518905532".into();
+            split_child["algoClOrdId"] = parent_client_id.into();
+            stream.dispatch(OKXWsMessage::Orders(vec![
+                serde_json::from_value(split_child).unwrap(),
+            ]));
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Fill(report))
+                    if report.venue_order_id == VenueOrderId::from("706620792746730001")
+                        && report.client_order_id == Some(foreign_id)
+                        && report.trade_id == TradeId::from("1518905532")
+            ));
+        } else {
+            if missing_parent
+                || parent_client_id.is_empty()
+                || linked_child_id != child_id.as_str()
+                || !legacy_child_id.is_empty()
+                || conflicting_owner
+            {
+                assert!(events.try_recv().is_err());
+                assert!(!stream.dispatch.contains_trade(instrument.id(), trade_id));
+                stream.start_algo_parent_lookups();
+                assert!(stream.algo_parent_lookups.is_empty());
+
+                let updates: Value =
+                    serde_json::from_str(&load_test_json("ws_orders_algo.json")).unwrap();
+                let mut update = updates["data"][2].clone();
+                update["algoClOrdId"] = client_order_id.as_str().into();
+                stream.dispatch(OKXWsMessage::AlgoOrders(vec![
+                    serde_json::from_value(update).unwrap(),
+                ]));
+                stream.dispatch(OKXWsMessage::Orders(Vec::new()));
+            }
+
+            let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    emitted.as_slice(),
+                    [ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                     ExecutionEvent::Order(OrderEventAny::Updated(_)),
+                     ExecutionEvent::Order(OrderEventAny::Triggered(_)),
+                     ExecutionEvent::Order(OrderEventAny::Filled(fill))]
+                     if accepted.client_order_id == client_order_id && accepted.venue_order_id == parent
+                        && fill.client_order_id == client_order_id && fill.venue_order_id == child_id
+                        && fill.trade_id == trade_id
+                ),
+                "{emitted:?}"
+            );
+
+            if tracked_with_sibling {
+                let mut replay = updates["data"][0].clone();
+                replay["ordId"] = "706620792746729001".into();
+                replay["tradeId"] = uncorroborated.as_str().into();
+                replay["algoClOrdId"] = client_order_id.as_str().into();
+                replay.as_object_mut().unwrap().remove("linkedAlgoOrd");
+                let replay: OKXOrderMsg = serde_json::from_value(replay).unwrap();
+                stream.dispatch(OKXWsMessage::Orders(vec![replay.clone()]));
+                assert!(events.try_recv().is_err());
+                assert_eq!(
+                    stream.dispatch.order_venue_binding(client_order_id),
+                    Some((child_id, true))
+                );
+
+                let mut final_fill = updates["data"][0].clone();
+                final_fill["sz"] = "0.02".into();
+                final_fill["accFillSz"] = "0.02".into();
+                final_fill["tradeId"] = "1518905561".into();
+                stream.dispatch(OKXWsMessage::Orders(vec![
+                    serde_json::from_value(final_fill).unwrap(),
+                ]));
+                assert!(matches!(
+                    events.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                        if fill.client_order_id == client_order_id && fill.venue_order_id == child_id
+                            && fill.trade_id == TradeId::from("1518905561")
+                ));
+                assert_eq!(stream.dispatch.order_venue_binding(client_order_id), None);
+                stream.dispatch(OKXWsMessage::Orders(vec![replay]));
+                assert!(events.try_recv().is_err());
+            }
+        }
+
+        assert!(stream.dispatch.contains_trade(instrument.id(), trade_id));
+        assert!(
+            !stream
+                .dispatch
+                .contains_trade(instrument.id(), uncorroborated)
+        );
+        assert!(request_rx.try_recv().is_err());
+        server.abort();
+        let _ = server.await;
+    }
 
     #[tokio::test]
     async fn older_routed_definition_keeps_execution_parser_caches_current() {
@@ -718,6 +1143,7 @@ mod tests {
         assert!(state.ready(id));
         recovery.await.unwrap();
         state.recover(id, None).await.unwrap();
+
         for ws in [&state.private, &state.business] {
             assert_eq!(ws.get_inst_id_code(&id.symbol.inner()), Some(10459));
             assert_eq!(
@@ -850,8 +1276,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unexpected(false, Some("execution streams closed unexpectedly"))]
+    #[case::shutdown(true, None)]
     #[tokio::test]
-    async fn closed_stream_reports_failure() {
+    async fn closed_stream_reports_failure_only_outside_shutdown(
+        #[case] cancel_on_poll: bool,
+        #[case] expected: Option<&str>,
+    ) {
         let http = OKXHttpClient::new(
             Some("http://127.0.0.1:1".into()),
             1,
@@ -863,16 +1294,20 @@ mod tests {
         )
         .unwrap();
         let (worker, state, mut events) = stream_with_http(http);
+        let cancel = CancellationToken::new();
 
-        worker
-            .run(futures_util::stream::empty(), CancellationToken::new())
-            .await;
+        let input = futures_util::stream::poll_fn(|_| {
+            if cancel_on_poll {
+                cancel.cancel();
+            }
 
-        assert!(!state.is_healthy());
-        assert_eq!(
-            state.take_failure().as_deref(),
-            Some("execution streams closed unexpectedly")
-        );
+            std::task::Poll::Ready(None)
+        });
+
+        worker.run(input, cancel.clone()).await;
+
+        assert_eq!(state.is_healthy(), expected.is_none());
+        assert_eq!(state.take_failure().as_deref(), expected);
         assert!(events.try_recv().is_err());
     }
 
@@ -1031,6 +1466,7 @@ mod tests {
             business,
             std::iter::empty(),
         ));
+
         let clock = get_atomic_clock_realtime();
 
         let mut emitter = ExecutionEventEmitter::new(
@@ -1040,6 +1476,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
 
@@ -1051,6 +1488,7 @@ mod tests {
             clock,
             None,
         );
+
         (worker, state, events)
     }
 }

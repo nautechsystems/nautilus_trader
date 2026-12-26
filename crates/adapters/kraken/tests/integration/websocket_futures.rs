@@ -70,7 +70,6 @@ impl TestServerState {
         sender: &mut SplitSink<WebSocket, Message>,
     ) -> Option<()> {
         let value: Value = serde_json::from_str(msg).ok()?;
-
         if let Some(event) = value.get("event").and_then(|v| v.as_str()) {
             match event {
                 "subscribe" => {
@@ -196,12 +195,9 @@ async fn start_test_server(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     Ok(addr)
 }
@@ -231,6 +227,11 @@ async fn test_futures_websocket_connection(#[case] endpoint: &str) {
     client.wait_until_active(5.0).await.unwrap();
 
     assert!(client.is_active());
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 1 },
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(*state.connection_count.lock().await, 1);
     let event = tokio::time::timeout(Duration::from_secs(2), system_rx.recv())
         .await
@@ -341,17 +342,24 @@ async fn test_futures_websocket_reconnection() {
     client.wait_until_active(5.0).await.unwrap();
 
     assert!(client.is_active());
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 1 },
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(*state.connection_count.lock().await, 1);
 
     client.disconnect().await.unwrap();
-
-    // Small delay to ensure disconnect completes
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     client.connect().await.unwrap();
     client.wait_until_active(5.0).await.unwrap();
 
     assert!(client.is_active());
+    wait_until_async(
+        || async { *state.connection_count.lock().await >= 2 },
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(*state.connection_count.lock().await, 2);
 
     client.disconnect().await.unwrap();

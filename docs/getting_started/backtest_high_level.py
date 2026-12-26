@@ -15,15 +15,15 @@
 # ## Prerequisites
 # - Python 3.13-3.15
 # - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`). The `--pre` flag is required while 2.x
-#   ships as `2.0.0rcN`.
+#   (`pip install -U --pre nautilus_trader`). Include `--pre` while 2.x ships as
+#   `2.0.0rcN` so pip considers release candidates.
 # - pandas (`pip install pandas`). The wheel declares no runtime dependencies.
 
 # %%
 import os
-import shutil
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -57,26 +57,25 @@ from nautilus_trader.trading import EmaCrossConfig
 # downloaded from GitHub otherwise, so a wheel install needs network access. We take
 # the first 20,000 to keep the run short.
 #
-# To replay a longer history, download FX tick data from
+# To replay a longer history, download EUR/USD ASCII tick data from
 # [histdata.com](https://www.histdata.com/download-free-forex-historical-data/?/ascii/tick-data-quotes/)
 # and extract the CSV files into `~/Downloads/Data/HISTDATA/` (or set the
 # `NAUTILUS_DATA_DIR` environment variable to the parent directory containing a
-# `HISTDATA` subfolder). Downloaded files look like
-# `DAT_ASCII_EURUSD_T_202410.csv` (EUR/USD for October 2024). The cell below
-# picks them up automatically. A full month of tick data runs to millions of
-# rows, so expect the catalog write to take several minutes.
+# `HISTDATA` subfolder). The tutorial loads the first matching file in name order,
+# such as `DAT_ASCII_EURUSD_T_202410.csv` for October 2024. It also accepts `.csv.gz`.
+# A full month can contain millions of ticks. The catalog write can take several minutes.
+#
+# [HistData](https://www.histdata.com/f-a-q/) uses UTC-05:00 year-round. For raw
+# HistData files, use a [source build](installation#from-source) with the fixed-offset
+# loader. The 2.0.0rc11 wheel treats these timestamps as UTC and replays ticks five hours early.
 
 # %%
 DATA_DIR = Path(os.environ.get("NAUTILUS_DATA_DIR", "~/Downloads/Data")).expanduser() / "HISTDATA"
 
-raw_files = (
-    sorted(
-        f
-        for f in DATA_DIR.iterdir()
-        if f.is_file() and (f.suffix == ".csv" or f.name.endswith(".csv.gz"))
-    )
-    if DATA_DIR.is_dir()
-    else []
+raw_files = sorted(
+    path
+    for path in DATA_DIR.glob("DAT_ASCII_EURUSD_T_*.csv*")
+    if path.is_file() and path.name.endswith((".csv", ".csv.gz"))
 )
 raw_files
 
@@ -84,8 +83,8 @@ raw_files
 # ## Load data into the catalog
 #
 # Both loaders parse vendor rows into Nautilus `QuoteTick` objects with a
-# default notional size. Histdata CSV files contain
-# `timestamp, bid_price, ask_price` fields; the TrueFX sample contains
+# default notional size. HistData CSV files contain
+# `timestamp, bid_price, ask_price, volume`. The loader ignores volume. The TrueFX sample contains
 # `timestamp, bid, ask`.
 
 # %%
@@ -111,21 +110,16 @@ quotes[0:2]
 # %% [markdown]
 # See the [Loading data](../concepts/data/) guide for more details.
 #
-# Instantiate a `ParquetDataCatalog` with a storage directory (here `catalog/` under the
-# current directory, which the guide replaces on each run). Write the instrument and tick
-# data to the catalog.
+# Write the instrument and ticks to a `ParquetDataCatalog` in a fresh temporary directory.
+# Keep the directory until the backtest finishes.
 #
 
 # %%
-CATALOG_PATH = Path.cwd() / "catalog"
-
-# Clear if it already exists, then create fresh
-if CATALOG_PATH.exists():
-    shutil.rmtree(CATALOG_PATH)
-CATALOG_PATH.mkdir(parents=True)
+catalog_dir = TemporaryDirectory()
+CATALOG_PATH = catalog_dir.name
 
 # Create a catalog instance
-catalog = ParquetDataCatalog(str(CATALOG_PATH))
+catalog = ParquetDataCatalog(CATALOG_PATH)
 
 # Write instrument to the catalog
 catalog.write_instruments([instrument])
@@ -176,12 +170,16 @@ else:
 
 # %% [markdown]
 # ## Add venues
+#
+# `EmaCross` submits equal-sized orders in alternating directions. With `NETTING`,
+# each opposite fill closes the open position. The last position can remain open
+# if the data ends before the next crossover.
 
 # %%
 venue_configs = [
     BacktestVenueConfig(
         name="SIM",
-        oms_type=OmsType.HEDGING,
+        oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         base_currency=Currency.from_str("USD"),
@@ -197,13 +195,13 @@ venue_configs = [
 # ## Add data
 
 # %%
-str(CATALOG_PATH)
+CATALOG_PATH
 
 # %%
 data_configs = [
     BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
-        catalog=DataCatalogConfig(path=str(CATALOG_PATH)),
+        catalog=DataCatalogConfig(path=CATALOG_PATH),
         instrument_id=instrument.id,
         start_time=start_ns,
         end_time=end_ns,
@@ -257,4 +255,5 @@ node.add_builtin_strategy(
 
 # %%
 results = node.run()
+catalog_dir.cleanup()
 results

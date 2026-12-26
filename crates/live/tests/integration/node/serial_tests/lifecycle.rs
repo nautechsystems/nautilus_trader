@@ -15,10 +15,19 @@
 
 use futures_util::poll;
 use indexmap::IndexMap;
-use nautilus_common::{cache::Cache, live::dst::time};
+use nautilus_common::{
+    cache::Cache,
+    live::dst::time,
+    msgbus::TypedIntoHandler,
+    runner::{
+        SyncDataCommandSender, SyncTradingCommandSender, get_data_cmd_sender,
+        get_trading_cmd_sender, replace_data_cmd_sender, replace_exec_cmd_sender,
+    },
+};
 use nautilus_testkit::{cache::TestCacheDatabaseControl, components::StateStrategy};
 
 use super::*;
+use crate::dispatch_fixtures::stub_trading_command_message;
 
 const STOP_CHECK_WINDOW: Duration = Duration::from_secs(1);
 const HALF_GRACE: Duration = Duration::from_secs(1);
@@ -593,4 +602,196 @@ fn lifecycle_config() -> LiveNodeConfig {
         },
         ..Default::default()
     }
+}
+
+#[rstest]
+#[case::live(Environment::Live, Ok(()))]
+#[case::sandbox(Environment::Sandbox, Ok(()))]
+#[case::backtest(
+    Environment::Backtest,
+    Err("LiveNode cannot be used with Backtest environment")
+)]
+fn test_builder_validates_environment(
+    #[case] environment: Environment,
+    #[case] expected: Result<(), &str>,
+) {
+    let result = LiveNode::builder(TraderId::from("TRADER-001"), environment)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+
+    assert_eq!(result, expected.map_err(str::to_owned));
+}
+
+#[rstest]
+fn test_node_build_replaces_stale_runner_senders() {
+    replace_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    replace_exec_cmd_sender(Arc::new(SyncTradingCommandSender));
+
+    for name in ["FirstNode", "SecondNode"] {
+        let data = get_data_cmd_sender();
+        let execution = get_trading_cmd_sender();
+        let node = LiveNode::builder(TraderId::from("TRADER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_name(name)
+            .build()
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&get_data_cmd_sender(), &data));
+        assert!(!Arc::ptr_eq(&get_trading_cmd_sender(), &execution));
+        assert_eq!(node.state(), NodeState::Idle);
+        assert!(!node.is_running());
+    }
+}
+
+#[rstest]
+#[case::zero_grace(false, false, Duration::ZERO, NodeState::Stopped)]
+#[case::during_grace(false, false, Duration::from_millis(50), NodeState::ShuttingDown)]
+#[case::hosted_stop_error(true, false, Duration::ZERO, NodeState::Stopped)]
+#[case::standalone_startup(false, true, Duration::ZERO, NodeState::Stopped)]
+#[case::hosted_startup(true, true, Duration::ZERO, NodeState::Stopped)]
+#[tokio::test(start_paused = true)]
+async fn test_stop_respects_command_deadline(
+    #[case] hosted: bool,
+    #[case] stop_on_start: bool,
+    #[case] delay_post_stop: Duration,
+    #[case] dispatch_state: NodeState,
+) {
+    #[derive(Debug)]
+    struct StopStrategy {
+        core: StrategyCore,
+        fail_stop: bool,
+        stop_on_start: Option<LiveNodeHandle>,
+    }
+
+    nautilus_strategy!(StopStrategy);
+
+    impl DataActor for StopStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            if let Some(handle) = &self.stop_on_start {
+                handle.stop();
+            }
+
+            Ok(())
+        }
+
+        fn on_stop(&mut self) -> anyhow::Result<()> {
+            nautilus_common::runner::get_trading_cmd_sender()
+                .execute(stub_trading_command_message());
+            anyhow::ensure!(!self.fail_stop, "stop failed");
+            Ok(())
+        }
+    }
+
+    let mut node = LiveNode::build(
+        "StopCommands".to_string(),
+        Some(LiveNodeConfig {
+            delay_post_stop,
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+
+    node.add_strategy(StopStrategy {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("STOP-001")),
+            ..Default::default()
+        }),
+        fail_stop: hosted && !stop_on_start,
+        stop_on_start: stop_on_start.then(|| node.handle()),
+    })
+    .unwrap();
+
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let observed = states.clone();
+    let handle = node.handle();
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::exec_engine_execute(),
+        TypedIntoHandler::from(move |_: TradingCommand| {
+            observed.borrow_mut().push(handle.state());
+        }),
+    );
+
+    tokio::time::advance(Duration::from_micros(1)).await;
+
+    let result = if stop_on_start {
+        if hosted {
+            node.run_with_mode(NodeRunMode::Hosted).await
+        } else {
+            node.start().await
+        }
+    } else if hosted {
+        let handle = node.handle();
+        let stop = async {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            handle.stop();
+        };
+
+        let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), stop);
+        result
+    } else {
+        node.start().await.unwrap();
+        nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+        node.stop().await
+    };
+
+    assert_eq!(
+        *states.borrow(),
+        vec![dispatch_state; if hosted || stop_on_start { 1 } else { 2 }]
+    );
+
+    if stop_on_start {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to finalize startup abort: Trading commands remain at the shutdown deadline"
+        );
+    } else if hosted {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to stop trader components: strategy STOP-001: stop failed; \
+             Trading commands remain at the shutdown deadline"
+        );
+    } else if delay_post_stop.is_zero() {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Trading commands remain at the shutdown deadline"
+        );
+    } else {
+        result.unwrap();
+    }
+
+    node.dispose();
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stop_respects_command_deadline_on_wake() {
+    let mut node = LiveNode::build(
+        "PendingStop".to_string(),
+        Some(LiveNodeConfig {
+            delay_post_stop: Duration::from_micros(100),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+
+    node.start().await.unwrap();
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::exec_engine_execute(),
+        TypedIntoHandler::from(|_: TradingCommand| {}),
+    );
+    let mut stop = Box::pin(node.stop());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    tokio::time::advance(Duration::from_micros(101)).await;
+    nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+    assert_eq!(
+        stop.await.unwrap_err().to_string(),
+        "Trading commands remain at the shutdown deadline"
+    );
+    node.dispose();
 }

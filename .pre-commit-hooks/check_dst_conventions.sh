@@ -151,6 +151,11 @@ ADAPTER_PATHS=(
   "crates/adapters/finfeed/src/instruments.rs"
   "crates/adapters/finfeed/src/loaders.rs"
 
+  "crates/adapters/gridnews/src/config.rs"
+  "crates/adapters/gridnews/src/data.rs"
+  "crates/adapters/gridnews/src/http.rs"
+  "crates/adapters/gridnews/src/stream.rs"
+
   "crates/adapters/kalshi/src/book/sync.rs"
   "crates/adapters/kalshi/src/config.rs"
   "crates/adapters/kalshi/src/data.rs"

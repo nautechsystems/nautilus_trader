@@ -359,8 +359,8 @@ impl DeltaNeutralVolConfig {
     /// Configuration for the delta-neutral short volatility hedger.
     ///
     /// Tracks a short OTM call and put (strangle) and delta-hedges with the
-    /// underlying perpetual swap. Rehedges when portfolio delta exceeds a
-    /// configurable threshold or on a periodic timer.
+    /// underlying perpetual swap. Checks the delta threshold on each Greeks
+    /// update and on a periodic timer.
     #[new]
     #[pyo3(signature = (
         option_family,

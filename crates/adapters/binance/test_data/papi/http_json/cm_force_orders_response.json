@@ -1,0 +1,22 @@
+[
+  {
+    "orderId": 9007199254741129,
+    "symbol": "ETHUSD_PERP",
+    "pair": "ETHUSD",
+    "status": "EXPIRED",
+    "clientOrderId": "autoclose-1790810460226000037",
+    "price": "3611.25",
+    "avgPrice": "3612.50",
+    "origQty": "11",
+    "executedQty": "5",
+    "cumBase": "0.013840830449826989",
+    "timeInForce": "IOC",
+    "type": "LIMIT",
+    "reduceOnly": false,
+    "side": "SELL",
+    "positionSide": "LONG",
+    "origType": "LIMIT",
+    "time": 1790810460229,
+    "updateTime": 1790810460271
+  }
+]

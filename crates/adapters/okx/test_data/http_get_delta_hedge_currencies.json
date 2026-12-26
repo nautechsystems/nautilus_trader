@@ -1,0 +1,14 @@
+{
+  "code": "0",
+  "msg": "",
+  "data": [
+    {
+      "ccy": "XAU",
+      "hedgeCcy": ["XAUT", "PAXG"]
+    },
+    {
+      "ccy": "AAPL",
+      "hedgeCcy": ["XAAPL"]
+    }
+  ]
+}

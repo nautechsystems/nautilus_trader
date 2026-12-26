@@ -27,6 +27,7 @@
 //! - Connectivity
 //! - Operational behavior
 
+use ahash::AHashSet;
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{
@@ -36,17 +37,170 @@ use nautilus_model::{
 use nautilus_network::websocket::{TransportBackend, proxy::ProxyUrl};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::common::{
-    consts::{
-        SCHEDULED_CANCEL_CLOCK_HEADROOM_SECS, SCHEDULED_CANCEL_MAX_DELAY_SECS,
-        SCHEDULED_CANCEL_MIN_DELAY_SECS, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
+use crate::{
+    common::{
+        consts::{
+            SCHEDULED_CANCEL_CLOCK_HEADROOM_SECS, SCHEDULED_CANCEL_MAX_DELAY_SECS,
+            SCHEDULED_CANCEL_MIN_DELAY_SECS, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
+        },
+        credential::credential_env_vars_for_deployment,
+        deployment,
+        enums::{LighterDeployment, LighterEnvironment},
     },
-    credential::credential_env_vars_for_deployment,
-    deployment,
-    enums::{LighterDeployment, LighterEnvironment},
+    http::query::LighterEventKind,
 };
 
 const WS_READONLY_QUERY_PARAM: &str = "readonly";
+
+/// Configuration for opt-in Lighter Core binary options event discovery.
+///
+/// Discovery paginates `GET /api/v1/events` and filters returned books client-side by
+/// `operator_account_index`, `market_deployer`, and `market_ids`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.adapters.lighter", eq, from_py_object)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.lighter")
+)]
+pub struct LighterBinaryOptionsConfig {
+    /// Optional event creator account index sent to `GET /api/v1/events`.
+    pub creator_account_index: Option<u64>,
+    /// Optional market operator account index filtered client-side against each book's
+    /// `operator_account_index`.
+    pub operator_account_index: Option<u64>,
+    /// Optional market deployer label filtered client-side against each book's `market_deployer`.
+    pub market_deployer: Option<String>,
+    /// Optional event series or category tag sent to `GET /api/v1/events`.
+    pub tag: Option<String>,
+    /// Optional event kind filter (`one_off` or `recurrent`).
+    pub event_kind: Option<LighterEventKind>,
+    /// Optional positive event IDs to look up. Mutually exclusive with `market_ids`.
+    #[builder(default)]
+    pub event_ids: Vec<u64>,
+    /// Optional positive market IDs to look up. Mutually exclusive with `event_ids`.
+    #[builder(default)]
+    pub market_ids: Vec<u64>,
+    /// Optional active-event filter sent to `GET /api/v1/events`.
+    ///
+    /// Defaults to `Some(true)` so broad discovery skips expired history. Set to `None` to
+    /// include inactive and settled events, or `Some(false)` for non-active events only.
+    #[builder(required, default = Some(true))]
+    pub active: Option<bool>,
+}
+
+#[cfg(feature = "python")]
+nautilus_core::impl_pyo3_config_getters!(LighterBinaryOptionsConfig {
+    creator_account_index: Option<u64>,
+    operator_account_index: Option<u64>,
+    market_deployer: Option<String>,
+    tag: Option<String>,
+    event_kind: Option<LighterEventKind>,
+    event_ids: Vec<u64>,
+    market_ids: Vec<u64>,
+    active: Option<bool>,
+});
+
+impl Default for LighterBinaryOptionsConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+impl LighterBinaryOptionsConfig {
+    /// Creates a new binary options discovery configuration with default settings.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn for_recovery_market_ids(market_ids: &[i64]) -> Option<Self> {
+        let mut unique_ids = Vec::with_capacity(market_ids.len());
+        let mut seen = AHashSet::with_capacity(market_ids.len());
+        for &market_id in market_ids {
+            if market_id > 0 && seen.insert(market_id) {
+                unique_ids.push(market_id as u64);
+            }
+        }
+
+        if unique_ids.is_empty() {
+            return None;
+        }
+
+        Some(Self::builder().market_ids(unique_ids).active(None).build())
+    }
+
+    /// Validates all configured discovery filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - Both `event_ids` and `market_ids` are non-empty.
+    /// - Any ID in `event_ids` or `market_ids` is zero, duplicated, or exceeds `i64::MAX`.
+    /// - `creator_account_index` or `operator_account_index` exceeds `i64::MAX`.
+    /// - `tag` or `market_deployer` is set to a blank or whitespace-only string.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(creator) = self.creator_account_index {
+            anyhow::ensure!(
+                i64::try_from(creator).is_ok(),
+                "Lighter binary options creator_account_index must be in [0, {}]",
+                i64::MAX,
+            );
+        }
+
+        if let Some(operator) = self.operator_account_index {
+            anyhow::ensure!(
+                i64::try_from(operator).is_ok(),
+                "Lighter binary options operator_account_index must be in [0, {}]",
+                i64::MAX,
+            );
+        }
+
+        if let Some(deployer) = self.market_deployer.as_deref() {
+            anyhow::ensure!(
+                !deployer.trim().is_empty(),
+                "Lighter binary options market_deployer must not be blank",
+            );
+        }
+
+        if let Some(tag) = self.tag.as_deref() {
+            anyhow::ensure!(
+                !tag.trim().is_empty(),
+                "Lighter binary options tag must not be blank",
+            );
+        }
+
+        anyhow::ensure!(
+            self.event_ids.is_empty() || self.market_ids.is_empty(),
+            "Lighter binary options event_ids and market_ids are mutually exclusive",
+        );
+
+        validate_positive_unique_ids("event_ids", &self.event_ids)?;
+        validate_positive_unique_ids("market_ids", &self.market_ids)?;
+        Ok(())
+    }
+}
+
+fn validate_positive_unique_ids(field: &str, ids: &[u64]) -> anyhow::Result<()> {
+    let mut seen = AHashSet::with_capacity(ids.len());
+
+    for &id in ids {
+        anyhow::ensure!(
+            id > 0 && i64::try_from(id).is_ok(),
+            "Lighter binary options {field} values must be in [1, {}]",
+            i64::MAX,
+        );
+        anyhow::ensure!(
+            seen.insert(id),
+            "Lighter binary options {field} must not contain duplicate ID {id}",
+        );
+    }
+
+    Ok(())
+}
 
 /// Configuration for the Lighter data client.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
@@ -110,6 +264,12 @@ pub struct LighterDataClientConfig {
     /// WebSocket transport backend.
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Opt-in Lighter Core binary options event discovery settings.
+    ///
+    /// Leave `None` to disable binary options discovery and make no binary endpoint requests.
+    /// Rejected when `deployment` is [`LighterDeployment::Robinhood`].
+    #[serde(deserialize_with = "deserialize_binary_options")]
+    pub binary_options: Option<LighterBinaryOptionsConfig>,
 }
 
 #[cfg(feature = "python")]
@@ -127,6 +287,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterDataClientConfig {
     book_snapshot_timeout_secs: u64,
     rest_quota_per_min: Option<u32>,
     transport_backend: TransportBackend,
+    binary_options: Option<LighterBinaryOptionsConfig>,
 });
 
 impl Default for LighterDataClientConfig {
@@ -305,6 +466,12 @@ pub struct LighterExecutionClientConfig {
     /// Shutdown stops renewal and preserves the last deadline. Scheduled cancellation does not close positions.
     #[serde(deserialize_with = "deserialize_scheduled_cancel_timeout")]
     pub scheduled_cancel_timeout_secs: Option<u64>,
+    /// Opt-in Lighter Core binary options event discovery and account-history recovery settings.
+    ///
+    /// Leave `None` to disable binary options discovery and make no binary endpoint requests.
+    /// Rejected when `deployment` is [`LighterDeployment::Robinhood`].
+    #[serde(deserialize_with = "deserialize_binary_options")]
+    pub binary_options: Option<LighterBinaryOptionsConfig>,
 }
 
 #[cfg(feature = "python")]
@@ -325,6 +492,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     transport_backend: TransportBackend,
     use_gtd: bool,
     scheduled_cancel_timeout_secs: Option<u64>,
+    binary_options: Option<LighterBinaryOptionsConfig>,
 });
 
 impl Default for LighterExecutionClientConfig {
@@ -504,6 +672,32 @@ pub(crate) fn validate_scheduled_cancel_timeout(timeout_secs: Option<u64>) -> an
     }
 
     Ok(())
+}
+
+fn deserialize_binary_options<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LighterBinaryOptionsConfig>, D::Error> {
+    let config = Option::<LighterBinaryOptionsConfig>::deserialize(deserializer)?;
+    if let Some(config) = config.as_ref() {
+        config.validate().map_err(serde::de::Error::custom)?;
+    }
+
+    Ok(config)
+}
+
+pub(crate) fn validate_binary_options_for_deployment(
+    deployment: LighterDeployment,
+    config: Option<&LighterBinaryOptionsConfig>,
+) -> anyhow::Result<()> {
+    let Some(config) = config else {
+        return Ok(());
+    };
+
+    anyhow::ensure!(
+        deployment == LighterDeployment::Lighter,
+        "Lighter binary options discovery is only supported on the Lighter Core deployment",
+    );
+    config.validate()
 }
 
 #[cfg(test)]
@@ -877,6 +1071,7 @@ mod tests {
             transport_backend: TransportBackend::default(),
             use_gtd: true,
             scheduled_cancel_timeout_secs: None,
+            binary_options: None,
         };
 
         let dbg_out = format!("{config:?}");
@@ -910,5 +1105,69 @@ mod tests {
         };
 
         assert_eq!(config.ws_url(), "wss://mainnet.zklighter.elliot.ai/stream");
+    }
+
+    #[rstest]
+    fn binary_options_config_defaults_and_validation() {
+        let default_data = LighterDataClientConfig::default();
+        let default_exec = LighterExecutionClientConfig::default();
+        assert_eq!(default_data.binary_options, None);
+        assert_eq!(default_exec.binary_options, None);
+
+        let default_bo = LighterBinaryOptionsConfig::default();
+        assert_eq!(default_bo.active, Some(true));
+        assert!(default_bo.validate().is_ok());
+
+        let valid = LighterBinaryOptionsConfig::builder()
+            .creator_account_index(11)
+            .operator_account_index(17)
+            .market_deployer("example".to_string())
+            .tag("eth-updown-15m".to_string())
+            .event_kind(LighterEventKind::Recurrent)
+            .market_ids(vec![4249, 4250])
+            .active(None)
+            .build();
+        assert!(valid.validate().is_ok());
+        assert!(
+            validate_binary_options_for_deployment(LighterDeployment::Lighter, Some(&valid))
+                .is_ok()
+        );
+        assert!(
+            validate_binary_options_for_deployment(LighterDeployment::Robinhood, Some(&valid))
+                .unwrap_err()
+                .to_string()
+                .contains("Lighter Core deployment")
+        );
+        assert!(validate_binary_options_for_deployment(LighterDeployment::Robinhood, None).is_ok());
+    }
+
+    #[rstest]
+    #[case::both_id_lists(serde_json::json!({"event_ids": [50], "market_ids": [4249]}), "mutually exclusive")]
+    #[case::zero_event_id(serde_json::json!({"event_ids": [0]}), "event_ids values must be in")]
+    #[case::duplicate_market_id(serde_json::json!({"market_ids": [4249, 4249]}), "duplicate ID 4249")]
+    #[case::blank_tag(serde_json::json!({"tag": "   "}), "tag must not be blank")]
+    #[case::blank_deployer(serde_json::json!({"market_deployer": ""}), "market_deployer must not be blank")]
+    #[case::creator_overflow(serde_json::json!({"creator_account_index": u64::MAX}), "creator_account_index must be in")]
+    #[case::operator_overflow(serde_json::json!({"operator_account_index": u64::MAX}), "operator_account_index must be in")]
+    fn binary_options_config_rejects_invalid_filters(
+        #[case] binary_options: serde_json::Value,
+        #[case] expected_error: &str,
+    ) {
+        let json = serde_json::json!({"binary_options": binary_options});
+        let data_err = serde_json::from_value::<LighterDataClientConfig>(json.clone())
+            .unwrap_err()
+            .to_string();
+        let exec_err = serde_json::from_value::<LighterExecutionClientConfig>(json)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            data_err.contains(expected_error),
+            "unexpected data error: {data_err}"
+        );
+        assert!(
+            exec_err.contains(expected_error),
+            "unexpected exec error: {exec_err}"
+        );
     }
 }

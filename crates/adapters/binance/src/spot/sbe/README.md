@@ -10,7 +10,7 @@
 ## Market data streams
 
 Binance Spot SBE market data streams use SBE-specific update speeds. The SBE
-`<symbol>@depth` diff-depth stream updates every 25ms, while `<symbol>@depth20`
+`<symbol>@depth` diff-depth stream has a 10ms cadence, while `<symbol>@depth20`
 partial-depth snapshots update every 50ms. Public JSON stream suffixes and update
 speeds are separate from this SBE surface.
 

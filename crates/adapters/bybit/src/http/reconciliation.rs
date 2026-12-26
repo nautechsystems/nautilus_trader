@@ -13,10 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_core::DurationNanos;
 use nautilus_model::{
     enums::OrderSide,
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
 };
+
+pub(crate) const TERMINAL_ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_hours(24);
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReconciliationOrderIdentity {
@@ -29,6 +32,7 @@ pub(crate) struct ReconciliationOrderIdentity {
 pub(crate) struct ReportRead<T> {
     pub(crate) reports: Vec<T>,
     pub(crate) historical_incomplete: bool,
+    pub(crate) historical_error: Option<anyhow::Error>,
     pub(crate) order_identities: Vec<(VenueOrderId, ReconciliationOrderIdentity)>,
 }
 
@@ -37,8 +41,24 @@ impl<T> ReportRead<T> {
         Self {
             reports: Vec::new(),
             historical_incomplete: false,
+            historical_error: None,
             order_identities: Vec::new(),
         }
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.reports.append(&mut other.reports);
+        self.order_identities.append(&mut other.order_identities);
+        self.historical_incomplete |= other.historical_incomplete;
+        if self.historical_error.is_none() {
+            self.historical_error = other.historical_error;
+        }
+    }
+
+    pub(crate) fn record_historical_error(&mut self, error: anyhow::Error) {
+        log::warn!("Bybit history is incomplete: {error:#}");
+        self.historical_incomplete = true;
+        self.historical_error.get_or_insert(error);
     }
 
     pub(crate) fn record_historical_miss(&mut self, instrument_id: InstrumentId) {
@@ -71,6 +91,10 @@ impl<T> ReportRead<T> {
     }
 
     pub(crate) fn into_reports(self) -> anyhow::Result<Vec<T>> {
+        if let Some(e) = self.historical_error {
+            return Err(e);
+        }
+
         anyhow::ensure!(
             !self.historical_incomplete,
             "in-scope historical instruments missing from reconciliation cache"

@@ -1543,6 +1543,62 @@ async fn reconnect_merges_parquet_before_buffered_live_rows() {
     client.disconnect().await.unwrap();
 }
 
+#[cfg(all(feature = "simulation", madsim))]
+#[rstest]
+fn test_reconnect_releases_live_rows_when_retry_after_exceeds_recovery() {
+    run_scoped_simulation(reconnect_releases_live_rows_when_retry_after_exceeds_recovery());
+}
+
+#[cfg(not(all(feature = "simulation", madsim)))]
+#[tokio::test]
+async fn test_reconnect_releases_live_rows_when_retry_after_exceeds_recovery() {
+    reconnect_releases_live_rows_when_retry_after_exceeds_recovery().await;
+}
+
+async fn reconnect_releases_live_rows_when_retry_after_exceeds_recovery() {
+    let (listener, addr) = listener().await;
+    let (history, base_url) = history::peer(18081).await;
+    let (mut client, mut events) = configured_client(addr, format!("{base_url}/api/v1"));
+    client.connect().await.unwrap();
+    client.subscribe(subscription(OHLCV)).unwrap();
+    let mut socket = accept(&listener).await;
+    let id = command(&mut socket, "subscribe", &["ohlcv"]).await;
+    reply(&mut socket, "subscribed", &id, &[OHLCV_CHANNEL], &[]).await;
+
+    let anchor = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000 / MINUTE * MINUTE;
+    let before_gap = anchor - 3 * MINUTE;
+    let live = anchor - MINUTE;
+    let frames = frames();
+    let fixture = frames[4].get();
+    send(&mut socket, &candle_at(fixture, before_gap)).await;
+    assert_event(&mut events, OHLCV, before_gap).await;
+    socket.close(None).await.unwrap();
+    drop(socket);
+
+    let mut socket = accept(&listener).await;
+    let id = replay_command(&mut socket, &[("ohlcv", before_gap / 1_000)]).await;
+    reply(&mut socket, "subscribed", &id, &[OHLCV_CHANNEL], &[]).await;
+    send(&mut socket, &candle_at(fixture, live)).await;
+    send(
+        &mut socket,
+        &json!({
+            "op": "replayed", "id": id, "channel": OHLCV_CHANNEL, "unavailable": true,
+        })
+        .to_string(),
+    )
+    .await;
+
+    let (listing, _) = time::timeout(TEST_TIMEOUT, history::read(&history))
+        .await
+        .expect("expected reconnect history listing request");
+    assert!(events.try_recv().is_err());
+    // Exceeds the recovery deadline but fits a standard history request
+    history::respond(listing, "429 Too Many Requests", "retry-after: 10\r\n", b"").await;
+
+    assert_event(&mut events, OHLCV, live).await;
+    client.disconnect().await.unwrap();
+}
+
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn test_control_limit_preserves_unapplied_replay_demand() {

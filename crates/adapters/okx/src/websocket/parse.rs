@@ -254,6 +254,7 @@ pub fn parse_order_event(
     {
         let ts_event = parse_millisecond_timestamp(msg.u_time);
         let quantity = parse_quantity(&msg.sz, instrument.size_precision())?;
+
         let price = if is_market_price(&msg.px) {
             None
         } else {
@@ -391,6 +392,7 @@ pub fn parse_spread_order_event(
     {
         let ts_event = msg.u_time.map_or(ts_init, parse_millisecond_timestamp);
         let quantity = parse_quantity(&msg.sz, instrument.size_precision())?;
+
         let price = if is_market_price(&msg.px) {
             None
         } else {
@@ -486,11 +488,13 @@ fn synthesize_trade_id(msg: &OKXOrderMsg) -> String {
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
     let mut hasher: u64 = FNV_OFFSET;
+
     let mut update = |bytes: &[u8]| {
         for byte in bytes {
             hasher ^= u64::from(*byte);
             hasher = hasher.wrapping_mul(FNV_PRIME);
         }
+
         // Field separator so that "ab" + "c" doesn't hash to the same as "a" + "bc".
         hasher ^= 0xff;
         hasher = hasher.wrapping_mul(FNV_PRIME);
@@ -553,7 +557,6 @@ fn log_unknown_cancel_source_inner(
 ) -> bool {
     let source = msg.cancel_source.as_deref().unwrap_or("");
     let reason = msg.cancel_source_reason.as_deref().unwrap_or("");
-
     if source.is_empty() && reason.is_empty() {
         return false;
     }
@@ -564,7 +567,6 @@ fn log_unknown_cancel_source_inner(
 
     let key = format!("{source}|{reason}");
     let mut seen = seen.lock();
-
     if seen.len() >= max_tracked {
         return false;
     }
@@ -657,7 +659,6 @@ pub fn parse_book_msg_vec(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<Data>> {
     let mut deltas = Vec::with_capacity(data.len());
-
     for msg in data {
         deltas.push(Data::BookDeltas(Box::new(parse_book_msg(
             &msg,
@@ -686,7 +687,6 @@ pub fn parse_rpi_book_msg_vec(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<Data>> {
     let mut deltas = Vec::with_capacity(data.len());
-
     for msg in data {
         deltas.push(Data::BookDeltas(Box::new(parse_rpi_book_msg(
             &msg,
@@ -941,15 +941,14 @@ pub fn parse_book_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
     let is_snapshot = action == &OKXBookAction::Snapshot;
-
     let flags = if is_snapshot {
         RecordFlag::F_SNAPSHOT as u8
     } else {
         0
     };
+
     let ts_event = parse_millisecond_timestamp(msg.ts);
     let mut deltas = Vec::with_capacity(msg.asks.len() + msg.bids.len() + usize::from(is_snapshot));
-
     if is_snapshot {
         deltas.push(OrderBookDelta::clear(
             instrument_id,
@@ -967,10 +966,12 @@ pub fn parse_book_msg(
                 _ => BookAction::Update,
             },
         };
+
         let price = parse_price(&bid.price, price_precision)?;
         let size = parse_quantity(&bid.size, size_precision)?;
         let order_id = 0; // TBD
         let order = BookOrder::new(OrderSide::Buy, price, size, order_id);
+
         let delta = OrderBookDelta::new(
             instrument_id,
             book_action,
@@ -980,6 +981,7 @@ pub fn parse_book_msg(
             ts_event,
             ts_init,
         );
+
         deltas.push(delta);
     }
 
@@ -991,10 +993,12 @@ pub fn parse_book_msg(
                 _ => BookAction::Update,
             },
         };
+
         let price = parse_price(&ask.price, price_precision)?;
         let size = parse_quantity(&ask.size, size_precision)?;
         let order_id = 0; // TBD
         let order = BookOrder::new(OrderSide::Sell, price, size, order_id);
+
         let delta = OrderBookDelta::new(
             instrument_id,
             book_action,
@@ -1004,6 +1008,7 @@ pub fn parse_book_msg(
             ts_event,
             ts_init,
         );
+
         deltas.push(delta);
     }
 
@@ -1029,15 +1034,14 @@ pub fn parse_rpi_book_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
     let is_snapshot = action == &OKXBookAction::Snapshot;
-
     let flags = if is_snapshot {
         RecordFlag::F_SNAPSHOT as u8
     } else {
         0
     };
+
     let ts_event = parse_millisecond_timestamp(msg.ts);
     let mut deltas = Vec::with_capacity(msg.asks.len() + msg.bids.len() + usize::from(is_snapshot));
-
     if is_snapshot {
         deltas.push(OrderBookDelta::clear(
             instrument_id,
@@ -1055,6 +1059,7 @@ pub fn parse_rpi_book_msg(
         } else {
             BookAction::Update
         };
+
         let price = Price::from_decimal_dp(bid.0, price_precision)?;
         let size = Quantity::from_decimal_dp(bid.1, size_precision)?;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);
@@ -1077,6 +1082,7 @@ pub fn parse_rpi_book_msg(
         } else {
             BookAction::Update
         };
+
         let price = Price::from_decimal_dp(ask.0, price_precision)?;
         let size = Quantity::from_decimal_dp(ask.1, size_precision)?;
         let order = BookOrder::new(OrderSide::Sell, price, size, 0);
@@ -1386,6 +1392,7 @@ pub fn update_fee_fill_caches(
         && !fee_str.is_empty()
     {
         let fee_dec = Decimal::from_str(fee_str).unwrap_or_default();
+
         let fee_ccy = parse_fee_currency(msg.fee_ccy.as_str(), fee_dec, || {
             format!("update_fee_fill_caches ord_id={}", msg.ord_id)
         });
@@ -1419,9 +1426,11 @@ fn has_acc_fill_sz_increased(
             if let Some(prev_qty) = previous_filled_qty {
                 return current_filled > prev_qty;
             }
+
             return !current_filled.is_zero();
         }
     }
+
     false
 }
 
@@ -1632,7 +1641,6 @@ pub fn parse_algo_order_status_report(
         .map_err(|e| anyhow::anyhow!("Unsupported OKX algo order status: {e}"))?;
 
     let quantity = parse_algo_order_quantity(msg, instrument)?;
-
     let filled_qty = if msg.state == OKXAlgoOrderStatus::Filled
         && !msg.actual_sz.is_empty()
         && msg.actual_sz != "0"
@@ -1850,6 +1858,7 @@ pub fn parse_order_status_report(
             .try_into()
             .map_err(|e| anyhow::anyhow!("Unsupported OKX order type: {e}"))?,
     };
+
     let order_status: OrderStatus = msg
         .state
         .try_into()
@@ -2083,6 +2092,7 @@ pub fn parse_order_status_report(
         } else {
             format!("cancel_source={source}")
         };
+
         report = report.with_cancel_reason(reason);
     }
 
@@ -2188,6 +2198,7 @@ pub fn parse_fill_report(
     } else {
         &msg.px
     };
+
     let last_px = parse_price(price_str, price_precision).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse price (fill_px='{}', avg_px='{}', px='{}'): {}",
@@ -2500,6 +2511,7 @@ pub fn parse_ws_message_data(
                     cached_instrument.map_or_else(|| parse_instrument_id(inst_key), Instrument::id);
 
                 let status_action = okx_status_to_market_action(msg.state);
+
                 let status = InstrumentStatus::new(
                     instrument_id,
                     status_action,
@@ -2653,7 +2665,6 @@ mod tests {
         instrument: &InstrumentAny,
     ) -> anyhow::Result<bool> {
         let current_venue_id = VenueOrderId::new(msg.ord_id);
-
         if previous.venue_order_id != current_venue_id {
             return Ok(true);
         }
@@ -3043,6 +3054,7 @@ mod tests {
         let json_data = load_test_json("ws_books_update.json");
         let msg: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
         let (okx_books, action): (Vec<OKXBookMsg>, OKXBookAction) = match msg {
             OKXWsFrame::BookData { data, action, .. } => (data, action),
             _ => panic!("Expected a `BookData` variant"),
@@ -3092,6 +3104,7 @@ mod tests {
             OKXWsFrame::RpiBookData { data, action, .. } => (data, action),
             _ => panic!("Expected an RPI book update"),
         };
+
         let instrument_id = InstrumentId::from("OMI-USD.OKX");
 
         let deltas =
@@ -3144,6 +3157,7 @@ mod tests {
             OKXWsFrame::Data { data, .. } => serde_json::from_value(data).unwrap(),
             _ => panic!("Expected a `Data` variant"),
         };
+
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
 
         let quote =
@@ -3190,11 +3204,13 @@ mod tests {
         };
 
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
         let bar_type = BarType::new(
             instrument_id,
             BAR_SPEC_1_DAY_LAST,
             AggregationSource::External,
         );
+
         let bar = parse_candle_msg(&okx_candles[0], bar_type, 2, 0, UnixNanos::default()).unwrap();
 
         assert_eq!(bar.bar_type, bar_type);
@@ -3211,7 +3227,6 @@ mod tests {
     fn test_parse_funding_rate() {
         let json_data = load_test_json("ws_funding_rate.json");
         let msg: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
-
         let okx_funding_rates: Vec<crate::websocket::messages::OKXFundingRateMsg> = match msg {
             OKXWsFrame::Data { data, .. } => serde_json::from_value(data).unwrap(),
             _ => panic!("Expected a `Data` variant"),
@@ -3502,7 +3517,6 @@ mod tests {
 
         // Verify the parsed order report
         let report = &order_reports[0];
-
         if let ExecutionReport::Fill(fill_report) = report {
             assert_eq!(fill_report.account_id, account_id);
             assert_eq!(fill_report.instrument_id, instrument_id);
@@ -4007,6 +4021,7 @@ mod tests {
             ("8446.83", "24"),
             ("8446.00", "95"),
         ];
+
         let expected_asks = [
             ("8476.98", "415"),
             ("8477.00", "7"),
@@ -4027,6 +4042,7 @@ mod tests {
         assert_eq!(depth.asks.len(), expected_asks.len());
         assert_eq!(depth.bid_counts.as_slice(), &[12, 1, 1, 1, 1, 1, 1, 3]);
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2, 1, 1, 1, 1, 1, 2]);
+
         for (order, (price, size)) in depth.bids.iter().zip(expected_bids) {
             assert_eq!(order.side, Some(OrderSide::Buy));
             assert_eq!(order.price, Price::from(price));
@@ -4500,6 +4516,7 @@ mod tests {
 
         // Should generate a fill report (not a status report)
         assert!(matches!(report_1, ExecutionReport::Fill(_)));
+
         if let ExecutionReport::Fill(fill) = &report_1 {
             assert_eq!(fill.last_qty, Quantity::from("0.01"));
         }
@@ -4522,6 +4539,7 @@ mod tests {
 
         // Should still generate a fill report for the incremental 0.02
         assert!(matches!(report_2, ExecutionReport::Fill(_)));
+
         if let ExecutionReport::Fill(fill) = &report_2 {
             assert_eq!(fill.last_qty, Quantity::from("0.02"));
         }
@@ -4569,6 +4587,7 @@ mod tests {
         assert_eq!(depth.bids[0].order_id, 0);
         assert_eq!(depth.bid_counts.as_slice(), &[12]);
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2]);
+
         for (order, (price, size)) in depth
             .asks
             .iter()
@@ -4579,6 +4598,7 @@ mod tests {
             assert_eq!(order.side, Some(OrderSide::Sell));
             assert_eq!(order.order_id, 0);
         }
+
         assert_eq!(depth.sequence, 123_456);
         assert_eq!(depth.flags, RecordFlag::F_SNAPSHOT as u8);
         assert_eq!(depth.ts_event, UnixNanos::from(1_597_026_383_085_000_000));
@@ -4611,7 +4631,6 @@ mod tests {
         let result = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default());
 
         let report = result.unwrap().unwrap();
-
         if let ExecutionReport::Order(status_report) = report {
             assert_eq!(status_report.order_type, OrderType::StopMarket);
             assert_eq!(status_report.order_side, OrderSide::Sell.into());
@@ -4649,7 +4668,6 @@ mod tests {
         let result = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default());
 
         let report = result.unwrap().unwrap();
-
         if let ExecutionReport::Order(status_report) = report {
             assert_eq!(status_report.order_type, OrderType::StopLimit);
             assert_eq!(status_report.order_side, OrderSide::Buy.into());
@@ -4685,6 +4703,7 @@ mod tests {
         let report = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default())
             .unwrap()
             .unwrap();
+
         let ExecutionReport::Order(report) = report else {
             panic!("Expected Order report");
         };
@@ -4726,6 +4745,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+
         let ExecutionReport::Order(report) = report else {
             panic!("Expected Order report");
         };
@@ -5273,6 +5293,7 @@ mod tests {
         let payload: Value = serde_json::from_str(&load_test_json("ws_orders.json")).unwrap();
         let mut msg: OKXOrderMsg = serde_json::from_value(payload["data"][0].clone()).unwrap();
         msg.ord_type = okx_ord_type;
+
         msg.px = if okx_ord_type == OKXOrderType::Market {
             String::new()
         } else {
@@ -5441,7 +5462,6 @@ mod tests {
     fn test_deserialize_spread_orders_message() {
         let json_data = load_test_json("ws_sprd_orders.json");
         let frame: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
-
         match frame {
             OKXWsFrame::Data { arg, data } => {
                 let orders: Vec<OKXSpreadOrder> = serde_json::from_value(data).unwrap();
@@ -5536,12 +5556,13 @@ mod tests {
         assert_eq!(first_id, second_id, "synthesized id must survive replay");
 
         let state = WsDispatchState::default();
+        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
         assert!(
-            !state.check_and_insert_trade(first_id),
+            !state.check_and_insert_trade(instrument_id, first_id),
             "first insert is not a duplicate"
         );
         assert!(
-            state.check_and_insert_trade(second_id),
+            state.check_and_insert_trade(instrument_id, second_id),
             "replayed fill with empty trade_id must dedup"
         );
     }
@@ -5577,6 +5598,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Accepted(accepted) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -5824,6 +5846,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -5870,6 +5893,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -5910,6 +5934,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Canceled(canceled) => {
                 assert_eq!(canceled.client_order_id, client_order_id);
@@ -5954,6 +5979,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Expired(expired) => {
                 assert_eq!(expired.client_order_id, client_order_id);
@@ -5998,6 +6024,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Fill(fill) => {
                 assert_eq!(fill.client_order_id, Some(client_order_id));
@@ -6144,6 +6171,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -7557,10 +7585,13 @@ mod tests {
         let Some(NautilusWsMessage::Data(data_vec)) = result else {
             panic!("expected Data variant, was {result:?}");
         };
+
         assert_eq!(data_vec.len(), 1);
+
         let Data::Trade(trade) = &data_vec[0] else {
             panic!("expected Data::Trade, was {:?}", data_vec[0]);
         };
+
         assert_eq!(trade.instrument_id, instrument_id);
         assert_eq!(trade.price.as_decimal(), dec!(16.9));
         assert_eq!(trade.size.as_decimal(), dec!(100));

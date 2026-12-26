@@ -118,10 +118,7 @@ use nautilus_model::{
         OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionGreeks, StrikeRange},
     },
-    enums::{
-        AggregationSource, BarAggregation, BookType, InstrumentClass, MarketStatusAction,
-        PriceType, RecordFlag,
-    },
+    enums::{BarAggregation, BookType, InstrumentClass, MarketStatusAction, PriceType, RecordFlag},
     identifiers::{
         ClientId, GENERIC_SPREAD_ID_SEPARATOR, InstrumentId, OptionSeriesId, Venue,
         parse_generic_spread_id_legs,
@@ -147,6 +144,7 @@ use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
 use streaming::{BacktestCatalogReads, CatalogMap};
+use synthetic::SyntheticFeeds;
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
 };
@@ -211,7 +209,7 @@ pub struct DataEngine {
     parent_join_request_id: AHashMap<UUID4, UUID4>,
     pending_join_requests: AHashMap<UUID4, RequestJoin>,
     continuous_future_requests: AHashMap<UUID4, ContinuousFutureRequestState>,
-    continuous_future_parent_request_id: AHashMap<UUID4, UUID4>,
+    continuous_future_child_requests: AHashMap<UUID4, (UUID4, ContinuousFutureSource)>,
     continuous_future_subscriptions: AHashMap<BarType, ContinuousFutureSubscriptionState>,
     continuous_future_roller: Option<Rc<ContinuousFutureRoller>>,
     spread_quote_states: AHashMap<InstrumentId, SpreadQuoteState>,
@@ -223,10 +221,8 @@ pub struct DataEngine {
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
-    synthetic_quote_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
-    synthetic_trade_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
-    subscribed_synthetic_quotes: AHashMap<InstrumentId, usize>,
-    subscribed_synthetic_trades: AHashMap<InstrumentId, usize>,
+    synthetic_quotes: SyntheticFeeds,
+    synthetic_trades: SyntheticFeeds,
     buffered_deltas_map: AHashMap<InstrumentId, OrderBookDeltas>,
     deltas_frame: Vec<OrderBookDelta>,
     command_count: u64,
@@ -298,7 +294,7 @@ impl DataEngine {
             parent_join_request_id: AHashMap::new(),
             pending_join_requests: AHashMap::new(),
             continuous_future_requests: AHashMap::new(),
-            continuous_future_parent_request_id: AHashMap::new(),
+            continuous_future_child_requests: AHashMap::new(),
             continuous_future_subscriptions: AHashMap::new(),
             continuous_future_roller: None,
             spread_quote_states: AHashMap::new(),
@@ -309,10 +305,8 @@ impl DataEngine {
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
             option_chain_greeks_bootstraps: AHashMap::new(),
-            synthetic_quote_feeds: AHashMap::new(),
-            synthetic_trade_feeds: AHashMap::new(),
-            subscribed_synthetic_quotes: AHashMap::new(),
-            subscribed_synthetic_trades: AHashMap::new(),
+            synthetic_quotes: SyntheticFeeds::default(),
+            synthetic_trades: SyntheticFeeds::default(),
             buffered_deltas_map: AHashMap::new(),
             deltas_frame: Vec::new(),
             command_count: 0,
@@ -568,10 +562,8 @@ impl DataEngine {
 
         self.clear_book_state();
 
-        self.synthetic_quote_feeds.clear();
-        self.synthetic_trade_feeds.clear();
-        self.subscribed_synthetic_quotes.clear();
-        self.subscribed_synthetic_trades.clear();
+        self.synthetic_quotes = SyntheticFeeds::default();
+        self.synthetic_trades = SyntheticFeeds::default();
         self.subscriptions_external.clear();
 
         self.deferred_cmd_queue.borrow_mut().clear();
@@ -603,7 +595,7 @@ impl DataEngine {
         self.parent_join_request_id.clear();
         self.pending_join_requests.clear();
         self.continuous_future_requests.clear();
-        self.continuous_future_parent_request_id.clear();
+        self.continuous_future_child_requests.clear();
     }
 
     /// Disposes the engine, stopping all clients and canceling any timers.
@@ -917,6 +909,14 @@ impl DataEngine {
     /// Returns an error if the subscription is invalid (e.g., synthetic instrument for book data),
     /// or if the underlying client operation fails.
     pub fn execute_subscribe(&mut self, cmd: SubscribeCommand) -> anyhow::Result<()> {
+        self.execute_subscribe_inner(cmd, None)
+    }
+
+    fn execute_subscribe_inner(
+        &mut self,
+        cmd: SubscribeCommand,
+        acquiring_client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
         cmd.validate_routing(&self.cache.borrow())?;
         if let Some(client_id) = cmd.client_id().copied()
             && self.is_external_client(client_id)
@@ -924,12 +924,27 @@ impl DataEngine {
             return self.subscribe_external(client_id, &cmd);
         }
 
-        self.retain_intent(&cmd)?;
+        if acquiring_client_id.is_none() {
+            self.retain_intent(&cmd)?;
+        }
 
         let retained = cmd.clone();
         let (groups, result) = self.prepare_subscribe_groups(cmd);
-        self.dispatch_subscribe_groups(&retained, groups);
+        self.dispatch_subscribe_groups(&retained, groups, acquiring_client_id);
         result
+    }
+
+    fn retry_source_subscription(&mut self, cmd: SubscribeCommand) {
+        let acquiring_client_id = self
+            .clients
+            .values()
+            .find(|client| client.has_subscription_acquisition(&cmd))
+            .map(|client| client.client_id());
+        self.command_count += 1;
+
+        if let Err(e) = self.execute_subscribe_inner(cmd, acquiring_client_id) {
+            log::error!("Failed to retry data source subscription: {e}");
+        }
     }
 
     fn retain_intent(&mut self, cmd: &SubscribeCommand) -> anyhow::Result<()> {
@@ -1039,7 +1054,12 @@ impl DataEngine {
         (groups, result)
     }
 
-    fn dispatch_subscribe_groups(&mut self, cmd: &SubscribeCommand, groups: Vec<SubscribeCommand>) {
+    fn dispatch_subscribe_groups(
+        &mut self,
+        cmd: &SubscribeCommand,
+        groups: Vec<SubscribeCommand>,
+        acquiring_client_id: Option<ClientId>,
+    ) {
         for group in groups {
             let retained = if let Some(ids) = group.instrument_ids() {
                 cmd.with_instrument_ids(ids).expect("instrument parent")
@@ -1054,7 +1074,13 @@ impl DataEngine {
                 SubscribeCommand::BookDeltas(_) | SubscribeCommand::BookDepth(_)
             );
 
-            if let Some(client) = self.get_command_client(group.client_id(), group.venue()) {
+            let client = if let Some(id) = acquiring_client_id {
+                self.clients.get_mut(&id)
+            } else {
+                self.get_command_client(group.client_id(), group.venue())
+            };
+
+            if let Some(client) = client {
                 client.execute_subscribe_with_retained(group, retained, retain_on_failure);
             } else {
                 log::error!(
@@ -1152,6 +1178,29 @@ impl DataEngine {
     ///
     /// Returns an error if the underlying client operation fails.
     pub fn execute_unsubscribe(&mut self, cmd: &UnsubscribeCommand) -> anyhow::Result<()> {
+        self.execute_unsubscribe_inner(cmd, None)
+    }
+
+    fn release_source_subscription(
+        &mut self,
+        source: SubscribeCommand,
+        ts_init: UnixNanos,
+        correlation_id: Option<UUID4>,
+    ) {
+        let acquisition_id = source.command_id();
+        let release = source.into_unsubscribe(UUID4::new(), ts_init, correlation_id);
+        self.command_count += 1;
+
+        if let Err(e) = self.execute_unsubscribe_inner(&release, Some(acquisition_id)) {
+            log::error!("Failed to release data source subscription: {e}");
+        }
+    }
+
+    fn execute_unsubscribe_inner(
+        &mut self,
+        cmd: &UnsubscribeCommand,
+        acquisition_id: Option<UUID4>,
+    ) -> anyhow::Result<()> {
         if let Some(bar_types) = cmd.bar_types() {
             ensure_routable_bar_types(bar_types, cmd.client_id().is_some())?;
         }
@@ -1193,6 +1242,15 @@ impl DataEngine {
         }
 
         let (prepared, result) = self.prepare_unsubscribe_members(cmd);
+        if let Some(acquisition_id) = acquisition_id {
+            for command in prepared {
+                for client in self.clients.values_mut() {
+                    client.execute_unsubscribe_acquisition(&command, acquisition_id);
+                }
+            }
+
+            return result;
+        }
 
         for command in UnsubscribeCommand::group(prepared) {
             if let Some(client) = self.get_command_client(command.client_id(), command.venue()) {
@@ -1269,26 +1327,6 @@ impl DataEngine {
             UnsubscribeCommand::BookSnapshots(cmd) => {
                 // Handles client forwarding internally (forwards as BookDeltas)
                 self.unsubscribe_book_snapshots(cmd);
-                return Ok(false);
-            }
-            UnsubscribeCommand::Bars(cmd)
-                if self.continuous_future_subscriptions.contains_key(
-                    &cmd.single_bar_type()
-                        .expect("member preparation receives one bar type")
-                        .standard(),
-                ) =>
-            {
-                // Don't tear down the chain while other actors remain subscribed
-                let topic = switchboard::get_bars_topic(
-                    cmd.single_bar_type()
-                        .expect("member preparation receives one bar type")
-                        .standard(),
-                );
-
-                if msgbus::exact_subscriber_count_bars(topic) == 0 {
-                    self.unsubscribe_continuous_future_bars(cmd);
-                }
-
                 return Ok(false);
             }
             UnsubscribeCommand::Bars(cmd) => {
@@ -1481,6 +1519,19 @@ impl DataEngine {
 
         for member in split_unsubscribe(cmd) {
             let key = (client_id, SubscriptionKey::from_unsubscribe(&member));
+
+            if let UnsubscribeCommand::Bars(bars) = &member {
+                let bar_type = bars
+                    .single_bar_type()
+                    .expect("member receives one bar type");
+                let key = bar_type.standard();
+                if self.subscriptions_bar_aggregation.contains_key(&key)
+                    || self.continuous_future_subscriptions.contains_key(&key)
+                {
+                    self.unsubscribe_bars(bars);
+                }
+            }
+
             if matches!(
                 member,
                 UnsubscribeCommand::BookDeltas(_) | UnsubscribeCommand::BookDepth(_)
@@ -1534,16 +1585,16 @@ impl DataEngine {
         match self.quote_routing(&cmd.instrument_ids, cmd.params.as_ref())? {
             QuoteRouting::Client => Ok(false),
             QuoteRouting::Synthetic => {
-                for id in &cmd.instrument_ids {
-                    self.subscribe_synthetic_quotes(*id);
-                }
+                let cache = self.cache.borrow();
+                self.synthetic_quotes
+                    .subscribe(&cache, &cmd.instrument_ids, "QuoteTick");
 
                 Ok(true)
             }
             QuoteRouting::Spread => {
                 for id in &cmd.instrument_ids {
                     let member = cmd.with_instrument_ids(*id);
-                    self.subscribe_spread_quotes(&member);
+                    self.subscribe_spread_quotes(&member, true);
                 }
 
                 Ok(true)
@@ -1555,9 +1606,8 @@ impl DataEngine {
         match self.quote_routing(&cmd.instrument_ids, cmd.params.as_ref())? {
             QuoteRouting::Client => Ok(false),
             QuoteRouting::Synthetic => {
-                for id in &cmd.instrument_ids {
-                    self.unsubscribe_synthetic_quotes(*id);
-                }
+                self.synthetic_quotes
+                    .unsubscribe(&cmd.instrument_ids, "QuoteTick");
 
                 Ok(true)
             }
@@ -1577,9 +1627,9 @@ impl DataEngine {
             return false;
         }
 
-        for id in &cmd.instrument_ids {
-            self.subscribe_synthetic_trades(*id);
-        }
+        let cache = self.cache.borrow();
+        self.synthetic_trades
+            .subscribe(&cache, &cmd.instrument_ids, "TradeTick");
 
         true
     }
@@ -1589,9 +1639,8 @@ impl DataEngine {
             return false;
         }
 
-        for id in &cmd.instrument_ids {
-            self.unsubscribe_synthetic_trades(*id);
-        }
+        self.synthetic_trades
+            .unsubscribe(&cmd.instrument_ids, "TradeTick");
 
         true
     }
@@ -1713,6 +1762,12 @@ impl DataEngine {
         &mut self,
         req: RequestCommand,
     ) -> anyhow::Result<ClientId> {
+        if let RequestCommand::Bars(command) = &req {
+            for &bar_type in &command.bar_types {
+                bar::ensure_historical_bar_source(bar_type)?;
+            }
+        }
+
         self.inflight_requests
             .insert(*req.request_id(), req.clone());
         let client_id = req.client_id().copied();
@@ -1842,21 +1897,43 @@ impl DataEngine {
 
         match data {
             DataRef::Instrument(instrument) => self.handle_instrument_live(instrument),
-            DataRef::BookDelta(delta) => self.handle_delta(*delta),
-            DataRef::BookDeltas(deltas) => self.handle_deltas(deltas),
-            DataRef::BookDepth(depth) => self.handle_depth(depth),
+            DataRef::BookDelta(delta) => {
+                self.drain_deferred_commands();
+                self.handle_delta(*delta);
+                self.drain_deferred_commands();
+            }
+            DataRef::BookDeltas(deltas) => {
+                self.drain_deferred_commands();
+                self.handle_deltas(deltas);
+                self.drain_deferred_commands();
+            }
+            DataRef::BookDepth(depth) => {
+                self.drain_deferred_commands();
+                self.handle_depth(depth);
+                self.drain_deferred_commands();
+            }
             DataRef::Quote(quote) => {
                 self.drain_deferred_commands();
                 self.handle_quote(*quote);
                 self.drain_deferred_commands();
             }
-            DataRef::Trade(trade) => self.handle_trade(*trade),
-            DataRef::Bar(bar) => self.handle_bar(*bar),
+            DataRef::Trade(trade) => {
+                self.drain_deferred_commands();
+                self.handle_trade(*trade);
+                self.drain_deferred_commands();
+            }
+            DataRef::Bar(bar) => {
+                self.drain_deferred_commands();
+                self.handle_bar(*bar);
+                self.drain_deferred_commands();
+            }
             DataRef::MarkPrice(mark_price) => {
+                self.drain_deferred_commands();
                 self.handle_mark_price(*mark_price);
                 self.drain_deferred_commands();
             }
             DataRef::IndexPrice(index_price) => {
+                self.drain_deferred_commands();
                 self.handle_index_price(*index_price);
                 self.drain_deferred_commands();
             }

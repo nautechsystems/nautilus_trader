@@ -206,16 +206,16 @@ class OptionChainBacktest(Strategy):
 
         for strike in slice.strikes():
             for data in (slice.get_call(strike), slice.get_put(strike)):
-                if data is None or data.greeks is None:
+                if data is None or data.greeks is None or (quote := data.quote) is None:
                     continue
                 distance = abs(abs(data.greeks.delta) - self._target_delta)
                 if distance > self._delta_tolerance:
                     continue
 
                 selected = SelectedOption(
-                    instrument_id=data.quote.instrument_id,
+                    instrument_id=quote.instrument_id,
                     strike=strike,
-                    quote=data.quote,
+                    quote=quote,
                     delta=data.greeks.delta,
                 )
 
@@ -228,25 +228,30 @@ class OptionChainBacktest(Strategy):
         if self._target_strike is None:
             return None
 
-        data = slice.get_call(self._target_strike) or slice.get_put(self._target_strike)
-        if data is None:
+        data = slice.get_call(self._target_strike)
+        if data is None or data.quote is None:
+            data = slice.get_put(self._target_strike)
+
+        if data is None or (quote := data.quote) is None:
             return None
 
         return SelectedOption(
-            instrument_id=data.quote.instrument_id,
+            instrument_id=quote.instrument_id,
             strike=self._target_strike,
-            quote=data.quote,
+            quote=quote,
             delta=data.greeks.delta if data.greeks is not None else None,
         )
 
     def _first_quoted_contract(self, slice: OptionChainSlice) -> SelectedOption | None:
         for strike in slice.strikes():
-            data = slice.get_call(strike) or slice.get_put(strike)
-            if data is not None:
+            for data in (slice.get_call(strike), slice.get_put(strike)):
+                if data is None or (quote := data.quote) is None:
+                    continue
+
                 return SelectedOption(
-                    instrument_id=data.quote.instrument_id,
+                    instrument_id=quote.instrument_id,
                     strike=strike,
-                    quote=data.quote,
+                    quote=quote,
                     delta=data.greeks.delta if data.greeks is not None else None,
                 )
         return None

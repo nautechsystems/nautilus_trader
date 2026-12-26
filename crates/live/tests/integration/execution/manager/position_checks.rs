@@ -985,6 +985,7 @@ async fn test_position_check_respects_disabled_order_generation(
     let position_id = PositionId::from("P-GENERATION-DISABLED");
     let position = create_test_position(&instrument, position_id, OrderSide::Buy, "3.0", "3000.00");
     ctx.add_instrument(instrument);
+
     if has_position {
         ctx.add_position(&position);
     }

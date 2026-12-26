@@ -13,6 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::msgbus::ShareableMessageHandler;
+use nautilus_execution::{
+    engine::config::ExecutionEngineConfig,
+    order_manager::{OrderManagerAction, manager::OrderManager},
+    reconciliation::{is_inferred_reconciliation_trade_id_format, reconcile_fill_report},
+};
+use nautilus_live::manager::PositionFillReportPreparation;
+use nautilus_model::{data::QuoteTick, events::order::spec::OrderEmulatedSpec};
+
 use super::*;
 
 #[tokio::test]
@@ -32,6 +41,71 @@ async fn test_reconcile_mass_status_with_empty_reports() {
         .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
 
     assert!(result.events.is_empty());
+}
+
+#[rstest]
+#[case::unknown_client(
+    ClientId::from("UNKNOWN"),
+    "Cannot reconcile ExecutionMassStatus from unknown client UNKNOWN"
+)]
+#[case::client_removed_during_raw_publish(
+    test_client_id(),
+    "Execution client BINANCE disappeared during startup reconciliation"
+)]
+#[tokio::test]
+async fn test_try_reconcile_mass_status_rejects_unavailable_client(
+    #[case] reporting_client_id: ClientId,
+    #[case] expected_error: &str,
+) {
+    let mut ctx = TestContext::new();
+    let venue_order_id = VenueOrderId::from("V-UNAVAILABLE-CLIENT");
+    let client_order_id = ClientOrderId::from(venue_order_id.as_str());
+    ctx.add_instrument(test_instrument());
+
+    let mut mass_status = ExecutionMassStatus::new(
+        reporting_client_id,
+        test_account_id(),
+        test_venue(),
+        UnixNanos::default(),
+        None,
+    );
+
+    mass_status.add_order_reports(vec![create_order_report(
+        None,
+        venue_order_id,
+        test_instrument_id(),
+        OrderStatus::Accepted,
+        Quantity::from("1.0"),
+        Quantity::zero(0),
+    )]);
+
+    let engine = ctx.exec_engine.clone();
+    let handler = ShareableMessageHandler::from_typed(move |_: &OrderStatusReport| {
+        engine
+            .borrow_mut()
+            .deregister_client(test_client_id())
+            .unwrap();
+    });
+
+    let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+        MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+    msgbus::subscribe_any(raw_pattern, handler.clone(), None);
+
+    let result = ctx
+        .manager
+        .try_reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    msgbus::unsubscribe_any(raw_pattern, &handler);
+    let error = result.expect_err("an unavailable reporting client should fail reconciliation");
+    assert_eq!(error.to_string(), expected_error);
+    assert!(ctx.get_order(&client_order_id).is_none());
+    assert_eq!(
+        ctx.exec_engine
+            .borrow()
+            .get_client(&test_client_id())
+            .is_some(),
+        reporting_client_id != test_client_id(),
+    );
 }
 
 #[tokio::test]
@@ -85,6 +159,7 @@ fn test_external_pending_cancel_binds_order_before_later_reports(
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     ctx.add_instrument(test_instrument());
+
     if let Some(strategy_id) = claim {
         ctx.manager
             .claim_external_orders(instrument_id, strategy_id)
@@ -156,7 +231,18 @@ fn test_external_pending_cancel_binds_order_before_later_reports(
 }
 
 #[rstest]
-fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
+#[case::matching_origin(test_client_id(), None)]
+#[case::conflicting_origin(
+    ClientId::from("OTHER"),
+    Some(
+        "Found 1 cached order(s) with an execution client origin conflicting with \
+          mass status client BINANCE (O-ACCOUNT-A -> OTHER)"
+    )
+)]
+fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order(
+    #[case] cached_client_id: ClientId,
+    #[case] expected_error: Option<&str>,
+) {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     ctx.add_instrument(test_instrument());
@@ -172,9 +258,23 @@ fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
         Quantity::from("3.000"),
         Quantity::zero(3),
     );
-    let initial = create_mass_status(vec![report.clone()], vec![]);
+
+    if cached_client_id != test_client_id() {
+        ctx.exec_engine
+            .borrow_mut()
+            .register_client(Box::new(MockExecutionClient::for_venue(
+                cached_client_id,
+                test_venue(),
+                Vec::new(),
+            )))
+            .unwrap();
+    }
+
+    let mut initial = create_mass_status(vec![report.clone()], vec![]);
+    initial.client_id = cached_client_id;
     ctx.manager
-        .reconcile_execution_mass_status(&initial, &ctx.exec_engine);
+        .try_reconcile_execution_mass_status(&initial, &ctx.exec_engine)
+        .unwrap();
 
     report.account_id = foreign_account;
     report.client_order_id = Some(foreign_order_id);
@@ -200,15 +300,25 @@ fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
     snapshot.add_fill_reports(vec![fill]);
     let result = ctx
         .manager
-        .reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+        .try_reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+
+    if let Some(expected_error) = expected_error {
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
+    } else {
+        let result = result.unwrap();
+        assert!(result.events.is_empty(), "{:?}", result.events);
+    }
 
     let order = ctx.get_order(&client_order_id).unwrap();
-    assert!(result.events.is_empty(), "{:?}", result.events);
     assert_eq!(order.account_id(), Some(test_account_id()));
     assert_eq!(order.status(), OrderStatus::Accepted);
     assert_eq!(order.filled_qty(), Quantity::zero(3));
     assert!(order.trade_ids().is_empty());
     assert!(ctx.get_order(&foreign_order_id).is_none());
+    assert_eq!(
+        ctx.cache.borrow().client_id(&client_order_id),
+        Some(&cached_client_id)
+    );
 }
 
 #[rstest]
@@ -278,6 +388,1919 @@ fn test_external_pending_cancel_recovers_confirmed_fills_only(
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].quantity, Quantity::from("1.0"));
     assert_eq!(positions[0].commissions(), vec![Money::from("0.50 USDT")]);
+}
+
+fn pending_cancel_snapshot(
+    ctx: &TestContext,
+    quantity: Quantity,
+    ts_position: Option<UnixNanos>,
+    position_qty: Quantity,
+) -> (OrderStatusReport, ExecutionMassStatus) {
+    ctx.add_instrument(test_instrument());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    ctx.advance_time(2_000_000_000_000);
+    pending_cancel_reports(quantity, ts_position, position_qty)
+}
+
+fn pending_cancel_reports(
+    quantity: Quantity,
+    ts_position: Option<UnixNanos>,
+    position_qty: Quantity,
+) -> (OrderStatusReport, ExecutionMassStatus) {
+    let instrument_id = test_instrument_id();
+    let ts = UnixNanos::from(2_000_000_000_000);
+    let order_id = ClientOrderId::from("O-PENDING");
+    let mut report = create_order_report(
+        Some(order_id),
+        VenueOrderId::from("V-PENDING"),
+        instrument_id,
+        OrderStatus::PendingCancel,
+        quantity,
+        Quantity::from("1.000"),
+    )
+    .with_price(Price::from("100.00"))
+    .with_avg_px(dec!(99));
+    report.time_in_force = TimeInForce::Day;
+    report.ts_accepted = UnixNanos::from(1_880_000_000_000);
+    report.ts_last = UnixNanos::from(1_940_000_000_000);
+    report.ts_init = ts;
+    let mut status = create_mass_status(vec![report.clone()], vec![]);
+    status.set_report_window(Some(UnixNanos::from(80_000_000_000)), false);
+
+    if let Some(ts_position) = ts_position {
+        let position = PositionStatusReport::new(
+            test_account_id(),
+            instrument_id,
+            PositionSide::Long,
+            position_qty,
+            ts_position,
+            ts,
+            None,
+            None,
+            Some(dec!(99)),
+        );
+
+        status.add_position_reports(vec![position]);
+    }
+
+    (report, status)
+}
+
+fn reconcile_pending_cancel(
+    ctx: &mut TestContext,
+    quantity: Quantity,
+    ts_position: Option<UnixNanos>,
+) -> OrderStatusReport {
+    let (report, status) =
+        pending_cancel_snapshot(ctx, quantity, ts_position, Quantity::from("1.000"));
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let order = ctx.get_order(&report.client_order_id.unwrap()).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.filled_qty(), Quantity::zero(3));
+
+    report
+}
+
+fn pending_cancel_position(ctx: &TestContext) -> Position {
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions_open(
+        None,
+        Some(&test_instrument_id()),
+        None,
+        Some(&test_account_id()),
+        None,
+    );
+    assert_eq!(positions.len(), 1);
+    positions[0].clone()
+}
+
+#[cfg(feature = "node")]
+mod serial_tests {
+    use std::any::Any;
+
+    use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+    use nautilus_live::node::LiveNode;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct ReportCapture(RefCell<Vec<&'static str>>);
+
+    impl BusTap for ReportCapture {
+        fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn Any) {
+            if endpoint == MessagingSwitchboard::exec_engine_reconcile_execution_report() {
+                assert!(matches!(
+                    message.downcast_ref::<ExecutionReport>(),
+                    Some(ExecutionReport::OrderWithFills(..))
+                ));
+                self.0.borrow_mut().push("bundle");
+            }
+        }
+
+        fn on_publish(&self, topic: MStr<Topic>, message: &dyn Any) {
+            if topic == MessagingSwitchboard::reconciliation_raw_order_status_report_topic() {
+                self.0.borrow_mut().push("raw order");
+            } else if topic == MessagingSwitchboard::reconciliation_raw_fill_report_topic() {
+                self.0.borrow_mut().push("raw fill");
+            } else if topic == switchboard::get_event_order_topic(StrategyId::external())
+                && matches!(
+                    message.downcast_ref::<OrderEventAny>(),
+                    Some(OrderEventAny::Filled(_))
+                )
+            {
+                self.0.borrow_mut().push("applied");
+            }
+        }
+    }
+
+    fn pending_cancel_node() -> (LiveNode, OrderStatusReport) {
+        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
+        let cache = node.kernel().cache();
+        let engine = node.kernel().exec_engine().clone();
+        cache
+            .borrow_mut()
+            .add_account(funded_margin_account(test_account_id()))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_instrument(test_instrument())
+            .unwrap();
+        engine
+            .borrow_mut()
+            .register_client(Box::new(MockExecutionClient::new(Vec::new())))
+            .unwrap();
+        engine
+            .borrow_mut()
+            .register_oms_type(StrategyId::external(), OmsType::Netting);
+        let (report, status) = pending_cancel_reports(
+            Quantity::from("4.000"),
+            Some(UnixNanos::from(2_000_000_000_000)),
+            Quantity::from("1.000"),
+        );
+        node.exec_manager_mut()
+            .reconcile_execution_mass_status(&status, &engine);
+
+        (node, report)
+    }
+
+    #[rstest]
+    fn test_pending_cancel_event_then_report() {
+        let (mut node, mut report) = pending_cancel_node();
+        let cache = node.kernel().cache();
+        let id = report.client_order_id.unwrap();
+        let order = cache.borrow().order_owned(&id).unwrap();
+        let mut trade = create_fill_report(
+            id,
+            report.venue_order_id,
+            report.instrument_id,
+            TradeId::from("T-STARTUP"),
+            "1.000",
+        );
+        trade.ts_event = report.ts_last;
+        trade.last_px = Price::from("99.00");
+        let event =
+            reconcile_fill_report(&order, &trade, &test_instrument(), report.ts_init, false)
+                .unwrap();
+        let engine = node.kernel().exec_engine().clone();
+        node.exec_manager_mut().process_order_event(&event, &engine);
+
+        report.order_status = OrderStatus::Canceled;
+        report.filled_qty = Quantity::from("2.000");
+        report.avg_px = Some(dec!(99.5));
+        report.ts_last = node.kernel().clock().borrow().timestamp_ns();
+        node.exec_manager_mut()
+            .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &engine);
+
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), Quantity::from("2.000"));
+        assert_eq!(order.avg_px(), Some(dec!(99.5)));
+        assert!(order.trade_ids().contains(&&trade.trade_id));
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), dec!(2));
+        assert_eq!(positions[0].avg_px_open, dec!(99.5));
+        assert_eq!(positions[0].events.len(), 2);
+        assert_eq!(positions[0].events[1].last_px, Price::from("100.00"));
+    }
+
+    #[rstest]
+    fn test_pending_cancel_bundle_captures_reports_before_applying_trades() {
+        let (mut node, mut report) = pending_cancel_node();
+        let cache = node.kernel().cache();
+        let engine = node.kernel().exec_engine().clone();
+        let id = report.client_order_id.unwrap();
+        let mut historical = create_fill_report(
+            id,
+            report.venue_order_id,
+            report.instrument_id,
+            TradeId::from("T-HISTORICAL"),
+            "0.500",
+        );
+        historical.ts_event = report.ts_last;
+        historical.last_px = Price::from("98.00");
+        let mut recent = create_fill_report(
+            id,
+            report.venue_order_id,
+            report.instrument_id,
+            TradeId::from("T-RECENT"),
+            "1.000",
+        );
+        recent.ts_event = node.kernel().clock().borrow().timestamp_ns();
+        recent.last_px = Price::from("101.00");
+        recent.commission = Money::from("0.75 USDT");
+        report.order_status = OrderStatus::Canceled;
+        report.filled_qty = Quantity::from("3.000");
+        report.avg_px = Some(dec!(100));
+        report.ts_last = recent.ts_event;
+        let capture = Rc::new(ReportCapture::default());
+        msgbus::set_bus_tap(capture.clone());
+        node.exec_manager_mut().reconcile_execution_report(
+            &ExecutionReport::OrderWithFills(
+                Box::new(report),
+                vec![historical.clone(), recent.clone()],
+            ),
+            &engine,
+        );
+        msgbus::clear_bus_tap();
+
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        let position = &positions[0];
+        assert_eq!(
+            capture.0.borrow().as_slice(),
+            [
+                "bundle",
+                "raw order",
+                "raw fill",
+                "raw fill",
+                "applied",
+                "applied",
+                "applied",
+                "applied"
+            ]
+        );
+        assert_eq!(engine.borrow().report_count(), 1);
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), Quantity::from("3.000"));
+        assert_eq!(order.avg_px(), Some(dec!(100)));
+        assert_eq!(order.trade_ids().len(), 4);
+        assert!(order.trade_ids().contains(&&historical.trade_id));
+        assert_eq!(
+            order.commissions().get(&Currency::USDT()),
+            Some(&Money::from("1.25 USDT"))
+        );
+        assert_eq!(position.signed_decimal_qty(), dec!(3));
+        assert_eq!(position.avg_px_open, dec!(100));
+        assert_eq!(position.events.len(), 3);
+        assert_eq!(position.events[1].trade_id, recent.trade_id);
+        assert_eq!(position.events[2].last_px, Price::from("100.00"));
+        assert_eq!(position.commissions(), vec![recent.commission]);
+    }
+}
+
+#[rstest]
+#[case::unchanged(OrderStatus::PartiallyFilled, "1.000", dec!(99), &[dec!(99)])]
+#[case::increased(OrderStatus::PartiallyFilled, "2.000", dec!(99.5), &[dec!(99), dec!(100)])]
+#[case::filled(OrderStatus::Filled, "3.000", dec!(100), &[dec!(99), dec!(100.5)])]
+#[tokio::test]
+async fn test_pending_cancel_fill_confirmation(
+    #[case] status: OrderStatus,
+    #[case] filled_qty: Quantity,
+    #[case] avg_px: Decimal,
+    #[case] prices: &[Decimal],
+    #[values(false, true)] polled: bool,
+) {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("3.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+    );
+    let id = report.client_order_id.unwrap();
+    ctx.advance_time(10_000_000_000);
+    report.order_status = status;
+    report.filled_qty = filled_qty;
+    report.avg_px = Some(avg_px);
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+
+    let commission = Money::from("1.23 USDT");
+
+    if polled {
+        let failure = Rc::new(Cell::new(true));
+        let client = MockExecutionClient::new(vec![report.clone()])
+            .with_commission(commission, failure.clone());
+        assert!(ctx.manager.check_open_orders(&[&client]).await.is_empty());
+        failure.set(false);
+        ctx.advance_time(10_000_000_000);
+        let events = ctx.manager.check_open_orders(&[&client]).await;
+        for event in &events {
+            ctx.manager.process_order_event(event, &ctx.exec_engine);
+        }
+    } else {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        );
+    }
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), status);
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(order.avg_px(), Some(avg_px));
+
+    let expected_fee = match (polled, prices.len()) {
+        (false, _) => None,
+        (true, 1) => Some(commission),
+        (true, _) => Some(commission + commission),
+    };
+
+    assert_eq!(
+        order.commissions().get(&Currency::USDT()).copied(),
+        expected_fee
+    );
+    let position = pending_cancel_position(&ctx);
+
+    if polled && prices.len() > 1 {
+        assert_eq!(position.commissions(), vec![commission]);
+    } else {
+        assert!(position.commissions().is_empty());
+    }
+
+    assert_eq!(position.signed_decimal_qty(), filled_qty.as_decimal());
+    assert_eq!(position.avg_px_open, avg_px);
+    assert_eq!(
+        position
+            .events
+            .iter()
+            .map(|f| f.last_px.as_decimal())
+            .collect::<Vec<_>>(),
+        prices
+    );
+
+    if status == OrderStatus::PartiallyFilled {
+        report.order_status = OrderStatus::Canceled;
+        report.filled_qty = Quantity::from("2.000");
+        report.avg_px = Some(dec!(99.5));
+        report.ts_last = UnixNanos::from(2_020_000_000_000);
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        );
+
+        let order = ctx.get_order(&id).unwrap();
+        let position = pending_cancel_position(&ctx);
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), report.filled_qty);
+        assert_eq!(order.avg_px(), report.avg_px);
+        assert_eq!(position.signed_decimal_qty(), dec!(2));
+        assert_eq!(position.avg_px_open, dec!(99.5));
+        assert_eq!(position.events.len(), 2);
+        assert_eq!(position.events[1].last_px, Price::from("100.00"));
+    }
+}
+
+#[rstest]
+#[case::unchanged("2.000", "1.000", dec!(99), None, &[99])]
+#[case::increased("3.000", "2.000", dec!(99.5), None, &[99, 100])]
+#[case::lower_precision("3.000", "2", dec!(99.5), None, &[99, 100])]
+#[case::historical_trade("3.000", "2.000", dec!(99.5), Some((1_940_000_000_000, "99.00")), &[99, 100])]
+#[case::new_trade("4.000", "3.000", dec!(99), Some((2_005_000_000_000, "100.00")), &[99, 100, 98])]
+fn test_cancellation_after_pending_cancel_position_correction(
+    #[case] quantity: Quantity,
+    #[case] filled_qty: Quantity,
+    #[case] avg_px: Decimal,
+    #[case] trade: Option<(u64, &str)>,
+    #[case] prices: &[i64],
+) {
+    let mut ctx = TestContext::new();
+    let ts = UnixNanos::from(2_000_000_000_000);
+    let mut report = reconcile_pending_cancel(&mut ctx, quantity, Some(ts));
+    let order_id = report.client_order_id.unwrap();
+    let ts_fill = report.ts_last;
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.signed_decimal_qty(), dec!(1));
+    assert_eq!(position.avg_px_open, dec!(99));
+    assert_eq!(position.events.len(), 1);
+    assert_eq!(position.events[0].ts_event, ts);
+
+    let trade_id = TradeId::from("T-PENDING");
+
+    if let Some((ts_event, price)) = trade {
+        let mut fill = create_fill_report(
+            order_id,
+            report.venue_order_id,
+            report.instrument_id,
+            trade_id,
+            "1.000",
+        );
+        fill.ts_event = UnixNanos::from(ts_event);
+        fill.last_px = Price::from(price);
+        ctx.manager
+            .reconcile_execution_report(&ExecutionReport::Fill(Box::new(fill)), &ctx.exec_engine);
+    }
+
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    report.filled_qty = filled_qty;
+    report.avg_px = Some(avg_px);
+    ctx.advance_time(10_000_000_000);
+
+    for _ in 0..2 {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        );
+        let order = ctx.get_order(&order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), filled_qty);
+        assert_eq!(order.avg_px(), Some(avg_px));
+
+        let current = pending_cancel_position(&ctx);
+        assert_eq!(current.signed_decimal_qty(), filled_qty.as_decimal());
+        assert_eq!(current.avg_px_open, avg_px);
+        assert_eq!(current.events.len(), prices.len());
+        assert_eq!(current.events[0].trade_id, position.events[0].trade_id);
+
+        let mut fills: Vec<_> = order
+            .events_ref()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some(fill),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(fills.len(), prices.len());
+
+        if trade.is_some() {
+            assert_eq!(fills[0].trade_id, trade_id);
+        }
+
+        fills.sort_by_key(|fill| fill.ts_event);
+        assert_eq!(fills[0].ts_event, ts_fill);
+        assert_eq!(fills[0].position_id, None);
+        assert_eq!(
+            order.position_id(),
+            (prices.len() > 1).then_some(current.id)
+        );
+
+        for (index, (fill, &price)) in fills.iter().zip(prices).enumerate() {
+            assert_eq!(fill.last_qty, Quantity::from("1.000"));
+            assert_eq!(fill.last_px.as_decimal(), Decimal::from(price));
+
+            if index > 0 {
+                assert_eq!(current.events[index].trade_id, fill.trade_id);
+            }
+        }
+    }
+}
+
+#[rstest]
+#[case::unchanged(OrderStatus::Canceled, "4.000", "2.000", dec!(99), 1)]
+#[case::increased(OrderStatus::Canceled, "4.000", "3.000", dec!(98.5), 2)]
+#[case::expired(OrderStatus::Expired, "4.000", "2.000", dec!(99), 1)]
+#[case::partial(OrderStatus::PartiallyFilled, "4.000", "2.000", dec!(99), 1)]
+#[case::filled(OrderStatus::Filled, "3.000", "3.000", dec!(98.5), 2)]
+fn test_pending_cancel_with_trade_between_startup_reports(
+    #[case] confirmation: OrderStatus,
+    #[case] quantity: Quantity,
+    #[case] filled_qty: Quantity,
+    #[case] avg_px: Decimal,
+    #[case] position_events: usize,
+) {
+    let mut ctx = TestContext::new();
+
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        quantity,
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("2.000"),
+    );
+
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-BETWEEN"),
+        "1.000",
+    );
+    fill.ts_event = UnixNanos::from(1_970_000_000_000);
+    fill.last_px = Price::from("99.00");
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Fill(Box::new(fill.clone())),
+        &ctx.exec_engine,
+    );
+    assert_eq!(ctx.get_order(&id).unwrap().filled_qty(), fill.last_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(2));
+
+    report.order_status = confirmation;
+    report.filled_qty = filled_qty;
+    report.avg_px = Some(avg_px);
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+
+    for _ in 0..2 {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        );
+        let order = ctx.get_order(&id).unwrap();
+        assert_eq!(order.status(), confirmation);
+        assert_eq!(order.filled_qty(), filled_qty);
+        assert_eq!(order.avg_px(), Some(avg_px));
+        assert_eq!(order.trade_ids().len(), position_events + 1);
+        assert!(order.trade_ids().contains(&&fill.trade_id));
+        let position = pending_cancel_position(&ctx);
+        assert_eq!(position.signed_decimal_qty(), filled_qty.as_decimal());
+        assert_eq!(position.avg_px_open, avg_px);
+        assert_eq!(position.events.len(), position_events);
+    }
+}
+
+#[rstest]
+fn test_pending_cancel_with_startup_trade() {
+    let mut ctx = TestContext::new();
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("4.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("3.000"),
+    );
+    report.filled_qty = Quantity::from("2.000");
+    status.add_order_reports(vec![report.clone()]);
+    let id = report.client_order_id.unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-BETWEEN"),
+        "1.000",
+    );
+    fill.ts_event = UnixNanos::from(1_970_000_000_000);
+    fill.last_px = Price::from("99.00");
+    status.add_fill_reports(vec![fill.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert_eq!(ctx.get_order(&id).unwrap().filled_qty(), fill.last_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(3));
+
+    report.order_status = OrderStatus::Canceled;
+    report.filled_qty = Quantity::from("3.000");
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(3));
+}
+
+#[rstest]
+#[case::partial(OrderStatus::PartiallyFilled)]
+#[case::full(OrderStatus::Filled)]
+fn test_pending_cancel_after_native_cancel_allows_incremental_trade(#[case] status: OrderStatus) {
+    let mut ctx = TestContext::new();
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+    );
+    let id = report.client_order_id.unwrap();
+    let order = ctx.get_order(&id).unwrap();
+    let canceled = TestOrderEventStubs::canceled(&order, report.account_id, order.venue_order_id());
+    ctx.manager.process_order_event(&canceled, &ctx.exec_engine);
+    report.order_status = OrderStatus::Filled;
+    report.filled_qty = report.quantity;
+    report.avg_px = Some(dec!(99.5));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    let mut trade = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-RECENT"),
+        "1.000",
+    );
+    trade.last_px = Price::from("100.00");
+    trade.ts_event = report.ts_last;
+    let mut delayed = report.clone();
+    if status == OrderStatus::PartiallyFilled {
+        delayed.order_status = status;
+        delayed.filled_qty = Quantity::from("1.000");
+        delayed.avg_px = Some(dec!(99));
+        delayed.ts_last = UnixNanos::from(2_000_000_000_000);
+    }
+
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(delayed)), &ctx.exec_engine);
+    assert!(matches!(
+        ctx.manager
+            .prepare_position_fill_report(&mut trade, &[])
+            .unwrap(),
+        PositionFillReportPreparation::Ready
+    ));
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Fill(Box::new(trade.clone())),
+        &ctx.exec_engine,
+    );
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.quantity, Quantity::from("2.000"));
+    assert_eq!(position.events[1].trade_id, trade.trade_id);
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), Quantity::from("2.000"));
+    assert_eq!(order.avg_px(), Some(dec!(99.5)));
+}
+
+#[rstest]
+#[case::zero(dec!(99.99))]
+#[case::rounds_to_zero(dec!(99.990000000000000000001))]
+fn test_pending_cancel_inverse_residual_price(#[case] avg_px: Decimal) {
+    let mut ctx = TestContext::new();
+    let ts = UnixNanos::from(2_000_000_000_000);
+    ctx.add_instrument(test_instrument2());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    ctx.advance_time(ts.as_u64());
+    let mut report = create_order_report(
+        Some(ClientOrderId::from("O-PENDING")),
+        VenueOrderId::from("V-PENDING"),
+        test_instrument_id2(),
+        OrderStatus::PendingCancel,
+        Quantity::from("10000"),
+        Quantity::from("9999"),
+    )
+    .with_price(Price::from("100.00"))
+    .with_avg_px(dec!(100));
+    report.ts_accepted = UnixNanos::from(1_880_000_000_000);
+    report.ts_last = UnixNanos::from(1_940_000_000_000);
+    report.ts_init = ts;
+    let mut status = create_mass_status(vec![report.clone()], vec![]);
+    status.set_report_window(Some(UnixNanos::from(80_000_000_000)), false);
+    status.add_position_reports(vec![PositionStatusReport::new(
+        report.account_id,
+        report.instrument_id,
+        PositionSide::Long,
+        report.filled_qty,
+        ts,
+        ts,
+        None,
+        None,
+        report.avg_px,
+    )]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    report.order_status = OrderStatus::Filled;
+    report.filled_qty = report.quantity;
+    report.avg_px = Some(avg_px);
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+
+    let order = ctx.get_order(&id).unwrap();
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions_open(None, Some(&report.instrument_id), None, None, None);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, report.filled_qty);
+    assert_eq!(positions[0].events[1].last_qty, Quantity::from("1"));
+    assert_eq!(positions[0].events[1].last_px, Price::from("99.99"));
+}
+
+#[rstest]
+fn test_pending_cancel_negative_residual_price() {
+    let mut ctx = TestContext::new();
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("200.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("110.000"),
+    );
+    report.filled_qty = Quantity::from("110.000");
+    report.avg_px = Some(dec!(40));
+    status.add_order_reports(vec![report.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-EARLY"),
+        "100.000",
+    );
+    fill.ts_event = report.ts_last;
+    fill.last_px = Price::from("50.00");
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Fill(Box::new(fill)), &ctx.exec_engine);
+
+    report.order_status = OrderStatus::Canceled;
+    report.filled_qty = Quantity::from("120.000");
+    report.avg_px = Some(dec!(52));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+    let order = ctx.get_order(&id).unwrap();
+
+    let prices: Vec<_> = order
+        .events_ref()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.last_px.as_decimal()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(prices, [dec!(50), dec!(52), dec!(72)]);
+    assert_eq!(
+        pending_cancel_position(&ctx).quantity,
+        Quantity::from("120.000")
+    );
+}
+
+#[rstest]
+fn test_pending_cancel_larger_historical_trade_leaves_new_fill_for_position() {
+    let mut ctx = TestContext::new();
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("4.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("2.000"),
+    );
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-HISTORICAL"),
+        "2.000",
+    );
+    fill.ts_event = report.ts_last;
+    fill.last_px = Price::from("99.00");
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Fill(Box::new(fill)), &ctx.exec_engine);
+
+    report.order_status = OrderStatus::Canceled;
+    report.filled_qty = Quantity::from("3.000");
+    report.avg_px = Some(dec!(100));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+
+    let order = ctx.get_order(&id).unwrap();
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), Quantity::from("3.000"));
+    assert_eq!(order.avg_px(), Some(dec!(100)));
+    assert_eq!(position.signed_decimal_qty(), dec!(3));
+    assert_eq!(position.avg_px_open, dec!(100));
+    assert_eq!(position.events.len(), 2);
+    assert_eq!(position.events[1].last_qty, Quantity::from("1.000"));
+    assert_eq!(position.events[1].last_px, Price::from("102.00"));
+}
+
+#[rstest]
+#[case::report(false, None, true)]
+#[case::venue_id_event(true, None, true)]
+#[case::restatement(true, Some(0), false)]
+#[case::restatement_then_increase(true, Some(0), true)]
+#[case::canonical_restatement(false, Some(0), true)]
+#[case::delayed_restatement(false, Some(65_000_000_000), true)]
+fn test_pending_cancel_after_partial_historical_fill(
+    #[case] venue_id_event: bool,
+    #[case] restatement_delay: Option<u64>,
+    #[case] increased: bool,
+) {
+    let mut ctx = TestContext::new();
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("3.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+    );
+    let id = report.client_order_id.unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-HISTORICAL"),
+        "0.500",
+    );
+    fill.ts_event = report.ts_last;
+    fill.last_px = Price::from("98.00");
+
+    if venue_id_event || restatement_delay.is_some() {
+        let order = ctx.get_order(&id).unwrap();
+        let mut event =
+            reconcile_fill_report(&order, &fill, &test_instrument(), report.ts_init, false)
+                .unwrap();
+
+        if venue_id_event {
+            event = event.with_client_order_id(ClientOrderId::from(report.venue_order_id.as_str()));
+        }
+
+        ctx.manager.process_order_event(&event, &ctx.exec_engine);
+
+        if let Some(delay) = restatement_delay
+            && let OrderEventAny::Filled(trade) = &mut event
+        {
+            trade.ts_event = UnixNanos::from(fill.ts_event.as_u64() + delay);
+            trade.event_id = UUID4::new();
+            trade.last_px = Price::from("99.00");
+            ctx.manager.process_order_event(&event, &ctx.exec_engine);
+            let repriced = ctx.get_order(&id).unwrap();
+            assert_eq!(repriced.avg_px(), Some(dec!(99)));
+
+            let OrderEventAny::Filled(last) = repriced.last_event() else {
+                panic!("Expected a repriced fill");
+            };
+
+            assert_eq!(last.position_id, None);
+        }
+    } else {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Fill(Box::new(fill.clone())),
+            &ctx.exec_engine,
+        );
+    }
+
+    assert_eq!(ctx.get_order(&id).unwrap().filled_qty(), fill.last_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(1));
+
+    report.order_status = OrderStatus::Canceled;
+
+    if increased {
+        report.filled_qty = Quantity::from("2.000");
+        report.avg_px = Some(dec!(99.5));
+    }
+
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(order.avg_px(), report.avg_px);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(
+        position.signed_decimal_qty(),
+        report.filled_qty.as_decimal()
+    );
+    assert_eq!(position.avg_px_open, report.avg_px.unwrap());
+
+    if increased {
+        assert_eq!(position.events[1].last_qty, Quantity::from("1.000"));
+        assert_eq!(position.events[1].last_px, Price::from("100.00"));
+    } else {
+        assert_eq!(position.events.len(), 1);
+    }
+}
+
+#[rstest]
+#[case::missing_average(false, false)]
+#[case::venue_id_only(false, true)]
+#[case::streamed_cancel(true, false)]
+fn test_pending_cancel_confirmation_without_average(
+    #[case] stream_first: bool,
+    #[case] venue_id_only: bool,
+) {
+    let mut ctx = TestContext::new();
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+    );
+    let id = report.client_order_id.unwrap();
+    if stream_first {
+        let order = ctx.get_order(&id).unwrap();
+        let canceled =
+            TestOrderEventStubs::canceled(&order, report.account_id, order.venue_order_id());
+        ctx.manager.process_order_event(&canceled, &ctx.exec_engine);
+        assert_eq!(ctx.get_order(&id).unwrap().status(), OrderStatus::Canceled);
+    }
+
+    if venue_id_only {
+        report.client_order_id = Some(ClientOrderId::from(report.venue_order_id.as_str()));
+        report.order_side = None;
+    }
+
+    report.order_status = OrderStatus::Canceled;
+    report.avg_px = None;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(1));
+    assert_eq!(order.avg_px(), Some(dec!(99)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_pending_cancel_allowed_overfill(
+    #[values("1.000", "2.000")] covered: Quantity,
+    #[values(false, true)] polled: bool,
+) {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let config = ExecutionEngineConfig {
+        allow_overfills: true,
+        ..Default::default()
+    };
+
+    let mut engine = ExecutionEngine::new(ctx.clock.clone(), ctx.cache.clone(), Some(config));
+    engine
+        .register_client(Box::new(MockExecutionClient::new(Vec::new())))
+        .unwrap();
+    ctx.exec_engine.replace(engine);
+
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        covered,
+    );
+    report.filled_qty = covered;
+    status.add_order_reports(vec![report.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    assert_eq!(ctx.get_order(&id).unwrap().filled_qty(), Quantity::zero(3));
+    assert_eq!(pending_cancel_position(&ctx).quantity, covered);
+
+    let (portfolio_handler, portfolio_events) =
+        get_typed_into_message_saving_handler::<OrderEventAny>(None);
+    let portfolio_endpoint = MessagingSwitchboard::portfolio_update_order();
+    msgbus::register_order_event_endpoint(portfolio_endpoint, portfolio_handler);
+
+    ctx.advance_time(10_000_000_000);
+
+    report.order_status = if polled {
+        OrderStatus::Filled
+    } else {
+        OrderStatus::Canceled
+    };
+
+    report.filled_qty = Quantity::from("3.000");
+    report.avg_px = Some(dec!(100));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+
+    if polled {
+        let client = MockExecutionClient::new(vec![report.clone()]);
+        for event in ctx.manager.check_open_orders(&[&client]).await {
+            ctx.manager.process_order_event(&event, &ctx.exec_engine);
+        }
+    } else {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        );
+    }
+
+    msgbus::deregister_any(portfolio_endpoint);
+    let order = ctx.get_order(&id).unwrap();
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    let portfolio = portfolio_events.get_messages();
+
+    let fills: Vec<_> = order
+        .events_ref()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(order.overfill_qty(), Quantity::from("1.000"));
+    assert_eq!(order.avg_px(), report.avg_px);
+    assert_eq!(position.events.len(), 2);
+
+    let [OrderEventAny::Filled(booked)] = portfolio.as_slice() else {
+        panic!("Expected a single portfolio fill");
+    };
+
+    assert_eq!(booked.position_id, Some(position.id));
+    assert_eq!(position.events[1].event_id, booked.event_id);
+
+    if covered == report.quantity {
+        // Splitting would close the order before the overfill. The position still needs correction.
+        assert_eq!(fills.len(), 1);
+        assert_eq!(booked.event_id, fills[0].event_id);
+        assert_eq!(booked.last_qty, report.filled_qty);
+        assert_eq!(booked.last_px, Price::from("100.00"));
+        assert_eq!(position.signed_decimal_qty(), dec!(5));
+    } else {
+        assert_eq!(fills[0].last_qty, covered);
+        assert_eq!(fills[0].last_px, Price::from("99.00"));
+        assert_eq!(fills[0].position_id, None);
+        assert_eq!(fills.len(), 2);
+        assert_eq!(position.signed_decimal_qty(), dec!(3));
+        assert_eq!(position.avg_px_open, dec!(100));
+        assert_eq!(booked.event_id, fills[1].event_id);
+        assert_eq!(booked.trade_id, fills[1].trade_id);
+        assert_eq!(booked.last_qty, fills[1].last_qty);
+        assert_eq!(booked.last_px, fills[1].last_px);
+        assert_eq!(fills[1].last_qty, report.filled_qty - covered);
+        assert_eq!(fills[1].last_px, Price::from("100.50"));
+    }
+}
+
+#[rstest]
+#[case::no_average(None, "1.000", "2.000", "100.00")]
+#[case::precision(Some(dec!(99.0010000004)), "0.999", "1.000", "100.0000004")]
+fn test_pending_cancel_incremental_price(
+    #[case] avg: Option<Decimal>,
+    #[case] prior: Quantity,
+    #[case] total: Quantity,
+    #[case] px: Price,
+) {
+    let mut ctx = TestContext::new();
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("3.00000000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        prior,
+    );
+    report.filled_qty = prior;
+    status.add_order_reports(vec![report.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert_eq!(pending_cancel_position(&ctx).quantity, prior);
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    report.filled_qty = total;
+    report.avg_px = avg;
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.quantity, total);
+    assert_eq!(position.events.len(), 2);
+    assert_eq!(position.events[1].last_qty, total - prior);
+    assert_eq!(position.events[1].last_px, px);
+}
+
+#[rstest]
+fn test_pending_cancel_fill_history_and_voids() {
+    use std::any::Any;
+
+    use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+    #[derive(Default)]
+    struct Capture(RefCell<Vec<OrderFilled>>);
+
+    impl BusTap for Capture {
+        fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn Any) {
+            if endpoint == MessagingSwitchboard::portfolio_update_order()
+                && let Some(OrderEventAny::Filled(f)) = message.downcast_ref::<OrderEventAny>()
+            {
+                self.0.borrow_mut().push(f.clone());
+            }
+        }
+
+        fn on_publish(&self, topic: MStr<Topic>, message: &dyn Any) {
+            if topic == switchboard::get_event_order_topic(StrategyId::external())
+                && let Some(OrderEventAny::Filled(f)) = message.downcast_ref::<OrderEventAny>()
+            {
+                self.0.borrow_mut().push(f.clone());
+            }
+        }
+    }
+    let mut ctx = TestContext::new();
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("3.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+    );
+    let id = report.client_order_id.unwrap();
+    let mut replay = ctx.get_order(&id).unwrap();
+    report.order_status = OrderStatus::PartiallyFilled;
+    report.filled_qty = Quantity::from("2.000");
+    report.avg_px = Some(dec!(99.5));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    let capture = Rc::new(Capture::default());
+    msgbus::set_bus_tap(capture.clone());
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+    msgbus::clear_bus_tap();
+    assert_eq!(pending_cancel_position(&ctx).quantity, report.filled_qty);
+    let live = ctx.get_order(&id).unwrap();
+    assert_eq!(live.filled_qty(), report.filled_qty);
+    let hops = capture.0.borrow();
+    assert_eq!(hops.len(), 3);
+    assert_ne!(hops[0].event_id, hops[1].event_id);
+    assert_eq!(hops[0].position_id, None);
+    assert_eq!(hops[0].last_qty, Quantity::from("1.000"));
+    assert_eq!(hops[0].last_px, Price::from("99.00"));
+    assert_eq!(hops[1].event_id, hops[2].event_id);
+    assert_eq!(hops[1].trade_id, hops[2].trade_id);
+    assert_eq!(hops[1].commission, hops[2].commission);
+    assert_eq!(hops[1].position_id, Some(pending_cancel_position(&ctx).id));
+    assert_eq!(hops[1].position_id, hops[2].position_id);
+    assert_eq!(hops[1].last_qty, hops[2].last_qty);
+    assert_eq!(hops[1].last_px, hops[2].last_px);
+    assert_eq!(hops[1].last_qty, Quantity::from("1.000"));
+    assert_eq!(hops[1].last_px, Price::from("100.00"));
+
+    for fill in &hops[..2] {
+        replay.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+    }
+
+    assert_eq!(replay.avg_px(), live.avg_px());
+    assert_eq!(replay.position_id(), live.position_id());
+    assert_eq!(replay.filled_qty(), live.filled_qty());
+
+    for (status, qty, avg_px, ts) in [
+        (
+            OrderStatus::PartiallyFilled,
+            Quantity::from("1.000"),
+            Some(dec!(99)),
+            2_020_000_000_000,
+        ),
+        (
+            OrderStatus::Accepted,
+            Quantity::zero(3),
+            None,
+            2_030_000_000_000,
+        ),
+    ] {
+        report.order_status = status;
+        report.filled_qty = qty;
+        report.avg_px = avg_px;
+        report.ts_last = UnixNanos::from(ts);
+        let mut mass = create_mass_status(vec![report.clone()], vec![]);
+        mass.ts_init = UnixNanos::from(ts + 1);
+
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::MassStatus(Box::new(mass)),
+            &ctx.exec_engine,
+        );
+        let order = ctx.get_order(&id).unwrap();
+        assert_eq!(order.filled_qty(), qty);
+        assert_eq!(order.avg_px(), avg_px);
+        assert_eq!(order.position_id(), None);
+        assert_eq!(
+            pending_cancel_position(&ctx).quantity,
+            Quantity::from("1.000")
+        );
+    }
+}
+
+#[rstest]
+#[case::unchanged(false, "102.00")]
+#[case::repriced(true, "101.00")]
+fn test_pending_cancel_with_cached_fill(#[case] repriced: bool, #[case] expected_px: Price) {
+    let mut ctx = TestContext::new();
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("4.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("2.000"),
+    );
+    let id = report.client_order_id.unwrap();
+    let mut accepted = report.clone();
+    accepted.order_status = OrderStatus::Accepted;
+    accepted.filled_qty = Quantity::zero(3);
+    accepted.avg_px = None;
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(accepted)),
+        &ctx.exec_engine,
+    );
+    let order = ctx.get_order(&id).unwrap();
+    let mut fill = create_fill_report(
+        id,
+        report.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-PRIOR"),
+        "1.000",
+    );
+    fill.ts_event = report.ts_last;
+    fill.last_px = Price::from("98.00");
+    let mut event =
+        reconcile_fill_report(&order, &fill, &test_instrument(), report.ts_init, false).unwrap();
+    ctx.manager.process_order_event(&event, &ctx.exec_engine);
+    assert_eq!(pending_cancel_position(&ctx).avg_px_open, dec!(98));
+
+    report.filled_qty = Quantity::from("2.000");
+    status.add_order_reports(vec![report.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.signed_decimal_qty(), dec!(2));
+    assert_eq!(position.events[1].last_px, Price::from("100.00"));
+    assert_eq!(
+        ctx.get_order(&id).unwrap().filled_qty(),
+        Quantity::from("1.000")
+    );
+
+    if repriced && let OrderEventAny::Filled(trade) = &mut event {
+        trade.event_id = UUID4::new();
+        trade.last_px = Price::from("99.00");
+        ctx.manager.process_order_event(&event, &ctx.exec_engine);
+        assert_eq!(ctx.get_order(&id).unwrap().avg_px(), Some(dec!(99)));
+    }
+
+    report.order_status = OrderStatus::Canceled;
+    report.filled_qty = Quantity::from("3.000");
+    report.avg_px = Some(dec!(100));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+    let order = ctx.get_order(&id).unwrap();
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(order.avg_px(), report.avg_px);
+    assert_eq!(position.signed_decimal_qty(), dec!(3));
+    assert_eq!(position.avg_px_open, dec!(100));
+    assert_eq!(position.events.len(), 3);
+    assert_eq!(position.events[2].last_qty, Quantity::from("1.000"));
+    assert_eq!(position.events[2].last_px, expected_px);
+}
+
+#[rstest]
+#[case::amend("2.000", "4.000", false, false, false)]
+#[case::overfill("2.000", "2.000", false, false, false)]
+#[case::closed_overfill("2.000", "4.000", false, false, true)]
+#[case::venue_id("4.000", "4.000", true, false, false)]
+#[case::restatement("4.000", "4.000", false, true, false)]
+fn test_pending_cancel_after_streamed_fill(
+    #[case] quantity: Quantity,
+    #[case] reported_qty: Quantity,
+    #[case] venue_id_only: bool,
+    #[case] restatement: bool,
+    #[case] closed: bool,
+) {
+    let mut ctx = TestContext::new();
+    let mut report =
+        reconcile_pending_cancel(&mut ctx, quantity, Some(UnixNanos::from(2_000_000_000_000)));
+    let id = report.client_order_id.unwrap();
+    let order = ctx.get_order(&id).unwrap();
+    let mut fill = OrderFilledTestBuilder::new(&order, &test_instrument())
+        .last_qty(Quantity::from("1.000"))
+        .last_px(Price::from(if restatement { "98.00" } else { "100.00" }))
+        .ts_event(UnixNanos::from(2_005_000_000_000))
+        .without_position_id()
+        .build();
+
+    if venue_id_only {
+        fill = fill.with_client_order_id(ClientOrderId::from(report.venue_order_id.as_str()));
+    }
+
+    ctx.manager.process_order_event(&fill, &ctx.exec_engine);
+
+    if restatement && let OrderEventAny::Filled(trade) = &mut fill {
+        trade.event_id = UUID4::new();
+        trade.last_px = Price::from("100.00");
+        ctx.manager.process_order_event(&fill, &ctx.exec_engine);
+    }
+
+    assert_eq!(ctx.get_order(&id).unwrap().avg_px(), Some(dec!(100)));
+    assert_eq!(pending_cancel_position(&ctx).avg_px_open, dec!(99.5));
+
+    if closed {
+        let canceled =
+            TestOrderEventStubs::canceled(&order, report.account_id, order.venue_order_id());
+        ctx.manager.process_order_event(&canceled, &ctx.exec_engine);
+    }
+
+    report.order_status = OrderStatus::Canceled;
+    report.quantity = reported_qty;
+    report.filled_qty = Quantity::from("3.000");
+    report.avg_px = Some(dec!(99));
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+
+    let order = ctx.get_order(&id).unwrap();
+
+    if closed || reported_qty < report.filled_qty {
+        let expected = if closed {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.quantity(), quantity);
+        assert_eq!(order.filled_qty(), Quantity::from("1.000"));
+        assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(2));
+
+        report.quantity = quantity;
+        report.filled_qty = quantity;
+        report.avg_px = Some(dec!(99.5));
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report)),
+            &ctx.exec_engine,
+        );
+        let order = ctx.get_order(&id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), quantity);
+        assert_eq!(order.avg_px(), Some(dec!(99.5)));
+        assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(2));
+        return;
+    }
+
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.quantity(), report.quantity);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(order.avg_px(), report.avg_px);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.signed_decimal_qty(), dec!(3));
+    assert_eq!(position.avg_px_open, dec!(99));
+    assert_eq!(
+        position.events.last().unwrap().last_px,
+        Price::from("98.00")
+    );
+}
+
+fn add_pending_cancel_oto(
+    ctx: &TestContext,
+    report: &OrderStatusReport,
+    strategy_id: StrategyId,
+) -> ClientOrderId {
+    let child_id = ClientOrderId::from("O-CHILD");
+    let mut parent = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(report.client_order_id.unwrap())
+        .strategy_id(strategy_id)
+        .instrument_id(report.instrument_id)
+        .side(OrderSide::Buy)
+        .quantity(report.quantity)
+        .price(report.price.unwrap())
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .build();
+    apply_submitted_and_accepted(&mut parent, report.venue_order_id);
+    ctx.add_order(parent);
+    let mut child = OrderTestBuilder::new(OrderType::StopMarket)
+        .client_order_id(child_id)
+        .strategy_id(strategy_id)
+        .instrument_id(report.instrument_id)
+        .parent_order_id(report.client_order_id.unwrap())
+        .side(OrderSide::Sell)
+        .quantity(report.filled_qty)
+        .trigger_price(Price::from("95.00"))
+        .emulation_trigger(TriggerType::BidAsk)
+        .reduce_only(true)
+        .build();
+    child
+        .apply(OrderEventAny::Emulated(
+            OrderEmulatedSpec::builder()
+                .trader_id(child.trader_id())
+                .strategy_id(child.strategy_id())
+                .instrument_id(child.instrument_id())
+                .client_order_id(child_id)
+                .build(),
+        ))
+        .unwrap();
+    ctx.add_order(child);
+
+    child_id
+}
+
+#[rstest]
+#[case::reduced("0.600")]
+#[case::closed("1.000")]
+fn test_pending_cancel_oto_sizing(#[case] reduction: Quantity) {
+    let mut ctx = TestContext::new();
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("1.000"),
+    );
+    let child_id = add_pending_cancel_oto(&ctx, &report, StrategyId::external());
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let mut position = pending_cancel_position(&ctx);
+    let mut exit = position.events[0].clone();
+    exit.event_id = UUID4::new();
+    exit.client_order_id = ClientOrderId::from("EXIT");
+    exit.trade_id = TradeId::from("T-EXIT");
+    exit.order_side = OrderSide::Sell;
+    exit.last_qty = reduction;
+    position.apply(&exit);
+    ctx.cache.borrow_mut().update_position(&position).unwrap();
+
+    let id = report.client_order_id.unwrap();
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+    let order = ctx.get_order(&id).unwrap();
+
+    let fill = order
+        .events_ref()
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut manager = OrderManager::new(ctx.clock.clone(), ctx.cache.clone(), true);
+    let actions = manager.handle_order_filled(fill);
+    assert_eq!(fill.position_id, None);
+
+    if position.is_closed() {
+        assert!(matches!(
+            actions.as_slice(),
+            [OrderManagerAction::CancelLocal(child)] if child.client_order_id() == child_id
+        ));
+    } else {
+        let [
+            OrderManagerAction::ModifyLocalQuantity { order, quantity },
+            OrderManagerAction::SubmitToEmulator(command),
+        ] = actions.as_slice()
+        else {
+            panic!("Expected resize and submit, was {actions:?}");
+        };
+
+        assert_eq!(order.client_order_id(), child_id);
+        assert_eq!(*quantity, Quantity::from("0.400"));
+        assert_eq!(command.client_order_id, child_id);
+        assert_eq!(command.position_id, Some(position.id));
+    }
+}
+
+#[rstest]
+fn test_pending_cancel_oto_release_with_external_correction(
+    #[values("1.000", "2.000")] confirmed: Quantity,
+) {
+    let mut ctx = TestContext::new();
+    let strategy_id = StrategyId::from("S-001");
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(strategy_id, OmsType::Netting);
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("1.000"),
+    );
+    let child_id = add_pending_cancel_oto(&ctx, &report, strategy_id);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let correction = pending_cancel_position(&ctx);
+    assert_eq!(correction.strategy_id, StrategyId::external());
+
+    report.filled_qty = confirmed;
+    let id = report.client_order_id.unwrap();
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    let ts = report.ts_last;
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+    let parent = ctx.get_order(&id).unwrap();
+    let (handler, commands) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        handler,
+    );
+    let mut emulator = OrderEmulator::new(ctx.clock.clone(), ctx.cache.clone());
+
+    for event in parent.events_ref() {
+        if matches!(event, OrderEventAny::Filled(_)) {
+            emulator.on_event(event);
+        }
+    }
+
+    emulator.on_quote_tick(QuoteTick::new(
+        parent.instrument_id(),
+        Price::from("94.00"),
+        Price::from("94.01"),
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+        ts,
+        ts,
+    ));
+
+    let released = commands.get_messages();
+
+    let [TradingCommand::SubmitOrder(command)] = released.as_slice() else {
+        panic!("Expected one released order, was {released:?}");
+    };
+
+    ctx.exec_engine
+        .borrow()
+        .execute(TradingCommand::SubmitOrder(command.clone()));
+    assert_eq!(
+        ctx.get_order(&child_id).unwrap().status(),
+        OrderStatus::Released
+    );
+    assert_eq!(command.client_order_id, child_id);
+    assert_eq!(command.strategy_id, strategy_id);
+    assert_eq!(parent.filled_qty(), confirmed);
+    assert_eq!(ctx.get_order(&child_id).unwrap().quantity(), confirmed);
+    let position_id = parent.position_id().unwrap();
+    assert_eq!(command.position_id, Some(position_id));
+    let cache = ctx.cache.borrow();
+    let position = cache.position(&position_id).unwrap();
+    assert_eq!(position.strategy_id, strategy_id);
+    assert_eq!(position.quantity, confirmed);
+    assert_eq!(
+        cache.position(&correction.id).unwrap().quantity,
+        Quantity::from("1.000")
+    );
+}
+
+#[rstest]
+#[case::canceled(Some(OrderStatus::Canceled), false)]
+#[case::polled(Some(OrderStatus::PartiallyFilled), false)]
+#[case::trade(None, false)]
+#[case::oto(Some(OrderStatus::Canceled), true)]
+#[tokio::test]
+async fn test_pending_cancel_after_synthetic_opening(
+    #[case] confirmation: Option<OrderStatus>,
+    #[case] oto: bool,
+) {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("2.000"),
+    );
+    let child_id = oto.then(|| add_pending_cancel_oto(&ctx, &report, StrategyId::external()));
+    let mut other = report.clone();
+    let other_id = ClientOrderId::from("O-OTHER");
+    other.client_order_id = Some(other_id);
+    other.venue_order_id = VenueOrderId::from("V-OTHER");
+    other.order_status = OrderStatus::Filled;
+    other.quantity = other.filled_qty;
+    let mut fill = create_fill_report(
+        other_id,
+        other.venue_order_id,
+        report.instrument_id,
+        TradeId::from("T-OTHER"),
+        "1.000",
+    );
+    fill.last_px = Price::from("99.00");
+    fill.ts_event = other.ts_last;
+    status.add_order_reports(vec![other]);
+    status.add_fill_reports(vec![fill]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.signed_decimal_qty(), dec!(2));
+    assert_eq!(
+        position.events[0].ts_event.as_u64(),
+        report.ts_last.as_u64() - 1
+    );
+
+    let id = report.client_order_id.unwrap();
+    let ts_fill = report.ts_last;
+    ctx.advance_time(10_000_000_000);
+    report.order_status = confirmation.unwrap_or(OrderStatus::PartiallyFilled);
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+
+    match confirmation {
+        Some(OrderStatus::Canceled) => ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report.clone())),
+            &ctx.exec_engine,
+        ),
+        Some(_) => {
+            let client = MockExecutionClient::new(vec![report.clone()]);
+            for event in ctx.manager.check_open_orders(&[&client]).await {
+                ctx.manager.process_order_event(&event, &ctx.exec_engine);
+            }
+        }
+        None => {
+            let mut trade = create_fill_report(
+                id,
+                report.venue_order_id,
+                report.instrument_id,
+                TradeId::from("T-PENDING"),
+                "1.000",
+            );
+            trade.ts_event = ts_fill;
+            trade.last_px = Price::from("99.00");
+            assert!(matches!(
+                ctx.manager
+                    .prepare_position_fill_report(&mut trade, &[])
+                    .unwrap(),
+                PositionFillReportPreparation::Ready
+            ));
+            ctx.manager.reconcile_execution_report(
+                &ExecutionReport::Fill(Box::new(trade)),
+                &ctx.exec_engine,
+            );
+        }
+    }
+
+    if let Some(child_id) = child_id {
+        let mut emulator = OrderEmulator::new(ctx.clock.clone(), ctx.cache.clone());
+        emulator.on_start().unwrap();
+        assert_eq!(
+            ctx.get_order(&child_id).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        assert!(
+            emulator
+                .get_matching_core(&report.instrument_id)
+                .unwrap()
+                .order_exists(child_id)
+        );
+    }
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), report.order_status);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(2));
+}
+
+#[rstest]
+#[case::duplicate_position(true, false)]
+#[case::market_without_startup_average(false, true)]
+fn test_pending_cancel_after_startup_correction(
+    #[case] duplicate_position: bool,
+    #[case] market: bool,
+) {
+    let mut ctx = TestContext::new();
+    let (mut report, mut status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("3.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("1.000"),
+    );
+
+    if duplicate_position {
+        let mut duplicate = status.position_reports()[&report.instrument_id][0].clone();
+        duplicate.report_id = UUID4::new();
+        status.add_position_reports(vec![duplicate]);
+    }
+
+    if market {
+        report.order_type = OrderType::Market;
+        report.price = None;
+        report.avg_px = None;
+        status.add_order_reports(vec![report.clone()]);
+    }
+
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let id = report.client_order_id.unwrap();
+    assert_eq!(ctx.get_order(&id).unwrap().filled_qty(), Quantity::zero(3));
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), dec!(1));
+
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    report.filled_qty = Quantity::from("2.000");
+    report.avg_px = Some(dec!(99));
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(order.avg_px(), report.avg_px);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.signed_decimal_qty(), dec!(2));
+    assert_eq!(position.avg_px_open, dec!(99));
+}
+
+#[rstest]
+#[case::no_snapshot(None, false, OrderStatus::Canceled, "1.000", dec!(1))]
+#[case::older_snapshot(Some(1_930_000_000_000), false, OrderStatus::Canceled, "1.000", dec!(2))]
+#[case::authoritative(Some(2_000_000_000_000), true, OrderStatus::Accepted, "0.000", dec!(1))]
+fn test_pending_cancel_respects_position_and_fill_evidence(
+    #[case] ts_position: Option<u64>,
+    #[case] authoritative: bool,
+    #[case] status: OrderStatus,
+    #[case] filled_qty: Quantity,
+    #[case] exposure: Decimal,
+) {
+    let mut ctx = TestContext::new();
+    if authoritative {
+        ctx.require_authoritative_fills();
+    }
+
+    let mut report = reconcile_pending_cancel(
+        &mut ctx,
+        Quantity::from("2.000"),
+        ts_position.map(UnixNanos::from),
+    );
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+    let order = ctx.get_order(&report.client_order_id.unwrap()).unwrap();
+    assert_eq!(order.status(), status);
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(pending_cancel_position(&ctx).signed_decimal_qty(), exposure);
+}
+
+#[rstest]
+fn test_hedging_snapshot_preserves_oto_parent_position() {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    ctx.advance_time(2_000_000);
+    let mut status = create_mass_status(Vec::new(), Vec::new());
+    let snapshot = create_test_position_report(
+        test_account_id(),
+        instrument_id,
+        PositionSide::Long,
+        "1.000",
+        "P-OTO",
+        dec!(3000),
+    );
+    status.add_position_reports(vec![snapshot.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let position = pending_cancel_position(&ctx);
+    assert_eq!(position.id, PositionId::from("P-OTO"));
+    assert_eq!(position.quantity, Quantity::from("1.000"));
+    let id = ClientOrderId::from("O-HEDGE");
+    let venue_id = VenueOrderId::from("V-HEDGE");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(id)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("3000.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![ClientOrderId::from("O-CHILD")])
+        .build();
+    apply_submitted_and_accepted(&mut order, venue_id);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(order.strategy_id(), OmsType::Hedging);
+    ctx.add_order(order);
+    let mut trade = create_fill_report(
+        id,
+        venue_id,
+        instrument_id,
+        TradeId::from("T-HEDGE"),
+        "1.000",
+    );
+    trade.venue_position_id = snapshot.venue_position_id;
+    trade.ts_event = 500_000.into();
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Fill(Box::new(trade)), &ctx.exec_engine);
+
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.position_id(), Some(position.id));
+    assert_eq!(pending_cancel_position(&ctx).quantity, position.quantity);
+}
+
+#[rstest]
+fn test_pending_cancel_on_submitted_order(
+    #[values(OmsType::Netting, OmsType::Unspecified)] oms_type: OmsType,
+) {
+    let mut ctx = TestContext::new();
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("1.000"),
+    );
+    let id = report.client_order_id.unwrap();
+    let order = create_submitted_order(
+        id.as_str(),
+        report.instrument_id,
+        OrderSide::Buy,
+        "2.000",
+        "100.00",
+    );
+    ctx.cache
+        .borrow_mut()
+        .add_client_execution_settings(test_client_id(), test_venue(), oms_type);
+    ctx.add_order(order);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Submitted);
+    assert_eq!(order.venue_order_id(), None);
+    assert_eq!(
+        ctx.cache.borrow().client_order_id(&report.venue_order_id),
+        Some(&id)
+    );
+    assert_eq!(pending_cancel_position(&ctx).quantity, report.filled_qty);
+
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager.reconcile_execution_report(
+        &ExecutionReport::Order(Box::new(report.clone())),
+        &ctx.exec_engine,
+    );
+    let order = ctx.get_order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.position_id(), None);
+    assert_eq!(order.venue_order_id(), Some(report.venue_order_id));
+    assert_eq!(order.filled_qty(), report.filled_qty);
+    assert_eq!(pending_cancel_position(&ctx).quantity, report.filled_qty);
+}
+
+#[rstest]
+#[case::hedging_order(OmsType::Hedging, OmsType::Netting, false)]
+#[case::hedging_correction(OmsType::Netting, OmsType::Hedging, false)]
+#[case::restored_without_origin(OmsType::Hedging, OmsType::Netting, true)]
+fn test_pending_cancel_with_different_oms_types(
+    #[case] order_oms: OmsType,
+    #[case] correction_oms: OmsType,
+    #[case] restored: bool,
+) {
+    let mut ctx = TestContext::new();
+    let (mut report, status) = pending_cancel_snapshot(
+        &ctx,
+        Quantity::from("2.000"),
+        Some(UnixNanos::from(2_000_000_000_000)),
+        Quantity::from("1.000"),
+    );
+    let id = report.client_order_id.unwrap();
+    let order = create_accepted_order(
+        id.as_str(),
+        report.instrument_id,
+        OrderSide::Buy,
+        "2.000",
+        "100.00",
+        report.venue_order_id,
+    );
+
+    if restored {
+        ctx.cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+    } else {
+        ctx.exec_engine
+            .borrow_mut()
+            .register_oms_type(order.strategy_id(), order_oms);
+        ctx.add_order(order);
+    }
+
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), correction_oms);
+    ctx.manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    let correction = pending_cancel_position(&ctx);
+
+    report.order_status = OrderStatus::Canceled;
+    report.ts_last = UnixNanos::from(2_010_000_000_000);
+    ctx.manager
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)), &ctx.exec_engine);
+
+    let cache = ctx.cache.borrow();
+    let position_id = cache.position_id(&id).unwrap();
+    assert_eq!(cache.oms_type(&correction.id), Some(correction_oms));
+    assert_eq!(cache.oms_type(position_id), Some(order_oms));
+    assert_eq!(
+        cache.position(position_id).unwrap().signed_decimal_qty(),
+        dec!(1)
+    );
+    assert_eq!(
+        cache.position(&correction.id).unwrap().signed_decimal_qty(),
+        dec!(1)
+    );
 }
 
 #[rstest]
@@ -430,16 +2453,17 @@ async fn test_reconcile_mass_status_rejects_external_order_with_zero_quantity() 
 }
 
 #[rstest]
-#[case(None, true)]
-#[case(None, false)]
-#[case(Some("BINANCE"), true)]
-#[case(Some("BINANCE"), false)]
-#[case(Some("OTHER"), true)]
-#[case(Some("OTHER"), false)]
+#[case::missing_by_client_id(None, true, OrderStatus::Canceled)]
+#[case::missing_by_venue_id(None, false, OrderStatus::Canceled)]
+#[case::matching_by_client_id(Some("BINANCE"), true, OrderStatus::Canceled)]
+#[case::matching_by_venue_id(Some("BINANCE"), false, OrderStatus::Canceled)]
+#[case::conflict_by_client_id(Some("OTHER"), true, OrderStatus::Accepted)]
+#[case::conflict_by_venue_id(Some("OTHER"), false, OrderStatus::Accepted)]
 #[tokio::test]
-async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
+async fn test_reconcile_mass_status_checks_cached_order_origin(
     #[case] cached_client_id: Option<&str>,
     #[case] report_has_client_order_id: bool,
+    #[case] expected_status: OrderStatus,
 ) {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
@@ -497,11 +2521,14 @@ async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
 
     msgbus::unsubscribe_any(raw_pattern, &raw_handler);
 
-    assert_eq!(result.events.len(), 1);
+    assert_eq!(
+        result.events.len(),
+        usize::from(expected_status == OrderStatus::Canceled)
+    );
     assert!(result.external_orders.is_empty());
     assert_eq!(
         ctx.get_order(&client_order_id).unwrap().status(),
-        OrderStatus::Canceled
+        expected_status
     );
     assert_eq!(raw_saver.get_messages().len(), 1);
     assert_eq!(
@@ -511,7 +2538,7 @@ async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
 }
 
 #[tokio::test]
-async fn test_reconcile_mass_status_warns_on_venue_only_fill_from_other_client() {
+async fn test_reconcile_mass_status_rejects_venue_only_fill_from_other_client() {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     let client_order_id = ClientOrderId::from("O-CACHED-FILL-SOURCE");
@@ -573,13 +2600,13 @@ async fn test_reconcile_mass_status_warns_on_venue_only_fill_from_other_client()
 
     msgbus::unsubscribe_any(raw_pattern, &raw_handler);
 
-    assert_eq!(result.events.len(), 1);
-    assert!(matches!(result.events[0], OrderEventAny::Filled(_)));
+    assert!(result.events.is_empty());
     assert!(result.external_orders.is_empty());
     assert_eq!(raw_saver.get_messages().len(), 1);
     let cached_order = ctx.get_order(&client_order_id).unwrap();
-    assert_eq!(cached_order.status(), OrderStatus::Filled);
-    assert_eq!(cached_order.filled_qty(), Quantity::from("1.0"));
+    assert_eq!(cached_order.status(), OrderStatus::Accepted);
+    assert_eq!(cached_order.filled_qty(), Quantity::from("0.0"));
+    assert!(cached_order.trade_ids().is_empty());
 }
 
 #[tokio::test]
@@ -1404,6 +3431,96 @@ async fn test_external_order_filled_uses_real_fills() {
         cache.orders(None, None, None, None, None)[0].filled_qty(),
         Quantity::from("2.0"),
     );
+}
+
+#[rstest]
+#[case::inferred_fill_kept(None, 1)]
+#[case::fill_report_replaces_inferred_fill(Some("T-EXT-LOG"), 0)]
+#[tokio::test]
+async fn test_external_order_filled_logs_inferred_fill_only_when_kept(
+    #[case] fill_trade_id: Option<&str>,
+    #[case] expected_log_count: usize,
+) {
+    let _log_guard = MANAGER_LOG_TEST_LOCK.lock().await;
+    install_manager_log_capture();
+
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    let venue_order_id = VenueOrderId::from("V-EXT-LOG");
+    ctx.add_instrument(test_instrument());
+
+    let mut mass_status = ExecutionMassStatus::new(
+        test_client_id(),
+        test_account_id(),
+        test_venue(),
+        UnixNanos::default(),
+        Some(UUID4::new()),
+    );
+
+    let report = create_order_report(
+        None,
+        venue_order_id,
+        instrument_id,
+        OrderStatus::Filled,
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+    )
+    .with_avg_px(dec!(3000.50));
+    mass_status.add_order_reports(vec![report]);
+
+    if let Some(trade_id) = fill_trade_id {
+        let fill = FillReport::new(
+            test_account_id(),
+            instrument_id,
+            venue_order_id,
+            TradeId::from(trade_id),
+            OrderSide::Buy,
+            Quantity::from("1.000"),
+            Price::from("3000.50"),
+            Money::from("0.50 USDT"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::from(1_000_000),
+            UnixNanos::from(1_000_000),
+            None,
+        );
+
+        mass_status.add_fill_reports(vec![fill]);
+    }
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    let fills: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .collect();
+
+    let inferred_fill_logs: Vec<_> = MANAGER_LOG_CAPTURE
+        .order_info_messages
+        .lock()
+        .iter()
+        .filter(|message| message.starts_with("Generated inferred fill"))
+        .cloned()
+        .collect();
+    let expected_log = "Generated inferred fill for V-EXT-LOG (V-EXT-LOG) qty=1.000 px=3000.50";
+
+    assert_eq!(fills.len(), 1);
+
+    match fill_trade_id {
+        Some(trade_id) => assert_eq!(fills[0].trade_id, TradeId::from(trade_id)),
+        None => assert!(is_inferred_reconciliation_trade_id_format(
+            &fills[0].trade_id
+        )),
+    }
+
+    assert_eq!(inferred_fill_logs, vec![expected_log; expected_log_count]);
 }
 
 #[tokio::test]
@@ -2939,6 +5056,7 @@ async fn test_fill_qty_mismatch_venue_less_generates_fill_void(#[case] echo_cach
         Quantity::from("3.0"), // Less than our 5
     );
     mass_status.add_order_reports(vec![report]);
+
     if echo_cached_fill {
         mass_status.add_fill_reports(vec![create_fill_report(
             client_order_id,
@@ -5213,6 +7331,268 @@ async fn test_reconcile_mass_status_does_not_capture_synthetic_reports() {
         TradeId::from("T-SYN-RAW"),
         "captured trade_id must match the original raw input, not a synthetic `S-` id",
     );
+}
+
+fn pending_amendment(ctx: &TestContext) -> OrderAny {
+    ctx.add_instrument(test_instrument());
+    create_pending_update_order(
+        "O-AMEND",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "1",
+        "3000.00",
+        VenueOrderId::from("V-AMEND"),
+    )
+}
+
+fn apply_pending_cancel(order: &mut OrderAny) {
+    let pending = OrderPendingCancelSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(order.instrument_id())
+        .client_order_id(order.client_order_id())
+        .account_id(test_account_id())
+        .venue_order_id(order.venue_order_id().unwrap())
+        .build();
+    order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
+}
+
+#[rstest]
+#[case::unchanged("1", false)]
+#[case::increased("1.5", false)]
+#[case::cancel_pending("1.5", true)]
+fn test_pending_update_terminal_fill(#[case] total: &str, #[case] cancel: bool) {
+    let mut ctx = TestContext::new();
+    let mut order = pending_amendment(&ctx);
+    let cid = order.client_order_id();
+    let vid = order.venue_order_id().unwrap();
+    let instrument_id = order.instrument_id();
+
+    if cancel {
+        apply_pending_cancel(&mut order);
+    }
+
+    ctx.add_order(order);
+    let qty = Quantity::from(total);
+    let report = create_order_report(Some(cid), vid, instrument_id, OrderStatus::Filled, qty, qty);
+    let result = ctx.manager.reconcile_execution_mass_status(
+        &create_mass_status(vec![report], vec![]),
+        &ctx.exec_engine,
+    );
+
+    let (fill, updates) = result.events.split_last().unwrap();
+
+    if qty > Quantity::from("1") {
+        assert!(matches!(updates, [OrderEventAny::Updated(update)] if update.quantity == qty));
+    } else {
+        assert!(updates.is_empty());
+    }
+
+    assert!(matches!(fill, OrderEventAny::Filled(fill) if fill.last_qty == qty));
+    let after = ctx.get_order(&cid).unwrap();
+    assert_eq!(after.quantity(), qty);
+    assert_eq!(after.status(), OrderStatus::Filled);
+    assert_eq!(after.filled_qty(), qty);
+
+    let delayed = create_fill_report(cid, vid, instrument_id, TradeId::from("T-LATE"), total);
+    ctx.exec_engine.borrow_mut().reconcile_fill_report(&delayed);
+    let cache = ctx.cache.borrow();
+    let position = cache.position(cache.position_id(&cid).unwrap()).unwrap();
+    assert_eq!(ctx.get_order(&cid).unwrap().filled_qty(), qty);
+    assert_eq!(position.quantity, qty);
+}
+
+fn reconcile_without_fills(
+    ctx: &mut TestContext,
+    report: OrderStatusReport,
+    snapshot: bool,
+) -> OrderAny {
+    let cid = report.client_order_id.unwrap();
+
+    if snapshot {
+        ctx.manager.reconcile_execution_mass_status(
+            &create_mass_status(vec![report], vec![]),
+            &ctx.exec_engine,
+        );
+    } else {
+        ctx.manager.reconcile_execution_report(
+            &ExecutionReport::Order(Box::new(report)),
+            &ctx.exec_engine,
+        );
+    }
+
+    ctx.get_order(&cid).unwrap()
+}
+
+#[rstest]
+fn test_authoritative_fills_preserve_quote_quantity(#[values(false, true)] snapshot: bool) {
+    let mut ctx = TestContext::new();
+    ctx.require_authoritative_fills();
+    ctx.add_instrument(test_instrument());
+    let vid = VenueOrderId::from("V-QUOTE");
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(test_instrument_id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("20"))
+        .quote_quantity(true)
+        .build();
+    apply_submitted_and_accepted(&mut order, vid);
+    let base_qty = Quantity::from("200");
+    let mut report = create_order_report(
+        Some(order.client_order_id()),
+        vid,
+        order.instrument_id(),
+        OrderStatus::Filled,
+        base_qty,
+        base_qty,
+    );
+    report.order_type = OrderType::Market;
+    report.price = None;
+    report.avg_px = Some(dec!(0.10));
+    ctx.add_order(order);
+
+    let after = reconcile_without_fills(&mut ctx, report, snapshot);
+
+    assert_eq!(after.quantity(), Quantity::from("20"));
+    assert!(after.is_quote_quantity());
+    assert_eq!(after.status(), OrderStatus::Accepted);
+    assert_eq!(after.filled_qty(), Quantity::zero(0));
+    assert!(matches!(after.last_event(), OrderEventAny::Accepted(_)));
+}
+
+#[rstest]
+fn test_authoritative_fills_preserve_total_across_replacement(
+    #[values(false, true)] snapshot: bool,
+) {
+    let mut ctx = TestContext::new();
+    ctx.require_authoritative_fills();
+    let order = pending_amendment(&ctx);
+    let cid = order.client_order_id();
+    let vid = order.venue_order_id().unwrap();
+    let instrument_id = order.instrument_id();
+    ctx.add_order(order);
+    let fill = create_fill_report(cid, vid, instrument_id, TradeId::from("T-ORIGINAL"), "0.25");
+    ctx.exec_engine.borrow_mut().reconcile_fill_report(&fill);
+    let replacement = create_order_report(
+        Some(cid),
+        VenueOrderId::from("V-REPLACEMENT"),
+        instrument_id,
+        OrderStatus::Accepted,
+        Quantity::from("1.75"),
+        Quantity::from("1"),
+    );
+
+    let after = reconcile_without_fills(&mut ctx, replacement, snapshot);
+
+    assert_eq!(after.quantity(), Quantity::from("1"));
+    assert_eq!(after.filled_qty(), Quantity::from("0.25"));
+    assert_eq!(after.leaves_qty(), Quantity::from("0.75"));
+    assert_eq!(after.venue_order_id(), Some(vid));
+    assert_eq!(after.status(), OrderStatus::PendingUpdate);
+}
+
+#[rstest]
+#[case::older(1_000_000, OrderStatus::Accepted, "0.75", "2999.00")]
+#[case::newer(3_000_000, OrderStatus::Accepted, "1.50", "3000.00")]
+#[case::pending_cancel(3_000_000, OrderStatus::PendingCancel, "0.75", "2999.00")]
+fn test_authoritative_fills_preserve_amendment_until_eligible_report(
+    #[case] ts_last: u64,
+    #[case] status: OrderStatus,
+    #[case] expected_qty: &str,
+    #[case] expected_price: &str,
+    #[values(false, true)] snapshot: bool,
+) {
+    let mut ctx = TestContext::new();
+    ctx.require_authoritative_fills();
+    let mut order = pending_amendment(&ctx);
+    let cid = order.client_order_id();
+    let vid = order.venue_order_id().unwrap();
+    let instrument_id = order.instrument_id();
+    let update = OrderUpdatedSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(cid)
+        .account_id(test_account_id())
+        .venue_order_id(vid)
+        .quantity(Quantity::from("0.75"))
+        .price(Price::from("2999.00"))
+        .ts_event(UnixNanos::from(2_000_000))
+        .ts_init(UnixNanos::from(2_000_000))
+        .build();
+    order.apply(OrderEventAny::Updated(update)).unwrap();
+
+    if status == OrderStatus::PendingCancel {
+        apply_pending_cancel(&mut order);
+    }
+
+    ctx.add_order(order);
+    let mut report = create_order_report(
+        Some(cid),
+        vid,
+        instrument_id,
+        OrderStatus::PartiallyFilled,
+        Quantity::from("1.50"),
+        Quantity::from("1.25"),
+    );
+    report.ts_last = UnixNanos::from(ts_last);
+    report.ts_init = UnixNanos::from(4_000_000);
+
+    let after = reconcile_without_fills(&mut ctx, report, snapshot);
+
+    assert_eq!(after.status(), status);
+    assert_eq!(after.quantity(), Quantity::from(expected_qty));
+    assert_eq!(after.price(), Some(Price::from(expected_price)));
+    assert_eq!(after.leaves_qty(), Quantity::from(expected_qty));
+    assert_eq!(after.filled_qty(), Quantity::zero(0));
+    assert!(after.trade_ids().is_empty());
+}
+
+#[rstest]
+fn test_pending_update_before_authoritative_fills(#[values(false, true)] snapshot: bool) {
+    let mut ctx = TestContext::new();
+    ctx.require_authoritative_fills();
+    let order = pending_amendment(&ctx);
+    let cid = order.client_order_id();
+    let vid = order.venue_order_id().unwrap();
+    let instrument_id = order.instrument_id();
+    ctx.add_order(order);
+
+    let mut report = create_order_report(
+        Some(cid),
+        vid,
+        instrument_id,
+        OrderStatus::PendingUpdate,
+        Quantity::from("1.50"),
+        Quantity::from("1.25"),
+    );
+    let pending = reconcile_without_fills(&mut ctx, report.clone(), snapshot);
+    assert_eq!(pending.status(), OrderStatus::PendingUpdate);
+    assert_eq!(pending.quantity(), Quantity::from("1"));
+    assert_eq!(pending.filled_qty(), Quantity::zero(0));
+
+    report.order_status = OrderStatus::PartiallyFilled;
+    let amended = reconcile_without_fills(&mut ctx, report, snapshot);
+    assert_eq!(amended.quantity(), Quantity::from("1.50"));
+    assert_eq!(amended.status(), OrderStatus::Accepted);
+    assert_eq!(amended.filled_qty(), Quantity::zero(0));
+
+    for (id, qty) in [("T-1", "1"), ("T-2", "0.25")] {
+        let fill = create_fill_report(cid, vid, instrument_id, TradeId::from(id), qty);
+        ctx.exec_engine.borrow_mut().reconcile_fill_report(&fill);
+    }
+
+    let after = ctx.get_order(&cid).unwrap();
+    let cache = ctx.cache.borrow();
+    let position = cache.position(cache.position_id(&cid).unwrap()).unwrap();
+    assert_eq!(after.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(after.filled_qty(), Quantity::from("1.25"));
+    assert_eq!(after.leaves_qty(), Quantity::from("0.25"));
+    assert_eq!(
+        after.trade_ids(),
+        vec![&TradeId::from("T-1"), &TradeId::from("T-2")]
+    );
+    assert_eq!(position.quantity, Quantity::from("1.25"));
 }
 
 #[rstest]

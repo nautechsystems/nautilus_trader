@@ -893,6 +893,7 @@ mod serial_tests {
             .account_id(account_id)
             .reconciliation(true)
             .venue_order_id(venue_order_id)
+            .quantity(Quantity::from("10.00"))
             .build();
         pending_update.causation_id = Some(causation_id);
         assert_event_round_trip(&pool, &OrderEventAny::PendingUpdate(pending_update)).await;

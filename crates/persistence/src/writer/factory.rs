@@ -18,6 +18,7 @@
 use std::{
     fmt::{Debug, Display},
     fs, io,
+    path::Path,
     sync::Arc,
 };
 
@@ -31,7 +32,10 @@ use super::{
 };
 use crate::{
     catalog::factory::CatalogConnectConfig,
-    common::{backend_name::backend_type, paths::local_writer_directory},
+    common::{
+        backend_name::backend_type,
+        paths::{local_writer_directory, validate_writer_storage_directory},
+    },
 };
 
 /// Built-in Feather streaming writer registry key.
@@ -47,6 +51,12 @@ backend_type!(
         Parquet => PARQUET_WRITER_FACTORY_NAME,
     }
 );
+
+impl WriterBackendType {
+    pub(crate) fn is_parquet(&self) -> bool {
+        self.to_string() == PARQUET_WRITER_FACTORY_NAME
+    }
+}
 
 /// Connection settings handed to writer factories.
 #[derive(Clone, Debug)]
@@ -138,9 +148,50 @@ pub fn create_writer(
 /// Returns an error if the writer directory is not local or deleting it fails.
 pub fn replace_existing_writer_data(config: &WriterConnectConfig) -> anyhow::Result<()> {
     let directory = local_writer_directory(&config.uri)?;
+    replace_existing_writer_directory(&directory)
+}
 
+/// Deletes existing files below the writer directory.
+///
+/// On Windows, checks the resolved Parquet storage path before deleting files.
+///
+/// # Errors
+///
+/// Returns an error if the writer path is invalid, the Windows Parquet storage path cannot
+/// be resolved or points to a localhost share, or deleting the existing files fails.
+pub fn replace_existing_writer_data_for_backend(
+    backend: &WriterBackendType,
+    config: &WriterConnectConfig,
+) -> anyhow::Result<()> {
+    if backend.is_parquet() {
+        replace_existing_writer_storage_data(config)
+    } else {
+        replace_existing_writer_data(config)
+    }
+}
+
+pub(crate) fn replace_existing_writer_storage_data(
+    config: &WriterConnectConfig,
+) -> anyhow::Result<()> {
+    let directory = local_writer_directory(&config.uri)?;
+    validate_writer_storage_directory(&directory)?;
+
+    #[cfg(windows)]
+    let directory = match fs::canonicalize(directory) {
+        Ok(path) => {
+            validate_writer_storage_directory(&path)?;
+            path
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    replace_existing_writer_directory(&directory)
+}
+
+fn replace_existing_writer_directory(directory: &Path) -> anyhow::Result<()> {
     // Keep the directory itself, which can be a mount point or a symlink to the real output
-    let entries = match fs::read_dir(&directory) {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
@@ -591,8 +642,7 @@ mod tests {
 
     #[rstest]
     #[case::feather(WriterBackendType::Feather)]
-    // Without the cloud feature, the Parquet writer rejects an S3 URI before the local-path check
-    #[cfg_attr(feature = "cloud", case::parquet(WriterBackendType::Parquet))]
+    #[case::parquet(WriterBackendType::Parquet)]
     fn create_writer_rejects_remote_staging_uri(#[case] backend: WriterBackendType) {
         let catalog = TempDir::new().unwrap();
 

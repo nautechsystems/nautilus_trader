@@ -36,7 +36,8 @@ use nautilus_binance::{
             query::{AccountInfoParams, DepthParams},
         },
         sbe::spot::{
-            SBE_SCHEMA_ID, SBE_SCHEMA_VERSION, self_trade_prevention_mode::SelfTradePreventionMode,
+            SBE_SCHEMA_ID, SBE_SCHEMA_VERSION, order_status::OrderStatus as SbeOrderStatus,
+            self_trade_prevention_mode::SelfTradePreventionMode,
         },
     },
 };
@@ -253,6 +254,26 @@ pub(super) fn build_single_order_response(
     price: i64,
     qty: i64,
 ) -> Vec<u8> {
+    build_single_order_response_with_execution(
+        order_id,
+        symbol,
+        client_order_id,
+        price,
+        qty,
+        0,
+        SbeOrderStatus::PartiallyFilled,
+    )
+}
+
+pub(super) fn build_single_order_response_with_execution(
+    order_id: i64,
+    symbol: &str,
+    client_order_id: &str,
+    price: i64,
+    qty: i64,
+    executed_qty: i64,
+    status: SbeOrderStatus,
+) -> Vec<u8> {
     let header = create_sbe_header(ORDER_BLOCK_LENGTH, ORDER_TEMPLATE_ID);
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
@@ -263,9 +284,10 @@ pub(super) fn build_single_order_response(
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // order_list_id (None)
     buf.extend_from_slice(&price.to_le_bytes()); // price_mantissa
     buf.extend_from_slice(&qty.to_le_bytes()); // orig_qty
-    buf.extend_from_slice(&0_i64.to_le_bytes()); // executed_qty
-    buf.extend_from_slice(&0_i64.to_le_bytes()); // cummulative_quote_qty
-    buf.push(1); // status (NEW)
+    buf.extend_from_slice(&executed_qty.to_le_bytes());
+    let quote_qty = price.checked_mul(executed_qty).unwrap();
+    buf.extend_from_slice(&quote_qty.to_le_bytes());
+    buf.push(status.into());
     buf.push(1); // time_in_force (GTC)
     buf.push(1); // order_type (LIMIT)
     buf.push(1); // side (BUY)

@@ -300,22 +300,19 @@ impl BlockchainCache {
         }
     }
 
-    /// Connects to the database and loads initial data.
+    /// Loads cached tokens and invalid token addresses when a database is configured.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if database seeding, token loading, or block loading fails.
+    /// Logs token load failures and returns successfully.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "token load failures are logged and the method always returns success"
+    )]
     pub async fn connect(&mut self, from_block: u64) -> anyhow::Result<()> {
         log::debug!("Connecting and loading from_block {from_block}");
 
         if let Err(e) = self.load_tokens().await {
             log::error!("Error loading tokens from the database: {e}");
         }
-
-        // TODO disable block syncing for now as we don't have timestamps yet configured
-        // if let Err(e) = self.load_blocks(from_block).await {
-        //     log::error!("Error loading blocks from database: {e}");
-        // }
 
         Ok(())
     }

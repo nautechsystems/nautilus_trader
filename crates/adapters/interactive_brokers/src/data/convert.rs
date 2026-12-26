@@ -202,8 +202,10 @@ impl IbPriceConverter {
 ///
 /// # Errors
 ///
-/// Returns an error if the bar aggregation/step combination is not supported by IB.
+/// Returns an error if IB does not support the bar's price type or aggregation and step.
 pub fn bar_type_to_ib_bar_size(bar_type: &BarType) -> anyhow::Result<HistoricalBarSize> {
+    ensure_supported_bar_price_type(bar_type)?;
+
     let spec = bar_type.spec();
     let aggregation = spec.aggregation;
     let step = spec.step.get();
@@ -241,6 +243,15 @@ pub fn bar_type_to_ib_bar_size(bar_type: &BarType) -> anyhow::Result<HistoricalB
     };
 
     Ok(bar_size)
+}
+
+pub(crate) fn ensure_supported_bar_price_type(bar_type: &BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        ib_serves_historical_price_type(price_type),
+        "Interactive Brokers does not provide {price_type} bars: {bar_type}",
+    );
+    Ok(())
 }
 
 /// Convert Nautilus `PriceType` to IB `WhatToShow`.

@@ -226,7 +226,10 @@ impl<T: 'static> TopicRouter<T> {
     /// Checks if a handler is subscribed to a pattern.
     #[must_use]
     pub fn is_subscribed(&self, pattern: MStr<Pattern>, handler: &TypedHandler<T>) -> bool {
-        let handler_id = handler.id();
+        self.is_subscribed_id(pattern, handler.id())
+    }
+
+    pub(crate) fn is_subscribed_id(&self, pattern: MStr<Pattern>, handler_id: Ustr) -> bool {
         self.subscriptions.contains(&(pattern, handler_id))
     }
 

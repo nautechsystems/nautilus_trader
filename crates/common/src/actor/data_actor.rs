@@ -36,7 +36,9 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks, StrikeRange,
+        },
     },
     enums::BookType,
     identifiers::{ActorId, ClientId, ComponentId, InstrumentId, OptionSeriesId, TraderId, Venue},
@@ -46,6 +48,8 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
+#[cfg(feature = "python")]
+use super::registry::registration_identity;
 use super::{
     Actor,
     binding::DataActorBinding,
@@ -55,6 +59,7 @@ use super::{
         ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
+    warmup_buffer::{BarReplay, BarWarmupBuffer},
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -69,7 +74,7 @@ use crate::{
     clock::{Clock, ClockApi},
     component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
     enums::{ComponentState, ComponentTrigger},
-    logging::{CMD, RECV, REQ, SEND},
+    logging::{CMD, RECV, SEND},
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
@@ -1316,15 +1321,22 @@ pub trait DataActor {
     }
 
     /// Handles a historical payload before its generic completion hook.
+    ///
+    /// After the completion hook, delivers the live bars a completed `update_subscriptions` request
+    /// held. A successful final response of a request whose hold filled arrives as that failure.
     fn handle_response(&mut self, envelope: &DataResponseEnvelope)
     where
-        Self: DataActorNative,
+        Self: DataActorNative + Component + Debug + Sized + 'static,
     {
+        let failure = self.core().bar_warmup.failure(envelope);
+        let envelope = failure.as_ref().unwrap_or(envelope);
         let Some(scope) = self.core().begin_response(envelope.correlation_id()) else {
             return;
         };
 
         if let Some(response) = envelope.response() {
+            let _history = self.core().bar_warmup.history(*envelope.correlation_id());
+
             match response {
                 DataResponse::Data(r) => self.handle_data_response(r),
                 DataResponse::Instrument(r) => self.handle_instrument_response(r),
@@ -1340,10 +1352,21 @@ pub trait DataActor {
             }
         }
 
-        if self.core().complete_request(envelope, &scope)
-            && let Err(e) = self.on_data_response(envelope)
-        {
-            log_error(&e);
+        // Historical hooks can publish enough live bars to fill the hold
+        let failure = self.core().bar_warmup.failure_after_history(envelope);
+        let envelope = failure.as_ref().unwrap_or(envelope);
+
+        // Replays queue ahead of anything the completion hook publishes
+        if self.core().complete_request(envelope, &scope) {
+            queue_released_bars(self);
+
+            if let Err(e) = self.on_data_response(envelope) {
+                log_error(&e);
+            }
+        }
+
+        if scope.is_outermost() {
+            handle_released_bars(self);
         }
 
         drop(scope);
@@ -1990,8 +2013,20 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |bar: &Bar| {
-            deliver_actor(actor_id, bar, "bar", Self::handle_bar);
+        let warmup = self.core().bar_warmup.clone();
+        let handler_id = Ustr::from(&UUID4::new().to_string());
+        let handler = TypedHandler::from_with_id(handler_id, move |bar: &Bar| {
+            let is_subscribed = || {
+                let topic = get_bars_topic(bar.bar_type.standard());
+                get_message_bus()
+                    .borrow()
+                    .router_bars
+                    .is_subscribed_id(topic.into(), handler_id)
+            };
+
+            if !warmup.hold(bar, is_subscribed) {
+                deliver_actor(actor_id, bar, "bar", Self::handle_bar);
+            }
         });
 
         DataActorCore::subscribe_bars(self.core_mut(), handler, bar_types, client_id, params)
@@ -2232,22 +2267,29 @@ pub trait DataActor {
     /// Subscribe to streaming [`OptionChainSlice`] snapshots for the option `series_id`.
     ///
     /// Repeated subscriptions to the same series retain the first configuration.
-    /// Unsubscribe before changing the range, interval, client, or parameters.
+    /// Unsubscribe before changing the subscription.
     ///
-    /// A requested reference price can seed ATM for a dynamic range. Forward prices in the
-    /// selected Greeks convention update ATM. See [`SubscribeOptionChain::greeks_convention`]
-    /// for the default and accepted values.
+    /// The leg price source selects quotes, trades, or both. When an explicit ATM reference
+    /// is selected, it controls ATM independently of the option legs and venue Greeks.
+    /// Otherwise, a requested reference price can seed ATM and forward prices in the selected
+    /// Greeks convention update it. See [`SubscribeOptionChain::greeks_convention`].
     ///
     /// # Errors
     ///
     /// Returns an error if the snapshot interval is zero or the Greeks convention parameter
     /// is invalid.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the subscription configuration"
+    )]
     fn subscribe_option_chain(
         &mut self,
         series_id: OptionSeriesId,
         strike_range: StrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: OptionChainLegSource,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Params>,
     ) -> anyhow::Result<()>
     where
@@ -2272,6 +2314,8 @@ pub trait DataActor {
             strike_range,
             snapshot_interval_ms,
             client_id,
+            leg_source,
+            atm_reference,
             params,
         )
     }
@@ -3176,6 +3220,9 @@ pub trait DataActor {
 
     /// Request historical [`Bar`] data for the given `bar_types`.
     ///
+    /// With `update_subscriptions` set in `params`, live bars of the requested time bar types wait
+    /// until the request completes and then follow its completion hook.
+    ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
@@ -3247,7 +3294,8 @@ pub trait DataActor {
     /// disposal, fault, or [`Component::release_subscriptions`].
     /// Groups can contain other groups and can share children.
     ///
-    /// A group of completed requests can notify before this method returns. Groups created in
+    /// A group of completed requests can notify before this method returns. While held warmup
+    /// bars await a queued replay, it notifies after that replay instead. Groups created in
     /// a response hook notify after that hook returns, in readiness order. Groups made ready by
     /// the same child notify in registration order. Hook errors are logged and do not block groups.
     /// Supply a previously stored `request_id` to correlate completion that occurs before return.
@@ -3352,6 +3400,7 @@ where
         let core = self.core_mut();
         core.state = core.state.transition(&trigger)?;
         advance_lifecycle(address);
+        core.bar_warmup.advance_lifecycle();
 
         #[cfg(feature = "python")]
         if core.state == ComponentState::Disposed {
@@ -3429,7 +3478,6 @@ where
 
 /// Core functionality for all actors.
 #[derive(Clone)]
-#[allow(dead_code, reason = "TODO: Under development (signal_classes)")]
 pub struct DataActorCore {
     /// The actor identifier.
     pub actor_id: ActorId,
@@ -3456,7 +3504,7 @@ pub struct DataActorCore {
     indicators: Indicators,
     warning_events: AHashSet<String>, // TODO: TBD
     requests: RefCell<RequestLifecycle>,
-    signal_classes: AHashMap<String, String>,
+    bar_warmup: BarWarmupBuffer,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
     #[cfg(feature = "defi")]
@@ -4408,7 +4456,7 @@ impl DataActorCore {
             indicators: Indicators::default(),
             warning_events: AHashSet::new(),
             requests: RefCell::new(RequestLifecycle::default()),
-            signal_classes: AHashMap::new(),
+            bar_warmup: BarWarmupBuffer::default(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -4518,7 +4566,7 @@ impl DataActorCore {
     }
 
     pub(crate) fn handle_indicators_for_bars(&self, bars: &[Bar]) -> anyhow::Result<()> {
-        self.indicators.handle_bars(bars)
+        self.bar_warmup.handle_history(&self.indicators, bars)
     }
 
     /// Returns the memory address of this instance as a hexadecimal string.
@@ -4697,18 +4745,6 @@ impl DataActorCore {
             .into_unsubscribe(UUID4::new(), self.timestamp_ns())
             .unwrap_or(fallback);
         self.send_data_cmd(command);
-    }
-
-    #[allow(dead_code)]
-    fn send_data_req(&self, request: &RequestCommand) {
-        if self.config.log_commands {
-            log::info!("{REQ}{SEND} {request:?}");
-        }
-
-        // For now, simplified approach - data requests without dynamic handlers
-        // TODO: Implement proper dynamic dispatch for response handlers
-        let endpoint = MessagingSwitchboard::data_engine_queue_execute();
-        msgbus::send_any(endpoint, request.as_any());
     }
 
     /// Sends a shutdown command to the system with an optional reason.
@@ -5811,11 +5847,13 @@ impl DataActorCore {
         strike_range: StrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: OptionChainLegSource,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Params>,
     ) -> anyhow::Result<()> {
         self.check_registered();
 
-        let subscribe = SubscribeOptionChain::new(
+        let mut subscribe = SubscribeOptionChain::new(
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -5825,6 +5863,9 @@ impl DataActorCore {
             Some(series_id.venue),
             params,
         )?;
+
+        subscribe.leg_source = leg_source;
+        subscribe.atm_reference = atm_reference;
 
         if self.add_option_chain_subscription(topic, handler, subscribe.clone()) {
             self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::OptionChain(
@@ -6255,6 +6296,10 @@ impl DataActorCore {
         self.check_registered();
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        // A composite bar type receives the bars of its standard bar type
+        for bar_type in &bar_types {
+            self.bar_warmup.drop_held(bar_type.standard());
+        }
         let retained = bar_types
             .into_iter()
             .filter_map(|bar_type| self.remove_bar_subscription(bar_type))
@@ -6833,6 +6878,15 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+        let update_subscriptions = params
+            .as_ref()
+            .and_then(|params| params.get_bool("update_subscriptions"))
+            .unwrap_or(false);
+        let held_bar_types: Vec<_> = bar_types
+            .iter()
+            .copied()
+            .filter(|bar_type| update_subscriptions && bar_type.spec().is_time_aggregated())
+            .collect();
 
         let command = RequestCommand::Bars(RequestBars {
             bar_types,
@@ -6845,7 +6899,17 @@ impl DataActorCore {
             params,
         });
 
+        if !held_bar_types.is_empty()
+            && let Some(client_id) = client_id
+            && self.cache_ref().is_external_data_client(&client_id)
+        {
+            anyhow::bail!(
+                "Bar warmup requires historical data, external client {client_id} only streams live data"
+            );
+        }
+        self.bar_warmup.check_open(&held_bar_types)?;
         self.register_request_handler(command.request_id(), handler)?;
+        self.bar_warmup.open(request_id, held_bar_types);
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -6932,6 +6996,9 @@ impl DataActorCore {
     }
 
     pub(crate) fn begin_response(&self, request_id: &UUID4) -> Option<ResponseScope> {
+        if self.bar_warmup.defers_failure(request_id) {
+            return None;
+        }
         self.requests.borrow().begin(request_id)
     }
 
@@ -6945,20 +7012,56 @@ impl DataActorCore {
         response: &DataResponseEnvelope,
         scope: &ResponseScope,
     ) -> bool {
-        self.requests.borrow_mut().complete(response, scope)
+        if response.completed() && self.bar_warmup.defers_failure(response.correlation_id()) {
+            return false;
+        }
+
+        if !self.requests.borrow_mut().complete(response, scope) {
+            return false;
+        }
+
+        self.bar_warmup.complete(response);
+        true
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn bar_warmup(&self) -> &BarWarmupBuffer {
+        &self.bar_warmup
+    }
+
+    // Ready groups wait for the queued replay of the bars that completed requests released
     pub(crate) fn next_group_response(
         &self,
     ) -> Option<(
         DataResponseEnvelope,
         Option<TypedHandler<DataResponseEnvelope>>,
     )> {
+        if self.bar_warmup.replay_queued() {
+            return None;
+        }
         self.requests.borrow_mut().next_group_response()
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn groups_await_replay(&self) -> bool {
+        self.bar_warmup.replay_queued() && self.requests.borrow().has_ready_groups()
+    }
+
+    // Returns whether groups that await the last queued replay need a group step behind it
+    #[cfg(feature = "python")]
+    pub(crate) fn claim_group_step(&self) -> bool {
+        let Some(registration) = registration_identity(&self.actor_id.inner()) else {
+            return false;
+        };
+        let replayed_through = self.bar_warmup.replayed_through();
+        self.requests
+            .borrow_mut()
+            .claim_group_step(replayed_through, registration)
     }
 
     // Returns the handlers of the cleared requests, whose destruction can run author code
     fn clear_pending_requests(&self) -> Vec<TypedHandler<DataResponseEnvelope>> {
+        self.bar_warmup.clear();
         let (ids, mut handlers) = self.requests.borrow_mut().clear();
         let bus = get_message_bus();
         let mut bus = bus.borrow_mut();
@@ -7108,10 +7211,64 @@ where
     T::queue(actor_id, event, handler)
 }
 
-// Clears the stale flag when the handler returns or unwinds
-struct StaleDelivery<'a, T: DataActorNative>(&'a mut T);
+/// Queues the bars released by completed `update_subscriptions` requests under queued delivery.
+/// Each replayed bar counts as one callback delivery.
+///
+/// Synchronous delivery replays them in [`handle_released_bars`].
+pub(crate) fn queue_released_bars<T>(actor: &T)
+where
+    T: DataActor + DataActorNative + Component + Debug + 'static,
+{
+    if !queued() {
+        return;
+    }
+    let actor_id = actor.core().actor_id().inner();
 
-impl<T: DataActorNative> Drop for StaleDelivery<'_, T> {
+    if let Some(replay) = actor.core().bar_warmup.queue_replay() {
+        T::queue(actor_id, &replay, handle_released_bar::<T>);
+    }
+}
+
+// Delivers a replayed bar while it is still the next bar to replay, then the groups that waited
+// for the replay once it ends
+fn handle_released_bar<T>(actor: &mut T, replay: &BarReplay)
+where
+    T: DataActor + DataActorNative + Component + ?Sized,
+{
+    if let Some((bar, current)) = actor.core().bar_warmup.begin_replay(replay) {
+        let stale = actor.core().stale_delivery;
+        if !current {
+            actor.core_mut().stale_delivery = true;
+        }
+        actor.handle_bar(&bar);
+        actor.core().bar_warmup.finish_replay(replay);
+
+        // The groups below see the staleness of this callback, not of the bar
+        actor.core_mut().stale_delivery = stale;
+    }
+
+    actor.drain_request_groups();
+}
+
+/// Delivers to `actor` the live bars its completed `update_subscriptions` requests released
+/// that have no replay queued.
+///
+/// A bar that arrived before the actor's last lifecycle transition skips author hooks, like a
+/// queued delivery admitted before it.
+pub(crate) fn handle_released_bars<T>(actor: &mut T)
+where
+    T: DataActor + DataActorNative + Component + ?Sized,
+{
+    while let Some((bar, current, _replay)) = actor.core().bar_warmup.next_released() {
+        actor.core_mut().stale_delivery = !current;
+        StaleDelivery(&mut *actor).0.handle_bar(&bar);
+    }
+}
+
+// Clears the stale flag when the handler returns or unwinds
+struct StaleDelivery<'a, T: DataActorNative + ?Sized>(&'a mut T);
+
+impl<T: DataActorNative + ?Sized> Drop for StaleDelivery<'_, T> {
     fn drop(&mut self) {
         self.0.core_mut().stale_delivery = false;
     }

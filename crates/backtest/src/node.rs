@@ -15,9 +15,14 @@
 
 //! Provides a [`BacktestNode`] that orchestrates catalog-driven backtests.
 
-use std::{fmt::Debug, iter::Peekable, mem};
+use std::{
+    fmt::Debug,
+    iter::{Peekable, once},
+    mem,
+};
 
 use ahash::AHashMap;
+use indexmap::{IndexMap, map::Entry};
 use nautilus_common::logging::logger::InheritedLoggingThread;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_data::replay::{DataIterator, ReplayBatch, ReplayPoll, ReplaySource};
@@ -25,6 +30,7 @@ use nautilus_model::{
     data::{Data, DataBatch, HasTsInit, NautilusDataType, OrderBookDelta, OrderBookDeltas},
     enums::{BookType, RecordFlag},
     identifiers::InstrumentId,
+    instruments::{Instrument, InstrumentAny},
 };
 use nautilus_persistence::{
     backend::default_catalog_factories,
@@ -36,7 +42,7 @@ use nautilus_persistence::{
 
 use crate::{
     config::{BacktestDataConfig, BacktestRunConfig},
-    engine::BacktestEngine,
+    engine::{BacktestEngine, ReplayDataMetadata},
     result::BacktestResult,
 };
 
@@ -55,7 +61,7 @@ use crate::{
 pub struct BacktestNode {
     configs: Vec<BacktestRunConfig>,
     catalog_factories: CatalogFactoryRegistry,
-    engines: AHashMap<String, BacktestEngine>,
+    engines: AHashMap<String, BuiltRun>,
     disposed: bool,
 }
 
@@ -135,19 +141,19 @@ impl BacktestNode {
     /// Returns a mutable reference to the engine for the given run config ID.
     #[must_use]
     pub fn get_engine_mut(&mut self, id: &str) -> Option<&mut BacktestEngine> {
-        self.engines.get_mut(id)
+        self.engines.get_mut(id).map(|run| &mut run.engine)
     }
 
     /// Returns a reference to the engine for the given run config ID.
     #[must_use]
     pub fn get_engine(&self, id: &str) -> Option<&BacktestEngine> {
-        self.engines.get(id)
+        self.engines.get(id).map(|run| &run.engine)
     }
 
     /// Returns all created backtest engines.
     #[must_use]
     pub fn get_engines(&self) -> Vec<&BacktestEngine> {
-        self.engines.values().collect()
+        self.engines.values().map(|run| &run.engine).collect()
     }
 
     /// Runs all configured backtests and returns results.
@@ -180,35 +186,43 @@ impl BacktestNode {
         let mut results = Vec::new();
 
         for config in &self.configs {
-            let Some(engine) = self.engines.get_mut(config.id()) else {
+            let Some(run) = self.engines.get_mut(config.id()) else {
                 continue;
             };
 
+            let data_checkpoint = (config.raise_exception() && run.engine.run_id().is_none())
+                .then(|| run.engine.checkpoint_replay_data());
             let run_result = match config.chunk_size() {
-                None => run_oneshot(engine, config, &self.catalog_factories),
-                Some(chunk_size) => {
-                    run_streaming(engine, config, chunk_size, &self.catalog_factories)
-                }
+                None => run_oneshot(run, config, &self.catalog_factories),
+                Some(chunk_size) => run_streaming(run, config, chunk_size, &self.catalog_factories),
             };
 
-            match run_result.and_then(|()| engine.try_get_result()) {
+            match run_result.and_then(|()| run.engine.try_get_result()) {
                 Ok(result) => results.push(result),
                 Err(e) => {
+                    run.rollback_startup(data_checkpoint)
+                        .map_err(|rollback_error| {
+                            rollback_error.context(format!(
+                                "Failed to restore catalog instruments after {e:#}"
+                            ))
+                        })?;
+
                     if config.raise_exception() {
                         return Err(e);
                     }
 
                     log::error!("Error running backtest '{}': {e:#}", config.id());
-                    engine.clear_data();
+                    run.engine.clear_data();
                     continue;
                 }
             }
 
             if config.dispose_on_completion() {
-                engine.dispose();
+                run.engine.dispose();
+                run.pending_instruments.clear();
                 self.disposed = true;
             } else {
-                engine.clear_data();
+                run.engine.clear_data();
             }
         }
 
@@ -234,7 +248,13 @@ impl BacktestNode {
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
     ) -> anyhow::Result<Vec<Data>> {
-        load_data(config, start, end, &default_catalog_factories())
+        load_data(
+            config,
+            start,
+            end,
+            &default_catalog_factories(),
+            QueryMode::Standalone,
+        )
     }
 
     /// Disposes all engines and releases resources.
@@ -243,8 +263,8 @@ impl BacktestNode {
     pub fn dispose(&mut self) {
         self.disposed = true;
 
-        for engine in self.engines.values_mut() {
-            engine.dispose();
+        for run in self.engines.values_mut() {
+            run.engine.dispose();
         }
         self.engines.clear();
     }
@@ -317,10 +337,92 @@ impl Debug for BacktestNodeBuilder {
     }
 }
 
+#[derive(Debug)]
+struct BuiltRun {
+    engine: BacktestEngine,
+    pending_instruments: Vec<InstrumentVersions>,
+}
+
+impl BuiltRun {
+    fn register_pending_instruments(&mut self, start: Option<UnixNanos>) -> anyhow::Result<()> {
+        if self.pending_instruments.is_empty() || self.engine.run_id().is_some() {
+            return Ok(());
+        }
+
+        let start = self.engine.replay_start(start);
+        let instruments = self
+            .pending_instruments
+            .iter()
+            .flat_map(|versions| versions.starting_definitions(Some(start)));
+
+        self.engine.add_starting_instruments(instruments)
+    }
+
+    fn rollback_startup(
+        &mut self,
+        data_checkpoint: Option<ReplayDataMetadata>,
+    ) -> anyhow::Result<()> {
+        if self.engine.run_id().is_some() {
+            return Ok(());
+        }
+
+        if let Some(checkpoint) = data_checkpoint {
+            self.engine.restore_replay_data(checkpoint);
+        }
+
+        if !self.pending_instruments.is_empty() {
+            self.engine.rollback_catalog_startup()?;
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct InstrumentVersions {
+    first: InstrumentAny,
+    others: Vec<InstrumentAny>,
+}
+
+impl InstrumentVersions {
+    fn depends_on_start(&self) -> bool {
+        self.others
+            .iter()
+            .any(|candidate| HasTsInit::ts_init(candidate) != HasTsInit::ts_init(&self.first))
+            && self
+                .others
+                .iter()
+                .any(|candidate| !self.first.same_definition(candidate))
+    }
+
+    fn starting_definitions(
+        &self,
+        start: Option<UnixNanos>,
+    ) -> impl Iterator<Item = &InstrumentAny> {
+        let selected = start.map_or(&self.first, |start| self.starting_at(start));
+        let ts_init = HasTsInit::ts_init(selected);
+        once(&self.first)
+            .chain(&self.others)
+            .filter(move |candidate| HasTsInit::ts_init(*candidate) == ts_init)
+    }
+
+    fn starting_at(&self, start: UnixNanos) -> &InstrumentAny {
+        self.others.iter().fold(&self.first, |current, candidate| {
+            let priority = |ts: UnixNanos| (ts > start, ts.as_u64().abs_diff(start.as_u64()));
+
+            if priority(HasTsInit::ts_init(candidate)) < priority(HasTsInit::ts_init(current)) {
+                candidate
+            } else {
+                current
+            }
+        })
+    }
+}
+
 fn build_engine(
     config: &BacktestRunConfig,
     catalog_factories: &CatalogFactoryRegistry,
-) -> anyhow::Result<BacktestEngine> {
+) -> anyhow::Result<BuiltRun> {
     let engine_config = config.engine().clone();
     let mut engine = BacktestEngine::new(engine_config)?;
 
@@ -329,41 +431,70 @@ fn build_engine(
         engine.add_venue(sim_config)?;
     }
 
-    add_catalog_instruments(&mut engine, config.data(), catalog_factories)?;
-    Ok(engine)
-}
+    let mut definitions = IndexMap::new();
 
-fn add_catalog_instruments(
-    engine: &mut BacktestEngine,
-    configs: &[BacktestDataConfig],
-    catalog_factories: &CatalogFactoryRegistry,
-) -> anyhow::Result<()> {
-    for data_config in configs {
-        let mut catalog = create_catalog(data_config, catalog_factories)?;
-        let instr_ids: Vec<InstrumentId> = data_config.get_instrument_ids()?;
-        let filter: Option<Vec<String>> = if instr_ids.is_empty() {
-            None
-        } else {
-            Some(instr_ids.iter().map(ToString::to_string).collect())
-        };
-
-        let instruments =
-            catalog.instruments(&CatalogInstrumentQuery::new().with_instrument_ids(filter))?;
-
-        if !instr_ids.is_empty() && instruments.is_empty() {
-            let ids: Vec<String> = instr_ids.iter().map(ToString::to_string).collect();
-            anyhow::bail!(
-                "No instruments found in catalog for requested IDs: [{}]",
-                ids.join(", ")
-            );
-        }
-
-        for instrument in instruments {
-            engine.add_instrument(&instrument)?;
+    for data_config in config.data() {
+        for instrument in load_catalog_instruments(data_config, catalog_factories)? {
+            match definitions.entry(instrument.id()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(InstrumentVersions {
+                        first: instrument,
+                        others: Vec::new(),
+                    });
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().others.push(instrument),
+            }
         }
     }
 
-    Ok(())
+    let mut pending_instruments = Vec::new();
+    let start = config.start();
+    for versions in definitions.into_values() {
+        if start.is_none() && versions.depends_on_start() {
+            // Expose a definition for setup before registering the definitively selected one
+            let provisional = versions.starting_at(UnixNanos::default());
+            engine
+                .kernel()
+                .cache()
+                .borrow_mut()
+                .add_instrument(provisional.clone())?;
+            pending_instruments.push(versions);
+        } else {
+            versions
+                .starting_definitions(start)
+                .try_for_each(|instrument| engine.add_instrument(instrument))?;
+        }
+    }
+
+    Ok(BuiltRun {
+        engine,
+        pending_instruments,
+    })
+}
+
+fn load_catalog_instruments(
+    config: &BacktestDataConfig,
+    catalog_factories: &CatalogFactoryRegistry,
+) -> anyhow::Result<Vec<InstrumentAny>> {
+    let mut catalog = create_catalog(config, catalog_factories)?;
+    let ids: Vec<_> = config
+        .get_instrument_ids()?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let query = CatalogInstrumentQuery::new().with_instrument_ids((!ids.is_empty()).then_some(ids));
+    let instruments = catalog.instruments(&query)?;
+
+    if let Some(ids) = query.instrument_ids
+        && instruments.is_empty()
+    {
+        anyhow::bail!(
+            "No instruments found in catalog for requested IDs: [{}]",
+            ids.join(", ")
+        );
+    }
+
+    Ok(instruments)
 }
 
 fn validate_configs(configs: &[BacktestRunConfig]) -> anyhow::Result<()> {
@@ -448,21 +579,31 @@ fn validate_venue_data(config: &BacktestRunConfig) -> anyhow::Result<()> {
 }
 
 fn run_oneshot(
-    engine: &mut BacktestEngine,
+    run: &mut BuiltRun,
     config: &BacktestRunConfig,
     catalog_factories: &CatalogFactoryRegistry,
 ) -> anyhow::Result<()> {
     for data_config in config.data() {
-        let data = load_data(data_config, config.start(), config.end(), catalog_factories)?;
+        let data = load_data(
+            data_config,
+            config.start(),
+            config.end(),
+            catalog_factories,
+            QueryMode::Replay,
+        )?;
+
         if data.is_empty() {
             log::warn!("No data found for config: {:?}", data_config.data_type());
             continue;
         }
-        engine.add_data(data, data_config.client_id(), false, false)?;
+
+        run.engine
+            .add_data(data, data_config.client_id(), false, false)?;
     }
 
-    engine.sort_data();
-    engine.run(
+    run.register_pending_instruments(config.start())?;
+    run.engine.sort_data();
+    run.engine.run(
         config.start(),
         config.end(),
         Some(config.id().to_string()),
@@ -471,7 +612,7 @@ fn run_oneshot(
 }
 
 fn run_streaming(
-    engine: &mut BacktestEngine,
+    run: &mut BuiltRun,
     config: &BacktestRunConfig,
     chunk_size: usize,
     catalog_factories: &CatalogFactoryRegistry,
@@ -484,24 +625,24 @@ fn run_streaming(
         .map(|config| create_catalog(config, catalog_factories))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut streams = Vec::with_capacity(catalogs.len());
+    let (start, end) = (config.start(), config.end());
 
     for (index, (catalog, data_config)) in catalogs.iter_mut().zip(data_configs).enumerate() {
-        let result: Box<dyn Iterator<Item = anyhow::Result<ReplayBatch>>> = if data_config
-            .batch_deltas()
-            && *data_config.data_type() == NautilusDataType::OrderBookDelta
-        {
-            let rows = dispatch_query(catalog, data_config, config.start(), config.end())?;
+        let result: Box<dyn Iterator<Item = anyhow::Result<ReplayBatch>>> =
+            if batches_book_deltas(data_config) {
+                let rows = dispatch_query(catalog, data_config, start, end, QueryMode::Replay)?;
 
-            Box::new(rows.map(|item| {
-                item.map(|data| match data {
-                    Data::BookDeltas(deltas) => ReplayBatch::from_book_deltas(deltas),
-                    _ => unreachable!("delta query yields assembled book events"),
-                })
-            }))
-        } else {
-            let batches = dispatch_batch_query(catalog, data_config, config.start(), config.end())?;
-            Box::new(batches.map(|item| item.map(ReplayBatch::Typed)))
-        };
+                Box::new(rows.map(|item| {
+                    item.map(|data| match data {
+                        Data::BookDeltas(deltas) => ReplayBatch::from_book_deltas(deltas),
+                        _ => unreachable!("delta query yields assembled book events"),
+                    })
+                }))
+            } else {
+                let batches =
+                    dispatch_batch_query(catalog, data_config, start, end, QueryMode::Replay)?;
+                Box::new(batches.map(|item| item.map(ReplayBatch::Typed)))
+            };
 
         let mut stream = result.peekable();
 
@@ -518,12 +659,7 @@ fn run_streaming(
         }
     }
 
-    stream_chunks(
-        engine,
-        config,
-        merge_streams(streams)?.peekable(),
-        chunk_size,
-    )
+    stream_chunks(run, config, merge_streams(streams)?.peekable(), chunk_size)
 }
 
 fn merge_streams<I: Iterator<Item = anyhow::Result<ReplayBatch>> + 'static>(
@@ -572,50 +708,67 @@ impl<I: Iterator<Item = anyhow::Result<ReplayBatch>>> ReplaySource for BatchSour
 // Each chunk contains up to `chunk_size` events, extended to include all
 // events sharing the boundary timestamp so timers flush correctly.
 fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
-    engine: &mut BacktestEngine,
+    run: &mut BuiltRun,
     config: &BacktestRunConfig,
     mut iter: Peekable<I>,
     chunk_size: usize,
 ) -> anyhow::Result<()> {
-    if iter.peek().is_none() {
-        return engine.end();
-    }
-
     let mut next_start = config.start();
     let mut started = false;
+    let mut preloaded = run
+        .engine
+        .has_replay_data()
+        .then(|| run.engine.checkpoint_replay_data());
 
     loop {
-        let chunk = take_aligned_chunk(&mut iter, chunk_size)
-            .map_err(|e| end_after_load_failure(engine, started, e))?;
+        let end = if iter.peek().is_some() {
+            let chunk = take_aligned_chunk(&mut iter, chunk_size)
+                .map_err(|e| end_after_load_failure(&mut run.engine, started, e))?;
 
-        if chunk.is_empty() {
-            break;
-        }
+            let end = if iter.peek().is_none() {
+                config.end()
+            } else {
+                chunk.last().map(HasTsInit::ts_init)
+            };
 
-        let is_last = iter.peek().is_none();
-        let end = if is_last {
+            run.engine
+                .add_data(chunk, None, false, true)
+                .map_err(|e| end_after_load_failure(&mut run.engine, started, e))?;
+            end
+        } else if !started && run.engine.has_replay_data() {
+            run.engine.sort_data();
             config.end()
         } else {
-            chunk.last().map(HasTsInit::ts_init)
+            break;
         };
 
-        engine
-            .add_data(chunk, None, false, true)
-            .map_err(|e| end_after_load_failure(engine, started, e))?;
+        if !started {
+            run.register_pending_instruments(next_start)?;
+        }
+
+        let engine = &mut run.engine;
         if let Err(e) = engine.run(next_start, end, Some(config.id().to_string()), true) {
-            if engine.catalog_read_timed_out() {
-                engine.clear_data();
+            match engine.run_id() {
+                _ if engine.catalog_read_timed_out() => engine.clear_data(),
+                Some(_) => engine.clear_replayed_chunk(&mut preloaded),
+                None => {}
             }
 
             return Err(e);
         }
 
-        engine.clear_data();
+        let shutdown = engine.kernel().is_shutdown_requested();
+        if shutdown || iter.peek().is_none() {
+            engine.clear_data();
+        } else {
+            engine.clear_replayed_chunk(&mut preloaded);
+        }
+
         started = true;
 
         // A shutdown request during the chunk already triggered end() inside
         // engine.run(); stop loading further chunks so later data is not processed
-        if engine.kernel().is_shutdown_requested() {
+        if shutdown {
             return Ok(());
         }
 
@@ -624,7 +777,7 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
         next_start = end;
     }
 
-    engine.end()
+    run.engine.end()
 }
 
 // Ends an engine that earlier chunks started, so a failure to load later data still stops the
@@ -685,9 +838,10 @@ fn load_data(
     run_start: Option<UnixNanos>,
     run_end: Option<UnixNanos>,
     catalog_factories: &CatalogFactoryRegistry,
+    mode: QueryMode,
 ) -> anyhow::Result<Vec<Data>> {
     let mut catalog = create_catalog(config, catalog_factories)?;
-    let result = dispatch_query(&mut catalog, config, run_start, run_end)?;
+    let result = dispatch_query(&mut catalog, config, run_start, run_end, mode)?;
     result.collect::<Result<Vec<_>, _>>()
 }
 
@@ -696,8 +850,9 @@ fn dispatch_query(
     config: &BacktestDataConfig,
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
+    mode: QueryMode,
 ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<Data>>>> {
-    let batches = dispatch_batch_query(catalog, config, start, end)?;
+    let batches = dispatch_batch_query(catalog, config, start, end, mode)?;
 
     let rows = batches
         .map(|batch| batch.map(|batch| batch.to_data_vec_for_compat()))
@@ -706,11 +861,17 @@ fn dispatch_query(
             Err(e) => vec![Err(e)],
         });
 
-    if config.batch_deltas() && *config.data_type() == NautilusDataType::OrderBookDelta {
+    if batches_book_deltas(config) {
         return Ok(Box::new(BookDeltasBatcher::new(rows)));
     }
 
     Ok(Box::new(rows))
+}
+
+#[derive(Clone, Copy)]
+enum QueryMode {
+    Standalone,
+    Replay,
 }
 
 fn dispatch_batch_query(
@@ -718,6 +879,7 @@ fn dispatch_batch_query(
     config: &BacktestDataConfig,
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
+    mode: QueryMode,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<DataBatch>> + use<>> {
     catalog.reset_session();
     let mut query = CatalogQuery::new(config.data_type().clone())
@@ -728,14 +890,17 @@ fn dispatch_batch_query(
         )
         .with_where_clause(config.filter_expr().map(str::to_string));
 
-    let params = Params::new(
-        [(
-            "optimize_file_loading".to_string(),
-            config.optimize_file_loading().into(),
-        )]
-        .into(),
-    );
-    query.params = Some(params);
+    let mut params = IndexMap::from([(
+        "optimize_file_loading".to_string(),
+        config.optimize_file_loading().into(),
+    )]);
+
+    if matches!(mode, QueryMode::Replay) && *config.data_type() == NautilusDataType::Instrument {
+        // Instrument queries can otherwise return a definition from before the range
+        params.insert("only_last".to_string(), false.into());
+    }
+
+    query.params = Some(Params::new(params));
     let mut session = catalog.query_batch_session(&query, None)?;
     let mut failed = false;
     Ok(std::iter::from_fn(move || {
@@ -754,6 +919,10 @@ fn dispatch_batch_query(
             }
         }
     }))
+}
+
+fn batches_book_deltas(config: &BacktestDataConfig) -> bool {
+    config.batch_deltas() && *config.data_type() == NautilusDataType::OrderBookDelta
 }
 
 fn max_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
@@ -1566,7 +1735,9 @@ mod tests {
                 .data(Vec::new())
                 .build()
                 .unwrap();
-            let mut engine = build_engine(&config, &default_catalog_factories()).unwrap();
+            let mut engine = build_engine(&config, &default_catalog_factories())
+                .unwrap()
+                .engine;
 
             engine.run(None, None, None, false).unwrap();
 

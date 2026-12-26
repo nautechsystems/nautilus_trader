@@ -17,8 +17,10 @@
 
 use std::{
     collections::HashMap,
+    env,
     net::SocketAddr,
     path::PathBuf,
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -2641,8 +2643,13 @@ async fn test_request_position_status_reports_fails_when_later_dex_fetch_fails()
 }
 
 #[rstest]
+#[case::reduce_only_size_decrease(true, "0")]
+#[case::ordinary_size_decrease(false, "0.05")]
 #[tokio::test]
-async fn test_request_order_status_report_open_order() {
+async fn test_request_order_status_report_open_order(
+    #[case] reduce_only: bool,
+    #[case] expected_filled_qty: &str,
+) {
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([{
         "coin": "BTC",
@@ -2657,7 +2664,7 @@ async fn test_request_order_status_report_open_order() {
         "triggerCondition": "N/A",
         "triggerPx": "0.0",
         "tif": "Alo",
-        "reduceOnly": true
+        "reduceOnly": reduce_only
     }]));
 
     let addr = start_mock_server(state).await;
@@ -2670,21 +2677,19 @@ async fn test_request_order_status_report_open_order() {
         .unwrap()
         .expect("should find open order");
 
-    // Status stays Accepted (matching bulk path) because we lack avg_px
-    // for safe PartiallyFilled reconciliation. Real fills arrive via WebSocket.
     assert_eq!(report.order_status, OrderStatus::Accepted);
     assert_eq!(report.order_type, OrderType::Limit);
     assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.quantity, Quantity::from("0.1"));
+    assert_eq!(report.filled_qty, Quantity::from(expected_filled_qty));
+    assert_eq!(report.price, Some(Price::from("95000.0")));
     assert!(report.post_only);
-    assert!(report.reduce_only);
-    assert!(report.price.is_some(), "open order retains limit price");
+    assert_eq!(report.reduce_only, reduce_only);
     assert!(
         report.trigger_price.is_none(),
         "non-conditional limit order must not carry Hyperliquid's placeholder trigger price"
     );
     assert!(report.trigger_type.is_none());
-    assert_eq!(report.filled_qty.as_f64(), 0.05);
-    assert_eq!(report.quantity.as_f64(), 0.1);
 }
 
 #[rstest]
@@ -3701,6 +3706,359 @@ async fn test_schedule_cancel_clear_without_credentials_does_not_send() {
 
     assert_eq!(message, "credentials required for exchange operations");
     assert_eq!(*state.request_count.lock().await, 0);
+}
+
+const CONSTRUCTOR_KEY: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const CONSTRUCTOR_SIGNER: &str = "0xc96aaa54e2d44c299564da76e1cd3184a2386b8d";
+const EXPLICIT_VAULT: &str = "0x1111111111111111111111111111111111111111";
+const ENV_VAULT: &str = "0x2222222222222222222222222222222222222222";
+const EXPLICIT_ACCOUNT: &str = "0x3333333333333333333333333333333333333333";
+const ENV_ACCOUNT: &str = "0x4444444444444444444444444444444444444444";
+const INVALID_VAULT: &str = "0xinvalid";
+const VAULT_QUERY_ERROR: &str = "bad request: Vault address must be 20 bytes of valid hex";
+const VAULT_ACTION_ERROR: &str =
+    "auth error: invalid credentials: bad request: Vault address must be 20 bytes of valid hex";
+const CONSTRUCTOR_TEST_CHILD: &str = "NAUTILUS_HYPERLIQUID_HTTP_CONSTRUCTOR_TEST_CHILD";
+const CONSTRUCTOR_TEST_COMPLETED: &str = "direct HTTP constructor checks completed";
+
+#[rstest]
+#[case::omitted(None, None, Some(ENV_VAULT), None, true, Ok((Some(ENV_VAULT), Some(ENV_VAULT))))]
+#[case::blank(Some(" \t"), None, Some(ENV_VAULT), None, true, Ok((Some(ENV_VAULT), Some(ENV_VAULT))))]
+#[case::explicit(Some(EXPLICIT_VAULT), None, Some(ENV_VAULT), Some(ENV_ACCOUNT), true, Ok((Some(EXPLICIT_VAULT), Some(EXPLICIT_VAULT))))]
+#[case::explicit_account(Some(" "), Some(EXPLICIT_ACCOUNT), Some(ENV_VAULT), Some(ENV_ACCOUNT), true, Ok((Some(EXPLICIT_ACCOUNT), Some(ENV_VAULT))))]
+#[case::explicit_account_and_vault(Some(EXPLICIT_VAULT), Some(EXPLICIT_ACCOUNT), Some(ENV_VAULT), Some(ENV_ACCOUNT), true, Ok((Some(EXPLICIT_ACCOUNT), Some(EXPLICIT_VAULT))))]
+#[case::env_account(Some(" "), None, Some(ENV_VAULT), Some(ENV_ACCOUNT), true, Ok((Some(ENV_ACCOUNT), Some(ENV_VAULT))))]
+#[case::unset_env(Some(" "), None, None, None, true, Ok((Some(CONSTRUCTOR_SIGNER), None)))]
+#[case::blank_env(None, None, Some(" \t"), None, true, Ok((Some(CONSTRUCTOR_SIGNER), None)))]
+#[case::invalid_explicit(
+    Some(INVALID_VAULT),
+    None,
+    Some(ENV_VAULT),
+    None,
+    true,
+    Err(VAULT_QUERY_ERROR)
+)]
+#[case::invalid_env(
+    Some(" "),
+    None,
+    Some(INVALID_VAULT),
+    None,
+    true,
+    Err(VAULT_QUERY_ERROR)
+)]
+#[case::invalid_signing_vault(
+    Some(" "),
+    Some(EXPLICIT_ACCOUNT),
+    Some(INVALID_VAULT),
+    None,
+    true,
+    Err(VAULT_ACTION_ERROR)
+)]
+#[case::public(None, None, None, None, false, Ok((None, None)))]
+#[case::public_with_account(None, Some(EXPLICIT_ACCOUNT), Some(INVALID_VAULT), None, false, Ok((Some(EXPLICIT_ACCOUNT), None)))]
+fn test_direct_http_constructor_vault(
+    #[case] explicit_vault: Option<&str>,
+    #[case] explicit_account: Option<&str>,
+    #[case] env_vault: Option<&str>,
+    #[case] env_account: Option<&str>,
+    #[case] with_key: bool,
+    #[case] expected: Result<(Option<&str>, Option<&str>), &str>,
+) {
+    let (expected_account, expected_vault, expected_error) = match expected {
+        Ok((account, vault)) => (account, vault, None),
+        Err(message) => (None, None, Some(message)),
+    };
+
+    let mut child = Command::new(env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "http::direct_http_constructor_vault_in_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CONSTRUCTOR_TEST_CHILD, "1")
+        .env_remove("HYPERLIQUID_PK")
+        .env_remove("HYPERLIQUID_TESTNET_PK")
+        .env(
+            "HYPERLIQUID_VAULT",
+            "0x5555555555555555555555555555555555555555",
+        )
+        .env_remove("no_proxy")
+        .env("NO_PROXY", "127.0.0.1");
+
+    for (name, value) in [
+        ("HYPERLIQUID_TESTNET_VAULT", env_vault),
+        ("HYPERLIQUID_ACCOUNT_ADDRESS", env_account),
+        ("TEST_CONSTRUCTOR_VAULT", explicit_vault),
+        ("TEST_CONSTRUCTOR_ACCOUNT", explicit_account),
+        ("TEST_CONSTRUCTOR_AUTH", with_key.then_some("1")),
+        ("TEST_CONSTRUCTOR_EXPECT_ACCOUNT", expected_account),
+        ("TEST_CONSTRUCTOR_EXPECT_VAULT", expected_vault),
+        ("TEST_CONSTRUCTOR_EXPECT_ERROR", expected_error),
+    ] {
+        if let Some(value) = value {
+            child.env(name, value);
+        } else {
+            child.env_remove(name);
+        }
+    }
+
+    let output = child.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(CONSTRUCTOR_TEST_COMPLETED),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[ignore = "runs only with the constructor test subprocess environment"]
+#[tokio::test]
+async fn direct_http_constructor_vault_in_child() {
+    if env::var(CONSTRUCTOR_TEST_CHILD).as_deref() != Ok("1") {
+        return;
+    }
+
+    let vault = env::var("TEST_CONSTRUCTOR_VAULT").ok();
+    let account = env::var("TEST_CONSTRUCTOR_ACCOUNT").ok();
+    let private_key = env::var_os("TEST_CONSTRUCTOR_AUTH")
+        .is_some()
+        .then_some(CONSTRUCTOR_KEY);
+    let environment = HyperliquidEnvironment::Testnet;
+
+    let clients = [
+        HyperliquidHttpClient::with_credentials(
+            private_key.map(str::to_owned),
+            vault.clone(),
+            account.as_deref(),
+            environment,
+            5,
+            None,
+        )
+        .map_err(|e| e.to_string()),
+        #[cfg(feature = "python")]
+        {
+            Python::initialize();
+            Python::attach(|py| {
+                let construct = || {
+                    let kwargs = PyDict::new(py);
+                    if let Some(key) = private_key {
+                        kwargs.set_item("private_key", key)?;
+                    }
+
+                    if let Some(address) = &vault {
+                        kwargs.set_item("vault_address", address)?;
+                    }
+
+                    if let Some(address) = &account {
+                        kwargs.set_item("account_address", address)?;
+                    }
+
+                    kwargs.set_item("environment", environment)?;
+                    kwargs.set_item("timeout_secs", 5)?;
+                    let client: Py<HyperliquidHttpClient> = py
+                        .get_type::<HyperliquidHttpClient>()
+                        .call((), Some(&kwargs))?
+                        .extract()?;
+                    Ok::<_, PyErr>(client.borrow(py).clone())
+                };
+
+                construct().map_err(|e| e.value(py).to_string())
+            })
+        },
+    ];
+
+    let expected_account = env::var("TEST_CONSTRUCTOR_EXPECT_ACCOUNT").ok();
+    let expected_vault = env::var("TEST_CONSTRUCTOR_EXPECT_VAULT").ok();
+    let expected_error = env::var("TEST_CONSTRUCTOR_EXPECT_ERROR").ok();
+    for client in clients {
+        if let Some(error) = &expected_error {
+            assert_eq!(&client.unwrap_err(), error);
+        } else {
+            assert_direct_http_constructor_routes(
+                client.unwrap(),
+                private_key,
+                expected_account.as_deref(),
+                expected_vault.as_deref(),
+            )
+            .await;
+        }
+    }
+
+    println!("{CONSTRUCTOR_TEST_COMPLETED}");
+}
+
+async fn assert_direct_http_constructor_routes(
+    mut client: HyperliquidHttpClient,
+    private_key: Option<&str>,
+    expected_account: Option<&str>,
+    expected_vault: Option<&str>,
+) {
+    let fixture = load_json("schedule_cancel.json");
+    let state = TestServerState::default();
+    *state.exchange_response.lock().await = Some(fixture["success"].clone());
+    let addr = start_mock_server(state.clone()).await;
+    client.set_base_info_url(format!("http://{addr}/info"));
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+
+    let query_account = match expected_account {
+        Some(address) => {
+            let selected = client.get_account_address().unwrap();
+            assert_eq!(selected, address);
+            selected
+        }
+        None => {
+            let error = client.get_account_address().unwrap_err();
+            assert_eq!(error.to_string(), "auth error: No signer configured");
+            EXPLICIT_ACCOUNT.to_string()
+        }
+    };
+
+    assert_eq!(
+        client.info_open_orders(&query_account).await.unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        state.last_request_body.lock().await.as_ref().unwrap(),
+        &json!({"type": "openOrders", "user": expected_account.unwrap_or(EXPLICIT_ACCOUNT)}),
+    );
+
+    let result = client.schedule_cancel(None).await;
+
+    let Some(private_key) = private_key else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "auth error: credentials required for exchange operations"
+        );
+        assert_eq!(*state.request_count.lock().await, 1);
+        return;
+    };
+
+    result.unwrap();
+    let request = state.last_request_body.lock().await.clone().unwrap();
+    let action = &fixture["cases"][2];
+    let expected_action: Value = serde_json::from_str(action["json"].as_str().unwrap()).unwrap();
+    let nonce = request["nonce"].as_u64().unwrap();
+    let signer = HyperliquidEip712Signer::new(&EvmPrivateKey::new(private_key).unwrap()).unwrap();
+
+    let signature = signer
+        .sign(&SignRequest {
+            action: None,
+            action_bytes: Some(hex::decode(action["msgpack"].as_str().unwrap()).unwrap()),
+            time_nonce: TimeNonce::from_millis(i128::from(nonce)),
+            action_type: HyperliquidActionType::L1,
+            is_testnet: true,
+            vault_address: expected_vault.map(|address| VaultAddress::parse(address).unwrap()),
+            expires_after: None,
+        })
+        .unwrap()
+        .signature;
+
+    assert_eq!(request["action"], expected_action);
+    assert_eq!(request["signature"], json!(signature));
+    assert_eq!(
+        request.get("vaultAddress"),
+        expected_vault.map(Value::from).as_ref()
+    );
+    assert_eq!(*state.request_count.lock().await, 2);
+}
+
+#[cfg(feature = "python")]
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_submit_order_reports_normalized_hip3_limit_price() {
+    use nautilus_hyperliquid::http::parse::{create_instrument_from_def, parse_perp_instruments};
+    use nautilus_model::reports::OrderStatusReport;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        CONSTRUCTOR_KEY,
+        None,
+        HyperliquidEnvironment::Testnet,
+        5,
+        None,
+    )
+    .unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+    let account_id = AccountId::new("HYPERLIQUID-001");
+    client.set_account_id(account_id);
+
+    let meta: PerpMeta = serde_json::from_value(json!({
+        "universe": [{"name": "xyz:LOW", "szDecimals": 2, "maxLeverage": 10}],
+    }))
+    .unwrap();
+    let definitions = parse_perp_instruments(&meta, 110_000).unwrap();
+    let instrument = create_instrument_from_def(&definitions[0], UnixNanos::default()).unwrap();
+    client.cache_instrument(&instrument);
+
+    let instrument_id = InstrumentId::from("xyz:LOW-USD-PERP.HYPERLIQUID");
+    let client_order_id = ClientOrderId::new("O-PYTHON-HIP3-SUBMIT");
+    let cloid = client
+        .get_or_generate_client_order_id_cloid(client_order_id)
+        .to_hex();
+    let quantity = Quantity::from("1000.00");
+    Python::initialize();
+
+    let report: OrderStatusReport = Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item(
+                "args",
+                (
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    quantity,
+                    TimeInForce::Gtc,
+                    Price::from("0.01234"),
+                ),
+            )
+            .unwrap();
+        py.run(
+            c"import asyncio
+async def submit():
+    return await client.submit_order(*args, post_only=True)
+report = asyncio.run(submit())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        globals
+            .get_item("report")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    });
+
+    let request = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(
+        request["action"],
+        json!({
+            "type": "order",
+            "grouping": "na",
+            "orders": [{
+                "a": 110_000, "b": true, "p": "0.0123", "s": "1000", "r": false,
+                "t": {"limit": {"tif": "Alo"}}, "c": cloid
+            }]
+        })
+    );
+    assert_eq!(report.account_id, account_id);
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, VenueOrderId::new("12345"));
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.order_type, OrderType::Limit);
+    assert_eq!(report.price, Some(Price::from("0.0123")));
+    assert_eq!(report.trigger_price, None);
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, Quantity::zero(2));
 }
 
 #[cfg(feature = "python")]

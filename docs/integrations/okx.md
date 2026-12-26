@@ -62,6 +62,13 @@ keeps position sizing aligned with OKX contract size and value.
 :::
 
 :::info
+For **spot and margin**, `max_quantity` uses OKX's base-currency limit for limit orders (`maxLmtSz`).
+OKX reports the market-order size limit (`maxMktSz`) in USDT. If `maxLmtSz` is missing or contains a
+valid size beyond NautilusTrader's quantity range or precision, the instrument loads with
+`max_quantity` unset. Malformed values fail instrument parsing.
+:::
+
+:::info
 **Price limits**: OKX exposes `initPxLmtPct`, `floatPxLmtPct`, and `maxPxLmtPct`
 on `public/instruments` for spot, margin, swap, and futures instruments. The adapter
 preserves non-empty values in the instrument `info` field as `okx_init_px_lmt_pct`,
@@ -95,6 +102,11 @@ are never republished.
 Each update first writes the data client, HTTP, and WebSocket caches. Then it publishes new or changed
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
+
+For a single-instrument request, the adapter adds the `.OKX` suffix to the returned instrument or spread
+ID and checks it against the requested ID. For event contracts, it searches the available series until it
+finds a match. If it finds only unrelated definitions, the request fails without updating the instrument
+caches.
 
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
@@ -600,7 +612,7 @@ Local reconciliation timeouts do not cancel queued commands; see
 
 OKX is consolidating USD and USDC spot books. This is a breaking venue change. Affected
 `Crypto-USD` instruments are replaced by `Crypto-USDC` instruments. See the
-[OKX changelog](https://www.okx.com/docs-v5/log_en/#upcoming-changes-okx-to-migrate-usd-spot-trading-pairs).
+[OKX changelog](https://www.okx.com/docs-v5/log_en/#2026-09-30-usd-spot-trading-pair-migration).
 
 | Event                  | Time                            |
 | ---------------------- | ------------------------------- |
@@ -706,7 +718,7 @@ OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails
 update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
 from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
 reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades) include OKX fee
+[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
 data.
 
 Supported spread order instructions:
@@ -1140,8 +1152,9 @@ The low-level Rust HTTP client exposes the venue request fields directly.
 #### Algo sizing
 
 Spot `STOP_MARKET` and `MARKET_IF_TOUCHED` buys use OKX `conditional` orders with explicit
-`tgtCcy` for `cash`, `cross`, and `isolated`. Stop buys use the stop-loss leg; touched buys use the
-take-profit leg.
+`tgtCcy` for `cash`, `cross`, and `isolated`. On net-mode swaps and futures, reduce-only stop and
+touched orders also use `conditional` unless `chase_params` is set. Stop orders use the stop-loss
+leg and touched orders use the take-profit leg.
 
 | Spot algo order                          | Base quantity                  | Quote quantity                  |
 | ---------------------------------------- | ------------------------------ | ------------------------------- |
@@ -1185,8 +1198,8 @@ The [limits on amendments after restart](#modifying-conditional-orders) also app
 `modify_order` amends pending stop and touched orders through HTTP `amend-algos`.
 
 - **Preserved terms**: Omitted prices and the trigger source stay unchanged.
-- **Full-position exits**: With `close_fraction`, stop orders amend stop-loss terms. Touched orders amend
-  take-profit terms.
+- **OKX `conditional` orders**: Amend stop orders with stop-loss fields and touched orders with
+  take-profit fields.
 - **Confirmation**: The algo stream must confirm changed terms before `OrderUpdated` is emitted.
   An acknowledgment alone does not emit an update.
 
@@ -1267,7 +1280,7 @@ untracked at dispatch time, this path does not emit strategy-owned order events 
 Upstream references:
 
 - [Order channel and `category` field](https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel)
-- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-liquidation-warning-channel)
+- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-position-risk-warning)
 - [Auto-Deleveraging mechanism](https://www.okx.com/help/okx-contract-auto-deleveraging-adl)
 - [Liquidation mechanism](https://www.okx.com/help/introduction-to-liquidation)
 
@@ -1306,8 +1319,8 @@ Conditional/algo orders (`STOP_MARKET`, `STOP_LIMIT`, `MARKET_IF_TOUCHED`,
 
 ### Pricing modes
 
-Options orders can be priced in three mutually exclusive ways. Pass the pricing mode via
-order `params`:
+Options orders can be priced in three mutually exclusive ways. For USD or IV pricing, pass the
+price in `strategy.submit_order(..., params=...)`:
 
 | Mode  | Parameter | Description                                      |
 | ----- | --------- | ------------------------------------------------ |
@@ -1315,24 +1328,34 @@ order `params`:
 | USD   | `px_usd`  | Price in USD terms.                              |
 | IV    | `px_vol`  | Price in implied volatility (1.0 = 100%).        |
 
-```python
-# Price in USD
-order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
-    order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_usd takes precedence
-    params={"px_usd": "100.5"},
-)
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`option`. Set `quantity` to a valid contract `Quantity` and `reference_price` to a positive `Price`
+in the contract's currency with at most `option.price_precision` decimal places. Nautilus uses this
+price for risk checks, so choose a value that reflects the intended option premium. The adapter
+sends only the selected price field to OKX. Set the value in `params` to your intended limit before submitting.
 
-# Price in implied volatility
+To submit an order priced in USD:
+
+```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
+    instrument_id=option.id,
     order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_vol takes precedence
-    params={"px_vol": "0.55"},
+    quantity=quantity,
+    price=reference_price,
 )
+strategy.submit_order(order, params={"px_usd": "100.5"})
+```
+
+To submit an order priced in implied volatility:
+
+```python
+order = strategy.order_factory.limit(
+    instrument_id=option.id,
+    order_side=OrderSide.BUY,
+    quantity=quantity,
+    price=reference_price,
+)
+strategy.submit_order(order, params={"px_vol": "0.55"})
 ```
 
 When modifying an order, the same `px_usd` or `px_vol` params can be passed to the modify
@@ -1459,21 +1482,23 @@ prices from YES-side prices when a strategy needs both outcomes.
 
 ### Event contract trading
 
-Pass the OKX event outcome through order `params` when submitting event contract orders:
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`event_contract`. Choose a quantity and limit price that meet its size limits, lot size, and tick
+size. This example passes `outcome` in `strategy.submit_order(..., params=...)` to submit a limit buy
+for the YES outcome:
 
 ```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-ABOVE-DAILY-261224-1600-65000.OKX"),
+    instrument_id=event_contract.id,
     order_side=OrderSide.BUY,
     quantity=Quantity.from_int(1),
-    price=Price.from_str("0.42"),
-    params={"outcome": "yes"},
+    price=Price.from_str("0.420"),
 )
-strategy.submit_order(order)
+strategy.submit_order(order, params={"outcome": "yes"})
 ```
 
-OKX requires `outcome` for `EVENTS` orders, which the adapter validates before
-sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
+OKX requires `outcome` to be `"yes"` or `"no"` for `EVENTS` orders. The adapter checks that it is
+present before sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
 omits it. Remove `speed_bump` from existing client calls and order `params`.
 
 Settlement fills arrive with OKX order category `delivery`. The adapter parses this
@@ -1587,6 +1612,14 @@ funding timestamps returned by the
 [Get Funding Rate History](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history)
 endpoint.
 
+## Delta hedge currencies
+
+The Rust method `OKXRawHttpClient::get_delta_hedge_currencies` returns OKX's public mapping of
+currencies that share an underlying asset. Set `ccy` in `GetDeltaHedgeCurrenciesParams` to select
+one currency, or leave it unset to retrieve the full mapping. For example, the `AAPL` row lists
+`XAAPL` in `hedge_ccy`. See
+[Get Delta hedge currencies](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-delta-hedge-currencies).
+
 ## Historical requests
 
 Bar, trade, and funding rate requests report whether OKX returned the whole requested window. The data
@@ -1609,11 +1642,15 @@ A truncated request fails with the reason `OKX page limit reached before the sta
 and funding rates, request the window again in smaller parts with both `start` and `end` set. An HTTP error,
 or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
 
-Instrument requests answer with a completed `DataResponseEnvelope`, and `update_catalog` writes the definitions
-the catalog does not hold yet. A failed fetch of an instrument type, family, or the spreads, or a definition that
-fails to parse, fails `request_instruments` with the reason and the definitions it could read, which skips
-write-back. The adapter stamps definitions when it fetches them, after any `end` the request can set, so leave `end`
-unset on `request_instruments`: the data engine trims a response to its window, which would drop every definition.
+The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
+option writes definitions the catalog does not hold yet. A failed fetch of an instrument type, family, or the
+spreads, or a definition that fails to parse, fails `request_instruments` with the reason and the definitions
+it could read, which skips write-back. The adapter stamps definitions when it fetches them, after any `end` the
+request can set, so leave `end` unset on `request_instruments`: the data engine trims a response to its window,
+which would drop every definition.
+
+When `request_instrument` fetches a definition excluded by `load_spreads`, `instrument_types`, or `contract_types`,
+the data client emits `DataRequestFailed` with the reason and no definition.
 
 Each data type has its own page limits:
 
@@ -1670,6 +1707,7 @@ available.
 | `/api/v5/public/time`                   | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/mark-price`             | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/funding-rate-history`   | 5               | OKX 10 requests / 2 seconds.              |
+| `/api/v5/public/delta-hedge-currencies` | 10              | OKX 20 requests / 2 seconds per IP.       |
 | `/api/v5/market/index-tickers`          | 10              | OKX 20 requests / 2 seconds.              |
 | `/api/v5/market/books`                  | 20              | OKX 40 requests / 2 seconds.              |
 | `/api/v5/market/books-rpi`              | 20              | Adapter bucket; OKX publishes 20 / 2 sec. |
@@ -1729,7 +1767,7 @@ Order operation buckets mirror OKX's published limits where available.
 | `algo-cancel`  | 1               | OKX 20 orders / 2 seconds, rounded down for full batches.  |
 
 :::info
-See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#rest-api-rate-limit).
+See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#overview-rate-limits).
 :::
 
 ## Reconciliation
@@ -1751,6 +1789,11 @@ Values above 7 days are clamped to the longest complete window across the regula
 and spread trade history endpoints used for reconciliation. This is not a limit on all archived data
 available from OKX.
 
+For `/api/v5/trade/fills` and `/api/v5/trade/fills-history`, `begin` and `end` filter by record
+generation time (`ts`). Reports from these endpoints use the execution time (`fillTime`) for
+`ts_event`, or use `ts` when `fillTime` is absent. The adapter converts either value from Unix
+milliseconds to nanoseconds. A report's `ts_event` can fall outside the requested window.
+
 Order reconciliation, including startup, does not infer executions from order status. Executions retain
 the venue trade IDs and fees provided by private updates or fill reports. Queries do not request
 additional fill history. Reconciliation accepts orders while fills are missing, including open orders at
@@ -1764,6 +1807,11 @@ Open-order checks and targeted follow-up queries request fills when a reported f
 cached quantity. Missing fills and dependent status transitions remain unresolved while venue fill reports
 are unavailable or incomplete.
 See [Fill reconciliation](../concepts/execution/reconciliation.md#fill-reconciliation).
+
+At startup, the execution client can synthesize a flat report for a `SWAP`, `FUTURES`, or `OPTION`
+position omitted from the position snapshot when all position queries complete and the client
+queried that instrument type. The instrument must appear in the account's cached open positions or
+in startup order or fill reports. A missing hedge leg must also have a venue position ID.
 
 Periodic position checks treat an absent report as flat only for configured derivative instrument types.
 Spot, margin, and spread instruments do not have complete bulk position coverage, so an absent report
@@ -1805,6 +1853,12 @@ marking reports incomplete does not restore that recovery coverage.
 OKX defines `50004` and `51149` as [unknown request outcomes](https://my.okx.com/docs-v5/en/#error-code).
 The adapter leaves these submissions unresolved. The OKX client does not enable submission retention itself;
 the default `RetainUnresolved` execution policy preserves them when reconciliation checks exhaust.
+
+An invalid or mismatched algo placement acknowledgment also leaves the submission unresolved.
+The adapter keeps the original order context so a matching private WebSocket update can resolve it.
+For a non-chase child order with uncertain ownership after an invalid acknowledgment, the adapter
+can look up the parent algo order. An inconclusive lookup leaves the child order for reconciliation
+and logs a warning.
 
 To resolve unacknowledged submissions locally after recovery exhaustion, select `ResolveLocally` when
 constructing the node:
@@ -1981,9 +2035,14 @@ See [USD to USDC spot migration](#usd-to-usdc-spot-migration) for `spot_trade_qu
 ### HTTP retries
 
 `http_timeout_secs` bounds each attempt. The total retry budget, including requests and backoff, is
-`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached. The HTTP
-client sends order submissions, amendments, algo cancels, and spread cancels once. Regular HTTP
-cancels can retry. The transport can resend requests that HTTP/2 reports as unprocessed.
+`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached.
+
+The adapter makes at most one attempt per HTTP submission, amendment, or cancellation request.
+The transport can resend a request that HTTP/2 reports as unprocessed.
+
+Reads can retry after transient failures, including the pending-order lookup in a regular HTTP
+cancel-all. The cancellation POST still uses one adapter attempt. Use WebSocket order updates or
+query the order to resolve an ambiguous outcome.
 
 `retry_delay_initial_ms` must be positive, and `retry_delay_max_ms` must be at least the initial delay
 and fit the supported backoff duration. These constraints also apply when `max_retries=0`.

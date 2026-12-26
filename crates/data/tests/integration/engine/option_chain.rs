@@ -27,11 +27,15 @@ use nautilus_common::{
     runner::{SyncDataCommandSender, set_data_cmd_sender},
 };
 use nautilus_model::{
+    data::{OptionChainLegSource, OptionChainReference, stubs::stub_depth10},
     enums::GreeksConvention::{BlackScholes, PriceAdjusted},
     identifiers::ActorId,
 };
 
-use super::*;
+use super::{
+    spread::{generic_futures_spread, generic_futures_spread_legs},
+    *,
+};
 
 #[rstest]
 fn test_reset_clears_book_and_option_chain_state_and_allows_resubscribe(
@@ -2051,7 +2055,10 @@ fn test_option_chain_delta_replaces_candidate_for_same_leg(
     engine.process_data(Data::OptionGreeks(greeks));
     let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
     assert_eq!(actor.slices.len(), 3);
-    assert_eq!(actor.slices[2].calls[&Price::from(strike)].quote, before);
+    assert_eq!(
+        actor.slices[2].calls[&Price::from(strike)].quote,
+        Some(before)
+    );
     drop(actor);
 
     engine.process(&preferred);
@@ -2089,9 +2096,9 @@ fn test_option_chain_delta_replaces_candidate_for_same_leg(
         .map(|slice| &slice.calls[&Price::from(strike)])
         .collect();
     assert_eq!(visible.len(), 2);
-    assert_eq!(visible[0].quote, live);
+    assert_eq!(visible[0].quote, Some(live));
     assert_eq!(visible[0].greeks, None);
-    assert_eq!(visible[1].quote, resumed);
+    assert_eq!(visible[1].quote, Some(resumed));
     assert_eq!(visible[1].greeks, None);
     drop(actor);
     fixture.dispose();
@@ -3410,7 +3417,7 @@ fn test_option_chain_status_retirement_does_not_revive_strikes(
                 slice.calls.keys().copied().collect::<Vec<_>>(),
                 [Price::from("51000.000")]
             );
-            assert_eq!(slice.calls[&Price::from("51000.000")].quote, quote);
+            assert_eq!(slice.calls[&Price::from("51000.000")].quote, Some(quote));
         }
     }
 
@@ -3500,7 +3507,7 @@ fn test_option_chain_client_removal_never_releases_replacement_feeds(
     fixture.engine.borrow_mut().process_data(Data::Quote(quote));
     let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]);
     let slice = actor.slices.last().expect("peer still receives its slice");
-    assert_eq!(slice.calls[&Price::from("50000.000")].quote, quote);
+    assert_eq!(slice.calls[&Price::from("50000.000")].quote, Some(quote));
     drop(actor);
     assert!(fixture.recorder.borrow().is_empty());
     assert_eq!(fixture.engine.borrow().subscribed_quotes(), [instrument_id]);
@@ -3556,6 +3563,8 @@ fn test_option_chain_client_removal_cancels_pending_owner_only(
             } else {
                 Some(fixture.client_id)
             },
+            OptionChainLegSource::Quotes,
+            None,
             Some(fixture.params(0)),
         )
         .unwrap();
@@ -3574,6 +3583,8 @@ fn test_option_chain_client_removal_cancels_pending_owner_only(
             },
             None,
             Some(other),
+            OptionChainLegSource::Quotes,
+            None,
             Some(fixture.params(1)),
         )
         .unwrap();
@@ -3649,7 +3660,7 @@ fn test_option_chain_client_removal_cancels_pending_owner_only(
     let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]);
     assert_eq!(
         actor.slices.last().unwrap().calls[&Price::from("50000.000")].quote,
-        quote
+        Some(quote)
     );
     drop(actor);
     assert_eq!(
@@ -3781,7 +3792,7 @@ fn test_option_chain_replayed_close_does_not_retire_new_live_owner(
         let actor = get_actor_unchecked::<OptionChainActor>(id);
         assert_eq!(
             actor.slices.last().unwrap().calls[&Price::from("50000.000")].quote,
-            quote
+            Some(quote)
         );
     }
 
@@ -3886,7 +3897,7 @@ fn test_option_chain_retirement_tracks_live_lifecycle(
     let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
     assert_eq!(
         actor.slices.last().unwrap().calls[&Price::from("50000.000")].quote,
-        quote
+        Some(quote)
     );
     drop(actor);
     assert_eq!(fixture.engine.borrow().subscribed_quotes(), [instrument_id]);
@@ -3991,7 +4002,7 @@ fn test_option_chain_resubscribe_reuses_timer_slots(
             .slices
             .last()
             .unwrap_or_else(|| panic!("owner {id} has no slice"));
-        assert_eq!(slice.calls[&Price::from("50000.000")].quote, quote);
+        assert_eq!(slice.calls[&Price::from("50000.000")].quote, Some(quote));
     }
 
     fixture.dispose();
@@ -4107,6 +4118,8 @@ fn test_option_chain_greeks_expiry_applies_across_conventions(
                 StrikeRange::Fixed(vec![strike]),
                 None,
                 Some(fixture.client_id),
+                OptionChainLegSource::Quotes,
+                None,
                 Some(params),
             )
             .unwrap();
@@ -4147,7 +4160,7 @@ fn test_option_chain_greeks_expiry_applies_across_conventions(
     for &id in &fixture.actors[..if overlapping_owner { 2 } else { 1 }] {
         let actor = get_actor_unchecked::<OptionChainActor>(&id);
         assert_eq!(actor.slices.len(), 1);
-        assert_eq!(actor.slices[0].calls[&strike].quote, quote);
+        assert_eq!(actor.slices[0].calls[&strike].quote, Some(quote));
         assert_eq!(actor.slices[0].get_call_greeks(&strike), None);
     }
 
@@ -4250,12 +4263,12 @@ fn test_option_chain_actors_keep_distinct_slices(
             slice.calls.keys().copied().collect::<Vec<_>>(),
             strikes[..=index]
         );
-        assert_eq!(slice.calls[&strikes[0]].quote, first_quote);
+        assert_eq!(slice.calls[&strikes[0]].quote, Some(first_quote));
         assert_eq!(slice.calls[&strikes[0]].greeks, None);
         assert!(slice.puts.is_empty());
 
         if index == 1 {
-            assert_eq!(slice.calls[&strikes[1]].quote, added_quote);
+            assert_eq!(slice.calls[&strikes[1]].quote, Some(added_quote));
             assert_eq!(slice.calls[&strikes[1]].greeks, None);
         }
     }
@@ -4304,7 +4317,7 @@ fn test_option_chain_actors_keep_distinct_slices(
     assert_eq!(actor.slices.len(), before_leave[survivor] + 1);
     assert_eq!(
         actor.slices.last().unwrap().calls[&strikes[0]].quote,
-        updated_quote
+        Some(updated_quote)
     );
     drop(actor);
     assert!(
@@ -4341,6 +4354,930 @@ fn test_option_chain_actors_keep_distinct_slices(
     assert_eq!(commands.iter().filter(|command| matches!(command,
         DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command)) if command.instrument_ids == [first_id]
     )).count(), 1);
+}
+
+#[rstest]
+fn test_option_chain_trade_owners_follow_independent_references(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let index_id = InstrumentId::from("BTC-INDEX.DERIBIT");
+    let future_id = InstrumentId::from("BTC-FRONT.DERIBIT");
+
+    let options = [
+        make_btc_option("50000.000", OptionKind::Call),
+        make_btc_option("51000.000", OptionKind::Call),
+    ];
+
+    let legs = options.each_ref().map(Instrument::id);
+    cache
+        .borrow_mut()
+        .add_instrument(options[1].clone())
+        .unwrap();
+
+    for (owner, (instrument_id, price_type)) in fixture
+        .actors
+        .iter()
+        .zip([(index_id, PriceType::Index), (future_id, PriceType::Last)])
+    {
+        get_actor_unchecked::<OptionChainActor>(owner)
+            .subscribe_option_chain(
+                make_series_id(),
+                StrikeRange::AtmRelative {
+                    strikes_above: 0,
+                    strikes_below: 0,
+                },
+                None,
+                Some(fixture.client_id),
+                OptionChainLegSource::Trades,
+                Some(OptionChainReference::Price {
+                    instrument_id,
+                    price_type,
+                }),
+                None,
+            )
+            .unwrap();
+    }
+
+    let make_trade = |id, price: &str, ts_event, ts_init| {
+        TradeTick::new(
+            id,
+            Price::from(price),
+            Quantity::from("2.0"),
+            AggressorSide::Buy,
+            TradeId::new(format!("{ts_init}")),
+            UnixNanos::from(ts_event),
+            UnixNanos::from(ts_init),
+        )
+    };
+
+    let make_index = |price: &str, ts_event, ts_init| {
+        Data::IndexPrice(IndexPriceUpdate::new(
+            index_id,
+            Price::from(price),
+            UnixNanos::from(ts_event),
+            UnixNanos::from(ts_init),
+        ))
+    };
+
+    let strikes = [Price::from("50000"), Price::from("51000")];
+
+    let conflicting_greeks = OptionGreeks {
+        ts_event: UnixNanos::from(8),
+        ts_init: UnixNanos::from(8),
+        ..make_option_chain_greeks(legs[0], 51_000.0)
+    };
+
+    let left_trade = make_trade(legs[0], "125.375", 7, 7);
+    let right_trade = make_trade(legs[1], "325.125", 9, 9);
+
+    let mut engine = fixture.engine.borrow_mut();
+    engine.process_data(Data::OptionGreeks(make_option_chain_greeks(
+        legs[0], 50_000.0,
+    )));
+    engine.process_data(Data::Trade(make_trade(legs[0], "10.000", 2, 2)));
+
+    for owner in &fixture.actors {
+        assert!(
+            get_actor_unchecked::<OptionChainActor>(owner)
+                .slices
+                .is_empty()
+        );
+    }
+
+    assert_eq!(engine.pending_option_chain_request_count(), 0);
+    assert_eq!(engine.subscribed_trades(), [future_id]);
+
+    engine.process_data(make_index("50000.000", 4, 4));
+    engine.process_data(Data::Trade(make_trade(future_id, "51000.000", 5, 5)));
+    engine.process_data(make_index("51000.000", 3, 6));
+    engine.process_data(make_index("0", 6, 6));
+    engine.process_data(Data::Trade(left_trade));
+    engine.process_data(Data::OptionGreeks(conflicting_greeks));
+    engine.process_data(Data::Trade(right_trade));
+
+    assert!(engine.subscribed_quotes().is_empty());
+    assert_eq!(engine.subscribed_index_prices(), [index_id]);
+    drop(engine);
+
+    for (index, owner) in fixture.actors.iter().enumerate() {
+        let actor = get_actor_unchecked::<OptionChainActor>(owner);
+        assert_eq!(actor.slices.len(), [2, 1][index]);
+        let slice = actor.slices.last().unwrap();
+        assert_eq!(slice.atm_strike, Some(strikes[index]));
+        assert_eq!(slice.strikes(), [strikes[index]]);
+        assert_eq!(slice.put_count(), 0);
+        let entry = slice.get_call(&strikes[index]).unwrap();
+        assert_eq!(entry.trade, Some([left_trade, right_trade][index]));
+        assert_eq!(entry.quote, None);
+        assert_eq!(entry.greeks, (index == 0).then_some(conflicting_greeks));
+    }
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), Some(fixture.client_id));
+    let mut engine = fixture.engine.borrow_mut();
+    assert!(engine.subscribed_index_prices().is_empty());
+    let mut active_trades = engine.subscribed_trades();
+    active_trades.sort_unstable();
+    let mut expected_trades = [future_id, legs[1]];
+    expected_trades.sort_unstable();
+    assert_eq!(active_trades, expected_trades);
+    engine.process_data(make_index("51000.000", 10, 10));
+    let remaining_trade = make_trade(legs[1], "415.625", 11, 11);
+    engine.process_data(Data::Trade(remaining_trade));
+    drop(engine);
+    assert_eq!(
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+            .slices
+            .len(),
+        2
+    );
+    let survivor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]);
+    assert_eq!(survivor.slices.len(), 2);
+    assert_eq!(
+        survivor.slices[1].calls[&strikes[1]].trade,
+        Some(remaining_trade)
+    );
+    drop(survivor);
+
+    fixture.dispose();
+    let engine = fixture.engine.borrow();
+    assert!(engine.subscribed_trades().is_empty());
+    assert!(!engine.has_option_chain_manager(&make_series_id()));
+}
+
+#[rstest]
+fn test_option_chain_rebalances_across_venues_on_each_boundary_crossing(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(Rc::clone(&clock), &cache);
+    let reference_id = InstrumentId::from("BTC-INDEX.OKX");
+    let reference_client = ClientId::from("OKX-REFERENCE");
+    let reference_recorder = Rc::new(RefCell::new(Vec::new()));
+    let venue = reference_id.venue;
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        reference_client,
+        venue,
+        Some(venue),
+        &reference_recorder,
+        &mut fixture.engine.borrow_mut(),
+    );
+    let higher = make_btc_option("51000.000", OptionKind::Call);
+
+    let legs = [
+        make_btc_option("50000.000", OptionKind::Call).id(),
+        higher.id(),
+    ];
+
+    cache.borrow_mut().add_instrument(higher).unwrap();
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .subscribe_option_chain(
+            make_series_id(),
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::Trades,
+            Some(OptionChainReference::Price {
+                instrument_id: reference_id,
+                price_type: PriceType::Index,
+            }),
+            None,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        reference_recorder.borrow().as_slice(),
+        [DataCommand::Subscribe(SubscribeCommand::IndexPrices(cmd))]
+            if cmd.instrument_ids == [reference_id] && cmd.client_id == Some(reference_client)
+    ));
+    assert!(fixture.recorder.borrow().is_empty());
+
+    let mut engine = fixture.engine.borrow_mut();
+
+    for (ts, price, leg) in [
+        (1_u64, "50499.999", 0),
+        (2, "50500.001", 1),
+        (3, "50499.999", 0),
+        (4, "50500.001", 1),
+    ] {
+        let update = IndexPriceUpdate::new(reference_id, Price::from(price), ts.into(), ts.into());
+        engine.process_data(Data::IndexPrice(update));
+        assert_eq!(engine.subscribed_trades(), [legs[leg]]);
+    }
+
+    drop(engine);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), Some(fixture.client_id));
+
+    assert!(matches!(
+        reference_recorder.borrow().as_slice(),
+        [
+            DataCommand::Subscribe(SubscribeCommand::IndexPrices(_)),
+            DataCommand::Unsubscribe(UnsubscribeCommand::IndexPrices(cmd)),
+        ] if cmd.instrument_ids == [reference_id] && cmd.client_id == Some(reference_client)
+    ));
+
+    let trade_changes: Vec<_> = fixture
+        .recorder
+        .borrow()
+        .iter()
+        .filter_map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::Trades(cmd)) => {
+                Some((true, cmd.instrument_ids[0], cmd.client_id))
+            }
+            DataCommand::Unsubscribe(UnsubscribeCommand::Trades(cmd)) => {
+                Some((false, cmd.instrument_ids[0], cmd.client_id))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        trade_changes,
+        [
+            (true, legs[0]),
+            (true, legs[1]),
+            (false, legs[0]),
+            (true, legs[0]),
+            (false, legs[1]),
+            (true, legs[1]),
+            (false, legs[0]),
+            (false, legs[1]),
+        ]
+        .map(|(subscribe, leg)| (subscribe, leg, Some(fixture.client_id)))
+    );
+    assert!(fixture.engine.borrow().subscribed_trades().is_empty());
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::bid(PriceType::Bid, "50000.000")]
+#[case::ask(PriceType::Ask, "52000.000")]
+#[case::mid(PriceType::Mid, "51000.000")]
+#[case::mark(PriceType::Mark, "50500.000")]
+fn test_option_chain_quote_and_trade_feeds_with_reference_prices(
+    #[case] price_type: PriceType,
+    #[case] expected_strike: &str,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let reference_id = InstrumentId::from("BTC-REFERENCE.DERIBIT");
+
+    for strike in ["50500.000", "51000.000", "52000.000"] {
+        cache
+            .borrow_mut()
+            .add_instrument(make_btc_option(strike, OptionKind::Call))
+            .unwrap();
+    }
+
+    let actor_id = &fixture.actors[0];
+    get_actor_unchecked::<OptionChainActor>(actor_id)
+        .subscribe_option_chain(
+            make_series_id(),
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::QuotesAndTrades,
+            Some(OptionChainReference::Price {
+                instrument_id: reference_id,
+                price_type,
+            }),
+            None,
+        )
+        .unwrap();
+
+    let mut engine = fixture.engine.borrow_mut();
+    if price_type == PriceType::Mid {
+        engine.process_data(Data::Quote(make_quote(
+            reference_id,
+            "0.000",
+            "52000.000",
+            1,
+        )));
+        assert_eq!(engine.subscribed_quotes(), [reference_id]);
+        assert!(engine.subscribed_trades().is_empty());
+    }
+
+    engine.process_data(Data::Quote(make_quote(
+        reference_id,
+        "50000.000",
+        "52000.000",
+        2,
+    )));
+    engine.process_data(Data::MarkPrice(MarkPriceUpdate::new(
+        reference_id,
+        Price::from("50500.000"),
+        3.into(),
+        3.into(),
+    )));
+
+    let leg_id = make_btc_option(expected_strike, OptionKind::Call).id();
+    let quote = make_quote(leg_id, "7.125", "8.250", 4);
+
+    let trade = TradeTick::new(
+        leg_id,
+        Price::from("7.875"),
+        Quantity::from("1.5"),
+        AggressorSide::Sell,
+        TradeId::from("both-feeds"),
+        5.into(),
+        5.into(),
+    );
+
+    engine.process_data(Data::Quote(quote));
+    engine.process_data(Data::Trade(trade));
+    drop(engine);
+
+    let actor = get_actor_unchecked::<OptionChainActor>(actor_id);
+    let strike = Price::from(expected_strike);
+    assert_eq!(actor.slices.len(), 2);
+
+    for (slice, expected_trade) in actor.slices.iter().zip([None, Some(trade)]) {
+        assert_eq!(slice.atm_strike, Some(strike));
+        assert_eq!(slice.strikes(), [strike]);
+        let data = slice.get_call(&strike).unwrap();
+        assert_eq!(data.quote, Some(quote));
+        assert_eq!(data.trade, expected_trade);
+        assert_eq!(data.greeks, None);
+    }
+
+    drop(actor);
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::unrouted(false, "SECOND-REFERENCE")]
+#[case::venue_remapped(true, "SECOND-REFERENCE")]
+#[case::backtest_override(true, "BACKTEST")]
+fn test_option_chain_releases_only_its_acquired_reference_feed(
+    #[case] acquired: bool,
+    #[case] next_client: &str,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(Rc::clone(&clock), &cache);
+    let instrument_id = InstrumentId::from("BTC-REFERENCE.XCME");
+    let first_client = ClientId::from("FIRST-REFERENCE");
+    let next_client = ClientId::from(next_client);
+    let first_recorder = Rc::new(RefCell::new(Vec::new()));
+    let next_recorder = Rc::new(RefCell::new(Vec::new()));
+
+    let register = |client_id, recorder| {
+        register_mock_client(
+            Rc::clone(&clock),
+            Rc::clone(&cache),
+            client_id,
+            instrument_id.venue,
+            Some(instrument_id.venue),
+            recorder,
+            &mut fixture.engine.borrow_mut(),
+        );
+    };
+
+    let subscribe = |index: usize| {
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[index])
+            .subscribe_option_chain(
+                make_series_id(),
+                StrikeRange::AtmRelative {
+                    strikes_above: 0,
+                    strikes_below: 0,
+                },
+                None,
+                Some(fixture.client_id),
+                OptionChainLegSource::Trades,
+                Some(OptionChainReference::Price {
+                    instrument_id,
+                    price_type: PriceType::Index,
+                }),
+                None,
+            )
+            .unwrap();
+    };
+
+    if acquired {
+        register(first_client, &first_recorder);
+    }
+
+    subscribe(0);
+    register(next_client, &next_recorder);
+    subscribe(1);
+    first_recorder.borrow_mut().clear();
+    next_recorder.borrow_mut().clear();
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+
+    let engine = fixture.engine.borrow();
+    let clients = engine.get_clients();
+    assert!(clients.iter().any(|client| {
+        client.client_id() == next_client
+            && client.subscriptions_index_prices.contains(&instrument_id)
+    }));
+    assert!(clients.iter().all(|client| {
+        client.client_id() != first_client || client.subscriptions_index_prices.is_empty()
+    }));
+    assert_eq!(first_recorder.borrow().len(), usize::from(acquired));
+    assert!(next_recorder.borrow().is_empty());
+    drop(engine);
+
+    fixture.dispose();
+    assert_eq!(next_recorder.borrow().len(), 1);
+}
+
+#[rstest]
+#[case::mid(PriceType::Mid, DataEngine::subscribed_synthetic_quotes)]
+#[case::last(PriceType::Last, DataEngine::subscribed_synthetic_trades)]
+fn test_option_chain_missing_synthetic_reference_preserves_later_owner(
+    #[case] price_type: PriceType,
+    #[case] subscribed: fn(&DataEngine) -> Vec<InstrumentId>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let (synthetic, _, _) = synthetic_index();
+    let instrument_id = synthetic.id;
+
+    let subscribe = |index: usize| {
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[index])
+            .subscribe_option_chain(
+                make_series_id(),
+                StrikeRange::AtmRelative {
+                    strikes_above: 0,
+                    strikes_below: 0,
+                },
+                None,
+                Some(fixture.client_id),
+                OptionChainLegSource::Trades,
+                Some(OptionChainReference::Price {
+                    instrument_id,
+                    price_type,
+                }),
+                None,
+            )
+            .unwrap();
+    };
+
+    subscribe(0);
+    assert!(subscribed(&fixture.engine.borrow()).is_empty());
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+    subscribe(1);
+    assert_eq!(subscribed(&fixture.engine.borrow()), [instrument_id]);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+    assert_eq!(subscribed(&fixture.engine.borrow()), [instrument_id]);
+
+    fixture.dispose();
+    assert!(subscribed(&fixture.engine.borrow()).is_empty());
+}
+
+#[rstest]
+fn test_option_chain_depth_reference_activates_trade_feed_immediately(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::with_config(
+        clock,
+        &cache,
+        Some(DataEngineConfig {
+            emit_quotes_from_book_depths: true,
+            ..Default::default()
+        }),
+    );
+
+    let mut depth = stub_depth10();
+    depth.instrument_id = InstrumentId::from("BTC-REFERENCE.DERIBIT");
+    depth.bids[0].price = Price::from("49999");
+    depth.asks[0].price = Price::from("50001");
+    let leg_id = make_btc_option("50000.000", OptionKind::Call).id();
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .subscribe_option_chain(
+            make_series_id(),
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::Trades,
+            Some(OptionChainReference::Price {
+                instrument_id: depth.instrument_id,
+                price_type: PriceType::Mid,
+            }),
+            None,
+        )
+        .unwrap();
+
+    let mut engine = fixture.engine.borrow_mut();
+    assert!(engine.subscribed_trades().is_empty());
+    engine.process_data(Data::BookDepth(Box::new(depth)));
+    assert_eq!(engine.subscribed_trades(), [leg_id]);
+    drop(engine);
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::shared(None, "")]
+#[case::conflicting_time_zone(Some("Asia/Kolkata"), "")]
+#[case::conflicting_source(None, "@1-SECOND-EXTERNAL")]
+fn test_option_chain_internal_bar_reference_releases_feed(
+    #[case] time_zone: Option<&str>,
+    #[case] source: &str,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let instrument_id = make_btc_option("50000.000", OptionKind::Call).id();
+    let bar_type = format!("{instrument_id}-1-MINUTE-LAST-INTERNAL")
+        .parse::<BarType>()
+        .unwrap();
+    let params = time_zone.map(|zone| Params::new([("time_zone".to_string(), json!(zone))].into()));
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        params,
+    );
+    let engine = fixture.engine.borrow();
+    assert_eq!(engine.bar_aggregation_snapshots(instrument_id).count(), 1);
+    assert_eq!(engine.subscribed_trades(), [instrument_id]);
+    drop(engine);
+
+    let reference_type = format!("{bar_type}{source}").parse::<BarType>().unwrap();
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .subscribe_option_chain(
+            make_series_id(),
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::Trades,
+            Some(OptionChainReference::Bar {
+                bar_type: reference_type,
+            }),
+            None,
+        )
+        .unwrap();
+
+    let topic = switchboard::get_bars_topic(bar_type);
+    let shared = usize::from(time_zone.is_none() && source.is_empty());
+    assert_eq!(msgbus::exact_subscriber_count_bars(topic), 1 + shared);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).unsubscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        None,
+    );
+    assert_eq!(msgbus::exact_subscriber_count_bars(topic), shared);
+    let engine = fixture.engine.borrow();
+    assert_eq!(
+        engine.bar_aggregation_snapshots(instrument_id).count(),
+        shared
+    );
+    assert_eq!(engine.subscribed_trades(), &[instrument_id][..shared]);
+    drop(engine);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+
+    let engine = fixture.engine.borrow();
+    assert_eq!(msgbus::exact_subscriber_count_bars(topic), 0);
+    assert_eq!(engine.bar_aggregation_snapshots(instrument_id).count(), 0);
+    assert!(engine.subscribed_trades().is_empty());
+    drop(engine);
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::venue_remapped("REPLACEMENT", true)]
+#[case::backtest_override("BACKTEST", false)]
+fn test_option_chain_internal_bar_releases_source_through_acquiring_client(
+    #[case] next_client: &str,
+    #[case] remap_venue: bool,
+    audusd_sim: CurrencyPair,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(Rc::clone(&clock), &cache);
+    let instrument_id = audusd_sim.id;
+    let venue = instrument_id.venue;
+    let first_client = ClientId::from("FIRST-REFERENCE");
+    let next_client = ClientId::from(next_client);
+    let first_recorder = Rc::new(RefCell::new(Vec::new()));
+    let next_recorder = Rc::new(RefCell::new(Vec::new()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let register = |client_id, routing, recorder| {
+        register_mock_client(
+            Rc::clone(&clock),
+            Rc::clone(&cache),
+            client_id,
+            venue,
+            routing,
+            recorder,
+            &mut fixture.engine.borrow_mut(),
+        );
+    };
+
+    register(first_client, Some(venue), &first_recorder);
+
+    let bar_type = BarType::from("AUD/USD.SIM-1-MINUTE-LAST-INTERNAL");
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .subscribe_option_chain(
+            make_series_id(),
+            StrikeRange::AtmRelative {
+                strikes_above: 0,
+                strikes_below: 0,
+            },
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::Trades,
+            Some(OptionChainReference::Bar { bar_type }),
+            None,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        first_recorder.borrow().as_slice(),
+        [DataCommand::Subscribe(SubscribeCommand::Trades(cmd))]
+            if cmd.instrument_ids == [instrument_id]
+    ));
+
+    register(next_client, remap_venue.then_some(venue), &next_recorder);
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+        bar_type,
+        Some(next_client),
+        None,
+    );
+    assert!(next_recorder.borrow().is_empty());
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_trades(
+        instrument_id,
+        Some(next_client),
+        None,
+    );
+    assert!(matches!(
+        next_recorder.borrow().as_slice(),
+        [DataCommand::Subscribe(SubscribeCommand::Trades(cmd))]
+            if cmd.instrument_ids == [instrument_id]
+    ));
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).unsubscribe_bars(
+        bar_type,
+        Some(next_client),
+        None,
+    );
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+
+    let engine = fixture.engine.borrow();
+    assert_eq!(engine.bar_aggregation_snapshots(instrument_id).count(), 0);
+    assert_eq!(engine.subscribed_trades(), [instrument_id]);
+    assert!(matches!(
+        first_recorder.borrow().as_slice(),
+        [
+            DataCommand::Subscribe(SubscribeCommand::Trades(_)),
+            DataCommand::Unsubscribe(UnsubscribeCommand::Trades(cmd)),
+        ] if cmd.instrument_ids == [instrument_id]
+    ));
+    assert_eq!(next_recorder.borrow().len(), 1);
+    drop(engine);
+
+    fixture.dispose();
+    assert!(fixture.engine.borrow().subscribed_trades().is_empty());
+}
+
+#[rstest]
+#[case::shared("1-MINUTE", true, false)]
+#[case::shared_with_backtest_override("1-MINUTE", true, true)]
+#[case::conflicting_source("1-SECOND", false, false)]
+fn test_option_chain_continuous_future_bar_reference_requires_matching_source(
+    #[case] source: &str,
+    #[case] shared: bool,
+    #[case] backtest_override: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(Rc::clone(&clock), &cache);
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let bar_type = BarType::from("ES.GLBX-1-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let source_type = BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL");
+    let params = params_from_json(json!({
+        "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
+        "continuous_future_transitions": [{
+            "transition_time_ns": 10,
+            "pre_instrument_id": pre_id.to_string(),
+            "post_instrument_id": post_id.to_string(),
+            "pre_price": "100.00",
+            "post_price": "105.00"
+        }]
+    }));
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        Some(params),
+    );
+    let feeds = fixture.engine.borrow().subscribed_bars();
+    assert!(feeds.contains(&source_type));
+    assert!(feeds.contains(&bar_type.standard()));
+
+    let reference_type = format!("{}@{source}-EXTERNAL", bar_type.standard())
+        .parse::<BarType>()
+        .unwrap();
+    fixture.subscribe_fixed_bar_reference(reference_type);
+
+    let topic = switchboard::get_bars_topic(bar_type.standard());
+    assert_eq!(
+        msgbus::exact_subscriber_count_bars(topic),
+        1 + usize::from(shared)
+    );
+    assert_eq!(fixture.engine.borrow().subscribed_bars(), feeds);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).unsubscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        None,
+    );
+    assert_eq!(
+        msgbus::exact_subscriber_count_bars(topic),
+        usize::from(shared)
+    );
+    assert_eq!(
+        fixture
+            .engine
+            .borrow()
+            .subscribed_bars()
+            .contains(&source_type),
+        shared
+    );
+
+    let backtest_recorder = Rc::new(RefCell::new(Vec::new()));
+
+    if backtest_override {
+        let backtest = ClientId::from("BACKTEST");
+        register_mock_client(
+            clock,
+            cache,
+            backtest,
+            pre_id.venue,
+            None,
+            &backtest_recorder,
+            &mut fixture.engine.borrow_mut(),
+        );
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+            source_type,
+            Some(backtest),
+            None,
+        );
+    }
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+    assert_eq!(msgbus::exact_subscriber_count_bars(topic), 0);
+    assert_eq!(
+        fixture.engine.borrow().subscribed_bars(),
+        &[source_type][..usize::from(backtest_override)]
+    );
+    assert!(matches!(
+        fixture.recorder.borrow().as_slice(),
+        [
+            DataCommand::Subscribe(SubscribeCommand::Bars(_)),
+            DataCommand::Unsubscribe(UnsubscribeCommand::Bars(cmd)),
+        ] if cmd.bar_types == [source_type]
+    ));
+    assert_eq!(
+        backtest_recorder.borrow().len(),
+        usize::from(backtest_override)
+    );
+    fixture.dispose();
+    assert!(fixture.engine.borrow().subscribed_bars().is_empty());
+}
+
+#[rstest]
+fn test_option_chain_internal_bar_releases_source_after_external_consumer_leaves(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let external_client = ClientId::from("EXTERNAL-BARS");
+
+    let config = DataEngineConfig {
+        external_clients: Some(vec![external_client]),
+        ..DataEngineConfig::default()
+    };
+
+    let fixture = OptionChainFixture::with_config(clock, &cache, Some(config));
+    let instrument_id = make_btc_option("50000.000", OptionKind::Call).id();
+    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-INTERNAL").as_str());
+    fixture.subscribe_fixed_bar_reference(bar_type);
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+        bar_type,
+        Some(external_client),
+        None,
+    );
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+    assert_eq!(fixture.engine.borrow().subscribed_trades(), [instrument_id]);
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).unsubscribe_bars(
+        bar_type,
+        Some(external_client),
+        None,
+    );
+    let engine = fixture.engine.borrow();
+    assert_eq!(engine.bar_aggregation_snapshots(instrument_id).count(), 0);
+    assert!(engine.subscribed_trades().is_empty());
+    drop(engine);
+    fixture.dispose();
+}
+
+#[rstest]
+fn test_option_chain_shared_spread_bar_releases_leg_quotes(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    #[values(false, true)] backtest_override: bool,
+) {
+    let fixture = OptionChainFixture::new(Rc::clone(&clock), &cache);
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    let bar_type = BarType::from(format!("{spread_id}-1-MINUTE-MID-INTERNAL").as_str());
+    let params = params_from_json(json!({ "aggregate_spread_quotes": true }));
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        Some(params),
+    );
+
+    let (left, right) = generic_futures_spread_legs();
+    let backtest = ClientId::from("BACKTEST");
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+
+    if backtest_override {
+        register_mock_client(
+            clock,
+            Rc::clone(&cache),
+            backtest,
+            left.venue,
+            None,
+            &recorder,
+            &mut fixture.engine.borrow_mut(),
+        );
+    }
+
+    fixture.subscribe_fixed_bar_reference(bar_type);
+    assert!(recorder.borrow().is_empty());
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).unsubscribe_bars(
+        bar_type,
+        Some(fixture.client_id),
+        None,
+    );
+    let mut quotes = fixture.engine.borrow().subscribed_quotes();
+    quotes.sort_unstable();
+    assert_eq!(quotes, [left, right]);
+
+    if backtest_override {
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[1]).subscribe_quotes(
+            left,
+            Some(backtest),
+            None,
+        );
+    }
+
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .unsubscribe_option_chain(make_series_id(), None);
+    let engine = fixture.engine.borrow();
+    assert_eq!(engine.bar_aggregation_snapshots(spread_id).count(), 0);
+    assert_eq!(
+        engine.subscribed_quotes(),
+        &[left][..usize::from(backtest_override)]
+    );
+    assert_eq!(recorder.borrow().len(), usize::from(backtest_override));
+    drop(engine);
+    fixture.dispose();
+    assert!(fixture.engine.borrow().subscribed_quotes().is_empty());
 }
 
 #[rstest]
@@ -4618,6 +5555,8 @@ fn test_option_chain_deferred_bootstrap_preserves_shared_greeks_coverage(
             range,
             None,
             Some(fixture.client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(Params::from_shared(params)),
         )
         .unwrap();
@@ -4674,7 +5613,7 @@ fn test_option_chain_deferred_bootstrap_preserves_shared_greeks_coverage(
     for (index, convention) in [BlackScholes, PriceAdjusted].into_iter().enumerate() {
         let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[index]);
         assert_eq!(actor.slices.len(), 2);
-        assert_eq!(actor.slices[1].calls[&strike].quote, quote);
+        assert_eq!(actor.slices[1].calls[&strike].quote, Some(quote));
         assert_eq!(
             actor.slices[1].get_call_greeks(&strike),
             Some(&OptionGreeks {
@@ -4738,8 +5677,111 @@ fn test_option_chain_queued_timer_expiry_precedes_delayed_data(
 
     let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
     assert_eq!(actor.slices.len(), 1);
-    assert_eq!(actor.slices[0].calls[&strike].quote, quote);
+    assert_eq!(actor.slices[0].calls[&strike].quote, Some(quote));
     assert_eq!(actor.slices[0].get_call_greeks(&strike), None);
+    assert!(!fixture.engine.borrow().has_option_chain_manager(&series));
+    drop(actor);
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::trade(None)]
+#[case::index_reference(Some(PriceType::Index))]
+#[case::mark_reference(Some(PriceType::Mark))]
+#[case::bar_reference(Some(PriceType::Last))]
+fn test_option_chain_queued_expiry_precedes_delayed_trade_and_reference_data(
+    #[case] reference_price_type: Option<PriceType>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let series = make_series_id();
+    let start = series.expiration_ns - DurationNanos::from_secs(2);
+    clock.borrow_mut().advance_time(start, true);
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let instrument_id = make_btc_option("50000.000", OptionKind::Call).id();
+    let reference_id = InstrumentId::from("BTC-REFERENCE.DERIBIT");
+    let bar_type = "BTC-REFERENCE.DERIBIT-1-MINUTE-LAST-EXTERNAL"
+        .parse::<BarType>()
+        .unwrap();
+
+    let reference = reference_price_type.map(|price_type| match price_type {
+        PriceType::Last => OptionChainReference::Bar { bar_type },
+        _ => OptionChainReference::Price {
+            instrument_id: reference_id,
+            price_type,
+        },
+    });
+
+    let strike = Price::from("50000.000");
+    let range = StrikeRange::Fixed(vec![strike]);
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[0])
+        .subscribe_option_chain(
+            series,
+            range.clone(),
+            None,
+            Some(fixture.client_id),
+            OptionChainLegSource::Trades,
+            reference,
+            None,
+        )
+        .unwrap();
+    fixture.subscribe(1, range, Some(1_000));
+
+    let first = TradeTick::new(
+        instrument_id,
+        Price::from("70.125"),
+        Quantity::from("1.5"),
+        AggressorSide::Sell,
+        TradeId::from("before"),
+        start,
+        start,
+    );
+
+    fixture.engine.borrow_mut().process_data(Data::Trade(first));
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+
+    let timestamp = series.expiration_ns - DurationNanos::new(1);
+    let price = Price::from("50000.000");
+
+    let delayed = match reference_price_type {
+        None => Data::Trade(TradeTick {
+            price: Price::from("71.375"),
+            trade_id: TradeId::from("delayed"),
+            ts_event: timestamp,
+            ts_init: timestamp,
+            ..first
+        }),
+        Some(PriceType::Index) => Data::IndexPrice(IndexPriceUpdate::new(
+            reference_id,
+            price,
+            timestamp,
+            timestamp,
+        )),
+        Some(PriceType::Mark) => Data::MarkPrice(MarkPriceUpdate::new(
+            reference_id,
+            price,
+            timestamp,
+            timestamp,
+        )),
+        Some(PriceType::Last) => Data::Bar(Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("0"),
+            timestamp,
+            timestamp,
+        )),
+        _ => unreachable!("unsupported case"),
+    };
+
+    fixture.engine.borrow_mut().process_data(delayed);
+
+    let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
+    assert_eq!(actor.slices.len(), 1);
+    assert_eq!(actor.slices[0].calls[&strike].trade, Some(first));
+    assert_eq!(actor.slices[0].atm_strike, None);
     assert!(!fixture.engine.borrow().has_option_chain_manager(&series));
     drop(actor);
     fixture.dispose();
@@ -4966,7 +6008,7 @@ fn test_option_chain_cache_only_close_preserves_unlisted_owner(
     assert_eq!(actor.slices.len(), 1);
     assert_eq!(
         actor.slices[0].calls[&Price::from("51000.000")].quote,
-        quote
+        Some(quote)
     );
     drop(actor);
     assert_eq!(fixture.engine.borrow().subscribed_quotes(), [listing.id()]);
@@ -5103,7 +6145,7 @@ fn test_option_chain_pending_retirement_uses_cached_catalog(
         assert_eq!(actor.slices.len(), 1);
         assert_eq!(
             actor.slices[0].calls[&Price::from("51000.000")].quote,
-            quote
+            Some(quote)
         );
         assert_eq!(fixture.engine.borrow().subscribed_quotes(), [open.id()]);
         assert_eq!(fixture.recorder.borrow().len(), 3);
@@ -5204,7 +6246,7 @@ fn test_option_chain_backtest_registration_preserves_acquired_client(
             .unwrap()
             .calls[&Price::from("50000.000")]
             .quote,
-        quote
+        Some(quote)
     );
     fixture.dispose();
     assert_eq!(recorder.borrow().len(), expected);
@@ -5374,7 +6416,7 @@ fn test_option_chain_fixed_range_first_listing_acquires_once(
             .unwrap()
             .calls[&Price::from("51000.000")]
             .quote,
-        quote
+        Some(quote)
     );
     assert_eq!(fixture.recorder.borrow().len(), 3);
     fixture.dispose();
@@ -5414,10 +6456,25 @@ struct OptionChainFixture {
 
 impl OptionChainFixture {
     fn new(clock: Rc<RefCell<VirtualClock>>, cache: &Rc<RefCell<Cache>>) -> Self {
+        Self::with_config(clock, cache, None)
+    }
+
+    fn with_config(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: &Rc<RefCell<Cache>>,
+        config: Option<DataEngineConfig>,
+    ) -> Self {
         let _bus = MessageBus::new(TraderId::test_default(), UUID4::new(), None, None)
             .register_message_bus();
         set_data_cmd_sender(Arc::new(SyncDataCommandSender));
-        let engine = make_option_chain_engine(Rc::clone(&clock), Rc::clone(cache));
+
+        let engine = Rc::new(RefCell::new(DataEngine::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(cache),
+            config,
+        )));
+
+        DataEngine::register_msgbus_handlers(&engine);
         let target = Rc::clone(&engine);
         msgbus::register_data_command_endpoint(
             MessagingSwitchboard::data_engine_queue_execute(),
@@ -5484,6 +6541,8 @@ impl OptionChainFixture {
                 range,
                 interval,
                 Some(self.client_id),
+                OptionChainLegSource::Quotes,
+                None,
                 Some(self.params(index)),
             )
             .unwrap();
@@ -5503,6 +6562,20 @@ impl OptionChainFixture {
                     None,
                 ),
             ));
+    }
+
+    fn subscribe_fixed_bar_reference(&self, bar_type: BarType) {
+        get_actor_unchecked::<OptionChainActor>(&self.actors[0])
+            .subscribe_option_chain(
+                make_series_id(),
+                StrikeRange::Fixed(vec![]),
+                None,
+                Some(self.client_id),
+                OptionChainLegSource::Trades,
+                Some(OptionChainReference::Bar { bar_type }),
+                None,
+            )
+            .unwrap();
     }
 
     fn dispose(&self) {

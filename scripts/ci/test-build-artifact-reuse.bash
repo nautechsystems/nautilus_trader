@@ -313,10 +313,12 @@ fi
 [[ "$(grep -Ec '^rustflags=--cfg madsim( |$)' "$CARGO_LOG")" -eq "$(wc -l < "$CARGO_LOG")" ]] ||
   fail "DST smoke tests did not prepend the madsim cfg to inherited RUSTFLAGS"
 expected_sim_packages='-p nautilus-common -p nautilus-core -p nautilus-event-store'
-expected_sim_packages+=' -p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic'
-grep -Fq \
+expected_sim_packages+=' -p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic -p nautilus-gridnews'
+standard_sim_command=$(grep -F \
   "rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked $expected_sim_packages --lib --tests --features simulation" \
-  "$CARGO_LOG" || fail "Standard-precision DST tests did not compile the full package scope together"
+  "$CARGO_LOG") || fail "Standard-precision DST tests did not compile the full package scope together"
+[[ "$standard_sim_command" == *'package(nautilus-gridnews)'* ]] ||
+  fail "Standard-precision DST tests did not select GridNews"
 grep -Fq \
   'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi --lib --test integration --no-default-features --features simulation' \
   "$CARGO_LOG" || fail "Adapter DST tests did not use a standard-precision simulation build"

@@ -1,443 +1,116 @@
 # Delta-Neutral Options Strategy (Derive)
 
-:::note
-This **Rust-only** tutorial runs the live delta-neutral
-short-volatility strategy on Derive using the Rust `LiveNode`.
+Use Derive testnet to select ETH options by delta and see how to price a short strangle when an option
+has no two-sided quote. The [shared strategy tutorial](delta_neutral_options.md) explains the hedge and
+includes a local test that simulates fills.
+
+## Run the example
+
+Run the Rust [Derive example](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/examples/node_delta_neutral.rs)
+from the repository root. Public testnet data requires no wallet or session key. The default node has no
+execution client. Save the log to regenerate the charts.
+
+```bash
+cargo run -p nautilus-derive --example derive-delta-neutral --features examples 2>&1 | tee /tmp/derive_dn.log
+```
+
+The data client loads ETH instruments. The strategy subscribes to `ETH-PERP.DERIVE` quotes. With
+`EXPIRY_FILTER = None`, the strategy uses the nearest unexpired ETH options. Wait for `Selected call`,
+`Selected put`, and a `Greeks update` for each leg. Press Ctrl+C to stop.
+
+## Read the strikes
+
+This testnet run received slightly different underlying prices for the two legs. The strategy compares
+each strike to the reference price in its own update. Your symbols and deltas will vary.
+
+```text
+Selected call: ETH-20261215-1400-C.DERIVE (strike=1400) delta=0.2756 underlying=1387.7
+Selected put: ETH-20261215-1375-P.DERIVE (strike=1375) delta=-0.2872 underlying=1387.9
+```
+
+![Derive selected deltas against targets of plus and minus 0.20](assets/delta_neutral_options_derive/panel_d_strike_picker.png)
+
+Selling one of each at those deltas would give `-0.2756 + 0.2872 = +0.0116 ETH`. This falls inside the
+0.5 ETH hedge threshold. With no positions, the default run reports `portfolio_delta=0.0000`.
+
+## Price the entry in USDC
+
+Derive publishes Greeks and quotes on `ticker_slim`. When one side of the book is empty, the adapter
+can still publish Greeks even though it has no two-sided quote. The strategy can therefore select
+strikes before it sees a tradable ask.
+
+For each sell limit, the strategy uses a positive ask if available. Otherwise it estimates a Black-Scholes
+premium with the underlying price, strike, time to expiry, and zero rates. It prefers ask implied volatility
+(IV) and falls back to mark IV. The strategy waits if it cannot price both legs above zero.
+
+The runner sets `ENTRY_PREMIUM_OFFSET_TICKS` to one. With a 0.10 USDC tick, a 5.20 ask becomes a 5.30 limit.
+A model price of 5.16 first rounds up to 5.20 and then becomes 5.30. The adapter receives a premium without
+an IV parameter. Look for `Model premium` in the log to see the IV source and pricing inputs. A model
+price gives no guarantee that a buyer will trade there. A small or negative offset can put the sell
+limit at or below the best bid and cause an immediate fill.
+
+## Try test orders
+
+:::warning[Use a dedicated testnet subaccount]
+Follow the [Derive setup guide](../integrations/derive.md) to configure USDC collateral, a session key,
+and trading permissions. Provide `DERIVE_TESTNET_WALLET_ADDRESS`, `DERIVE_TESTNET_SESSION_PRIVATE_KEY`,
+and `DERIVE_TESTNET_SUBACCOUNT_ID`. Keep `DERIVE_ENVIRONMENT` on `Testnet`.
+
+Check `initial_margin` in `private/get_subaccount` or `net_initial_margin` in the adapter account snapshot.
+Allow enough margin for both options, pending orders, and the perpetual hedge. A rejected hedge leaves the
+exposure unchanged. If the delta still exceeds the threshold, the strategy can retry on the next Greeks
+update or timer tick.
+
+Follow the [test order steps](delta_neutral_options.md#enable-test-orders) before enabling execution.
+Existing positions can trigger hedges, and stopping leaves positions open.
 :::
 
-This tutorial runs the shared `DeltaNeutralVol` strategy with the Derive adapter. The shipped example
-discovers ETH options and selects an out-of-the-money call and put. It subscribes to venue-provided Greeks and
-delta-hedges with `ETH-PERP.DERIVE`.
+To check account startup first, set `EXECUTE_ORDERS = true`, `ENTER_STRANGLE = false`, and
+`HEDGE_ENABLED = false` on a flat testnet subaccount. Rerun the example and verify reconciliation and
+Greeks updates. Stop the node and restore `HEDGE_ENABLED = true` before testing hedges.
 
-The Derive runner starts in hedge-only mode. It sets `enter_strangle: false`, so it does not place the initial
-option entry orders. Hedging is on by default (`HEDGE_ENABLED = true`). Reconciliation still loads existing
-positions. When portfolio delta exceeds the configured threshold, the strategy can submit market hedge orders
-on the perpetual.
+The adapter uses the cached perpetual quote to calculate a worst acceptable price for each signed market
+hedge. A missing quote can prevent a hedge. Review these runner settings before trading.
 
-The runner reads its settings from constants at the top of the example file, not from environment variables.
-For a smoke test without hedge orders, set `HEDGE_ENABLED` to `false` and rebuild. The strategy still loads
-instruments, reconciles the account, and subscribes to Greeks. For an entry-order smoke test, set
-`ENTER_STRANGLE` to `true`. The runner then submits Derive-premium option orders instead of IV-priced option
-orders.
+- `MARKET_ORDER_SLIPPAGE_BPS` allows 50 basis points of slippage. Tighter bounds can prevent a hedge
+  from filling. Wider bounds allow worse fills.
+- `MAX_FEE_PER_CONTRACT` caps fees at 1,000 USDC per contract.
+- Setting `HEDGE_ENABLED` to `false` raises the threshold to `1e12`, effectively leaving option fills unhedged.
 
-:::warning
-This strategy can trade real money on mainnet. Setting `enter_strangle: false` only disables the
-initial strangle entry orders. If the selected option legs or the hedge instrument already have open
-positions, the strategy can submit hedge orders.
-:::
-
-## Prerequisites
-
-- Completion of the [Derive integration guide](../integrations/derive.md), including wallet,
-  subaccount, session-key, and funding setup.
-- A Derive testnet or mainnet subaccount with sufficient USDC collateral for the hedge orders you plan
-  to allow.
-- A working Rust toolchain and a built NautilusTrader workspace.
-- Credential environment variables for the Derive environment the example targets. The execution
-  client reads them when the config leaves the credential fields unset.
-
-For testnet:
+For a separate premium entry check on testnet, keep execution and hedging on, set `ENTER_STRANGLE = true`,
+and rebuild. Run the example for 45 seconds, then press Ctrl+C. If you have GNU `timeout`, you can send
+the interrupt automatically after building.
 
 ```bash
-export DERIVE_TESTNET_WALLET_ADDRESS="0x..."
-export DERIVE_TESTNET_SESSION_PRIVATE_KEY="0x..."
-export DERIVE_TESTNET_SUBACCOUNT_ID="12345"
+timeout --signal=INT 45 cargo run -p nautilus-derive --example derive-delta-neutral --features examples
 ```
 
-For mainnet:
+Check the subaccount for open orders and positions after shutdown. The time limit only stops the node.
+
+## Interpret the hedge
+
+These charts use the observed strikes and the call's reference price. They simulate a position and exclude
+fees and funding. The expiry payoff assumes a total credit of 1% of the reference price.
+
+![ETH expiry profit and loss with a hypothetical premium](assets/delta_neutral_options_derive/panel_a_strangle_payoff.png)
+
+With one day left, 60% IV, and zero rates, a fall in ETH increases the short put's positive delta.
+When the combined delta exceeds +0.5 ETH, the strategy sells the perpetual.
+
+![Short ETH call, put, and combined delta before hedging](assets/delta_neutral_options_derive/panel_b_delta_drift.png)
+
+The simulation moves ETH up and down by 5%. Crosses mark the delta at each breach. Immediate hedge fills
+bring the portfolio back to zero, and those positions count toward the next hedge.
+
+![Simulated ETH delta with and without the perpetual hedge](assets/delta_neutral_options_derive/panel_c_hedge_threshold.png)
+
+## Regenerate the charts
+
+After `make sync`, use the saved log and a local Chrome installation for Plotly image export.
+The script requires both selection lines. To reproduce the published charts offline, replace
+`/tmp/derive_dn.log` with `docs/tutorials/delta_neutral_options_derive.md` in the command below.
+The script reads the two captured lines from this page.
 
 ```bash
-export DERIVE_WALLET_ADDRESS="0x..."
-export DERIVE_SESSION_PRIVATE_KEY="0x..."
-export DERIVE_SUBACCOUNT_ID="12345"
+DN_LOG=/tmp/derive_dn.log uv run --project python --no-sync python docs/tutorials/assets/delta_neutral_options_derive/render_panels.py
 ```
-
-The example targets testnet through the `DERIVE_ENVIRONMENT` constant
-(`DeriveEnvironment::Testnet`) in `node_delta_neutral.rs`. It does not read the network from the
-environment. Edit the constant to `DeriveEnvironment::Mainnet` and rebuild only for real-funds runs.
-
-## Strategy overview
-
-The `DeltaNeutralVol` strategy lives in the trading crate's examples module. The Derive runner uses
-it in five stages:
-
-1. **Instrument load**: configures the Derive data client with `currencies: ["ETH"]`, so the adapter
-   loads ETH perps and options into the cache.
-1. **Strike selection**: filters the cache to live ETH options, selects the nearest expiry, then
-   chooses OTM call and put strikes by percentile rank.
-1. **Greeks tracking**: subscribes to `OptionGreeks` for both legs. Derive Greeks come from the
-   shared `ticker_slim` feed and the `option_pricing` payload.
-1. **Rehedging**: calculates portfolio delta and submits a Derive market order on `ETH-PERP.DERIVE`
-   when the threshold is breached.
-1. **Position tracking**: tracks call, put, and hedge positions through fills. Reconciliation
-   loads existing positions before the strategy starts.
-
-```mermaid
-flowchart LR
-    subgraph Derive ["Derive public + private APIs"]
-        T["ticker_slim option payloads"]
-        P["private positions and fills"]
-        H["ETH-PERP order entry"]
-    end
-
-    subgraph Adapter ["nautilus-derive clients"]
-        G["OptionGreeks from option_pricing"]
-        R["Startup reconciliation"]
-        M["Signed market hedge order"]
-    end
-
-    subgraph Strategy ["DeltaNeutralVol"]
-        S["Select nearest-expiry ETH strangle"]
-        D["portfolio_delta = call_delta * call_pos<br/>+ put_delta * put_pos<br/>+ hedge_pos"]
-        C{{"|portfolio_delta| > threshold?"}}
-    end
-
-    T --> G --> S --> D --> C
-    P --> R --> D
-    C -->|yes| M --> H
-```
-
-### Portfolio delta
-
-The strategy calculates net exposure as:
-
-```text
-portfolio_delta = call_delta * call_position
-                + put_delta * put_position
-                + hedge_position
-```
-
-A short strangle starts close to delta-neutral when the call and put deltas offset. As the
-underlying moves, net delta drifts and the strategy hedges with the perpetual to bring the portfolio
-back toward zero.
-
-## Configuration
-
-The example runner at `crates/adapters/derive/examples/node_delta_neutral.rs` sets its configuration through
-constants at the top of the file. To change the run, edit these constants and rebuild the example. The `cargo
-run` command rebuilds the example after an edit.
-
-```rust
-const DERIVE_ENVIRONMENT: DeriveEnvironment = DeriveEnvironment::Testnet;
-
-const OPTION_FAMILY: &str = "ETH";
-const HEDGE_INSTRUMENT_ID: &str = "ETH-PERP.DERIVE";
-
-const ENTER_STRANGLE: bool = false;
-const HEDGE_ENABLED: bool = true;
-const REHEDGE_DELTA_THRESHOLD: f64 = 0.5;
-const REHEDGE_INTERVAL_SECS: u64 = 30;
-
-const TARGET_CALL_DELTA: f64 = 0.20;
-const TARGET_PUT_DELTA: f64 = -0.20;
-const CONTRACTS: u64 = 1;
-const ENTRY_IV_OFFSET: f64 = 0.0;
-const ENTRY_PREMIUM_OFFSET_TICKS: i32 = 1;
-const EXPIRY_FILTER: Option<&str> = None;
-
-const MAX_FEE_PER_CONTRACT: &str = "1000";
-const MARKET_ORDER_SLIPPAGE_BPS: u32 = 50;
-```
-
-The runner builds the strategy config from these constants:
-
-```rust
-// Disable rehedging by pushing the threshold beyond any reachable delta.
-let rehedge_delta_threshold = if HEDGE_ENABLED {
-    REHEDGE_DELTA_THRESHOLD
-} else {
-    1.0e12
-};
-
-let mut strategy_config = DeltaNeutralVolConfig::builder()
-    .option_family(option_family)
-    .hedge_instrument_id(hedge_instrument_id)
-    .client_id(client_id)
-    .target_call_delta(TARGET_CALL_DELTA)
-    .target_put_delta(TARGET_PUT_DELTA)
-    .contracts(CONTRACTS)
-    .rehedge_delta_threshold(rehedge_delta_threshold)
-    .rehedge_interval_secs(REHEDGE_INTERVAL_SECS)
-    .enter_strangle(ENTER_STRANGLE)
-    .entry_iv_offset(ENTRY_IV_OFFSET)
-    .entry_premium_offset_ticks(ENTRY_PREMIUM_OFFSET_TICKS)
-    .build();
-
-if let Some(expiry) = EXPIRY_FILTER {
-    strategy_config.expiry_filter = Some(expiry.to_string());
-}
-
-let strategy = DeltaNeutralVol::new(strategy_config);
-```
-
-`HEDGE_ENABLED` has no matching strategy field. Setting it to `false` raises
-`rehedge_delta_threshold` to `1.0e12`, so the strategy never submits hedge orders.
-
-Parameters:
-
-| Parameter                    | Default    | Derive runner | Description                                   |
-| ---------------------------- | ---------- | ------------- | --------------------------------------------- |
-| `option_family`              | required   | `"ETH"`       | Underlying filter for instrument discovery.   |
-| `hedge_instrument_id`        | required   | `ETH-PERP`    | Perpetual used for delta hedging.             |
-| `client_id`                  | required   | `"DERIVE"`    | Data and execution client identifier.         |
-| `target_call_delta`          | `0.20`     | `0.20`        | Target call delta for strike selection.       |
-| `target_put_delta`           | `-0.20`    | `-0.20`       | Target put delta for strike selection.        |
-| `contracts`                  | `1`        | `1`           | Contracts per option leg.                     |
-| `rehedge_delta_threshold`    | `0.5`      | `0.5`         | Portfolio delta that triggers a hedge.        |
-| `rehedge_interval_secs`      | `30`       | `30`          | Periodic rehedge timer interval.              |
-| `expiry_filter`              | `None`     | unset         | Optional expiry substring filter.             |
-| `enter_strangle`             | `true`     | `false`       | Place entry orders when premium data arrives. |
-| `entry_premium_offset_ticks` | `None`     | `1`           | Ticks above option ask for sell entry.        |
-| `entry_iv_offset`            | `0.0`      | `0.0`         | Used only when premium mode is disabled.      |
-| `iv_param_key`               | `"px_vol"` | unused        | IV parameter key for IV-priced venues.        |
-
-Derive signs explicit premium limit prices. The runner enables the strategy's premium-entry mode with
-`entry_premium_offset_ticks=1`. Entry orders use a live option ask when available. When the quote side is
-empty, they use Derive IV fields instead. Bybit and OKX use the shared IV-parameter path.
-
-## Node setup
-
-The Derive runner uses the live environment and selects testnet or mainnet from the
-`DERIVE_ENVIRONMENT` constant:
-
-```rust
-let environment = Environment::Live;
-let derive_environment = DERIVE_ENVIRONMENT;
-let trader_id = TraderId::from(TRADER_ID);
-let account_id = AccountId::from(ACCOUNT_ID);
-let client_id = *DERIVE_CLIENT_ID;
-```
-
-The data client bulk-loads ETH instruments. This is important because the strategy selects option
-legs from the cache during `on_start`.
-
-```rust
-let data_config = DeriveDataClientConfig {
-    environment: derive_environment,
-    currencies: vec![option_family.clone()],
-    ..Default::default()
-};
-```
-
-When the config fields are unset, the execution client reads wallet, session key, and subaccount values from
-Derive environment variables. The example sets a fee cap and the market-order slippage bound.
-
-```rust
-let exec_config = DeriveExecutionClientConfig {
-    account_id,
-    environment: derive_environment,
-    max_fee_per_contract: Some(Decimal::from_str_exact(MAX_FEE_PER_CONTRACT)?),
-    market_order_slippage_bps: MARKET_ORDER_SLIPPAGE_BPS,
-    ..Default::default()
-};
-```
-
-The node enables reconciliation to load open orders, positions, balances, and reports before the strategy
-starts:
-
-```rust
-let mut node = LiveNode::builder(trader_id, environment)?
-    .with_name("DERIVE-DELTA-NEUTRAL-001".to_string())
-    .add_data_client(None, Box::new(data_factory), Box::new(data_config))?
-    .add_exec_client(None, Box::new(exec_factory), Box::new(exec_config))?
-    .with_reconciliation(true)
-    .with_delay_post_stop_secs(5)
-    .build()?;
-
-node.add_strategy(strategy)?;
-node.run().await?;
-```
-
-## How the strategy works
-
-### Strike selection
-
-On start the strategy queries the cache for all option instruments matching `option_family`. For
-Derive, the example uses `ETH`, so matching instruments have symbols such as
-`ETH-20260626-3000-C.DERIVE`.
-
-It removes expired options and applies `expiry_filter` if set. When no filter is set, it uses the nearest
-expiry. It sorts calls and puts by strike:
-
-- **Call**: index = `(1.0 - target_call_delta) * count`. With the default `0.20`, this selects
-  around the 80th percentile strike.
-- **Put**: index = `abs(target_put_delta) * count`. With the default `-0.20`, this selects around
-  the 20th percentile strike.
-
-This is a strike-ordering heuristic. A production strategy can subscribe to Greeks for the full
-chain first and then select by actual delta.
-
-### Greeks and shared ticker feeds
-
-Derive publishes option pricing fields on the same `ticker_slim` channel used for quotes. The
-adapter derives `OptionGreeks` from `option_pricing`, so the strategy only needs to subscribe to the
-two selected option legs:
-
-```rust
-self.subscribe_option_greeks(call_id, Some(client_id), None);
-self.subscribe_option_greeks(put_id, Some(client_id), None);
-```
-
-The adapter keeps a reference count for the underlying ticker subscription. For the same instrument, these
-data types can share a single WebSocket channel:
-
-- Quotes.
-- Mark prices.
-- Index prices.
-- Funding rates.
-- Option Greeks.
-
-### Rehedging on Derive
-
-The Derive execution adapter sends market orders as signed orders with a slippage-bound limit price. It derives
-the worst acceptable price from the hedge instrument's cached quote at submission and writes it into the
-EIP-712 payload. The default `market_order_slippage_bps` is `50`.
-
-The strategy submits a hedge when both selected option legs have emitted Greeks and:
-
-```text
-abs(portfolio_delta) > rehedge_delta_threshold
-```
-
-A positive portfolio delta triggers a SELL on `ETH-PERP.DERIVE`; a negative portfolio delta triggers
-a BUY. A `hedge_pending` flag blocks duplicate submissions while an order is in flight.
-
-### Position tracking
-
-The strategy tracks positions through `on_order_filled`. It does not poll positions on every update.
-Reconciliation loads existing positions at startup. Subsequent fills update the in-memory call, put, and hedge
-counters.
-
-### Shutdown
-
-On stop, the strategy cancels open orders for the selected option legs and the hedge instrument. It
-unsubscribes from data feeds and leaves positions open. To close the strangle and hedge, use manual action or
-a separate exit strategy.
-
-## What the run produces
-
-On testnet with `enter_strangle: false`, the strategy should discover the selected legs, subscribe
-to Greeks, and place no entry orders. The selected symbols depend on the live Derive chain:
-
-```text
-Selected call: ETH-<expiry>-<strike>-C.DERIVE (strike=<strike>)
-Selected put: ETH-<expiry>-<strike>-P.DERIVE (strike=<strike>)
-Strangle: 1 contracts per leg, hedge on ETH-PERP.DERIVE
-Strangle entry disabled: hedging externally-held positions only.
-```
-
-If no existing positions are present, the run should remain data-only after startup. If the account
-already holds positions in the selected legs or hedge instrument, the periodic rehedge timer can
-submit hedge orders.
-
-The panels below use the same selected-strike mechanics as the Derive runner. They parse selected
-strikes from the smoke-test log when available and otherwise fall back to illustrative ETH strikes.
-
-![Derive short strangle payoff at expiry](./assets/delta_neutral_options_derive/panel_a_strangle_payoff.png)
-
-**Figure 1.** *Pnl at expiry of the short ETH put plus short ETH call combination, assuming a fixed USDC
-premium and zero discount. The flat top is the credit-only zone between strikes. Loss increases linearly past
-either strike.*
-
-![Derive portfolio delta drift around entry](./assets/delta_neutral_options_derive/panel_b_delta_drift.png)
-
-**Figure 2.** *Illustrative short call and short put deltas around entry, with the resulting portfolio delta
-before hedging.*
-
-![Derive synthetic delta drift with rehedge](./assets/delta_neutral_options_derive/panel_c_hedge_threshold.png)
-
-**Figure 3.** *Synthetic Brownian delta drift over 150 seconds with
-`rehedge_delta_threshold=0.5`. Crosses show where the strategy would submit a hedge order when
-hedging is enabled.*
-
-![Derive strike selection on the IV smile](./assets/delta_neutral_options_derive/panel_d_strike_picker.png)
-
-**Figure 4.** *The strike-selection heuristic against an illustrative IV smile. The call strike
-sits near the `(1 - target_call_delta)` percentile and the put near `abs(target_put_delta)`.*
-
-### Regenerate the panels
-
-The log comes from the live runner, which connects to Derive with your credentials. Before the run, edit
-`node_delta_neutral.rs`:
-
-1. Set `DERIVE_ENVIRONMENT` to `DeriveEnvironment::Mainnet`.
-1. Set `HEDGE_ENABLED` to `false`.
-1. Keep `ENTER_STRANGLE` at `false`.
-1. Export the mainnet credentials.
-
-With both `HEDGE_ENABLED` and `ENTER_STRANGLE` set to `false`, the run submits no orders.
-After the run, restore the constants.
-
-After building NautilusTrader from source, run these commands from the repository root:
-
-```bash
-make sync
-
-timeout 45 cargo run --example derive-delta-neutral --package nautilus-derive --features examples \
-    > /tmp/derive_dn.log 2>&1
-
-export DN_LOG=/tmp/derive_dn.log
-uv run --project python --no-sync \
-    python docs/tutorials/assets/delta_neutral_options_derive/render_panels.py
-```
-
-The renderer only uses the log to pick strikes. The plots remain illustrative because the no-order
-smoke configuration disables entry and hedge submissions.
-
-## Risk considerations
-
-- **Gamma risk**: a short strangle has negative gamma. Large ETH moves can increase delta exposure
-  faster than the rehedge timer responds.
-- **Slippage risk**: Derive market orders sign a slippage-bound limit price before submission.
-  Tight bounds can reject useful hedges. Loose bounds can fill worse than expected.
-- **Entry-price risk**: Derive entry uses live option asks plus a tick offset.
-  When the quote side is empty, it calculates a premium from Derive IV fields. A small or negative offset can cross the book
-  and fill immediately.
-- **Collateral risk**: Derive rejects orders when the subaccount lacks initial-margin headroom.
-  Before you enable live hedging, check `private/get_subaccount` or the adapter account snapshot.
-- **Lifecycle risk**: stopping the strategy stops hedging. Positions remain open and unhedged until
-  they are managed elsewhere.
-
-## Running the example
-
-With the shipped constants, the example targets Derive testnet with strangle entry disabled and hedging
-enabled. If the subaccount holds positions in the selected legs or hedge instrument, portfolio delta can
-exceed the threshold. The strategy then submits hedge orders on `ETH-PERP.DERIVE`.
-
-```bash
-cargo run --example derive-delta-neutral --package nautilus-derive --features examples
-```
-
-Stop with Ctrl+C. The strategy cancels open orders and unsubscribes before shutdown, but it does not
-close positions.
-
-For a smoke test that loads the venue and account without submitting orders, set `HEDGE_ENABLED` to
-`false` and keep `ENTER_STRANGLE` at `false`. To run it on mainnet, also set `DERIVE_ENVIRONMENT` to
-`DeriveEnvironment::Mainnet`. Then run:
-
-```bash
-timeout 45 cargo run --example derive-delta-neutral --package nautilus-derive --features examples
-```
-
-For a smoke test that submits Derive-premium option entry orders, set `ENTER_STRANGLE` to `true`
-(`ENTRY_PREMIUM_OFFSET_TICKS` is already `1`). The orders go to the network `DERIVE_ENVIRONMENT`
-selects, and hedging stays on unless `HEDGE_ENABLED` is `false`. Then run:
-
-```bash
-timeout --signal=INT 45 cargo run --example derive-delta-neutral --package nautilus-derive \
-    --features examples
-```
-
-## Complete source
-
-- Example runner: `crates/adapters/derive/examples/node_delta_neutral.rs`
-- Strategy implementation: `crates/trading/src/examples/strategies/delta_neutral_vol/`
-- Strategy README: `crates/trading/src/examples/strategies/delta_neutral_vol/README.md`
-
-## See also
-
-- [Derive integration](../integrations/derive.md): environment setup, symbology, capabilities, and
-  execution semantics.
-- [Options](../concepts/options.md): option instrument types and data architecture.
-- [Delta-neutral options strategy on Bybit](delta_neutral_options_bybit.md): the same shared
-  strategy with Bybit-specific IV entry parameters.

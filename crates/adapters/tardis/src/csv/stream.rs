@@ -2828,17 +2828,15 @@ binance-futures,BTCUSDT,1640995203000000,1640995203100000,false,bid,49999.123,3.
     #[rstest]
     pub fn test_stream_trades_from_local_file() {
         let filepath = get_test_data_path("csv/trades_1.csv");
-        let mut stream = stream_trades(filepath, 1, Some(1), Some(0), None, None).unwrap();
+        let stream = stream_trades(filepath, 1, Some(1), Some(0), None, None).unwrap();
+        let chunks: Vec<_> = stream.collect::<anyhow::Result<_>>().unwrap();
 
-        let chunk1 = stream.next().unwrap().unwrap();
-        assert_eq!(chunk1.len(), 1);
-        assert_eq!(chunk1[0].price, Price::from("8531.5"));
-
-        let chunk2 = stream.next().unwrap().unwrap();
-        assert_eq!(chunk2.len(), 1);
-        assert_eq!(chunk2[0].size, Quantity::from("1000"));
-
-        assert!(stream.next().is_none());
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [1; 10]);
+        assert_eq!(chunks[0][0].trade_id, TradeId::new("70745472"));
+        assert_eq!(chunks[0][0].price, Price::from("6433.0"));
+        assert_eq!(chunks[1][0].price, Price::from("6433.5"));
+        assert_eq!(chunks[9][0].trade_id, TradeId::new("70745486"));
+        assert_eq!(chunks[9][0].size, Quantity::from(250));
     }
 
     #[rstest]

@@ -42,7 +42,7 @@ use ustr::Ustr;
 
 use super::{
     parse::{
-        OrderReportParseContext, composite_trade_id_value, parse_timestamp,
+        OrderReportParseContext, composite_trade_id_value, match_time_span, parse_trade_match_time,
         parse_validated_order_status_report, sum_filled_quantity, weighted_average_price,
     },
     settlement::{
@@ -65,9 +65,11 @@ use crate::{
     http::{
         clob::PolymarketClobHttpClient,
         data_api::PolymarketDataApiHttpClient,
+        error::Error,
         models::{DataApiPosition, PolymarketOpenOrder, PolymarketTradeReport},
         query::{GetOrdersParams, GetTradesParams},
     },
+    providers::extract_condition_id,
 };
 
 pub(crate) fn venue_leg_filled_before_and_quantity(
@@ -185,7 +187,7 @@ impl FillContext<'_> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FillReportScope {
-    instrument_id: Option<InstrumentId>,
+    pub(crate) instrument_id: Option<InstrumentId>,
     venue_order_id: Option<VenueOrderId>,
     expected_order_side: Option<OrderSide>,
 }
@@ -848,7 +850,7 @@ pub(crate) fn collect_fill_reports_from_trades(
         };
 
         if !trade_in_lookback_window(
-            parse_timestamp(&trade.match_time),
+            parse_trade_match_time(trade),
             lookback_start,
             true,
             &trade.id,
@@ -1022,7 +1024,7 @@ fn select_reportable_order_ids<'a>(
             instrument_id_from_market_token(trade.market.as_str(), trade.asset_id.as_str());
 
         if trade_in_lookback_window(
-            parse_timestamp(&trade.match_time),
+            parse_trade_match_time(trade),
             lookback_start,
             instrument_in_load_ids_scope(instrument_id, load_ids),
             &trade.id,
@@ -1204,18 +1206,19 @@ fn parse_open_order_report(
     )
 }
 
-/// Applies time-range filters to fill reports.
+/// Applies inclusive time-range filters to fill reports.
+///
+/// A whole-second event time can carry only second precision, so it also matches a window that
+/// starts later in that second.
 pub(crate) fn apply_fill_time_filters(
     mut reports: Vec<FillReport>,
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
 ) -> Vec<FillReport> {
-    match (start, end) {
-        (Some(s), Some(e)) => reports.retain(|r| r.ts_event >= s && r.ts_event <= e),
-        (Some(s), None) => reports.retain(|r| r.ts_event >= s),
-        (None, Some(e)) => reports.retain(|r| r.ts_event <= e),
-        (None, None) => {}
-    }
+    reports.retain(|report| {
+        let span = match_time_span(report.ts_event);
+        start.is_none_or(|start| *span.end() >= start) && end.is_none_or(|end| *span.start() <= end)
+    });
 
     reports
 }
@@ -1404,13 +1407,24 @@ pub(crate) async fn generate_mass_status(
     let (mut order_reports, orders_filtered) =
         build_order_reports_from_orders(&orders, instruments, ctx, None, ts_init, load_ids)?;
 
-    let trades = http_client
-        .get_trades(trades_params_for_window(
-            lookback_start,
-            lookback_start.map(|_| ts_init),
-        ))
-        .await
-        .context("failed to fetch trades for mass status")?;
+    let window_end = lookback_start.map(|_| ts_init);
+    let params = trades_params_for_scope(ctx.user_address, None, lookback_start, window_end)?;
+    let trades = fetch_mass_status_trades(http_client, params).await?;
+    let mut trades = include_other_wallet_open_order_trades(
+        http_client,
+        &orders,
+        &order_reports,
+        trades,
+        ctx,
+        lookback_start,
+        window_end,
+    )
+    .await?;
+
+    // CLOB `before` covers the whole final second, whose later trades can postdate the orders read
+    if let Some(end) = window_end {
+        trades.retain(|trade| trade_matched_by(trade, end));
+    }
 
     let mut positions = if ctx.signer_type == PolymarketSignerType::Session {
         Vec::new()
@@ -1592,6 +1606,98 @@ pub(crate) async fn generate_mass_status(
     }
 
     Ok(Some(mass_status))
+}
+
+async fn fetch_mass_status_trades(
+    http_client: &PolymarketClobHttpClient,
+    params: GetTradesParams,
+) -> anyhow::Result<Vec<PolymarketTradeReport>> {
+    http_client.get_trades(params).await.map_err(|e| {
+        let context = if matches!(e, Error::Http { status: 500.., .. }) {
+            "failed to fetch trades for mass status; set or reduce reconciliation_lookback_mins to \
+             request less history"
+        } else {
+            "failed to fetch trades for mass status"
+        };
+
+        anyhow::Error::new(e).context(context)
+    })
+}
+
+// Open orders cover the whole API key, but an account-wide trades request covers one wallet
+async fn include_other_wallet_open_order_trades(
+    http_client: &PolymarketClobHttpClient,
+    orders: &[PolymarketOpenOrder],
+    reports: &[OrderStatusReport],
+    mut trades: Vec<PolymarketTradeReport>,
+    ctx: &FillContext<'_>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> anyhow::Result<Vec<PolymarketTradeReport>> {
+    let reported: AHashSet<_> = reports
+        .iter()
+        .map(|report| report.venue_order_id.as_str())
+        .collect();
+    let mut by_market: AHashMap<_, AHashSet<_>> = AHashMap::new();
+
+    for order in orders {
+        let has_fills = !order.size_matched.is_zero()
+            || order
+                .associate_trades
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
+
+        if has_fills
+            && !order.maker_address.eq_ignore_ascii_case(ctx.user_address)
+            && reported.contains(order.id.as_str())
+        {
+            by_market
+                .entry(order.market)
+                .or_default()
+                .insert(order.id.as_str());
+        }
+    }
+
+    if by_market.is_empty() {
+        return Ok(trades);
+    }
+
+    let mut previous: AHashMap<&str, Vec<&PolymarketTradeReport>> = AHashMap::new();
+    for trade in &trades {
+        previous.entry(&trade.id).or_default().push(trade);
+    }
+
+    let mut latest = Vec::new();
+
+    for (market, order_ids) in by_market {
+        let mut params = trades_params_for_window(start, end);
+        params.market = Some(market.to_string());
+        let market_trades = fetch_mass_status_trades(http_client, params).await?;
+        validate_older_trade_copies(&market_trades, &previous)?;
+        let linked_trades: AHashSet<_> = market_trades
+            .iter()
+            .filter(|trade| trade_order_ids(trade).any(|id| order_ids.contains(id)))
+            .map(|trade| trade.id.as_str())
+            .collect();
+        let mut selected = AHashMap::new();
+        for trade in market_trades
+            .iter()
+            .filter(|trade| linked_trades.contains(trade.id.as_str()))
+        {
+            admit_selected_trade(&mut selected, trade)?;
+        }
+
+        latest.extend(market_trades.into_iter().filter(|trade| {
+            previous.contains_key(trade.id.as_str())
+                || trade_order_ids(trade).any(|id| order_ids.contains(id))
+        }));
+    }
+
+    // A trade can settle between the wallet and market requests
+    let latest_ids: AHashSet<_> = latest.iter().map(|trade| trade.id.as_str()).collect();
+    trades.retain(|trade| !latest_ids.contains(trade.id.as_str()));
+    trades.extend(latest);
+    Ok(trades)
 }
 
 pub(crate) async fn wallet_instrument_ids(
@@ -2040,7 +2146,7 @@ fn collect_older_open_order_fills(
             continue;
         }
 
-        let ts_event = parse_timestamp(&trade.match_time);
+        let ts_event = parse_trade_match_time(trade);
         if ts_event.is_some_and(|ts| unix_secs(ts) > cutoff) {
             continue;
         }
@@ -2568,15 +2674,27 @@ fn align_position_reports_to_fills(
 }
 
 // Returns the quantity and average entry price when the fills build one long position from zero,
-// or `None` when a sell empties or exceeds it, or a buy and a sell share an ambiguous event time.
+// or `None` when a sell empties or exceeds it, or a buy and a sell have overlapping match times.
 fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)> {
     let mut sorted_fills = fills.to_vec();
     sorted_fills.sort_by_key(|fill| fill.ts_event);
-    if sorted_fills.windows(2).any(|pair| {
-        matches!(pair, [left, right]
-            if left.ts_event == right.ts_event && left.order_side != right.order_side)
-    }) {
-        return None;
+
+    let mut latest_buy = None;
+    let mut latest_sell = None;
+
+    for fill in &sorted_fills {
+        let span = match_time_span(fill.ts_event);
+
+        let (latest_same, latest_opposite) = match fill.order_side {
+            OrderSide::Buy => (&mut latest_buy, latest_sell),
+            OrderSide::Sell => (&mut latest_sell, latest_buy),
+        };
+
+        if latest_opposite.is_some_and(|latest| latest >= *span.start()) {
+            return None;
+        }
+
+        *latest_same = (*latest_same).max(Some(*span.end()));
     }
 
     let mut qty = Decimal::ZERO;
@@ -2603,14 +2721,33 @@ fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)>
     (qty > Decimal::ZERO).then(|| (qty, value / qty))
 }
 
+pub(crate) fn trades_params_for_scope(
+    user_address: &str,
+    instrument_id: Option<InstrumentId>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> anyhow::Result<GetTradesParams> {
+    let mut params = trades_params_for_window(start, end);
+
+    // The venue fails wide reads without a wallet filter, but that filter drops trades from other
+    // wallets that share the API key
+    if let Some(instrument_id) = instrument_id {
+        params.market = Some(extract_condition_id(&instrument_id)?);
+    } else {
+        params.maker_address = Some(user_address.to_string());
+    }
+
+    Ok(params)
+}
+
 pub(crate) fn trades_params_for_window(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
 ) -> GetTradesParams {
     GetTradesParams {
-        // CLOB `after` is exclusive of the given Unix second
+        // CLOB `after` and `before` exclude the given Unix second
         after: start.map(|ts| unix_secs(ts).saturating_sub(1)),
-        before: end.map(unix_secs),
+        before: end.map(|ts| unix_secs(ts).saturating_add(1)),
         ..Default::default()
     }
 }
@@ -2722,7 +2859,7 @@ fn trade_in_lookback_window(
     };
 
     match ts_event {
-        Some(ts_event) => ts_event >= cutoff,
+        Some(ts_event) => *match_time_span(ts_event).end() >= cutoff,
         None => {
             if in_load_ids_scope {
                 discards.untimestamped_trades += 1;
@@ -2735,6 +2872,11 @@ fn trade_in_lookback_window(
             false
         }
     }
+}
+
+// Keeps untimestamped trades for the untimestamped-trade accounting downstream
+fn trade_matched_by(trade: &PolymarketTradeReport, end: UnixNanos) -> bool {
+    parse_trade_match_time(trade).is_none_or(|ts_event| *match_time_span(ts_event).start() <= end)
 }
 
 fn classify_unmapped_historical(
@@ -2755,7 +2897,7 @@ fn classify_unmapped_historical(
 }
 
 fn cap_order_reports_to_confirmed_fills<'a>(
-    order_reports: &mut [OrderStatusReport],
+    order_reports: &mut Vec<OrderStatusReport>,
     fill_reports: &[FillReport],
     settlement: &SettlementRegistry,
     orders: impl IntoIterator<Item = &'a OrderAny>,
@@ -2764,13 +2906,13 @@ fn cap_order_reports_to_confirmed_fills<'a>(
     let orders: Vec<_> = orders.into_iter().collect();
     let confirmed_by_order =
         settlement.report_filled_quantities(fill_reports, orders.iter().copied())?;
-    let current_orders: AHashMap<_, _> = orders
+    let mut current_orders: AHashMap<_, _> = orders
         .into_iter()
         .filter_map(|order| order.venue_order_id().map(|id| (id, order)))
         .collect();
     let mut missing_open_order_history = 0;
 
-    for report in order_reports {
+    for report in order_reports.iter_mut() {
         if is_bounded && report.order_status.is_open() {
             anyhow::ensure!(
                 confirmed_by_order
@@ -2787,9 +2929,11 @@ fn cap_order_reports_to_confirmed_fills<'a>(
 
         let zero = Quantity::zero(report.quantity.precision);
 
-        let cached_order = current_orders.get(&report.venue_order_id).filter(|order| {
-            order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
-        });
+        let cached_order = current_orders
+            .remove(&report.venue_order_id)
+            .filter(|order| {
+                order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
+            });
 
         let filled_before = cached_order.map_or(Ok(zero), |order| {
             apply_logical_order_quantity(report, order)
@@ -2807,7 +2951,76 @@ fn cap_order_reports_to_confirmed_fills<'a>(
         );
     }
 
+    append_cached_buy_overfills(
+        order_reports,
+        fill_reports,
+        current_orders,
+        &confirmed_by_order,
+    )?;
     Ok(missing_open_order_history)
+}
+
+// The CLOB omits closed orders. Pair each overfill with its cached order so the manager
+// can raise the quantity and check position coverage on the original fills
+fn append_cached_buy_overfills(
+    reports: &mut Vec<OrderStatusReport>,
+    fills: &[FillReport],
+    mut orders: AHashMap<VenueOrderId, &OrderAny>,
+    confirmed: &AHashMap<VenueOrderId, Decimal>,
+) -> anyhow::Result<()> {
+    // The confirmed total covers the whole venue leg. Every fill must match that leg
+    for fill in fills {
+        let id = fill.venue_order_id;
+        let Some(order) = orders.get(&id) else {
+            continue;
+        };
+
+        if !order.is_open()
+            || order.is_quote_quantity()
+            || !order.is_buy()
+            || fill.order_side != OrderSide::Buy
+            || order.account_id() != Some(fill.account_id)
+            || order.instrument_id() != fill.instrument_id
+            || fill
+                .client_order_id
+                .is_some_and(|client| client != order.client_order_id())
+        {
+            orders.remove(&id);
+        }
+    }
+
+    for fill in fills {
+        let id = fill.venue_order_id;
+        let (Some(order), Some(quantity)) = (orders.remove(&id), confirmed.get(&id)) else {
+            continue;
+        };
+
+        let (filled_before, _) =
+            venue_leg_filled_before_and_quantity(order, id, fill.last_qty.precision)?;
+        let filled = filled_before.as_decimal() + quantity;
+        let voided = order.non_reopened_voided_qty();
+
+        if filled <= order.filled_qty().as_decimal()
+            || filled + voided.as_decimal() <= order.quantity().as_decimal()
+        {
+            continue;
+        }
+
+        let mut report = order
+            .to_order_status_report(None)
+            .context("missing cached order identity")?;
+        report.order_status = OrderStatus::Filled;
+        report.filled_qty = Quantity::from_decimal(filled)?;
+        report.avg_px = None;
+        report.ts_init = fill.ts_init;
+        normalize_terminal_order_report_quantity(&mut report, voided);
+
+        if report.quantity > order.quantity() {
+            reports.push(report);
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn apply_logical_order_quantity(
@@ -2899,7 +3112,7 @@ pub(crate) fn normalize_terminal_order_report_quantity(
                 filled_and_voided,
                 report.filled_qty,
             );
-            report.quantity = filled_and_voided;
+            set_terminal_quantity(report, filled_and_voided);
         }
 
         return;
@@ -2913,8 +3126,15 @@ pub(crate) fn normalize_terminal_order_report_quantity(
             report.quantity,
             report.filled_qty,
         );
-        report.quantity = report.filled_qty;
+        set_terminal_quantity(report, report.filled_qty);
     }
+}
+
+// The correction occurs at recovery. Dating it at the match would let a later signing
+// update mask it during reconciliation. The FillReport keeps the venue match time
+fn set_terminal_quantity(report: &mut OrderStatusReport, quantity: Quantity) {
+    report.quantity = quantity;
+    report.ts_last = report.ts_last.max(report.ts_init);
 }
 
 #[cfg(test)]
@@ -3413,7 +3633,7 @@ mod tests {
         let instruments = test_instruments();
         let order = open_order();
         let mut trade = confirmed_taker_trade();
-        let ts_event = parse_timestamp(&trade.match_time).unwrap();
+        let ts_event = parse_trade_match_time(&trade).unwrap();
         let cutoff = unix_secs(ts_event);
         trade.match_time = (cutoff + seconds_after_cutoff).to_string();
         let (reports, filtered) =
@@ -4034,6 +4254,83 @@ mod tests {
     }
 
     #[rstest]
+    #[case::buy(OrderSide::Buy, false, "V-1", false, true)]
+    #[case::sell(OrderSide::Sell, false, "V-1", false, false)]
+    #[case::quote_buy(OrderSide::Buy, true, "V-1", false, false)]
+    #[case::different_venue_order(OrderSide::Buy, false, "V-2", false, false)]
+    #[case::already_filled(OrderSide::Buy, false, "V-1", true, false)]
+    fn startup_pairs_only_eligible_cached_buy_overfills(
+        #[case] side: OrderSide,
+        #[case] quote: bool,
+        #[case] venue_id: &str,
+        #[case] filled: bool,
+        #[case] eligible: bool,
+    ) {
+        use nautilus_model::orders::{
+            builder::OrderTestBuilder,
+            stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+        };
+
+        let instrument = test_instrument();
+        let ctx = test_fill_context();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(side)
+            .price(Price::from("0.50"))
+            .quantity(Quantity::from("5.425420"))
+            .quote_quantity(quote)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, ctx.account_id))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                ctx.account_id,
+                VenueOrderId::from("V-1"),
+            ))
+            .unwrap();
+
+        if filled {
+            order
+                .apply(OrderFilledTestBuilder::new(&order, &instrument).build())
+                .unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+        }
+
+        let mut first = window_fill(venue_id, side, dec!(3), dec!(0.50), 10);
+        first.account_id = ctx.account_id;
+        first.instrument_id = instrument.id();
+        let mut last = first.clone();
+        last.trade_id = TradeId::from("T-LAST");
+        last.last_qty = Quantity::from("2.425426");
+
+        let mut reports = Vec::new();
+        let fills = [first.clone(), first, last];
+        cap_order_reports_to_confirmed_fills(&mut reports, &fills, &ctx.settlement, [&order], true)
+            .unwrap();
+
+        if eligible {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].client_order_id, Some(order.client_order_id()));
+            assert_eq!(reports[0].order_status, OrderStatus::Filled);
+            assert_eq!(reports[0].quantity, Quantity::from("5.425426"));
+            assert_eq!(reports[0].filled_qty, reports[0].quantity);
+            cap_order_reports_to_confirmed_fills(
+                &mut reports,
+                &fills,
+                &ctx.settlement,
+                [&order],
+                true,
+            )
+            .unwrap();
+            assert_eq!(reports.len(), 1);
+        } else {
+            assert!(reports.is_empty());
+        }
+    }
+
+    #[rstest]
     fn caps_order_report_to_confirmed_companion_fills() {
         let account_id = AccountId::from("POLY-001");
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
@@ -4140,14 +4437,143 @@ mod tests {
     }
 
     #[rstest]
-    fn trades_params_for_window_uses_exclusive_after_unix_seconds() {
-        let start = UnixNanos::from(100 * NANOSECONDS_IN_SECOND);
-        let end = UnixNanos::from(250 * NANOSECONDS_IN_SECOND);
+    #[case::micro_before_end("1704067200", Some("1704067200250000"), true)]
+    #[case::micro_at_end("1704067200", Some("1704067200500000"), true)]
+    #[case::micro_after_end("1704067200", Some("1704067200750000"), false)]
+    #[case::second_only_in_end_second("1704067200", None, true)]
+    #[case::second_only_after_end_second("1704067201", None, false)]
+    #[case::untimestamped("invalid", None, true)]
+    fn test_trade_matched_by_subsecond_end(
+        #[case] match_time: &str,
+        #[case] match_time_micro: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let mut trade = confirmed_taker_trade();
+        trade.match_time = match_time.to_string();
+        trade.match_time_micro = match_time_micro.map(str::to_string);
 
-        let params = trades_params_for_window(Some(start), Some(end));
+        let matched = trade_matched_by(&trade, UnixNanos::from(1_704_067_200_500_000_000));
+
+        assert_eq!(matched, expected);
+    }
+
+    #[rstest]
+    #[case::whole_seconds(100_000_000_000, 250_000_000_000)]
+    #[case::subseconds(100_500_000_000, 250_300_000_000)]
+    fn trades_params_for_window_uses_exclusive_unix_second_bounds(
+        #[case] start: u64,
+        #[case] end: u64,
+    ) {
+        let params =
+            trades_params_for_window(Some(UnixNanos::from(start)), Some(UnixNanos::from(end)));
 
         assert_eq!(params.after, Some(99));
-        assert_eq!(params.before, Some(250));
+        assert_eq!(params.before, Some(251));
+    }
+
+    #[rstest]
+    #[case::micro_after_start(
+        "1704067200",
+        Some("1704067200750000"),
+        Some(1_704_067_200_750_000_000)
+    )]
+    #[case::micro_at_start(
+        "1704067200",
+        Some("1704067200500000"),
+        Some(1_704_067_200_500_000_000)
+    )]
+    #[case::micro_before_start("1704067200", Some("1704067200250000"), None)]
+    #[case::second_only_in_start_second("1704067200", None, Some(1_704_067_200_000_000_000))]
+    #[case::second_only_before_start_second("1704067199", None, None)]
+    fn test_bounded_fill_reports_at_subsecond_lookback_start(
+        #[case] match_time: &str,
+        #[case] match_time_micro: Option<&str>,
+        #[case] expected_ts_event: Option<u64>,
+    ) {
+        let ctx = test_fill_context();
+        let instruments = test_instruments();
+        let mut trade = confirmed_taker_trade();
+        trade.match_time = match_time.to_string();
+        trade.match_time_micro = match_time_micro.map(str::to_string);
+        let lookback_start = UnixNanos::from(1_704_067_200_500_000_000);
+
+        let (reports, discards) = build_fill_reports_from_trades(
+            &[trade],
+            &ctx,
+            &instruments,
+            FillReportScope::new(None, None),
+            UnixNanos::from(1_704_067_260_000_000_000),
+            None,
+            Some(lookback_start),
+        )
+        .unwrap();
+
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.ts_event)
+                .collect::<Vec<_>>(),
+            expected_ts_event
+                .map(UnixNanos::from)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(discards, FillBuildDiscards::default());
+    }
+
+    #[rstest]
+    #[case::micro_after_start("1704067200750000", 1)]
+    #[case::micro_before_start("1704067200250000", 0)]
+    fn test_unowned_maker_discards_at_subsecond_lookback_start(
+        #[case] match_time_micro: &str,
+        #[case] expected_unowned: usize,
+    ) {
+        let mut trade = confirmed_taker_trade();
+        trade.trader_side = PolymarketLiquiditySide::Maker;
+        trade.match_time = "1704067200".to_string();
+        trade.match_time_micro = Some(match_time_micro.to_string());
+
+        let (reports, discards) = build_fill_reports_from_trades(
+            &[trade],
+            &test_fill_context(),
+            &test_instruments(),
+            FillReportScope::new(None, None),
+            UnixNanos::from(1_704_067_260_000_000_000),
+            None,
+            Some(UnixNanos::from(1_704_067_200_500_000_000)),
+        )
+        .unwrap();
+
+        assert!(reports.is_empty());
+        assert_eq!(
+            discards,
+            FillBuildDiscards {
+                unowned_maker_trades: expected_unowned,
+                ..FillBuildDiscards::default()
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::subsecond_before_start(100_250_000_000, false)]
+    #[case::subsecond_at_start(100_500_000_000, true)]
+    #[case::whole_second_of_start(100_000_000_000, true)]
+    #[case::whole_second_before_start(99_000_000_000, false)]
+    #[case::subsecond_at_end(250_300_000_000, true)]
+    #[case::subsecond_after_end(250_750_000_000, false)]
+    #[case::whole_second_of_end(250_000_000_000, true)]
+    #[case::whole_second_after_end(251_000_000_000, false)]
+    fn test_apply_fill_time_filters_at_subsecond_bounds(
+        #[case] ts_event: u64,
+        #[case] expected: bool,
+    ) {
+        let fill = window_fill("V-1", OrderSide::Buy, dec!(1), dec!(0.5), ts_event);
+        let start = UnixNanos::from(100_500_000_000);
+        let end = UnixNanos::from(250_300_000_000);
+
+        let reports = apply_fill_time_filters(vec![fill.clone()], Some(start), Some(end));
+
+        assert_eq!(reports, if expected { vec![fill] } else { vec![] });
     }
 
     fn unmapped_open_order() -> crate::http::models::PolymarketOpenOrder {
@@ -4282,8 +4708,8 @@ mod tests {
             Quantity::from_decimal_dp(quantity, 6).unwrap(),
             Quantity::from_decimal_dp(filled_qty, 6).unwrap(),
             UnixNanos::default(),
-            UnixNanos::default(),
-            UnixNanos::default(),
+            UnixNanos::from(1),
+            UnixNanos::from(2),
             None,
         );
 
@@ -4294,6 +4720,8 @@ mod tests {
 
         assert_eq!(report.quantity.as_decimal(), expected_qty);
         assert_eq!(report.filled_qty.as_decimal(), filled_qty);
+        let expected_time = if quantity == expected_qty { 1 } else { 2 };
+        assert_eq!(report.ts_last, UnixNanos::from(expected_time));
     }
 
     fn cached_order(
@@ -4572,6 +5000,10 @@ mod tests {
     )]
     #[case::opposite_sides_share_time(
         vec![(OrderSide::Buy, dec!(10), dec!(0.50), 1), (OrderSide::Sell, dec!(4), dec!(0.60), 2), (OrderSide::Buy, dec!(2), dec!(0.80), 2)],
+        None,
+    )]
+    #[case::whole_second_overlaps_later_opposite_side(
+        vec![(OrderSide::Buy, dec!(10), dec!(0.50), 1), (OrderSide::Buy, dec!(2), dec!(0.80), 2_000_000_000), (OrderSide::Buy, dec!(1), dec!(0.70), 2_100_000_000), (OrderSide::Sell, dec!(4), dec!(0.60), 2_500_000_000)],
         None,
     )]
     #[case::sells_to_flat(

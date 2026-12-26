@@ -75,6 +75,7 @@ use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::json;
 
+use super::SpotWsClient;
 use crate::{
     common::{
         bar::BinanceBar,
@@ -82,7 +83,7 @@ use crate::{
         enums::BinanceEnvironment,
         testing::{advance_instrument_clock, publish_instrument_snapshots, spawn_instrument_timer},
     },
-    config::{BinanceDataClientConfig, BinanceSpotMarketDataMode},
+    config::{BinanceDataClientConfig, BinanceInstrumentProviderConfig, BinanceSpotMarketDataMode},
     data_types::BinanceSpotTicker,
     spot::{
         BinanceSpotDataClient,
@@ -273,6 +274,14 @@ fn build_sbe_lot_size_filter(exponent: i8, min_qty: i64, max_qty: i64, step_size
 }
 
 fn build_exchange_info_response(symbols: &[(&str, &str, &str, SymbolStatus)]) -> Vec<u8> {
+    build_exchange_info_response_with_step_size(symbols, -5, 1)
+}
+
+fn build_exchange_info_response_with_step_size(
+    symbols: &[(&str, &str, &str, SymbolStatus)],
+    qty_exponent: i8,
+    step_size: i64,
+) -> Vec<u8> {
     let header = create_sbe_header(0, EXCHANGE_INFO_TEMPLATE_ID);
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
@@ -313,7 +322,7 @@ fn build_exchange_info_response(symbols: &[(&str, &str, &str, SymbolStatus)]) ->
         buf.extend_from_slice(&create_group_header(0, 2));
         let price_filter = build_sbe_price_filter(-2, 1, 10_000_000, 1);
         write_var_bytes(&mut buf, &price_filter);
-        let lot_filter = build_sbe_lot_size_filter(-5, 1, 900_000_000, 1);
+        let lot_filter = build_sbe_lot_size_filter(qty_exponent, 1, 900_000_000, step_size);
         write_var_bytes(&mut buf, &lot_filter);
 
         // Empty permission sets
@@ -3178,28 +3187,49 @@ fn expected_l1_deltas(quote: QuoteTick, sequence: u64) -> OrderBookDeltas {
 }
 
 #[rstest]
-#[case::single(false, false)]
-#[case::bulk(true, false)]
-#[case::date_bounded(false, true)]
+#[case::single(false, false, false, false)]
+#[case::us_single(false, false, false, true)]
+#[case::bulk(true, false, false, false)]
+#[case::start_bounded(false, true, false, false)]
+#[case::end_bounded(false, false, true, false)]
 #[tokio::test]
-async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded: bool) {
-    let addr = start_data_test_server().await;
+async fn test_instrument_request_publication(
+    #[case] bulk: bool,
+    #[case] has_start: bool,
+    #[case] has_end: bool,
+    #[case] us: bool,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_config(DataTestServerConfig {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     set_data_event_sender(tx);
 
     let config = BinanceDataClientConfig {
+        us,
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
         spot_market_data_mode: BinanceSpotMarketDataMode::Json,
         instrument_status_poll_secs: 0,
         update_instruments_interval_mins: 0,
+        instrument_provider: BinanceInstrumentProviderConfig {
+            load_all: bulk,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
-    let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
+    let mut client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
     let id = InstrumentId::from("BTCUSDT.BINANCE");
     let request_id = UUID4::new();
-    let end = bounded.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
+    let start = has_start.then(|| "2263-01-01T00:00:00Z".parse().unwrap());
+    let end = has_end.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
+    let bounded = start.is_some() || end.is_some();
 
     if bulk {
         client
@@ -3217,7 +3247,7 @@ async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded
         client
             .request_instrument(RequestInstrument::new(
                 id,
-                None,
+                start,
                 end,
                 Some(*BINANCE_CLIENT_ID),
                 request_id,
@@ -3226,6 +3256,37 @@ async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded
             ))
             .unwrap();
     }
+
+    let exchange_info = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let response = if us {
+        let mut info: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/http_json/exchange_info_response.json"
+        ))
+        .unwrap();
+        let symbol = &mut info["symbols"][0];
+        symbol["symbol"] = json!("BTCUSDT");
+        symbol["baseAsset"] = json!("BTC");
+        symbol["quoteAsset"] = json!("USDT");
+        symbol["filters"] = json!([
+            {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "100000", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001"}
+        ]);
+        axum::Json(info).into_response()
+    } else {
+        sbe_response(build_exchange_info_response(&[(
+            "BTCUSDT",
+            "BTC",
+            "USDT",
+            SymbolStatus::Trading,
+        )]))
+        .into_response()
+    };
+
+    exchange_info.send(response).unwrap();
 
     let published = if bounded {
         None
@@ -3247,6 +3308,16 @@ async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded
 
     let (correlation_id, returned) = match returned {
         Some(DataEvent::Response(DataResponse::Instrument(response))) if !bulk => {
+            assert_eq!(response.instrument_id, id);
+            assert_eq!(response.client_id, *BINANCE_CLIENT_ID);
+            assert_eq!(
+                response.start,
+                has_start.then(|| UnixNanos::from(9_246_182_400_000_000_000_u64))
+            );
+            assert_eq!(
+                response.end,
+                has_end.then(|| UnixNanos::from(1_735_689_600_000_000_000_u64))
+            );
             (response.correlation_id, response.data)
         }
         Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => (
@@ -3262,6 +3333,13 @@ async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded
 
     assert_eq!(correlation_id, request_id);
     assert_eq!(returned.id(), id);
+    assert_eq!(returned.price_precision(), 2);
+    assert_eq!(returned.price_increment().as_decimal(), dec!(0.01));
+    assert_eq!(returned.size_increment().as_decimal(), dec!(0.00001));
+    assert_eq!(returned.min_quantity().unwrap().as_decimal(), dec!(0.00001));
+    assert_eq!(returned.max_quantity().unwrap().as_decimal(), dec!(9000));
+    assert_eq!(returned.min_price().unwrap().as_decimal(), dec!(0.01));
+    assert_eq!(returned.max_price().unwrap().as_decimal(), dec!(100000));
 
     if let Some(published) = published {
         assert_eq!(published.id(), id);
@@ -3269,6 +3347,208 @@ async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded
         assert_eq!(published.price_increment(), returned.price_increment());
         assert_eq!(published.size_increment(), returned.size_increment());
     }
+
+    client.disconnect().await.unwrap();
+    let instruments = client.instruments.load();
+    let raw_symbol = id.symbol.inner();
+    let http_cached = client.http_client.get_instrument(&raw_symbol);
+
+    let SpotWsClient::JsonPublic(ws) = &client.ws_client else {
+        panic!("expected JSON public stream client");
+    };
+
+    let ws_cache = ws.instruments_cache();
+    let ws_instruments = ws_cache.load();
+
+    if bounded {
+        assert!(instruments.get(&id).is_none());
+        assert!(http_cached.is_none());
+        assert!(ws_instruments.get(&raw_symbol).is_none());
+    } else {
+        for cached in [
+            instruments.get(&id).unwrap(),
+            http_cached.as_ref().unwrap(),
+            ws_instruments.get(&raw_symbol).unwrap(),
+        ] {
+            assert!(cached.same_definition(&returned));
+            assert_eq!(cached.ts_init(), returned.ts_init());
+        }
+    }
+
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[rstest]
+#[case::missing(
+    "MISSING.BINANCE",
+    None,
+    false,
+    (-5, 1),
+    "BTC",
+    "Binance instrument MISSING.BINANCE not found"
+)]
+#[case::excluded(
+    "BTCUSDT.BINANCE",
+    Some("ETH"),
+    false,
+    (-5, 1),
+    "BTC",
+    "Binance instrument BTCUSDT.BINANCE is excluded by the configured venue filters"
+)]
+#[case::fetch_error("BTCUSDT.BINANCE", None, true, (-5, 1), "BTC", "mock exchangeInfo failure")]
+#[case::zero_step_size("BTCUSDT.BINANCE", None, false, (-5, 0), "BTC", "size_increment")]
+#[case::blank_base_asset("BTCUSDT.BINANCE", None, false, (-5, 1), " ", "asset code")]
+#[case::negative_step_size("BTCUSDT.BINANCE", None, false, (-8, -1), "BTC", "Invalid SBE LOT_SIZE stepSize")]
+#[tokio::test]
+async fn test_instrument_request_failure(
+    #[case] requested: &str,
+    #[case] base_filter: Option<&str>,
+    #[case] fetch_error: bool,
+    #[case] lot_size: (i8, i64),
+    #[case] base_asset: &str,
+    #[case] expected_reason: &str,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_config(DataTestServerConfig {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceSpotDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                filters: base_filter
+                    .map_or_default(|base| HashMap::from([("bases".to_string(), json!(base))])),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let instrument_id = InstrumentId::from(requested);
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            instrument_id,
+            None,
+            None,
+            Some(*BINANCE_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let response = if fetch_error {
+        (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({"code": -1121, "msg": "mock exchangeInfo failure"}).to_string(),
+        )
+            .into_response()
+    } else {
+        let (qty_exponent, step_size) = lot_size;
+        sbe_response(build_exchange_info_response_with_step_size(
+            &[("BTCUSDT", base_asset, "USDT", SymbolStatus::Trading)],
+            qty_exponent,
+            step_size,
+        ))
+        .into_response()
+    };
+
+    request.send(response).unwrap();
+
+    let Some(DataEvent::RequestFailed(failure)) =
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected a terminal instrument request failure");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(
+        failure.reason.contains(expected_reason),
+        "{}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+    client.disconnect().await.unwrap();
+    assert_eq!(client.instruments.load().len(), 0);
+    assert!(
+        client
+            .http_client
+            .get_instrument(&instrument_id.symbol.inner())
+            .is_none()
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[rstest]
+#[case::negative(
+    Some("1969-12-31T23:59:59Z"),
+    None,
+    "DateTime timestamp cannot be negative: -1000000000"
+)]
+#[case::overflow(
+    None,
+    Some("3000-01-01T00:00:00Z"),
+    "DateTime timestamp out of range for UnixNanos: 32503680000000000000"
+)]
+fn test_instrument_request_refuses_unrepresentable_bounds(
+    #[case] start: Option<&str>,
+    #[case] end: Option<&str>,
+    #[case] expected: &str,
+) {
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let client = BinanceSpotDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let err = client
+        .request_instrument(RequestInstrument::new(
+            InstrumentId::from("BTCUSDT.BINANCE"),
+            start.map(|bound| bound.parse().unwrap()),
+            end.map(|bound| bound.parse().unwrap()),
+            Some(*BINANCE_CLIENT_ID),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap_err();
+
+    assert_eq!(err.to_string(), expected);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]
@@ -3339,6 +3619,16 @@ async fn test_reset_cancels_in_flight_instrument_requests(#[case] bulk: bool) {
         .into_response(),
     );
     client.disconnect().await.unwrap();
+
+    if !bulk {
+        let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
+            panic!("expected the cancelled single request to fail");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "Binance instrument request cancelled");
+        assert!(failure.response.is_none());
+    }
 
     assert_eq!(
         events.try_recv().unwrap_err(),

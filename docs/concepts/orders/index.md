@@ -55,9 +55,9 @@ target integration's capabilities before relying on an option.
 
 :::warning[Open and closed are not complements]
 Test for a finished order with `is_closed`, never by negating `is_open`. An order at one of the four statuses
-above is not open, but it is not finished either. Each order is `SUBMITTED` immediately after submission, so
-code which treats "not open" as done abandons orders the venue is still processing. Use `is_inflight` for the
-awaiting-venue case.
+above is not open, but it is not finished either. With [queued callbacks](../callback_queueing.md),
+the cached order can still be `INITIALIZED` when `submit_order()` returns. It enters `SUBMITTED` when
+the engine applies `OrderSubmitted`. Use `is_inflight` to check for an outstanding venue response.
 :::
 
 ### Order state flow
@@ -154,7 +154,7 @@ rejected until another fill arrives.
 | `ACCEPTED`         | Order was acknowledged by the venue as received and valid (may now be working).                |
 | `REJECTED`         | Order is terminal as rejected. `reconciliation` and `reason` provide the available provenance. |
 | `CANCELED`         | Order is terminal as canceled. Status alone does not identify venue, local, or policy cause.   |
-| `EXPIRED`          | Order reached its GTD expiration (terminal).                                                   |
+| `EXPIRED`          | The order expired (terminal). GTD expiry is one possible cause.                                |
 | `TRIGGERED`        | A stop-limit, trailing-stop-limit, or limit-if-touched order triggered on the venue.           |
 | `PENDING_UPDATE`   | Order is pending a modification request on the venue.                                          |
 | `PENDING_CANCEL`   | Order is pending a cancellation request on the venue.                                          |

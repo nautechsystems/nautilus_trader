@@ -85,8 +85,8 @@ use super::fixed::compare_raw;
 use super::fixed::{
     FIXED_PRECISION, FIXED_SCALAR, MAX_PRECISION, canonical_raw, check_fixed_precision,
     checked_mul_div_fixed, checked_mul_div_raw, format_scaled_u128,
-    mantissa_exponent_to_fixed_i128, mantissa_exponent_to_raw_checked, parse_decimal_mantissa,
-    raw_scale, raw_scales_match, remove_underscores, scaled_raw_to_decimal,
+    mantissa_exponent_to_fixed_i128, mantissa_exponent_to_raw_checked, min_increment_precision,
+    parse_decimal_mantissa, raw_scale, raw_scales_match, remove_underscores, scaled_raw_to_decimal,
 };
 #[cfg(not(feature = "high-precision"))]
 use super::fixed::{check_fixed_raw_u64 as check_fixed_raw, f64_to_fixed_u64, fixed_u64_to_f64};
@@ -504,6 +504,10 @@ impl Quantity {
     #[must_use]
     pub fn to_formatted_string(&self) -> String {
         format!("{self}").separate_with_underscores()
+    }
+
+    pub(crate) fn min_increment_precision(&self) -> u8 {
+        min_increment_precision(Self::raw_as_u128(self.raw_at_precision()), self.precision)
     }
 
     fn raw_at_precision(&self) -> QuantityRaw {

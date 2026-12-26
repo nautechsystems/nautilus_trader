@@ -17,7 +17,10 @@
 
 use std::{
     collections::HashMap,
+    future::{Future, poll_fn},
+    pin::pin,
     sync::{Arc, LazyLock},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -25,31 +28,37 @@ use ahash::AHashMap;
 use aws_lc_rs::digest;
 use futures_util::FutureExt;
 use jiff::Timestamp;
+use nautilus_core::{datetime::SECONDS_IN_MINUTE, time::duration_since_unix_epoch};
 use nautilus_network::{
     dst::{self, time::Instant},
-    http::{HttpClient, parse_retry_after},
+    http::{HttpClient, HttpClientError, parse_retry_after},
     retry::RetryConfig,
 };
 use parking_lot::Mutex;
 use ustr::Ustr;
 
 use crate::common::{
-    consts::BINANCE_RETRY_AFTER_HEADER,
+    consts::{
+        BINANCE_FAPI_RATE_LIMITS, BINANCE_PAPI_RATE_LIMITS, BINANCE_RETRY_AFTER_HEADER,
+        BINANCE_SPOT_RATE_LIMITS,
+    },
     credential::SigningCredential,
-    enums::{BinanceEnvironment, BinanceProductType},
+    enums::{
+        BinanceEnvironment, BinanceProductType, BinanceRateLimitInterval, BinanceRateLimitType,
+    },
     error::{BINANCE_IP_BAN_STATUS, BINANCE_ORDER_RATE_LIMIT_CODE, BINANCE_RATE_LIMIT_STATUS},
     urls::get_http_base_url,
 };
 
-type SharedBlock = Arc<Mutex<Option<HttpBlock>>>;
+type SharedScope = Arc<Mutex<HttpScopeState>>;
 
-static HTTP_BACKOFF: LazyLock<Mutex<AHashMap<HttpScope, SharedBlock>>> =
+static HTTP_SCOPES: LazyLock<Mutex<AHashMap<HttpScope, SharedScope>>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
 
 #[derive(Clone, Debug)]
 pub(crate) struct BinanceHttpBackoff {
-    ip: SharedBlock,
-    orders: Option<SharedBlock>,
+    ip: SharedScope,
+    orders: Option<SharedScope>,
 }
 
 impl BinanceHttpBackoff {
@@ -101,98 +110,94 @@ impl BinanceHttpBackoff {
         proxy_url: Option<&str>,
         credential: Option<&SigningCredential>,
     ) -> Self {
-        let ip = Self::shared(HttpScope {
-            product: product.clone(),
-            endpoint: endpoint.clone(),
-            proxy: proxy_url.map(sha256),
-            account: None,
-        });
+        let ip = Self::shared(
+            product.minute_limit(BinanceRateLimitType::RequestWeight),
+            HttpScope {
+                product,
+                endpoint: endpoint.clone(),
+                proxy: proxy_url.map(sha256),
+                account: None,
+            },
+        );
 
         let orders = credential.map(|credential| {
-            Self::shared(HttpScope {
-                product,
-                endpoint,
-                proxy: None,
-                account: Some(sha256(credential.api_key())),
-            })
+            Self::shared(
+                product.minute_limit(BinanceRateLimitType::Orders),
+                HttpScope {
+                    product,
+                    endpoint,
+                    proxy: None,
+                    account: Some(sha256(credential.api_key())),
+                },
+            )
         });
 
         Self { ip, orders }
     }
 
-    fn shared(scope: HttpScope) -> SharedBlock {
-        let mut registry = HTTP_BACKOFF.lock();
-        registry.retain(|_, block| {
-            Arc::strong_count(block) > 1
-                || match *block.lock() {
-                    Some(HttpBlock::Until(deadline)) => deadline > Instant::now(),
-                    Some(HttpBlock::Unknown) => true,
-                    None => false,
-                }
-        });
+    fn shared(limit: Option<u32>, scope: HttpScope) -> SharedScope {
+        let mut registry = HTTP_SCOPES.lock();
+        let now = Instant::now();
+        let minute = duration_since_unix_epoch().as_secs() / SECONDS_IN_MINUTE;
+        registry
+            .retain(|_, state| Arc::strong_count(state) > 1 || state.lock().is_active(now, minute));
 
-        registry.entry(scope).or_default().clone()
+        registry
+            .entry(scope)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(HttpScopeState {
+                    block: None,
+                    quota: limit.map(MinuteQuota::new),
+                }))
+            })
+            .clone()
     }
 
     pub(crate) async fn admit(
         &self,
         client: &HttpClient,
-        keys: Vec<Ustr>,
-        use_orders: bool,
+        keys: BinanceHttpRateLimitKeys,
+        check_orders: bool,
         wait: bool,
-    ) -> Result<(), ()> {
-        loop {
-            let remaining = self.remaining(use_orders)?;
-            if !remaining.is_zero() {
-                if !wait {
-                    return Err(());
-                }
+    ) -> Result<bool, HttpClientError> {
+        let mut pacing = pin!(client.await_rate_limits(Some(&keys.pacing)));
 
-                dst::time::sleep(remaining).await;
-                continue;
-            }
-
-            let quota = client.await_rate_limits(Some(&keys));
-            if wait {
-                quota.await;
-            } else if quota.now_or_never().is_none() {
-                return Err(());
-            }
-
-            if self.remaining(use_orders)?.is_zero() {
-                return Ok(());
-            }
-
-            if !wait {
-                return Err(());
-            }
-        }
+        await_admission(
+            |cx| {
+                self.poll_admission(
+                    (keys.weight, keys.orders),
+                    check_orders,
+                    duration_since_unix_epoch,
+                    || pacing.as_mut().poll(cx),
+                )
+            },
+            wait,
+        )
+        .await
     }
 
-    fn remaining(&self, use_orders: bool) -> Result<Duration, ()> {
-        let ip = self.ip.lock();
-        let orders = self
+    fn poll_admission(
+        &self,
+        (weight, orders): (u32, u32),
+        use_orders: bool,
+        wall_clock: impl FnMut() -> Duration,
+        poll_pacing: impl FnOnce() -> Poll<Result<(), HttpClientError>>,
+    ) -> Poll<Result<Admission, HttpClientError>> {
+        let mut ip = self.ip.lock();
+        let mut order_scope = self
             .orders
             .as_ref()
             .filter(|_| use_orders)
             .map(|orders| orders.lock());
-        let now = Instant::now();
-        let mut remaining = Duration::ZERO;
-
-        for block in [
-            ip.as_ref(),
-            orders.as_ref().and_then(|orders| orders.as_ref()),
-        ] {
-            match block {
-                Some(HttpBlock::Until(deadline)) => {
-                    remaining = remaining.max(deadline.saturating_duration_since(now));
-                }
-                Some(HttpBlock::Unknown) => return Err(()),
-                None => {}
-            }
-        }
-
-        Ok(remaining)
+        poll_scopes(
+            [
+                Some((&mut *ip, weight)),
+                order_scope.as_deref_mut().map(|state| (state, orders)),
+            ],
+            Instant::now(),
+            wall_clock,
+            poll_pacing,
+        )
     }
 
     pub(crate) fn observe(&self, status: u16, code: Option<i64>, delay: Option<Duration>) {
@@ -218,8 +223,8 @@ impl BinanceHttpBackoff {
         }
         .unwrap_or(HttpBlock::Unknown);
 
-        let mut current = block.lock();
-
+        let mut state = block.lock();
+        let current = &mut state.block;
         match (*current, next) {
             (Some(HttpBlock::Unknown), _) => {}
             (_, HttpBlock::Unknown) => {
@@ -232,6 +237,31 @@ impl BinanceHttpBackoff {
                 *current = Some(HttpBlock::Until(deadline.max(next)));
             }
             (None, next) => *current = Some(next),
+        }
+    }
+}
+
+pub(crate) struct BinanceHttpRateLimitKeys {
+    pub(crate) pacing: Vec<Ustr>,
+    weight: u32,
+    orders: u32,
+}
+
+impl BinanceHttpRateLimitKeys {
+    pub(crate) fn new(weight_key: &str, weight: u32, order_keys: &[String], orders: u32) -> Self {
+        let mut pacing = vec![Ustr::from(weight_key); weight as usize];
+        if orders > 0 {
+            pacing.extend(
+                order_keys
+                    .iter()
+                    .flat_map(|key| std::iter::repeat_n(Ustr::from(key), orders as usize)),
+            );
+        }
+
+        Self {
+            pacing,
+            weight,
+            orders,
         }
     }
 }
@@ -280,16 +310,186 @@ struct HttpScope {
 
 /// Distinguishes standard-product quota pools from the Portfolio Margin pool, whose IP weight
 /// budget is shared by every PAPI request and separate from each standard product host.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HttpScopeProduct {
     Standard(BinanceProductType),
     Papi,
+}
+
+impl HttpScopeProduct {
+    fn minute_limit(&self, kind: BinanceRateLimitType) -> Option<u32> {
+        let quotas = match self {
+            Self::Standard(BinanceProductType::Spot) => BINANCE_SPOT_RATE_LIMITS,
+            Self::Standard(_) => BINANCE_FAPI_RATE_LIMITS,
+            Self::Papi => BINANCE_PAPI_RATE_LIMITS,
+        };
+
+        quotas
+            .iter()
+            .find(|quota| {
+                quota.rate_limit_type == kind
+                    && quota.interval == BinanceRateLimitInterval::Minute
+                    && quota.interval_num == 1
+            })
+            .map(|quota| quota.limit)
+    }
+}
+
+#[derive(Debug, Default)]
+struct HttpScopeState {
+    block: Option<HttpBlock>,
+    quota: Option<MinuteQuota>,
+}
+
+impl HttpScopeState {
+    fn is_active(&self, now: Instant, minute: u64) -> bool {
+        // Retain the previous minute across a small backward clock correction
+        self.cooldown(now) != Some(Duration::ZERO)
+            || self
+                .quota
+                .as_ref()
+                .is_some_and(|quota| quota.used > 0 && quota.minute + 1 >= minute)
+    }
+
+    fn cooldown(&self, now: Instant) -> Option<Duration> {
+        match self.block {
+            Some(HttpBlock::Until(deadline)) => Some(deadline.saturating_duration_since(now)),
+            Some(HttpBlock::Unknown) => None,
+            None => Some(Duration::ZERO),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum HttpBlock {
     Until(Instant),
     Unknown,
+}
+
+#[derive(Debug)]
+struct MinuteQuota {
+    limit: u32,
+    minute: u64,
+    used: u32,
+}
+
+impl MinuteQuota {
+    const fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            minute: 0,
+            used: 0,
+        }
+    }
+
+    fn delay(&self, wall: Duration, cost: u32) -> Result<Duration, HttpClientError> {
+        if cost == 0 {
+            return Ok(Duration::ZERO);
+        }
+
+        if cost > self.limit {
+            return Err(HttpClientError::Error(format!(
+                "Rate limit reservation weight {cost} exceeds burst capacity {}",
+                self.limit
+            )));
+        }
+
+        let minute = wall.as_secs() / SECONDS_IN_MINUTE;
+        let boundary = match minute.cmp(&self.minute) {
+            std::cmp::Ordering::Less => self.minute,
+            std::cmp::Ordering::Equal if cost > self.limit - self.used => minute + 1,
+            _ => return Ok(Duration::ZERO),
+        };
+
+        let remaining = Duration::from_secs(boundary * SECONDS_IN_MINUTE).saturating_sub(wall);
+        Ok(remaining.clamp(Duration::from_millis(1), Duration::from_mins(1)))
+    }
+
+    fn charge(&mut self, minute: u64, cost: u32) {
+        if cost == 0 {
+            return;
+        }
+
+        if self.minute < minute {
+            self.minute = minute;
+            self.used = 0;
+        }
+
+        self.used += cost;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Admitted,
+    Blocked,
+    Delay(Duration),
+}
+
+async fn await_admission(
+    mut poll_admission: impl FnMut(&mut Context<'_>) -> Poll<Result<Admission, HttpClientError>>,
+    wait: bool,
+) -> Result<bool, HttpClientError> {
+    loop {
+        let attempt = poll_fn(&mut poll_admission);
+        let admission = if wait {
+            attempt.await?
+        } else {
+            attempt.now_or_never().unwrap_or(Ok(Admission::Blocked))?
+        };
+
+        match admission {
+            Admission::Admitted => return Ok(true),
+            Admission::Delay(delay) if wait => dst::time::sleep(delay).await,
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn poll_scopes(
+    mut scopes: [Option<(&mut HttpScopeState, u32)>; 2],
+    now: Instant,
+    mut wall_clock: impl FnMut() -> Duration,
+    poll_pacing: impl FnOnce() -> Poll<Result<(), HttpClientError>>,
+) -> Poll<Result<Admission, HttpClientError>> {
+    let wall = wall_clock();
+    let mut delay = Duration::ZERO;
+
+    for (state, cost) in scopes.iter().flatten() {
+        let Some(cooldown) = state.cooldown(now) else {
+            return Poll::Ready(Ok(Admission::Blocked));
+        };
+
+        delay = delay.max(cooldown);
+        if let Some(quota) = &state.quota {
+            delay = delay.max(quota.delay(wall, *cost)?);
+        }
+    }
+
+    if !delay.is_zero() {
+        return Poll::Ready(Ok(Admission::Delay(delay)));
+    }
+
+    // Charge the minute after pacing while still holding the scope locks,
+    // since a pacing poll that crosses into a later minute only gains capacity.
+    ready!(poll_pacing())?;
+    let minute = wall_clock().as_secs() / SECONDS_IN_MINUTE;
+    if minute < wall.as_secs() / SECONDS_IN_MINUTE
+        && scopes
+            .iter()
+            .flatten()
+            .any(|(scope, cost)| *cost > 0 && scope.quota.is_some())
+    {
+        return Poll::Ready(Ok(Admission::Blocked));
+    }
+
+    for (state, cost) in scopes.iter_mut().flatten() {
+        if let Some(quota) = &mut state.quota {
+            quota.charge(minute, *cost);
+        }
+    }
+
+    Poll::Ready(Ok(Admission::Admitted))
 }
 
 pub(crate) fn sha256(value: &str) -> [u8; 32] {
@@ -332,13 +532,547 @@ mod tests {
     use crate::{
         book::pacing::SnapshotPacer,
         futures::http::{
-            client::BinanceFuturesHttpClient, error::BinanceFuturesHttpError,
+            client::{BinanceFuturesHttpClient, BinanceRawFuturesHttpClient},
+            error::BinanceFuturesHttpError,
             query::BinanceDepthParams,
         },
+        papi::http::{client::BinanceRawPapiHttpClient, error::BinancePapiHttpError},
         spot::http::{
-            client::BinanceSpotHttpClient, error::BinanceSpotHttpError, query::DepthParams,
+            client::{BinanceRawSpotHttpClient, BinanceSpotHttpClient},
+            error::BinanceSpotHttpError,
+            query::DepthParams,
         },
     };
+
+    fn check_cooldown(backoff: &BinanceHttpBackoff, use_orders: bool) -> Option<Duration> {
+        match backoff.poll_admission(
+            (0, 0),
+            use_orders,
+            || Duration::ZERO,
+            || Poll::Ready(Ok(())),
+        ) {
+            Poll::Ready(Ok(Admission::Delay(delay))) => Some(delay),
+            Poll::Ready(Ok(Admission::Admitted)) => Some(Duration::ZERO),
+            Poll::Ready(Ok(Admission::Blocked)) => None,
+            result => panic!("Unexpected cooldown decision: {result:?}"),
+        }
+    }
+
+    fn admit_at(
+        backoff: &BinanceHttpBackoff,
+        keys: &BinanceHttpRateLimitKeys,
+        client: &HttpClient,
+        wall: Duration,
+    ) -> Option<Result<Admission, HttpClientError>> {
+        let mut pacing = pin!(client.await_rate_limits(Some(&keys.pacing)));
+        poll_fn(|cx| {
+            backoff.poll_admission(
+                (keys.weight, keys.orders),
+                true,
+                || wall,
+                || pacing.as_mut().poll(cx),
+            )
+        })
+        .now_or_never()
+    }
+
+    fn new_minute_scope(
+        product: HttpScopeProduct,
+        url: &str,
+        proxy: Option<&str>,
+        credential: Option<&SigningCredential>,
+    ) -> BinanceHttpBackoff {
+        match product {
+            HttpScopeProduct::Standard(product) => BinanceHttpBackoff::new(
+                product,
+                BinanceEnvironment::Live,
+                Some(url),
+                proxy,
+                credential,
+            ),
+            HttpScopeProduct::Papi => {
+                BinanceHttpBackoff::new_papi(BinanceEnvironment::Live, url, proxy, credential)
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::spot(HttpScopeProduct::Standard(BinanceProductType::Spot), 1_200, 20)]
+    #[case::usd_m(HttpScopeProduct::Standard(BinanceProductType::UsdM), 2_400, 40)]
+    #[case::coin_m(HttpScopeProduct::Standard(BinanceProductType::CoinM), 2_400, 40)]
+    #[case::papi(HttpScopeProduct::Papi, 6_000, 3_000)]
+    #[tokio::test(start_paused = true)]
+    async fn test_minute_weight_cap(
+        #[case] product: HttpScopeProduct,
+        #[case] limit: u32,
+        #[case] cost: u32,
+    ) {
+        let url = format!("http://minute-weight-{product:?}.invalid");
+        let backoff = new_minute_scope(product, &url, None, None);
+        let client = HttpClient::builder()
+            .default_quota(Quota::per_minute(NonZeroU32::new(limit).unwrap()))
+            .build()
+            .unwrap();
+        let keys = BinanceHttpRateLimitKeys::new("request", cost, &[], 0);
+        let start = Duration::from_secs(60);
+        let attempt = |wall| admit_at(&backoff, &keys, &client, wall).unwrap().unwrap();
+        assert_eq!(backoff.ip.lock().quota.as_ref().unwrap().limit, limit);
+
+        for _ in 0..limit / cost {
+            assert_eq!(attempt(start), Admission::Admitted);
+        }
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+
+        assert_eq!(
+            attempt(start + Duration::from_secs(30)),
+            Admission::Delay(Duration::from_secs(30))
+        );
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+
+        assert_eq!(
+            attempt(start + Duration::from_millis(59_999)),
+            Admission::Delay(Duration::from_millis(1))
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        assert_eq!(attempt(start + Duration::from_mins(1)), Admission::Admitted);
+    }
+
+    #[rstest]
+    #[case::futures(HttpScopeProduct::Standard(BinanceProductType::UsdM), 1)]
+    #[case::papi(HttpScopeProduct::Papi, 2)]
+    #[tokio::test(start_paused = true)]
+    async fn test_minute_order_cap_shared_across_proxies(
+        #[case] product: HttpScopeProduct,
+        #[case] cost: u32,
+    ) {
+        let url = format!("http://minute-orders-{product:?}.invalid");
+        let credential = SigningCredential::new("order-account".to_string(), "secret".to_string());
+        let first = new_minute_scope(product, &url, Some("proxy-a"), Some(&credential));
+
+        let other_product = match product {
+            HttpScopeProduct::Standard(_) => HttpScopeProduct::Standard(BinanceProductType::CoinM),
+            HttpScopeProduct::Papi => HttpScopeProduct::Papi,
+        };
+
+        let second = new_minute_scope(other_product, &url, Some("proxy-b"), Some(&credential));
+        let client = HttpClient::builder()
+            .keyed_quotas(vec![(
+                "orders".to_string(),
+                Quota::per_minute(NonZeroU32::new(1_200).unwrap()),
+            )])
+            .build()
+            .unwrap();
+        let keys = BinanceHttpRateLimitKeys::new("request", 1, &["orders".to_string()], cost);
+        let attempt = |scope, seconds| {
+            admit_at(scope, &keys, &client, Duration::from_secs(seconds))
+                .unwrap()
+                .unwrap()
+        };
+
+        for _ in 0..1_200 / cost {
+            assert_eq!(attempt(&first, 60), Admission::Admitted);
+        }
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+
+        assert_eq!(
+            attempt(&second, 90),
+            Admission::Delay(Duration::from_secs(30))
+        );
+        assert_eq!(second.ip.lock().quota.as_ref().unwrap().used, 0);
+        let request = BinanceHttpRateLimitKeys::new("request", 1, &[], 0);
+        assert_eq!(
+            admit_at(&second, &request, &client, Duration::from_secs(90))
+                .unwrap()
+                .unwrap(),
+            Admission::Admitted
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(attempt(&second, 120), Admission::Admitted);
+    }
+
+    #[rstest]
+    fn test_minute_scope_survives_client_recreation() {
+        let url = "http://minute-recreate.invalid";
+        // Keep the retained test minute ahead of the wall clock used by registry cleanup
+        let minute = duration_since_unix_epoch().as_secs() / SECONDS_IN_MINUTE + 2;
+        let wall = Duration::from_secs(minute * SECONDS_IN_MINUTE + 15);
+        let client = HttpClient::builder().build().unwrap();
+        let keys = BinanceHttpRateLimitKeys::new("request", 6_000, &["orders".to_string()], 1_200);
+        let credential = SigningCredential::new("scope-account".to_string(), "secret".to_string());
+        let before = new_minute_scope(HttpScopeProduct::Papi, url, None, Some(&credential));
+        assert_eq!(
+            admit_at(&before, &keys, &client, wall).unwrap().unwrap(),
+            Admission::Admitted
+        );
+        drop(before);
+
+        let after = new_minute_scope(HttpScopeProduct::Papi, url, None, Some(&credential));
+        assert_eq!(after.ip.lock().quota.as_ref().unwrap().used, 6_000);
+        assert_eq!(
+            after
+                .orders
+                .as_ref()
+                .unwrap()
+                .lock()
+                .quota
+                .as_ref()
+                .unwrap()
+                .used,
+            1_200
+        );
+        assert_eq!(
+            admit_at(&after, &keys, &client, wall).unwrap().unwrap(),
+            Admission::Delay(Duration::from_secs(45))
+        );
+    }
+
+    #[rstest]
+    fn test_minute_admission_does_not_charge_pending_pacing() {
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Papi,
+            "http://minute-pending.invalid",
+            None,
+            None,
+        );
+        let wall = Duration::from_secs(60);
+        let pending = backoff.poll_admission((3_000, 0), false, || wall, || Poll::Pending);
+        let client = HttpClient::builder().build().unwrap();
+        let keys = BinanceHttpRateLimitKeys::new("request", 6_000, &[], 0);
+
+        assert!(pending.is_pending());
+        assert_eq!(
+            admit_at(&backoff, &keys, &client, wall).unwrap().unwrap(),
+            Admission::Admitted
+        );
+    }
+
+    #[rstest]
+    fn test_minute_admission_rejects_cost_above_capacity() {
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Standard(BinanceProductType::Spot),
+            "http://minute-over-cap.invalid",
+            None,
+            None,
+        );
+        let wall = Duration::from_secs(60);
+        let result = backoff.poll_admission(
+            (1_201, 0),
+            false,
+            || wall,
+            || panic!("Pacing should not consume impossible minute cost"),
+        );
+
+        assert!(
+            matches!(result, Poll::Ready(Err(HttpClientError::Error(message)))
+            if message == "Rate limit reservation weight 1201 exceeds burst capacity 1200")
+        );
+    }
+
+    #[rstest]
+    #[case::spot_weight(HttpScopeProduct::Standard(BinanceProductType::Spot), 1_200, 0, None)]
+    #[case::futures_weight(HttpScopeProduct::Standard(BinanceProductType::UsdM), 2_400, 0, None)]
+    #[case::futures_orders(HttpScopeProduct::Standard(BinanceProductType::CoinM), 0, 1_200, None)]
+    #[case::futures_fallback(
+        HttpScopeProduct::Standard(BinanceProductType::UsdM),
+        0,
+        1_200,
+        Some(BinanceProductType::Spot)
+    )]
+    #[case::papi_weight(HttpScopeProduct::Papi, 6_000, 0, None)]
+    #[case::papi_orders(HttpScopeProduct::Papi, 0, 1_200, None)]
+    #[tokio::test]
+    async fn test_rest_command_checks_minute_quota(
+        #[case] product: HttpScopeProduct,
+        #[case] weight: u32,
+        #[case] orders: u32,
+        #[case] product_override: Option<BinanceProductType>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/minute-command", listener.local_addr().unwrap());
+        let credential =
+            SigningCredential::new("local-key".to_string(), "local-secret".to_string());
+        let backoff = new_minute_scope(product, &url, None, Some(&credential));
+        // Seed usage ahead of the live wall clock to make the scope wiring check deterministic
+        let minute = duration_since_unix_epoch().as_secs() / SECONDS_IN_MINUTE + 2;
+        let wall = Duration::from_secs(minute * SECONDS_IN_MINUTE);
+        let seed = backoff.poll_admission((weight, orders), true, || wall, || Poll::Ready(Ok(())));
+
+        assert!(matches!(seed, Poll::Ready(Ok(Admission::Admitted))));
+
+        let key = Some("local-key".to_string());
+        let secret = Some("local-secret".to_string());
+        let environment = BinanceEnvironment::Live;
+
+        let command = async {
+            match product {
+                HttpScopeProduct::Standard(BinanceProductType::Spot) => {
+                    let client = BinanceRawSpotHttpClient::new(
+                        environment,
+                        key,
+                        secret,
+                        Some(url),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    matches!(
+                        client.delete_signed("order", None::<&()>).await,
+                        Err(BinanceSpotHttpError::RateLimitBlocked)
+                    )
+                }
+                HttpScopeProduct::Standard(product) => {
+                    let client = BinanceRawFuturesHttpClient::new(
+                        product_override.unwrap_or(product),
+                        environment,
+                        key,
+                        secret,
+                        Some(url),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                    let result: Result<serde_json::Value, _> = if orders > 0 {
+                        client.post("order", None::<&()>, None, true, true).await
+                    } else {
+                        client
+                            .request_delete("order", None::<&()>, true, false)
+                            .await
+                    };
+
+                    matches!(result, Err(BinanceFuturesHttpError::RateLimitBlocked))
+                }
+                HttpScopeProduct::Papi => {
+                    let client = BinanceRawPapiHttpClient::new(
+                        environment,
+                        key,
+                        secret,
+                        Some(url),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                    let (path, check_orders) = if orders > 0 {
+                        ("margin/order/oco", true)
+                    } else {
+                        ("margin/repay-debt", false)
+                    };
+
+                    let result: Result<serde_json::Value, _> =
+                        client.post(path, None::<&()>, true, check_orders).await;
+                    matches!(result, Err(BinancePapiHttpError::RateLimitBlocked))
+                }
+            }
+        };
+
+        let blocked = tokio::select! {
+            result = command => result,
+            _ = listener.accept() => panic!("Minute quota allowed a connection"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("Command admission timed out"),
+        };
+        assert!(blocked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_minute_read_waits_until_rollover() {
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Papi,
+            "http://minute-read-wait.invalid",
+            None,
+            None,
+        );
+        let client = HttpClient::builder()
+            .default_quota(Quota::per_minute(NonZeroU32::new(6_000).unwrap()))
+            .build()
+            .unwrap();
+        let keys = BinanceHttpRateLimitKeys::new("request", 3_000, &[], 0);
+        let wall = Duration::from_secs(60);
+
+        for _ in 0..2 {
+            assert_eq!(
+                admit_at(&backoff, &keys, &client, wall).unwrap().unwrap(),
+                Admission::Admitted
+            );
+        }
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let start = Instant::now();
+        let clock = || Duration::from_secs(119) + start.elapsed();
+        let mut pacing = pin!(client.await_rate_limits(Some(&keys.pacing)));
+        let mut read = pin!(await_admission(
+            |cx| backoff
+                .poll_admission((keys.weight, 0), false, clock, || pacing.as_mut().poll(cx)),
+            true,
+        ));
+
+        assert!(read.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(read.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), read)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let state = backoff.ip.lock();
+        let quota = state.quota.as_ref().unwrap();
+        assert_eq!(quota.minute, 2);
+        assert_eq!(quota.used, 3_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rest_get_waits_for_minute_quota_before_dispatch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/minute-read", listener.local_addr().unwrap());
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Standard(BinanceProductType::Spot),
+            &url,
+            None,
+            None,
+        );
+
+        let client = BinanceSpotHttpClient::new(
+            BinanceEnvironment::Live,
+            get_atomic_clock_realtime(),
+            None,
+            None,
+            Some(url),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_retry_config(RetryConfig {
+            max_retries: 0,
+            operation_timeout_ms: Some(65_000),
+            ..Default::default()
+        });
+
+        let start = duration_since_unix_epoch().as_secs() / SECONDS_IN_MINUTE;
+        let wall = Duration::from_secs((start + 2) * SECONDS_IN_MINUTE);
+        let seed = backoff.poll_admission((1_200, 0), false, || wall, || Poll::Ready(Ok(())));
+        assert!(matches!(seed, Poll::Ready(Ok(Admission::Admitted))));
+
+        let mut request = pin!(client.inner().get("ping", None::<&()>));
+        tokio::select! {
+            result = &mut request => panic!("Read completed before rollover: {result:?}"),
+            _ = listener.accept() => panic!("Read dispatched before rollover"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+
+        // Expire the test's charged window before releasing the request's paused timer
+        let current = duration_since_unix_epoch().as_secs() / SECONDS_IN_MINUTE;
+        backoff.ip.lock().quota.as_mut().unwrap().minute = current - 1;
+        let app = Router::new().route("/minute-read/api/v3/ping", get(|| async { "ok" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::resume();
+
+        let response = tokio::time::timeout(Duration::from_secs(5), request).await;
+        server.abort();
+
+        assert_eq!(response.unwrap().unwrap(), b"ok");
+        assert_eq!(backoff.ip.lock().quota.as_ref().unwrap().used, 1);
+    }
+
+    #[rstest]
+    fn test_minute_charge_uses_the_window_after_pacing() {
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Papi,
+            "http://minute-pacing-rollover.invalid",
+            None,
+            None,
+        );
+        let mut clock = [Duration::from_millis(119_999), Duration::from_secs(120)].into_iter();
+        let admitted = backoff.poll_admission(
+            (3_000, 0),
+            false,
+            || clock.next().unwrap(),
+            || Poll::Ready(Ok(())),
+        );
+
+        assert!(matches!(admitted, Poll::Ready(Ok(Admission::Admitted))));
+        let state = backoff.ip.lock();
+        let quota = state.quota.as_ref().unwrap();
+        assert_eq!(quota.minute, 2);
+        assert_eq!(quota.used, 3_000);
+    }
+
+    #[rstest]
+    fn test_minute_quota_pruning_retains_the_previous_window() {
+        let mut quota = MinuteQuota::new(6_000);
+        quota.charge(2, 6_000);
+
+        let state = HttpScopeState {
+            block: None,
+            quota: Some(quota),
+        };
+
+        let now = Instant::now();
+
+        assert!(state.is_active(now, 3));
+        assert!(!state.is_active(now, 4));
+    }
+
+    #[rstest]
+    fn test_minute_quota_blocks_clock_rollback_into_prior_window() {
+        let mut quota = MinuteQuota::new(6_000);
+        quota.charge(2, 3_000);
+
+        assert_eq!(
+            quota.delay(Duration::from_secs(117), 3_000).unwrap(),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            quota.delay(Duration::from_secs(120), 3_000).unwrap(),
+            Duration::ZERO
+        );
+    }
+
+    #[rstest]
+    fn test_minute_ip_exhaustion_allows_zero_weight_order() {
+        let credential = SigningCredential::new("orders-key".to_string(), "secret".to_string());
+        let backoff = new_minute_scope(
+            HttpScopeProduct::Standard(BinanceProductType::UsdM),
+            "http://zero-weight-order.invalid",
+            None,
+            Some(&credential),
+        );
+        let client = HttpClient::builder().build().unwrap();
+        let wall = Duration::from_secs(60);
+        let weight = BinanceHttpRateLimitKeys::new("request", 2_400, &[], 0);
+        let order = BinanceHttpRateLimitKeys::new("request", 0, &["orders".to_string()], 1);
+        assert_eq!(
+            admit_at(&backoff, &weight, &client, wall).unwrap().unwrap(),
+            Admission::Admitted
+        );
+
+        let order_admission = admit_at(&backoff, &order, &client, wall).unwrap().unwrap();
+
+        assert_eq!(order_admission, Admission::Admitted);
+        assert_eq!(backoff.ip.lock().quota.as_ref().unwrap().used, 2_400);
+        assert_eq!(
+            backoff
+                .orders
+                .as_ref()
+                .unwrap()
+                .lock()
+                .quota
+                .as_ref()
+                .unwrap()
+                .used,
+            1
+        );
+    }
 
     #[rstest]
     #[case::spot(BinanceProductType::Spot)]
@@ -503,13 +1237,16 @@ mod tests {
             Some(Duration::from_secs(5)),
         );
 
-        assert_eq!(backoff.remaining(false), Ok(Duration::from_secs(8)));
-        assert_eq!(backoff.remaining(true), Ok(Duration::from_secs(8)));
+        assert_eq!(
+            check_cooldown(&backoff, false),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(check_cooldown(&backoff, true), Some(Duration::from_secs(8)));
 
         tokio::time::advance(Duration::from_secs(8)).await;
 
-        assert_eq!(backoff.remaining(false), Ok(Duration::ZERO));
-        assert_eq!(backoff.remaining(true), Ok(Duration::ZERO));
+        assert_eq!(check_cooldown(&backoff, false), Some(Duration::ZERO));
+        assert_eq!(check_cooldown(&backoff, true), Some(Duration::ZERO));
     }
 
     #[rstest]
@@ -529,20 +1266,57 @@ mod tests {
             .unwrap();
         client
             .await_rate_limits(Some(&[Ustr::from("request")]))
-            .await;
+            .await
+            .unwrap();
         let start = Instant::now();
         let blocked = backoff
-            .admit(&client, vec![Ustr::from("request")], false, false)
+            .admit(
+                &client,
+                BinanceHttpRateLimitKeys::new("request", 1, &[], 0),
+                false,
+                false,
+            )
             .await;
         let elapsed = start.elapsed();
         tokio::time::advance(Duration::from_secs(1)).await;
         let admitted = backoff
-            .admit(&client, vec![Ustr::from("request")], false, false)
+            .admit(
+                &client,
+                BinanceHttpRateLimitKeys::new("request", 1, &[], 0),
+                false,
+                false,
+            )
             .await;
 
-        assert_eq!(blocked, Err(()));
+        assert!(!blocked.unwrap());
         assert_eq!(elapsed, Duration::ZERO);
-        assert_eq!(admitted, Ok(()));
+        assert!(admitted.unwrap());
+    }
+
+    #[rstest]
+    #[case::wait(true)]
+    #[case::no_wait(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_admit_reports_weight_above_burst(#[case] wait: bool) {
+        let backoff = BinanceHttpBackoff {
+            ip: Arc::default(),
+            orders: None,
+        };
+
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let client = HttpClient::builder().default_quota(quota).build().unwrap();
+        let result = backoff
+            .admit(
+                &client,
+                BinanceHttpRateLimitKeys::new("request", 2, &[], 0),
+                false,
+                wait,
+            )
+            .now_or_never()
+            .expect("admission should complete on the first poll");
+
+        assert!(matches!(result, Err(HttpClientError::Error(message))
+            if message == "Rate limit reservation weight 2 exceeds burst capacity 1"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -561,13 +1335,19 @@ mod tests {
             .unwrap();
         client
             .await_rate_limits(Some(&[Ustr::from("request")]))
-            .await;
+            .await
+            .unwrap();
         let other = backoff.clone();
         let start = Instant::now();
 
         let waiter = tokio::spawn(async move {
             other
-                .admit(&client, vec![Ustr::from("request")], false, true)
+                .admit(
+                    &client,
+                    BinanceHttpRateLimitKeys::new("request", 1, &[], 0),
+                    false,
+                    true,
+                )
                 .await
         });
 
@@ -578,7 +1358,7 @@ mod tests {
 
         assert!(!waiter.is_finished());
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(waiter.await.unwrap(), Ok(()));
+        assert!(waiter.await.unwrap().unwrap());
         assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
@@ -594,7 +1374,17 @@ mod tests {
         let client = HttpClient::builder().build().unwrap();
         let start = Instant::now();
 
-        let waiter = tokio::spawn(async move { other.admit(&client, vec![], false, true).await });
+        let waiter = tokio::spawn(async move {
+            other
+                .admit(
+                    &client,
+                    BinanceHttpRateLimitKeys::new("request", 0, &[], 0),
+                    false,
+                    true,
+                )
+                .await
+        });
+
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(1)).await;
         backoff.observe(418, None, Some(Duration::from_secs(10)));
@@ -605,21 +1395,21 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(8)).await;
 
-        assert_eq!(waiter.await.unwrap(), Ok(()));
+        assert!(waiter.await.unwrap().unwrap());
         assert_eq!(start.elapsed(), Duration::from_secs(11));
     }
 
     #[rstest]
-    #[case::missing_throttle(429, None, Ok(Duration::ZERO))]
-    #[case::zero_throttle(429, Some(Duration::ZERO), Ok(Duration::ZERO))]
-    #[case::missing_ban(418, None, Err(()))]
-    #[case::unrepresentable_ban(418, Some(Duration::MAX), Err(()))]
-    #[case::unrepresentable_throttle(429, Some(Duration::MAX), Err(()))]
+    #[case::missing_throttle(429, None, Some(Duration::ZERO))]
+    #[case::zero_throttle(429, Some(Duration::ZERO), Some(Duration::ZERO))]
+    #[case::missing_ban(418, None, None)]
+    #[case::unrepresentable_ban(418, Some(Duration::MAX), None)]
+    #[case::unrepresentable_throttle(429, Some(Duration::MAX), None)]
     #[tokio::test(start_paused = true)]
     async fn test_backoff_missing_or_unrepresentable_expiry(
         #[case] status: u16,
         #[case] delay: Option<Duration>,
-        #[case] expected: Result<Duration, ()>,
+        #[case] expected: Option<Duration>,
     ) {
         let backoff = BinanceHttpBackoff {
             ip: Arc::default(),
@@ -627,12 +1417,12 @@ mod tests {
         };
 
         backoff.observe(status, None, delay);
-        let before = backoff.remaining(false);
+        let before = check_cooldown(&backoff, false);
         backoff.observe(200, None, None);
         backoff.observe(429, None, Some(Duration::ZERO));
 
         assert_eq!(before, expected);
-        assert_eq!(backoff.remaining(false), expected);
+        assert_eq!(check_cooldown(&backoff, false), expected);
     }
 
     #[rstest]
@@ -753,7 +1543,10 @@ mod tests {
         );
         backoff.observe(429, None, Some(Duration::from_secs(2)));
 
-        assert_eq!(backoff.remaining(false), Ok(Duration::from_secs(2)));
-        assert_eq!(backoff.remaining(true), Ok(Duration::from_secs(7)));
+        assert_eq!(
+            check_cooldown(&backoff, false),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(check_cooldown(&backoff, true), Some(Duration::from_secs(7)));
     }
 }

@@ -54,7 +54,10 @@ use crate::{
         symbol::format_instrument_id,
         urls::get_futures_user_stream_url,
     },
-    futures::http::{client::BinanceFuturesHttpClient, query::BinanceOpenOrdersParamsBuilder},
+    futures::{
+        conversions::with_reduce_only_limit,
+        http::{client::BinanceFuturesHttpClient, query::BinanceOpenOrdersParamsBuilder},
+    },
 };
 
 /// Initial backoff between recovery retries.
@@ -364,6 +367,12 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
+                        let report = with_reduce_only_limit(
+                            report,
+                            product_type,
+                            order.reduce_only == Some(true),
+                            order.position_side,
+                        );
                         emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }

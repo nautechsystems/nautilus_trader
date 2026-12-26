@@ -50,7 +50,7 @@ use nautilus_coinbase::{
     },
     config::CoinbaseExecutionClientConfig,
     execution::CoinbaseExecutionClient,
-    http::client::CoinbaseHttpClient,
+    http::{client::CoinbaseHttpClient, parse::parse_instrument},
 };
 use nautilus_common::{
     cache::Cache,
@@ -98,6 +98,15 @@ fn load_json(filename: &str) -> Value {
     let content = std::fs::read_to_string(data_path().join(filename))
         .unwrap_or_else(|_| panic!("failed to read {filename}"));
     serde_json::from_str(&content).expect("invalid json")
+}
+
+fn cfm_perpetual_product() -> Value {
+    load_json("http_products_future.json")["products"][0].clone()
+}
+
+fn cfm_perpetual() -> InstrumentAny {
+    let product = serde_json::from_value(cfm_perpetual_product()).unwrap();
+    parse_instrument(&product, UnixNanos::default()).unwrap()
 }
 
 // Generates an ES256 EC private key in SEC1 PEM format. Coinbase's credential
@@ -273,10 +282,7 @@ async fn handle_product(
     if product_id == "BTC-USD" {
         Json(load_json("http_product.json"))
     } else if product_id == "BIP-20DEC30-CDE" {
-        // Return the first (perpetual) entry from the futures fixture.
-        let payload = load_json("http_products_future.json");
-        let product = payload["products"][0].clone();
-        Json(product)
+        Json(cfm_perpetual_product())
     } else {
         Json(json!({"error": "not found"}))
     }
@@ -822,8 +828,15 @@ async fn test_exec_client_request_order_status_report_by_client_order_id_fallbac
 }
 
 #[rstest]
+#[case::order_and_product(true, true, "order_ids=venue-1")]
+#[case::order_only(false, true, "order_ids=venue-1")]
+#[case::product_only(true, false, "product_ids=BTC-USD")]
 #[tokio::test]
-async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates() {
+async fn test_exec_client_request_fill_reports_paginates_selector(
+    #[case] by_product: bool,
+    #[case] by_order: bool,
+    #[case] expected_query: &str,
+) {
     let state = TestState::default();
     state.enqueue(
         "/orders/historical/fills",
@@ -847,8 +860,8 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
     let reports = client
         .request_fill_reports(
             account_id(),
-            Some(btc_usd_instrument_id()),
-            Some(VenueOrderId::new("venue-1")),
+            by_product.then(btc_usd_instrument_id),
+            by_order.then(|| VenueOrderId::new("venue-1")),
             None,
             None,
             None,
@@ -862,43 +875,21 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
 
     let fill_requests = state.requests_for("/orders/historical/fills");
     assert_eq!(fill_requests.len(), 2);
-
-    let first_pairs = query_pairs(&fill_requests[0].raw_query);
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "product_ids" && v == "BTC-USD"),
-        "expected product_ids=BTC-USD, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "order_ids" && v == "venue-1"),
-        "expected order_ids=venue-1, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        !first_pairs
-            .iter()
-            .any(|(k, _)| k == "product_id" || k == "order_id"),
-        "must not send singular filter keys, query={}",
-        fill_requests[0].raw_query
-    );
-
-    let second_pairs = query_pairs(&fill_requests[1].raw_query);
-    assert!(
-        second_pairs
-            .iter()
-            .any(|(k, v)| k == "cursor" && v == "fillpage2"),
-        "second request must carry cursor=fillpage2, query={}",
-        fill_requests[1].raw_query
+    assert_eq!(fill_requests[0].raw_query, expected_query);
+    assert_eq!(
+        fill_requests[1].raw_query,
+        format!("{expected_query}&cursor=fillpage2")
     );
 }
 
 #[rstest]
+#[case::terminal_without_cursor(None)]
+#[case::terminal_empty_cursor(Some(""))]
+#[case::terminal_repeated_cursor(Some("acct+page/2="))]
 #[tokio::test]
-async fn test_exec_client_request_account_state_paginates_and_aggregates() {
+async fn test_exec_client_request_account_state_paginates_and_aggregates(
+    #[case] terminal_cursor: Option<&str>,
+) {
     let state = TestState::default();
     // Two pages of accounts; USD appears on both pages and must be summed.
     state.enqueue(
@@ -909,21 +900,23 @@ async fn test_exec_client_request_account_state_paginates_and_aggregates() {
                 account_json("BTC", "0.5", "0.1", "uuid-2"),
             ],
             "has_next": true,
-            "cursor": "acct-page2",
+            "cursor": "acct+page/2=",
             "size": 2
         }),
     );
-    state.enqueue(
-        "/accounts",
-        json!({
-            "accounts": [
-                account_json("USD", "2500.00", "25.00", "uuid-3"),
-            ],
-            "has_next": false,
-            "cursor": "",
-            "size": 1
-        }),
-    );
+    let mut terminal_page = json!({
+        "accounts": [
+            account_json("USD", "2500.00", "25.00", "uuid-3"),
+        ],
+        "has_next": false,
+        "size": 1
+    });
+
+    if let Some(cursor) = terminal_cursor {
+        terminal_page["cursor"] = json!(cursor);
+    }
+
+    state.enqueue("/accounts", terminal_page);
 
     let addr = start_mock_server(state.clone()).await;
     let client = create_http_client(addr);
@@ -950,17 +943,100 @@ async fn test_exec_client_request_account_state_paginates_and_aggregates() {
     assert_eq!(btc.free.as_decimal(), dec!(0.5));
     assert_eq!(btc.locked.as_decimal(), dec!(0.1));
 
-    // Cursor followed, so the second request carried cursor=acct-page2.
-    let account_requests = state.requests_for("/accounts");
-    assert_eq!(account_requests.len(), 2);
-    let second_pairs = query_pairs(&account_requests[1].raw_query);
-    assert!(
-        second_pairs
-            .iter()
-            .any(|(k, v)| k == "cursor" && v == "acct-page2"),
-        "second accounts request must carry cursor, query={}",
-        account_requests[1].raw_query
+    assert_eq!(btc.total.as_decimal(), dec!(0.6));
+
+    let requests = state.requests_for("/accounts");
+    let queries: Vec<_> = requests
+        .iter()
+        .map(|request| request.raw_query.as_str())
+        .collect();
+    assert_eq!(
+        queries,
+        ["limit=250", "limit=250&cursor=acct%2Bpage%2F2%3D"]
     );
+}
+
+#[rstest]
+#[case::missing(
+    &[Some("page-2"), None],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::empty(
+    &[Some("page-2"), Some("")],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::repeated(
+    &[Some("page-2"), Some("page-2")],
+    &["limit=250", "limit=250&cursor=page-2"],
+)]
+#[case::cycle(
+    &[Some("page-2"), Some("page-3"), Some("page-2")],
+    &["limit=250", "limit=250&cursor=page-2", "limit=250&cursor=page-3"],
+)]
+#[tokio::test]
+async fn test_exec_client_request_account_state_rejects_invalid_continuation(
+    #[case] cursors: &[Option<&str>],
+    #[case] expected_queries: &[&str],
+) {
+    let state = TestState::default();
+
+    for cursor in cursors {
+        let mut page = json!({
+            "accounts": [account_json("USD", "1000.00", "50.00", "uuid-1")],
+            "has_next": true,
+            "size": 1
+        });
+
+        if let Some(cursor) = cursor {
+            page["cursor"] = json!(cursor);
+        }
+
+        state.enqueue("/accounts", page);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+
+    let result = client.request_account_state(account_id()).await;
+
+    let requests = state.requests_for("/accounts");
+    let queries: Vec<_> = requests
+        .iter()
+        .map(|request| request.raw_query.as_str())
+        .collect();
+    assert_eq!(queries, expected_queries);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Failed to fetch accounts: decode error: Coinbase account list cursor did not advance"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_request_account_state_rejects_all_unusable_wallets() {
+    let state = TestState::default();
+    state.enqueue(
+        "/accounts",
+        json!({
+            "accounts": [account_json("USD", "9999999999999999999999999999", "3.25", "uuid-1")],
+            "has_next": false,
+            "cursor": "",
+        }),
+    );
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+
+    let error = client
+        .request_account_state(account_id())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Coinbase Cash wallet response contains no usable balances"
+    );
+    assert_eq!(state.requests_for("/accounts").len(), 1);
 }
 
 #[rstest]
@@ -1946,7 +2022,8 @@ async fn test_exec_submit_order_list_denies_all_orders() {
 async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let reports = client
         .generate_position_status_reports(&position_status_reports_cmd(None))
@@ -1964,6 +2041,11 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
             .requests_for("/cfm/positions/BIP-20DEC30-CDE")
             .is_empty()
     );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -1971,7 +2053,8 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
 async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
     let reports = client
@@ -1990,6 +2073,11 @@ async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() 
         1
     );
     assert!(state.requests_for("/cfm/positions").is_empty());
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -2155,17 +2243,29 @@ async fn test_exec_client_position_reports_margin_single_propagates_http_failure
 #[tokio::test]
 async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
     let state = TestState::default();
-    // Mass status also fetches orders/fills; enqueue empty pages.
-    state.enqueue(
-        "/orders/historical/batch",
-        json!({"orders": [], "sequence": "0", "has_next": false, "cursor": ""}),
-    );
+
+    let active_filters = [
+        "order_status=CANCEL_QUEUED",
+        "order_status=EDIT_QUEUED",
+        "order_status=OPEN",
+        "order_status=PENDING",
+        "order_status=QUEUED",
+    ];
+
+    for _ in 0..=active_filters.len() {
+        state.enqueue(
+            "/orders/historical/batch",
+            json!({"orders": [], "sequence": "0", "has_next": false, "cursor": ""}),
+        );
+    }
+
     state.enqueue(
         "/orders/historical/fills",
         json!({"fills": [], "cursor": ""}),
     );
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let mass_status = client
         .generate_mass_status(Some(60))
@@ -2182,6 +2282,17 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
         Some(1),
         "Margin mass status must carry the CFM position"
     );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
+    let orders = state.requests_for("/orders/historical/batch");
+    let mut queries: Vec<_> = orders.iter().map(|req| req.raw_query.as_str()).collect();
+    queries.sort_unstable();
+    let history_query = queries.pop().unwrap();
+    assert!(history_query.starts_with("start_date="));
+    assert_eq!(queries, active_filters);
 }
 
 #[rstest]

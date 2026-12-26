@@ -66,9 +66,9 @@ use crate::{
 impl PolymarketFeeModel {
     /// Polymarket fee model for binary-option backtests.
     ///
-    /// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
-    /// per-fill approximation of the daily maker rebate by applying the market's
-    /// configured rebate rate to that fee-equivalent amount.
+    /// Taker fills pay the instrument's fee-equivalent amount. Maker fills have
+    /// zero commission with schedules loaded from Gamma. With a historical pool
+    /// schedule, the model estimates the maker rebate as negative commission.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     fn py_new() -> PyClassInitializer<Self> {
@@ -107,7 +107,7 @@ impl PolymarketFeeModel {
             to_pytype_err(format!("`order` must be an `Order`, was `{type_name}`"))
         })?;
 
-        FeeModel::get_commission(self, &order, fill_quantity, fill_px, &instrument)
+        FeeModel::get_commission(self, &order, fill_quantity, fill_px, &instrument, None)
             .map_err(to_pyruntime_err)
     }
 }

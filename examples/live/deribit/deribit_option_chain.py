@@ -199,8 +199,7 @@ class OptionChainTester(DataActor):
             call = slice.get_call(strike)
             put = slice.get_put(strike)
 
-            if call is not None:
-                q = call.quote
+            if call is not None and (q := call.quote) is not None:
                 g = call.greeks
                 if g is not None:
                     greeks_str = (
@@ -213,8 +212,7 @@ class OptionChainTester(DataActor):
             else:
                 call_info = "-"
 
-            if put is not None:
-                q = put.quote
+            if put is not None and (q := put.quote) is not None:
                 g = put.greeks
                 if g is not None:
                     greeks_str = (

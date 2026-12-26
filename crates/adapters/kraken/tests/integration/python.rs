@@ -72,6 +72,7 @@ fn assert_data_factory_extracts_from_python_object(py: Python<'_>) {
     let factory = Py::new(py, KrakenDataClientFactory::new())
         .expect("factory should convert to Python object")
         .into_any();
+
     let config = Py::new(
         py,
         KrakenDataClientConfig {
@@ -82,6 +83,7 @@ fn assert_data_factory_extracts_from_python_object(py: Python<'_>) {
     )
     .expect("config should convert to Python object")
     .into_any();
+
     let registry = get_global_pyo3_registry();
 
     let extracted_factory = registry
@@ -118,6 +120,7 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
     let factory = Py::new(py, KrakenExecutionClientFactory::new())
         .expect("factory should convert to Python object")
         .into_any();
+
     let config = Py::new(
         py,
         KrakenExecutionClientConfig {
@@ -131,6 +134,7 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
     )
     .expect("config should convert to Python object")
     .into_any();
+
     let registry = get_global_pyo3_registry();
 
     let extracted_factory = registry

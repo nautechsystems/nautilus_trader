@@ -26,7 +26,20 @@
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
 
+from __future__ import annotations
+
+from importlib.util import find_spec
+from typing import TYPE_CHECKING
+
+from sphinx.addnodes import pending_xref
+from sphinx.util.docstrings import prepare_docstring
+
 import nautilus_trader
+
+
+if TYPE_CHECKING:
+    from docutils.nodes import document
+    from sphinx.application import Sphinx
 
 
 # -- Project information -----------------------------------------------------
@@ -67,7 +80,7 @@ html_theme_options = {
     },
     "footer_icons": [],
     "source_repository": "https://github.com/nautechsystems/nautilus_trader",
-    "source_branch": "master",
+    "source_branch": "develop",
     "source_directory": "docs/api_reference/",
 }
 
@@ -97,16 +110,15 @@ todo_include_todos = False
 autosummary_generate = True
 autodoc_member_order = "bysource"
 autoclass_content = "class"
-autodoc_class_signature = "separated"
+autodoc_mock_imports = ["pandas", "pyarrow"]
+if all(find_spec(module) is not None for module in autodoc_mock_imports):
+    autodoc_mock_imports = []
 
 # -- Extension configuration -------------------------------------------------
 autodoc_default_options = {
-    "members": True,
-    "undoc-members": False,
-    "private-members": False,
+    "undoc-members": True,
     "exclude-members": "__init__,__new__",
     "show-inheritance": True,
-    "class-signature": "separated",
 }
 
 # -- Napoleon settings -------------------------------------------------------
@@ -121,3 +133,49 @@ napoleon_use_admonition_for_references = True
 napoleon_use_ivar = False
 napoleon_use_param = True
 napoleon_use_rtype = True
+
+
+def _process_api_docstring(
+    _app: Sphinx,
+    what: str,
+    name: str,
+    obj: object,
+    _options: object,
+    lines: list[str],
+) -> None:
+    if (
+        what == "data"
+        and type(obj) in {bool, float, int, str}
+        and lines == prepare_docstring(type(obj).__doc__ or "")
+    ):
+        lines.clear()
+
+    if name == "nautilus_trader.model.custom.customdataclass":
+        lines[:] = (
+            "\n".join(lines)
+            .replace(
+                "Register the decorated class with ``register_custom_data_class`` "
+                "before wrapping instances in\n"
+                "``CustomData``. Arrow is imported only when catalog encode "
+                "or decode methods are used.",
+                "For in-process routing, wrap instances in ``CustomData`` directly.\n"
+                "For JSON reconstruction or catalog persistence, register the class with\n"
+                "``register_custom_data_class``. Arrow-enabled builds require PyArrow to\n"
+                "register the generated schema.",
+            )
+            .split("\n")
+        )
+
+
+def _render_none_as_text(_app: Sphinx, doctree: document) -> None:
+    for reference in list(doctree.findall(pending_xref)):
+        if reference.get("refdomain") == "py" and reference["reftarget"] == "None":
+            reference.replace_self(reference.children)
+
+
+def setup(app: Sphinx) -> None:
+    """
+    Register the Python API reference's Sphinx callbacks.
+    """
+    app.connect("autodoc-process-docstring", _process_api_docstring, priority=400)
+    app.connect("doctree-read", _render_none_as_text)

@@ -2,39 +2,35 @@ use std::{borrow::Cow, ffi::CString};
 
 use pyo3::{prelude::*, types::*};
 
-pub fn all_builtin_types(any: &Bound<'_, PyAny>) -> bool {
+fn has_builtin_literal_repr(any: &Bound<'_, PyAny>) -> bool {
+    if let Ok(float) = any.cast::<PyFloat>() {
+        return float.value().is_finite();
+    }
+
+    if let Ok(complex) = any.cast::<PyComplex>() {
+        return complex.real().is_finite() && complex.imag().is_finite();
+    }
+
     if any.is_instance_of::<PyString>()
         || any.is_instance_of::<PyBool>()
         || any.is_instance_of::<PyInt>()
-        || any.is_instance_of::<PyFloat>()
-        || any.is_instance_of::<PyComplex>()
         || any.is_none()
     {
         return true;
     }
 
-    if any.is_instance_of::<PyDict>() {
-        return any
-            .cast::<PyDict>()
-            .map(|dict| {
-                dict.into_iter()
-                    .all(|(k, v)| all_builtin_types(&k) && all_builtin_types(&v))
-            })
-            .unwrap_or(false);
+    if let Ok(dict) = any.cast::<PyDict>() {
+        return dict
+            .into_iter()
+            .all(|(k, v)| has_builtin_literal_repr(&k) && has_builtin_literal_repr(&v));
     }
 
-    if any.is_instance_of::<PyList>() {
-        return any
-            .cast::<PyList>()
-            .map(|list| list.into_iter().all(|v| all_builtin_types(&v)))
-            .unwrap_or(false);
+    if let Ok(list) = any.cast::<PyList>() {
+        return list.into_iter().all(|v| has_builtin_literal_repr(&v));
     }
 
-    if any.is_instance_of::<PyTuple>() {
-        return any
-            .cast::<PyTuple>()
-            .map(|list| list.into_iter().all(|v| all_builtin_types(&v)))
-            .unwrap_or(false);
+    if let Ok(tuple) = any.cast::<PyTuple>() {
+        return tuple.into_iter().all(|v| has_builtin_literal_repr(&v));
     }
 
     false
@@ -63,9 +59,6 @@ fn get_globals<'py>(any: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
 /// Python's `repr(float('inf'))` returns `"inf"`, which is not a self-contained
 /// expression that can be evaluated without first defining or importing `inf`.
 /// This function returns `float('inf')` style which works without imports.
-///
-/// FIXME: This only handles top-level PyFloat. Containers like `[inf]` or complex
-/// numbers like `(inf+0j)` are not yet handled and will produce invalid stubs.
 fn try_special_float_repr(any: &Bound<'_, PyAny>) -> Option<String> {
     if !any.is_instance_of::<PyFloat>() {
         return None;
@@ -107,7 +100,8 @@ pub fn fmt_py_parameter_default<T: for<'py> pyo3::IntoPyObjectExt<'py>>(obj: T) 
                 return special;
             }
 
-            if (all_builtin_types(&any) || valid_external_repr(&any).is_some_and(|valid| valid))
+            if (has_builtin_literal_repr(&any)
+                || valid_external_repr(&any).is_some_and(|valid| valid))
                 && let Ok(py_str) = any.repr()
             {
                 return py_str.to_string();
@@ -207,5 +201,35 @@ mod test {
             Integer,
         }
         assert_eq!("Number.Float", fmt_py_obj(Number::Float));
+    }
+}
+
+#[cfg(test)]
+mod parameter_default_tests {
+    use std::ffi::CStr;
+
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::positive_infinity(c"float('inf')", "float('inf')")]
+    #[case::negative_infinity(c"float('-inf')", "float('-inf')")]
+    #[case::nan(c"float('nan')", "float('nan')")]
+    #[case::list(c"[float('inf')]", "...")]
+    #[case::tuple(c"(float('-inf'),)", "...")]
+    #[case::dict_value(c"{'limit': (float('nan'),)}", "...")]
+    #[case::dict_key(c"{float('inf'): 1}", "...")]
+    #[case::complex_real(c"complex(float('inf'), 0)", "...")]
+    #[case::complex_imag(c"complex(0, float('nan'))", "...")]
+    #[case::nested_complex(c"[complex(0, float('-inf'))]", "...")]
+    #[case::finite(c"{'limit': [1.5, (2-3j)]}", "{'limit': [1.5, (2-3j)]}")]
+    #[case::string(c"['nan', 'inf']", "['nan', 'inf']")]
+    fn test_fmt_py_parameter_default(#[case] expression: &CStr, #[case] expected: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let value = py.eval(expression, None, None).unwrap();
+            assert_eq!(fmt_py_parameter_default(value.as_unbound()), expected);
+        });
     }
 }

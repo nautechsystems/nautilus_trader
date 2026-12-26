@@ -90,6 +90,27 @@ impl OrderListIdGenerator {
         self.count = count;
     }
 
+    /// Raises the count to the highest sequence in `order_list_ids` that matches this
+    /// generator's format and tags.
+    pub fn restore_count(&mut self, order_list_ids: impl Iterator<Item = OrderListId>) {
+        self.count = order_list_ids
+            .filter_map(|order_list_id| self.parse_sequence(order_list_id.as_str()))
+            .fold(self.count, usize::max);
+    }
+
+    fn parse_sequence(&self, value: &str) -> Option<usize> {
+        value
+            .strip_prefix("OL-")?
+            .get(DATETIME_TAG_LEN..)?
+            .strip_prefix('-')?
+            .strip_prefix(self.trader_tag.as_str())?
+            .strip_prefix('-')?
+            .strip_prefix(self.strategy_tag.as_str())?
+            .strip_prefix('-')?
+            .parse()
+            .ok()
+    }
+
     pub const fn reset(&mut self) {
         self.count = 0;
     }

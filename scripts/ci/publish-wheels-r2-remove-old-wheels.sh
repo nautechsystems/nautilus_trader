@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || ("$1" != "plan" && "$1" != "apply") ]]; then
-  echo "Usage: $0 <plan|apply>" >&2
+if [[ ! ($# -eq 1 && "$1" == "apply") && ! ($# -eq 3 && "$1" == "plan") ]]; then
+  echo "Usage: $0 apply | plan <remote-files> <available-files>" >&2
   exit 1
 fi
 
-operation=$1
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/ci/publish-wheels-r2-index.bash
+source "${script_dir}/publish-wheels-r2-index.bash"
+
 delete_manifest="${PUBLISH_WHEELS_DELETE_MANIFEST:?PUBLISH_WHEELS_DELETE_MANIFEST is required}"
 version="${PUBLISH_WHEEL_VERSION:?PUBLISH_WHEEL_VERSION is required}"
 matrix="${PUBLISH_WHEEL_MATRIX:?PUBLISH_WHEEL_MATRIX is required}"
@@ -55,29 +58,37 @@ apply_deletions() {
   done < "$delete_manifest"
 }
 
-if [[ "$operation" == "apply" ]]; then
+if [[ "$1" == "apply" ]]; then
   apply_deletions
   exit 0
 fi
 
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
-listing="${work_dir}/listing"
-files="${work_dir}/files"
+remote_files=$2
+available_files=$3
 planned="${work_dir}/planned"
-
-aws s3 ls "$bucket_path" --endpoint-url="$endpoint" \
-  --cli-connect-timeout 10 --cli-read-timeout 60 > "$listing"
-awk 'NF >= 4 { print $4 }' "$listing" | sort -u > "$files"
 : > "$planned"
+
+nightly_wheels() {
+  local filename
+
+  while IFS= read -r filename; do
+    if [[ "$filename" =~ ^nautilus_trader-.*(a|\.dev)([0-9]{8})-cp[0-9]+-cp[0-9]+-([A-Za-z0-9_.]+)\.whl$ ]]; then
+      printf '%s\t%s\t%s\n' "${BASH_REMATCH[3]}" "${BASH_REMATCH[2]}" "$filename"
+    fi
+  done < "$1"
+}
 
 if [[ "$matrix" == "development" ]]; then
   while IFS= read -r filename; do
-    if [[ "$filename" =~ ^nautilus_trader-([^-]+\.dev[0-9]{8}\+[0-9]+)-.*\.whl$ ]] &&
-      [[ "${BASH_REMATCH[1]}" != "$version" ]]; then
+    remote="${filename#nautilus_trader-}"
+    remote="${remote%%-*}"
+    if [[ "$filename" == nautilus_trader-*.whl ]] &&
+      development_version_precedes "$remote" "$version"; then
       echo "$filename" >> "$planned"
     fi
-  done < "$files"
+  done < "$remote_files"
 elif [[ "$matrix" == "nightly" ]]; then
   lookback="${NIGHTLY_LOOKBACK:-30}"
   if ! [[ "$lookback" =~ ^[1-9][0-9]*$ ]]; then
@@ -85,26 +96,15 @@ elif [[ "$matrix" == "nightly" ]]; then
     exit 1
   fi
 
-  candidates="${work_dir}/nightly"
-  : > "$candidates"
-  while IFS= read -r filename; do
-    if [[ "$filename" =~ ^nautilus_trader-.*(a|\.dev)([0-9]{8})-cp[0-9]+-cp[0-9]+-([A-Za-z0-9_.]+)\.whl$ ]]; then
-      printf '%s\t%s\t%s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$filename" >> "$candidates"
-    fi
-  done < "$files"
+  cutoffs="${work_dir}/cutoffs"
+  nightly_wheels "$available_files" | sort -u -k1,1 -k2,2nr |
+    awk -F '\t' -v lookback="$lookback" '++count[$1] == lookback {
+      print $1 "\t" $2
+    }' > "$cutoffs"
 
-  if [[ -s "$candidates" ]]; then
-    cut -f2 "$candidates" | sort -u | while IFS= read -r platform; do
-      keep="${work_dir}/keep-${platform}"
-      awk -F '\t' -v platform="$platform" '$2 == platform { print $1 }' "$candidates" |
-        sort -n -u | tail -n "$lookback" > "$keep"
-      while IFS=$'\t' read -r date candidate_platform filename; do
-        if [[ "$candidate_platform" == "$platform" ]] && ! grep -Fxq "$date" "$keep"; then
-          echo "$filename" >> "$planned"
-        fi
-      done < "$candidates"
-    done
-  fi
+  nightly_wheels "$remote_files" |
+    awk -F '\t' 'FILENAME == ARGV[1] { cutoff[$1] = $2; next }
+      ($1 in cutoff) && $2 < cutoff[$1] { print $3 }' "$cutoffs" - > "$planned"
 elif [[ "$matrix" != "stable" ]]; then
   echo "Error: Unknown wheel matrix ${matrix}" >&2
   exit 1

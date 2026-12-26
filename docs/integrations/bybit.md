@@ -87,11 +87,32 @@ contracts (e.g. `BTC-27MAR26-70000-P-USDT`) but omit it for USDC-settled
 contracts (e.g. `ETH-28FEB25-2800-C`). The adapter appends `-OPTION` to
 whatever symbol the API returns.
 
+For public WebSocket subscriptions and unsubscriptions, the data client selects the product socket
+from the suffix in the instrument's symbol. Routing works even when the cache lacks the instrument
+definition. The client rejects subscriptions for unconfigured products locally.
+
 ## Instrument loading
 
 The data and execution clients load all instruments for their configured `product_types` when they
 connect. The default is `LINEAR`. Include each product type required by your subscriptions or
 orders.
+
+When Bybit provides a `tags` array for a linear or inverse instrument, the adapter exposes it
+as `instrument.info["tags"]`. The metadata preserves tag values, their order, and empty arrays.
+When the data client accepts a definition with changed tags, it publishes an instrument update.
+
+## Market data requests
+
+Recent trade requests return a sample of up to 60 trades for Spot and 1,000 for other products.
+NautilusTrader applies any requested time bounds to that sample.
+[Bybit recent trades](https://bybit-exchange.github.io/docs/v5/market/recent-trade)
+
+Historical bar requests require the `LAST` price type. The adapter rejects unsupported price types
+before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
+returns aggregated candles over a time range for Spot, Linear, and Inverse.
+
+The data client completes an accepted request with its original ID. Failed instrument list,
+trade, bar, and funding rate requests can include validated rows in the failure response.
 
 ## Reconciliation
 
@@ -105,18 +126,29 @@ Uncached instruments follow the
 Bybit uses the execution client's `load_ids` for this scope.
 
 - A closed order or fill with an uncached in-scope instrument fails direct report requests.
+- Bybit's ordinary history omits `Cancelled`, `Rejected`, and `Deactivated`. The adapter requests
+  those statuses separately on Mainnet and Testnet. See the [Demo limitations](#demo-trading).
+  The ordinary pass retrieves filled and partially filled orders and covers seven days by default.
+  The three terminal statuses have 24-hour retention and share a 10,000-order cap per query.
+  See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
 - With `reconciliation_lookback_mins`, mass status records one cutoff at millisecond precision
-  for order and fill history, marks missing historical instruments or unlinked fills incomplete,
-  and keeps open orders of any age.
-- Lookbacks of 24 hours or longer mark history incomplete because fully canceled, rejected,
-  and deactivated orders have only
-  [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
-  The default venue order-history query covers seven days. With a lookback longer than seven days,
-  the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
+  for order and fill history, marks missing historical fill instruments or unlinked fills incomplete,
+  and keeps open orders of any age. With a lookback longer than seven days, the fill query returns only
+  the first seven days after the cutoff, so recent fills can be absent.
+- Mass status preserves successful order reports and marks history incomplete when an order-history
+  pass fails, a terminal-status query reaches its cap, or the cutoff is at least 24 hours old when
+  collection finishes. A missing historical order instrument also marks history incomplete.
+- Periodic order checks keep valid reports when history is incomplete and use targeted queries for
+  missing orders. If a targeted query finds no match, it leaves the order unresolved when history
+  is incomplete or the cached submission time is unknown or at least 24 hours old.
+- Without `reconciliation_lookback_mins`, incomplete order history sets the cutoff to the earliest
+  closed order or fill in the reports. Fills for instruments without a position report, such as
+  spot pairs, then update order state but not positions.
 - With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
   Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
   so bounded mass status marks the entire report incomplete when `OPTION` is configured.
-- Order parse and commission construction errors fail the request.
+- An active order parse error or a commission construction error fails the request.
+  A parse error for an identifiable historical order marks mass status incomplete.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
 
@@ -170,12 +202,19 @@ Environment variables: `BYBIT_DEMO_API_KEY`, `BYBIT_DEMO_API_SECRET`
 :::warning
 **Demo environment limitations**:
 
-- The WebSocket Trade API is **not supported** for demo trading. NautilusTrader automatically uses the HTTP REST API for order operations in demo mode, including order lists, batch modifies, and batch cancels, which are sent as individual requests.
+- Bybit Demo supports order entry over REST only. NautilusTrader ignores `base_url_ws_trade` in
+  Demo and sends order operations over REST, including order lists, batch modifies, and batch
+  cancels as individual requests. See [Demo Trading Service](https://bybit-exchange.github.io/docs/v5/demo#domain).
 - The `execution.fast` private channel is **not supported**. Setting `use_ws_execution_fast=True` in demo mode is rejected; use the standard execution stream.
 - Native TP/SL and option params (`order_iv`, `mmp`) on new orders work in demo via the HTTP create-order endpoint.
 - The custom TP/SL trigger prices `tp_trigger_price` and `sl_trigger_price` are not supported in demo (orders
   setting them are denied). The create-order endpoint cannot carry them.
 - Demo private streams use `wss://stream-demo.bybit.com`, but public market data uses Bybit's mainnet public stream `wss://stream.bybit.com`.
+- Terminal order history for `Cancelled`, `Rejected`, and `Deactivated` is unavailable in demo mode.
+  Mass status retains available open-order and ordinary-history reports and marks order history incomplete.
+  The [recent closed-order cache](https://bybit-exchange.github.io/docs/v5/order/open-order) has limited
+  coverage and clears when Bybit restarts. Targeted lookups return matching reports when available.
+  A miss returns an incomplete-history error and leaves the order unresolved.
 
 :::
 
@@ -239,6 +278,74 @@ Bybit's current testnet guidance also notes:
   account.
 - Bybit currently documents testnet account setup through a desktop browser.
 
+### Japan API endpoints
+
+Set `base_url_http` to the Japan REST origin for the selected `BybitEnvironment`. Use credentials
+issued for the same registration site and environment as the configured endpoints.
+See [Bybit REST integration guidance](https://bybit-exchange.github.io/docs/v5/guide#authentication).
+
+Bybit lists `stream.manepa.jp` as the regional mainnet WebSocket hostname for Japan. The examples
+pair that hostname with the published V5 paths, including `/v5/trade` for order entry. See the
+[WebSocket endpoints](https://bybit-exchange.github.io/docs/v5/ws/connect#websocket-endpoints).
+
+Public REST validation covers unsigned linear `BTCUSDT` instrument lookups on both Japan hosts.
+Japan WebSocket connectivity and authenticated REST access remain unverified. Before enabling a
+client that uses the regional WebSocket hostname, verify that the hostname resolves and the
+required endpoints are reachable from your deployment.
+
+Select one product when setting `base_url_ws_public`. The adapter uses the complete override URL
+for every configured product, so the path must match the selected product. Run the public-data
+example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
+
+```python
+from nautilus_trader.adapters.bybit import BybitDataClientConfig
+from nautilus_trader.adapters.bybit import BybitEnvironment
+from nautilus_trader.adapters.bybit import BybitExecutionClientConfig
+from nautilus_trader.adapters.bybit import BybitProductType
+
+data_config = BybitDataClientConfig(
+    product_types=[BybitProductType.LINEAR],
+    environment=BybitEnvironment.MAINNET,
+    base_url_http="https://api.manepa.jp",
+    base_url_ws_public="wss://stream.manepa.jp/v5/public/linear",
+)
+
+exec_config = BybitExecutionClientConfig(
+    product_types=[BybitProductType.LINEAR],
+    environment=BybitEnvironment.MAINNET,
+    api_key="YOUR_JAPAN_MAINNET_API_KEY",
+    api_secret="YOUR_JAPAN_MAINNET_API_SECRET",
+    base_url_http="https://api.manepa.jp",
+    base_url_ws_private="wss://stream.manepa.jp/v5/private",
+    base_url_ws_trade="wss://stream.manepa.jp/v5/trade",
+)
+```
+
+For Japan testnet REST, use `BybitEnvironment.TESTNET` with
+`base_url_http="https://api-testnet.manepa.jp"`. Bybit's regional WebSocket hostname list covers
+mainnet only. With a REST override alone, the adapter uses the [global testnet WebSocket URLs](#testnet)
+on `stream-testnet.bybit.com`. Confirm the WebSocket endpoints for your account before connecting
+with Japan testnet credentials.
+
+## API key compliance permissions
+
+The Rust HTTP client preserves `permissions.Compliance` in API key information responses and
+master key update requests and responses. An omitted response category stays absent. An empty
+list indicates no grant. See [Bybit API key information](https://bybit-exchange.github.io/docs/v5/user/apikey-info).
+
+Bybit grants `ComplianceAppeal` only to Bybit Global master accounts with read-write keys
+(`readOnly=0`). Subaccounts, other Bybit sites, OAuth keys, and TaxAPI keys are ineligible.
+The update applies to the calling key and requires Account Transfer, Subaccount Transfer, or
+Withdrawal permission.
+See [Bybit master key update](https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey).
+
+- To leave permissions unchanged, omit the `permissions` object.
+- To retain the grant while changing other permission categories, include the current `Compliance`
+  list. An unset `compliance` field is omitted from the request.
+- To grant the permission, send `"Compliance": ["ComplianceAppeal"]` in `permissions`.
+- To revoke the grant, send `"Compliance": []` in `permissions`. Revoke it before switching the
+  key to read-only.
+
 ## Quotes and order books
 
 For SPOT, LINEAR, and INVERSE products, quote subscriptions use Bybit's depth-1 order book
@@ -293,6 +400,10 @@ fifteen minutes. Recovery never ends in a failed state. Unsubscribe and shutdown
 Recovering a depth-1 book also pauses quotes on the shared topic until the replacement snapshot
 arrives. A venue rejection of a replacement subscription is logged, and the attempt retries once
 its snapshot deadline passes.
+
+For OPTION books, the adapter sends the replacement subscription after Bybit confirms removal. A
+rejection ends the attempt. If the removal request goes unacknowledged for 10 seconds, the adapter
+requests a reconnect.
 
 A reconnect resynchronizes every book on the reconnected product type's socket from the snapshot of its
 replayed subscription. It keeps a running recovery with its remaining budget. A recovery waiting between
@@ -419,19 +530,32 @@ orders per call. It splits them into requests within the batch limits above.
 
 For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter, the adapter updates
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
-reconciliation. The cancel request, history lookup, and confirmation queries share one
-`http_timeout_secs` deadline. The adapter waits
-`retry_delay_initial_ms` (at least 1 ms) between polling rounds. If a request fails or the deadline
-expires, unconfirmed orders stay open locally until a later order update or reconciliation confirms
-closure. With an `order_side` filter, the adapter uses batch cancel for matching orders instead.
+reconciliation.
+
+- After a successful cancel request, the adapter reads the first page of filtered terminal history
+  on Mainnet and Testnet, then reads the first page of ordinary history in every environment.
+  It applies confirmations as each page arrives, then checks unresolved orders individually,
+  including after a history read fails.
+- The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
+  The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
+- If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
+  stay open locally until a later update or reconciliation confirms closure.
+
+Direct HTTP cancel-all returns a snapshot of order history after Bybit accepts the request. The
+snapshot may omit recent cancellations. Use order updates or query the order to confirm its status.
+The call can return a history error after Bybit accepts the cancel request.
+
+With an `order_side` filter, the adapter uses batch cancel for matching orders.
 See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for command routing.
 
 ### Reconciliation reports
 
-With `LiveNode`, open-order and targeted order checks collect order reports on a runtime worker. The
-node accepts the reports before finalization updates order identities on the core thread. Expired or
-canceled collections retain the identities needed for pending cancel and amend rejections. Startup
-mass status and direct asynchronous report methods still collect and finalize in one call.
+With `LiveNode`, a runtime worker collects order reports for open-order and targeted order checks,
+position reports for position checks, and fill reports when targeted order or position checks need
+them. The node accepts an order collection before finalization updates order identities on the core
+thread. If an order collection expires or is canceled, Bybit retains the existing identities
+needed for pending cancel and amend rejections. Startup mass status and direct asynchronous order
+report methods collect and finalize in one call.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than
@@ -464,8 +588,13 @@ requires an account initial margin rate of at most 100% after the switch. Invers
 their settlement asset to be enabled as collateral. See
 [Bybit's margin mode requirements](https://www.bybit.com/en/help-center/article/Differences-Between-the-Margin-Modes-Under-the-Unified-Trading-Account).
 
-In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
-Rust execution client config. Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
+The Rust execution config exposes the `futures_leverages` and `position_mode` maps. The Python
+constructor leaves both unset. Use Nautilus symbols such as `BTCUSDT-LINEAR` as keys. At startup,
+the adapter attempts these settings for Linear and Inverse entries. It uses the same leverage for
+both sides and logs rejected leverage and position mode requests without failing startup.
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages`.
+Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
 returns empty strings for position-level leverage, initial and maintenance margin, and liquidation price.
 Monitor the account maintenance margin rate for liquidation risk.
 
@@ -495,13 +624,15 @@ to check `spotHedgingQty` for each coin.
 
 #### Hedge mode (BothSides)
 
-Bybit only accepts Both Sides mode on USDT linear perpetuals. Configure the position mode at Bybit. Then pass
-`position_idx` through the order `params`. Use `1` for the long side or `2` for the short side. Use `0` or
-omit the parameter for one-way mode.
+Enable hedge mode for the instrument at Bybit before passing `position_idx` through order `params`.
+Use `1` for the long side or `2` for the short side. In one-way mode, use `0` or omit the parameter
+when no Rust `position_mode` entry supplies a different default. See Bybit's contract and account
+requirements in [Switch Position Mode](https://bybit-exchange.github.io/docs/v5/position/position-mode)
+and the order parameters in [Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order#request-parameters).
 
-Bybit documents these values in the V5 [switch position mode](https://bybit-exchange.github.io/docs/v5/position/position-mode)
-and [place order](https://bybit-exchange.github.io/docs/v5/order/create-order#request-parameters)
-APIs.
+Without an explicit `position_idx`, the adapter derives it from the Rust `position_mode` entry when
+present, even if the switch request failed. Confirm the venue's position mode before relying on
+the derived index.
 
 Orders and reports with `positionIdx=0` (one-way / Merged Single mode) carry no venue position ID. For
 hedge-mode indexes `1` and `2`, the adapter maps reports to venue position IDs ending in `-LONG` and `-SHORT`.
@@ -815,6 +946,35 @@ from Bybit's per-contract option market data.
 Bar (kline) data is not available for options. Bybit does not provide kline
 streams for this product type.
 
+Option book prices, quotes, and live trades use the instrument's price precision. A price
+that requires more decimal places produces a parse error, including on a live block trade.
+A recent trade response can use a higher precision to preserve prices from an earlier tick
+size. Separate responses can use different precisions. Mark and index prices retain the
+reported value at the build's fixed-point precision. Order and fill reports retain exact
+representable prices that exceed the instrument's precision.
+
+#### Option price increments
+
+Bybit can set a different tick size for each option premium range.
+
+- The **tick size bands** in `info["tick_size_steps"]` come from Bybit's `priceFilter.tickSizeStep`.
+  The fields `min`, `max`, and `tickSize` use decimal strings. Each range is `(min, max]`.
+  The final band also accepts `""` for `max` to indicate no upper bound.
+  See [Bybit V5 instruments info](https://bybit-exchange.github.io/docs/v5/market/instrument).
+- The adapter **rejects invalid order prices before sending**. A price must be a positive multiple of
+  the tick size for its range, or of `price_increment` if the instrument has no bands. A nonblank
+  `order_iv` skips the cash price check on submission. An amend with an explicit price always checks
+  that price.
+- To **construct an exact fine-band price**, use `Price.from_str("4.79")` in Python or
+  `Price::from("4.79")` in Rust. The instrument's `price_precision` covers the scalar and band ticks.
+  `make_price`, `next_bid_price`, and `next_ask_price` use the scalar `price_increment`. For an ETH
+  option with a scalar increment of 0.10, `make_price` rounds 4.79 to 4.80.
+- For **standalone HTTP orders and amends**, load the instrument with `request_instruments` on the
+  HTTP client that handles the order. If you load the definition separately, use that client's
+  `cache_instrument` method. WebSocket domain methods for priced orders and amends use the HTTP cache
+  attached by `new_trade`. For a WebSocket client without an attached HTTP client, use the WebSocket
+  client's `cache_instrument`.
+
 #### Options order parameters
 
 In addition to the standard order parameters, option orders accept:
@@ -860,14 +1020,15 @@ This can result in significant interest costs if left unattended.
 
 ### Automatic repayment (recommended)
 
-The execution client can automatically repay spot margin borrows after BUY orders fully fill
-on Spot instruments. This feature is disabled by default, so set
-`auto_repay_spot_borrows=True` to opt in.
+Set `auto_repay_spot_borrows=True` to enable automatic repayment after tracked Spot BUY orders
+fully fill. Keep `use_ws_execution_fast=False` so the client subscribes to the standard `execution`
+channel that triggers repayment.
 
 **How it works**:
 
-1. When a Spot BUY order fully fills on the standard `execution` channel, the execution client
-   attempts to repay the base coin borrow.
+1. On a full fill, the execution client attempts to repay the base coin borrow. With the standard
+   stream selected, REST fill recovery can also trigger repayment for a tracked quote-quantity
+   Spot market BUY order.
 1. The repayment is capped at the lesser of the outstanding borrow and the base quantity acquired
    across the order's executions.
 1. The execution client uses Bybit's converting repay endpoint to cover base-denominated trading
@@ -884,12 +1045,13 @@ submits it. After restoring such an order, check the outstanding borrow before r
 
 ```python
 from nautilus_trader.adapters.bybit import BybitExecutionClientConfig
+from nautilus_trader.adapters.bybit import BybitProductType
 
 config = BybitExecutionClientConfig(
     api_key="YOUR_API_KEY",
     api_secret="YOUR_API_SECRET",
     product_types=[BybitProductType.SPOT],
-    auto_repay_spot_borrows=True,  # Opt in; default is False
+    auto_repay_spot_borrows=True,
 )
 ```
 
@@ -912,6 +1074,8 @@ minutes 31 seconds past the hour.
 - Bybit documents the endpoint restrictions and result statuses in
   [Manual Repay](https://bybit-exchange.github.io/docs/v5/account/repay) and
   [Manual Repay Without Asset Conversion](https://bybit-exchange.github.io/docs/v5/account/no-convert-repay).
+- Automatic repayment in Demo is unverified. Bybit omits both repayment endpoints from its
+  [Demo API list](https://bybit-exchange.github.io/docs/v5/demo#available-api-list).
 - Manual borrowing is still required before opening short positions unless auto-borrow is enabled
   on your Bybit account. See [Manual margin operations](#manual-margin-operations).
 
@@ -1002,7 +1166,7 @@ class MyStrategy(Strategy):
 ## Funding rates
 
 The adapter receives funding rate data from the
-[Linear Ticker](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker#linear-inverse-perpetual-response)
+[Linear Ticker](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker#response-parameters)
 WebSocket stream. Bybit provides the `fundingIntervalHour` field in ticker updates,
 which the adapter uses to populate the `interval` field on `FundingRateUpdate`.
 
@@ -1080,22 +1244,23 @@ as independently audited, exchange-wide ground truth of every liquidation.
 
 The adapter queues requests against exact rolling windows before it creates an authentication
 timestamp or signature. HTTP clients and the trade WebSocket share UID state for the same API key
-and environment. Data and execution clients also share IP state when they use the same origin and
-proxy.
+on the default hosts for an environment. Custom hosts have separate UID state per API key and host.
+Data and execution clients also share IP state when they use the same origin and proxy.
 
 | Scope                         | Bybit limit                           | Adapter behavior                              |
 | ----------------------------- | ------------------------------------- | --------------------------------------------- |
 | HTTP IP                       | 600 requests per 5 seconds            | Shared by origin and proxy                    |
-| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment             |
+| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment or host     |
 | Trade WebSocket IP            | 3,000 requests per second             | Shared by WebSocket origin and proxy          |
 | WebSocket connection attempts | 500 attempts per 5 minutes per domain | Shared across initial connects and reconnects |
 | Option subscriptions          | 2,000 arguments per connection        | Rejected before subscription state changes    |
 
 The UID limiter includes the documented lower-rate account and user routes, 50-request read
-routes, product-specific order routes, cancel-all limits, and weighted batch operations. Withdrawal
-history allows 300 requests per rolling minute. Each withdrawal-history attempt budgets one extra
-minute for a quota wait. HTTP and trade WebSocket responses update the configured UID limit from
-`X-Bapi-Limit`, track
+routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
+process, transaction-log requests to the same REST host with the same API key share one
+25-request-per-second quota across category filters. Withdrawal history allows 300 requests
+per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
+and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
 
@@ -1262,9 +1427,15 @@ For complete details on Bybit's fee structure and currency rules, refer to:
 
 ## Configuration
 
-The product types for each client must be specified in the configurations.
+Both clients use `[BybitProductType.LINEAR]` when `product_types` is omitted or empty. The Python
+config constructors and Rust client constructors reject duplicate product types. For execution,
+validation also covers `load_ids` and the fast execution restrictions below. The Python execution
+config constructor validates the `smp_type` string as well.
 
 ### Data client configuration options
+
+The data client uses public WebSockets and unsigned REST market requests. It can run without
+API credentials.
 
 | Option                             | Default    | Description                                                                                                     |
 | ---------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------- |
@@ -1274,14 +1445,14 @@ The product types for each client must be specified in the configurations.
 | `api_secret`                       | `None`     | API secret; loaded from the matching environment variable when omitted.                                         |
 | `base_url_http`                    | `None`     | Override for the REST base URL.                                                                                 |
 | `base_url_ws_public`               | `None`     | Override for the public WebSocket URL.                                                                          |
-| `base_url_ws_private`              | `None`     | Override for the private WebSocket URL.                                                                         |
+| `base_url_ws_private`              | `None`     | Unused by the data client.                                                                                      |
 | `proxy_url`                        | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                           |
 | `http_timeout_secs`                | `60`       | Timeout (seconds) for REST requests.                                                                            |
 | `max_retries`                      | `3`        | Maximum retry attempts for REST reads.                                                                          |
 | `retry_delay_initial_ms`           | `1,000`    | Initial retry delay for REST reads (milliseconds).                                                              |
 | `retry_delay_max_ms`               | `10,000`   | Maximum retry delay for REST reads (milliseconds).                                                              |
 | `heartbeat_interval_secs`          | `20`       | Interval (seconds) between WebSocket heartbeats.                                                                |
-| `recv_window_ms`                   | `5,000`    | Receive window (milliseconds) for signed REST requests.                                                         |
+| `recv_window_ms`                   | `5,000`    | Receive window in milliseconds. Unused because the data client sends unsigned requests.                         |
 | `update_instruments_interval_mins` | `60`       | Interval (minutes) between background instrument refreshes. `0` disables periodic refresh.                      |
 | `instrument_status_poll_secs`      | `60`       | Interval (seconds) between polls for subscribed instrument definitions and statuses. `0` disables polling.      |
 | `book_snapshot_timeout_secs`       | `10`       | Initial, reconnect, and recovery snapshot wait; `0` disables it.                                                |
@@ -1298,7 +1469,7 @@ The product types for each client must be specified in the configurations.
 | `api_secret`                | `None`     | API secret; loaded from the matching environment variable when omitted.                                                      |
 | `base_url_http`             | `None`     | Override for the REST base URL.                                                                                              |
 | `base_url_ws_private`       | `None`     | Override for the private WebSocket base URL.                                                                                 |
-| `base_url_ws_trade`         | `None`     | Override for the trade WebSocket base URL.                                                                                   |
+| `base_url_ws_trade`         | `None`     | Trade WebSocket URL override for Mainnet and Testnet.                                                                        |
 | `proxy_url`                 | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                                        |
 | `http_timeout_secs`         | `60`       | REST request timeout and total cancel-all confirmation deadline (seconds).                                                   |
 | `max_retries`               | `3`        | Maximum retry attempts for REST reads.                                                                                       |
@@ -1307,9 +1478,9 @@ The product types for each client must be specified in the configurations.
 | `heartbeat_interval_secs`   | `20`       | Interval (seconds) between WebSocket heartbeats.                                                                             |
 | `auth_timeout_secs`         | `None`     | Optional WebSocket authentication timeout (seconds).                                                                         |
 | `recv_window_ms`            | `5,000`    | Receive window (milliseconds) for signed REST and trade WebSocket requests.                                                  |
-| `account_id`                | `None`     | Optional account ID associated with this client.                                                                             |
+| `account_id`                | `None`     | Nautilus account ID used by the factory. The factory defaults to `BYBIT-001`.                                                |
 | `use_spot_position_reports` | `False`    | Report Spot wallet balances as positions for scoped requests; bulk reports omit Spot (no pair attribution).                  |
-| `auto_repay_spot_borrows`   | `False`    | Automatically repay tracked Spot margin borrows after BUY orders fully fill on the standard execution channel.               |
+| `auto_repay_spot_borrows`   | `False`    | Automatically repay Spot margin borrows after tracked BUY orders fully fill. Keep `use_ws_execution_fast=False`.             |
 | `use_ws_execution_fast`     | `False`    | Use `execution.fast` instead of `execution`; derives non-authoritative commissions. Rejected in demo mode and with `OPTION`. |
 | `margin_mode`               | `None`     | Unified margin mode setting for the account.                                                                                 |
 | `smp_type`                  | `None`     | Self-match prevention sent on every order. See [SMP](#self-match-prevention).                                                |
@@ -1319,15 +1490,16 @@ The product types for each client must be specified in the configurations.
 The compiled default is Sockudo when the `transport-sockudo` Cargo feature is enabled and
 Tungstenite otherwise.
 
+Direct Rust construction with `BybitExecutionClient::new(core, config)` always uses `core.account_id`.
+
 Use `BybitDataClientConfig` with `BybitDataClientFactory` and `BybitExecutionClientConfig` with
 `BybitExecutionClientFactory`. The current Python examples show the complete
 `LiveNode.builder(...)` configuration for data and execution clients.
 
 ### API credentials
 
-There are two options for supplying your credentials to the Bybit clients.
-Either pass the corresponding `api_key` and `api_secret` values to the configuration objects, or
-set the following environment variables:
+The execution client requires an API key and secret. Set `api_key` and `api_secret` in the client
+config or use the environment variables for your selected environment.
 
 For Bybit live clients, you can set:
 
@@ -1348,8 +1520,10 @@ For Bybit testnet clients, you can set:
 We recommend using environment variables to manage your credentials.
 :::
 
-When starting the trading node, you'll receive immediate confirmation of whether your
-credentials are valid and have trading permissions.
+At startup, the execution client queues WebSocket authentication and private subscription requests,
+and reads the account state over signed REST. Startup can complete before Bybit acknowledges the
+WebSocket requests. Trade WebSocket order commands wait for authentication before sending. Check
+your key's permissions for the trading operations you intend to use.
 
 ## Contributing
 

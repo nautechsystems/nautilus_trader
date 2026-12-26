@@ -168,29 +168,23 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn handle_quote(&self, quote: QuoteTick) {
+    pub(super) fn handle_quote(&mut self, quote: QuoteTick) {
         if let Err(e) = self.cache.as_ref().borrow_mut().add_quote(quote) {
             log_error_on_cache_insert(&e);
         }
 
-        for synthetic_quote in self.synthetic_quotes_from_quote(quote) {
-            let topic = switchboard::get_quotes_topic(synthetic_quote.instrument_id);
-            msgbus::publish_quote(topic, &synthetic_quote);
-        }
+        self.publish_synthetic_quotes(quote);
 
         let topic = switchboard::get_quotes_topic(quote.instrument_id);
         msgbus::publish_quote(topic, &quote);
     }
 
-    pub(super) fn handle_trade(&self, trade: TradeTick) {
+    pub(super) fn handle_trade(&mut self, trade: TradeTick) {
         if let Err(e) = self.cache.as_ref().borrow_mut().add_trade(trade) {
             log_error_on_cache_insert(&e);
         }
 
-        for synthetic_trade in self.synthetic_trades_from_trade(trade) {
-            let topic = switchboard::get_trades_topic(synthetic_trade.instrument_id);
-            msgbus::publish_trade(topic, &synthetic_trade);
-        }
+        self.publish_synthetic_trades(trade);
 
         let topic = switchboard::get_trades_topic(trade.instrument_id);
         msgbus::publish_trade(topic, &trade);

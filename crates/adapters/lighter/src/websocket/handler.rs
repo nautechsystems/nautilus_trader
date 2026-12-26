@@ -41,13 +41,17 @@ use nautilus_live::book::{
     recovery::{BookRecoveryOutcome, BookRecoveryState},
     snapshot::{PendingSnapshot, SnapshotGate},
 };
-use nautilus_model::{identifiers::AccountId, instruments::InstrumentAny, types::Currency};
+use nautilus_model::{
+    identifiers::AccountId, instruments::InstrumentAny, reports::PositionStatusReport,
+    types::Currency,
+};
 use nautilus_network::{
     RECONNECTED,
     error::SendError,
     retry::{RetryManager, create_websocket_retry_manager},
     websocket::{SubscriptionState, WebSocketClient},
 };
+use rust_decimal::Decimal;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -57,15 +61,16 @@ use super::{
     account_state::LighterAccountStateReconciler,
     error::LighterWsError,
     messages::{
-        AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
-        LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
-        LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
+        AccountStream, ExecutionReport, LighterAsset, LighterBinaryOptionMarketStatsFrame,
+        LighterBinaryOptionMarketStatsPayload, LighterPosition, LighterUserStats, LighterWsCandle,
+        LighterWsChannel, LighterWsChannelKind, LighterWsFrame, LighterWsOrderBook,
+        LighterWsRequest, LighterWsTx, NautilusWsMessage, SendTxRejectionSource,
+        SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
-        parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
-        parse_ws_mark_price_update, parse_ws_position_status_report, parse_ws_quote_tick,
-        parse_ws_spot_index_price_update, parse_ws_trade_tick,
+        parse_ws_bar, parse_ws_binary_option_position_status_report, parse_ws_funding_rate_update,
+        parse_ws_index_price_update, parse_ws_mark_price_update, parse_ws_position_status_report,
+        parse_ws_quote_tick, parse_ws_spot_index_price_update, parse_ws_trade_tick,
     },
 };
 use crate::{
@@ -78,13 +83,15 @@ use crate::{
             LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED, LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED,
             LIGHTER_ERROR_CODE_TX_RANGE, LIGHTER_ERROR_CODE_WS_RATE_LIMITED,
             LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED, LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT,
-            LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL, SUBSCRIBE_INFLIGHT_MAX,
-            SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
+            LIGHTER_ERROR_CODE_WS_TOO_MANY_SUBSCRIPTIONS, LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL,
+            SUBSCRIBE_INFLIGHT_MAX, SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
         },
-        enums::LighterCandleResolution,
+        enums::{LighterCandleResolution, LighterTradeType},
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
     },
-    http::models::{LighterOrder, LighterTrade},
+    http::models::{
+        LighterBinaryOptionPosition, LighterBinaryOptionPositions, LighterOrder, LighterTrade,
+    },
 };
 
 // Lighter control-frame `type` field values that fall outside the typed
@@ -243,6 +250,10 @@ impl Debug for HandlerCommand {
 /// Subscribe dispatch is gated by a closed-loop inflight count: the venue caps
 /// unacknowledged client messages per connection, and acknowledgement latency
 /// is multi-second, so queued subscribes are held back until acks free a slot.
+///
+/// A subscription-limit rejection names no channel and can arrive before the acks
+/// for earlier requests. Each request gets one answer, so once the rejections match
+/// the inflight count, the inflight subscribes are the rejected ones.
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
@@ -256,6 +267,7 @@ pub(super) struct FeedHandler {
     pending_messages: VecDeque<NautilusWsMessage>,
     pending_subs: VecDeque<(Ustr, u64)>,
     inflight_subs: AHashMap<Ustr, u64>,
+    rejected_subs: usize,
     subscription_attempts: AHashMap<Ustr, SubscriptionAttempt>,
     subscription_retries: FuturesUnordered<SubscriptionRetry>,
     ignored_completions: AHashMap<Ustr, CompletionKind>,
@@ -365,6 +377,7 @@ impl FeedHandler {
             pending_messages: VecDeque::new(),
             pending_subs: VecDeque::new(),
             inflight_subs: AHashMap::new(),
+            rejected_subs: 0,
             subscription_attempts: AHashMap::new(),
             subscription_retries: FuturesUnordered::new(),
             ignored_completions: AHashMap::new(),
@@ -569,11 +582,13 @@ impl FeedHandler {
     }
 
     pub(super) async fn next(&mut self) -> Option<NautilusWsMessage> {
-        if let Some(msg) = self.pending_messages.pop_front() {
-            return Some(msg);
-        }
-
         loop {
+            if let Some(msg) = self.pending_messages.pop_front() {
+                return Some(msg);
+            }
+
+            self.fail_rejected_subscriptions();
+
             // Pump each iteration: the select below drains acks that free slots
             self.pump_pending_subscribes().await;
 
@@ -612,23 +627,26 @@ impl FeedHandler {
                             auth,
                             response_tx,
                         } => {
-                            self.queue_subscribe(channel, auth, response_tx);
-                        }
-                        HandlerCommand::Unsubscribe { channel } => {
-                            // Drop a queued-but-unsent subscribe for this channel so a freed
-                            // slot cannot resubscribe after the caller unsubscribed.
-                            let topic = channel.topic_key();
-                            self.cancel_subscription_attempt(
-                                &topic,
-                                "subscription cancelled before venue acknowledgement",
-                            );
+                            // A subscribe without a waiter can arrive after the last book consumer leaves
+                            let orphaned_book = match channel {
+                                LighterWsChannel::OrderBook(market_index)
+                                    if response_tx.is_none()
+                                        && !self.order_book_stream_is_referenced(market_index) =>
+                                {
+                                    Some(market_index)
+                                }
+                                _ => None,
+                            };
 
-                            if let LighterWsChannel::OrderBook(market_index) = &channel {
-                                self.book.cancel(*market_index);
-                                self.book.clear_cached_order_book(*market_index);
+                            match orphaned_book {
+                                Some(market_index) if self.book_subscribe_has_started(market_index) => {
+                                    self.unsubscribe(channel).await;
+                                }
+                                Some(_) => {}
+                                None => self.queue_subscribe(channel, auth, response_tx),
                             }
-                            self.dispatch_unsubscribe(channel).await;
                         }
+                        HandlerCommand::Unsubscribe { channel } => self.unsubscribe(channel).await,
                         HandlerCommand::RecoverBook { market_index, cancel, gate, completion } => {
                             self.queue_book_replacement(market_index, BookWrite { cancel, gate, completion });
                         }
@@ -719,9 +737,36 @@ impl FeedHandler {
                             }
 
                             let ts_init = self.clock.get_time_ns();
-                            let subscribed_topic = typed_subscribe_topic(&text);
+                            let header = serde_json::from_str::<LighterWsFrameHeader<'_>>(&text).ok();
+                            let subscribed_topic = header.as_ref().and_then(|h| {
+                                h.kind.starts_with("subscribed/").then_some(h.channel?)
+                            });
 
-                            if let Ok(frame) = serde_json::from_str::<LighterWsFrame>(&text) {
+                            if header.as_ref().is_some_and(|h| {
+                                matches!(
+                                    h.kind,
+                                    "subscribed/bo_market_stats" | "update/bo_market_stats"
+                                )
+                            }) && let Ok(frame) = serde_json::from_str::<
+                                LighterBinaryOptionMarketStatsFrame,
+                            >(&text)
+                            {
+                                if let Some(topic) = subscribed_topic
+                                    && !self.complete_typed_subscription(topic, connection_epoch)
+                                {
+                                    continue;
+                                }
+
+                                let messages = self.handle_binary_option_market_stats(
+                                    &frame.bo_market_stats,
+                                    frame.timestamp,
+                                );
+
+                                if let Some(first) = self.dispatch_results(messages) {
+                                    return Some(first);
+                                }
+                            } else if let Ok(frame) = serde_json::from_str::<LighterWsFrame>(&text)
+                            {
                                 if let LighterWsFrame::Shutdown { close_in_ms } = frame {
                                     if let Some(ws_client) = &self.inner
                                         && ws_client.connection_epoch() == connection_epoch
@@ -793,6 +838,24 @@ impl FeedHandler {
                 }
             }
         }
+    }
+
+    async fn unsubscribe(&mut self, channel: LighterWsChannel) {
+        // Drop a queued-but-unsent subscribe for this channel so a freed
+        // slot cannot resubscribe after the caller unsubscribed.
+        let topic = channel.topic_key();
+        self.release_inflight_subscription(Ustr::from(topic.as_str()));
+        self.cancel_subscription_attempt(
+            &topic,
+            "subscription cancelled before venue acknowledgement",
+        );
+
+        if let LighterWsChannel::OrderBook(market_index) = &channel {
+            self.book.cancel(*market_index);
+            self.book.clear_cached_order_book(*market_index);
+        }
+
+        self.dispatch_unsubscribe(channel).await;
     }
 
     fn dispatch_results(
@@ -999,15 +1062,75 @@ impl FeedHandler {
         true
     }
 
-    fn retry_inflight_subscriptions(&mut self, message: &str) {
+    fn sorted_inflight_subscriptions(&self) -> Vec<(Ustr, u64)> {
         let mut inflight: Vec<(Ustr, u64)> = self
             .inflight_subs
             .iter()
             .map(|(topic, generation)| (*topic, *generation))
             .collect();
         inflight.sort_unstable_by_key(|(topic, _)| *topic);
-        for (topic, generation) in inflight {
+        inflight
+    }
+
+    fn retry_inflight_subscriptions(&mut self, message: &str) {
+        self.rejected_subs = 0;
+
+        for (topic, generation) in self.sorted_inflight_subscriptions() {
             self.schedule_subscription_retry(topic, generation, message);
+        }
+    }
+
+    fn fail_rejected_subscriptions(&mut self) {
+        if self.rejected_subs == 0
+            || self.inflight_subs.len() > self.rejected_subs
+            || self.book_write_is_pending()
+        {
+            return;
+        }
+
+        self.rejected_subs = 0;
+        let rejected = self.sorted_inflight_subscriptions();
+        if rejected.is_empty() {
+            return;
+        }
+
+        log::warn!(
+            "Lighter WebSocket subscription limit reached \
+             (code={LIGHTER_ERROR_CODE_WS_TOO_MANY_SUBSCRIPTIONS}), rejected={}",
+            rejected.len(),
+        );
+
+        let message = format!(
+            "venue rejected the WebSocket subscribe with code \
+             {LIGHTER_ERROR_CODE_WS_TOO_MANY_SUBSCRIPTIONS}: too many subscriptions",
+        );
+
+        for (topic, generation) in rejected {
+            self.fail_inflight_subscription(topic, generation, &message);
+        }
+    }
+
+    // A book attempt can only be rejected once its write completion records the generation
+    fn book_write_is_pending(&self) -> bool {
+        self.inflight_subs.iter().any(|(topic, generation)| {
+            order_book_market_index_from_topic(topic.as_str()).is_some_and(|market_index| {
+                self.book
+                    .expected
+                    .get(&market_index)
+                    .is_none_or(|expected| expected.0 != *generation)
+            })
+        })
+    }
+
+    fn fail_inflight_subscription(&mut self, topic: Ustr, generation: u64, message: &str) {
+        if let Some(market_index) = order_book_market_index_from_topic(topic.as_str()) {
+            self.reject_book_subscription(
+                market_index,
+                generation,
+                LighterWsError::Client(message.into()),
+            );
+        } else {
+            self.fail_subscription_attempt(topic, message);
         }
     }
 
@@ -1065,7 +1188,10 @@ impl FeedHandler {
         self.subscriptions.confirm_unsubscribe(topic.as_str());
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             let attempts = attempt.retries + 1;
-            if attempt.response_txs.is_empty() && attempt.pending_response_txs.is_empty() {
+            let had_waiters =
+                !attempt.response_txs.is_empty() || !attempt.pending_response_txs.is_empty();
+
+            if !had_waiters {
                 log::warn!(
                     "Lighter subscribe error: {topic} failed after {attempts} attempts: {message}"
                 );
@@ -1079,6 +1205,14 @@ impl FeedHandler {
                 let _ = response_tx.send(Err(format!(
                     "subscription {topic} failed after {attempts} attempts: {message}",
                 )));
+            }
+
+            if !had_waiters
+                && let Some(market_id) = binary_option_market_stats_id_from_topic(topic.as_str())
+            {
+                self.pending_messages.push_back(
+                    NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed { market_id },
+                );
             }
         }
     }
@@ -1105,6 +1239,7 @@ impl FeedHandler {
 
         self.pending_subs.clear();
         self.inflight_subs.clear();
+        self.rejected_subs = 0;
         // Completion frames from the old connection must not be applied to -
         // or swallowed from - the new connection.
         self.ignored_completions.clear();
@@ -1207,6 +1342,10 @@ impl FeedHandler {
                 ));
                 return (true, None);
             }
+            (_, Some(LIGHTER_ERROR_CODE_WS_TOO_MANY_SUBSCRIPTIONS)) => {
+                self.rejected_subs += 1;
+                return (true, None);
+            }
             (_, Some(LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED)) => {
                 self.handle_subscribe_failure(value);
                 return (true, None);
@@ -1295,15 +1434,7 @@ impl FeedHandler {
             return;
         };
 
-        if let Some(market_index) = order_book_market_index_from_topic(topic.as_str()) {
-            self.reject_book_subscription(
-                market_index,
-                generation,
-                LighterWsError::Client(message),
-            );
-        } else {
-            self.fail_subscription_attempt(topic, &message);
-        }
+        self.fail_inflight_subscription(topic, generation, &message);
     }
 
     fn confirm_already_subscribed(&mut self, error: &serde_json::Value) {
@@ -1343,11 +1474,16 @@ impl FeedHandler {
         self.handle_frame(frame, ts_init)
     }
 
-    // Account frames are typed only with an execution context; height has no typed consumer
+    // Account execution streams produce reports only with an execution context
     fn forwards_raw(&self, frame: &LighterWsFrame) -> bool {
         match frame {
-            LighterWsFrame::Height { .. } => true,
+            LighterWsFrame::Height { .. }
+            | LighterWsFrame::AccountAllSnapshot { .. }
+            | LighterWsFrame::AccountAll { .. }
+            | LighterWsFrame::AccountMarketSnapshot { .. }
+            | LighterWsFrame::AccountMarket { .. } => true,
             LighterWsFrame::AccountOrders { .. }
+            | LighterWsFrame::AccountAllOrdersSnapshot { .. }
             | LighterWsFrame::AccountAllOrders { .. }
             | LighterWsFrame::AccountTx { .. }
             | LighterWsFrame::AccountAllTradesSnapshot { .. }
@@ -1402,6 +1538,13 @@ impl FeedHandler {
             } => self.handle_trades(&trades, &liquidation_trades, ts_init),
             LighterWsFrame::AccountTxSubscribed { .. } => Vec::new(),
             LighterWsFrame::AccountTx { channel, txs } => self.handle_account_tx(channel, txs),
+            LighterWsFrame::AccountAllOrdersSnapshot { ref orders, .. } => {
+                let mut msgs = self.handle_account_orders_snapshot(orders);
+                msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
+                    AccountStream::Orders,
+                ));
+                msgs
+            }
             LighterWsFrame::AccountOrders { ref orders, .. }
             | LighterWsFrame::AccountAllOrders { ref orders, .. } => {
                 let mut msgs = self.handle_account_orders(orders, ts_init);
@@ -1415,14 +1558,16 @@ impl FeedHandler {
             // we drop the snapshot to avoid re-emitting prior executions as
             // fresh fill reports on every reconnect (HTTP reconciliation
             // owns historical state recovery).
-            LighterWsFrame::AccountAllTradesSnapshot { .. } => {
+            LighterWsFrame::AccountAllTradesSnapshot { ref trades, .. } => {
                 log::debug!(
-                    "Skipping Lighter account_all_trades snapshot frame; \
+                    "Skipping regular fills in Lighter account_all_trades snapshot; \
                      reconcile historical fills via HTTP",
                 );
-                vec![NautilusWsMessage::AccountStreamFirstFrame(
+                let mut msgs = self.handle_account_trades_snapshot(trades.iter());
+                msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Trades,
-                )]
+                ));
+                msgs
             }
             LighterWsFrame::AccountAllTrades { ref trades, .. } => {
                 let mut msgs = self.handle_account_trades(trades.values().flatten(), ts_init);
@@ -1431,16 +1576,44 @@ impl FeedHandler {
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositionsSnapshot { ref positions, .. } => {
+            LighterWsFrame::AccountAllPositionsSnapshot {
+                ref positions,
+                ref bo_positions,
+                ..
+            } => {
                 let mut msgs =
                     self.handle_account_positions(positions, ts_init, PositionFrameType::Snapshot);
+
+                if let Some(msg) = self.handle_account_bo_positions(
+                    bo_positions.as_ref(),
+                    ts_init,
+                    PositionFrameType::Snapshot,
+                ) {
+                    msgs.push(msg);
+                }
+
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Positions,
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositions { ref positions, .. } => {
-                self.handle_account_positions(positions, ts_init, PositionFrameType::Update)
+            LighterWsFrame::AccountAllPositions {
+                ref positions,
+                ref bo_positions,
+                ..
+            } => {
+                let mut msgs =
+                    self.handle_account_positions(positions, ts_init, PositionFrameType::Update);
+
+                if let Some(msg) = self.handle_account_bo_positions(
+                    bo_positions.as_ref(),
+                    ts_init,
+                    PositionFrameType::Update,
+                ) {
+                    msgs.push(msg);
+                }
+
+                msgs
             }
             LighterWsFrame::AccountAllAssets {
                 ref assets,
@@ -1484,7 +1657,12 @@ impl FeedHandler {
                 ref candles,
                 ..
             } => self.handle_candles(channel, candles, ts_init),
-            LighterWsFrame::Shutdown { .. } | LighterWsFrame::Height { .. } => Vec::new(),
+            LighterWsFrame::Shutdown { .. }
+            | LighterWsFrame::Height { .. }
+            | LighterWsFrame::AccountAllSnapshot { .. }
+            | LighterWsFrame::AccountAll { .. }
+            | LighterWsFrame::AccountMarketSnapshot { .. }
+            | LighterWsFrame::AccountMarket { .. } => Vec::new(),
         }
     }
 
@@ -1556,7 +1734,7 @@ impl FeedHandler {
 
     fn retire_book_attempt(&mut self, topic: &str) {
         let topic = Ustr::from(topic);
-        self.inflight_subs.remove(&topic);
+        self.release_inflight_subscription(topic);
         self.pending_subs.retain(|(pending, _)| *pending != topic);
         if let Some(attempt) = self.subscription_attempts.get_mut(&topic) {
             // Keep callers waiting for the eventual replacement acknowledgement.
@@ -1654,7 +1832,7 @@ impl FeedHandler {
         self.book.expected.remove(&market_index);
         self.book.clear_cached_order_book(market_index);
         let topic = LighterWsChannel::OrderBook(market_index).topic_key();
-        self.inflight_subs.remove(&Ustr::from(topic.as_str()));
+        self.release_inflight_subscription(Ustr::from(topic.as_str()));
         self.pending_subs
             .retain(|(pending, _)| pending.as_str() != topic);
         self.book.work.push(recovery::recover(
@@ -1663,6 +1841,16 @@ impl FeedHandler {
             cmd_tx,
             self.book_snapshot_timeout,
         ));
+    }
+
+    // A counted rejection can belong to this subscribe or to another one. Resending the others
+    // makes the venue confirm or reject each one again.
+    fn release_inflight_subscription(&mut self, topic: Ustr) {
+        if self.inflight_subs.remove(&topic).is_some() && self.rejected_subs > 0 {
+            self.retry_inflight_subscriptions(
+                "a subscribe ended before the subscription limit rejection was resolved",
+            );
+        }
     }
 
     // A rejected subscriber releases its stream reference without an unsubscribe, so the last
@@ -1760,10 +1948,12 @@ impl FeedHandler {
                 .as_str(),
         );
 
-        if cancel.is_cancelled()
-            || self.inflight_subs.get(&topic) != Some(&generation)
-            || !self.order_book_stream_is_referenced(market_index)
-        {
+        if self.inflight_subs.get(&topic) != Some(&generation) {
+            return;
+        }
+
+        if cancel.is_cancelled() || !self.order_book_stream_is_referenced(market_index) {
+            self.release_inflight_subscription(topic);
             return;
         }
 
@@ -1792,6 +1982,14 @@ impl FeedHandler {
                 }
             }
         }
+    }
+
+    fn book_subscribe_has_started(&self, market_index: i64) -> bool {
+        let topic = LighterWsChannel::OrderBook(market_index).topic_key();
+        self.book.expected.contains_key(&market_index)
+            || self
+                .subscription_attempts
+                .contains_key(&Ustr::from(topic.as_str()))
     }
 
     fn order_book_stream_is_referenced(&self, market_index: i64) -> bool {
@@ -1861,7 +2059,12 @@ impl FeedHandler {
         };
 
         let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
+
         for trade in trades.iter().chain(liquidation_trades.iter()) {
+            if trade.trade_type == LighterTradeType::MarketSettlement {
+                continue;
+            }
+
             match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
                 Ok(tick) => ticks.push(tick),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
@@ -1966,6 +2169,28 @@ impl FeedHandler {
         }
     }
 
+    fn handle_binary_option_market_stats(
+        &self,
+        payload: &LighterBinaryOptionMarketStatsPayload,
+        timestamp_ms: u64,
+    ) -> Vec<NautilusWsMessage> {
+        match payload {
+            LighterBinaryOptionMarketStatsPayload::All(stats) => stats
+                .values()
+                .map(|stats| NautilusWsMessage::BinaryOptionMarketStats {
+                    stats: Box::new(stats.clone()),
+                    timestamp_ms,
+                })
+                .collect(),
+            LighterBinaryOptionMarketStatsPayload::One(stats) => {
+                vec![NautilusWsMessage::BinaryOptionMarketStats {
+                    stats: stats.clone(),
+                    timestamp_ms,
+                }]
+            }
+        }
+    }
+
     fn handle_candles(
         &mut self,
         channel: Ustr,
@@ -1983,6 +2208,13 @@ impl FeedHandler {
             log::debug!("No instrument cached for Lighter candle market_index={market_index}");
             return Vec::new();
         };
+
+        if matches!(instrument.value(), InstrumentAny::BinaryOption(_)) {
+            log::debug!(
+                "Skipping Lighter candle frame for binary option market_index={market_index}",
+            );
+            return Vec::new();
+        }
 
         let key = (market_index, resolution);
         let mut emitted = Vec::new();
@@ -2008,6 +2240,47 @@ impl FeedHandler {
         emitted
     }
 
+    fn collect_account_orders(
+        &self,
+        orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
+    ) -> Vec<LighterOrder> {
+        let mut collected = Vec::new();
+
+        for orders in orders_by_market.values() {
+            for order in orders {
+                let is_bo_order = order
+                    .market_kind
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+
+                if !self.instruments.contains_key(&order.market_index) && !is_bo_order {
+                    log::debug!(
+                        "No instrument cached for Lighter order market_index={}",
+                        order.market_index,
+                    );
+                    continue;
+                }
+
+                collected.push(order.clone());
+            }
+        }
+
+        collected
+    }
+
+    fn handle_account_orders_snapshot(
+        &self,
+        orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
+    ) -> Vec<NautilusWsMessage> {
+        if self.exec_account.is_none() {
+            log::debug!("Lighter account_orders snapshot skipped: no execution context set");
+            return Vec::new();
+        }
+
+        let orders = self.collect_account_orders(orders_by_market);
+        vec![NautilusWsMessage::AccountOrdersSnapshot(orders)]
+    }
+
     fn handle_account_orders(
         &self,
         orders_by_market: &AHashMap<Ustr, Vec<LighterOrder>>,
@@ -2018,27 +2291,56 @@ impl FeedHandler {
             return Vec::new();
         }
 
-        let mut reports = Vec::new();
-
-        for orders in orders_by_market.values() {
-            for order in orders {
-                if !self.instruments.contains_key(&order.market_index) {
-                    log::debug!(
-                        "No instrument cached for Lighter order market_index={}",
-                        order.market_index,
-                    );
-                    continue;
-                }
-
-                reports.push(ExecutionReport::Order(order.clone()));
-            }
-        }
+        let reports: Vec<ExecutionReport> = self
+            .collect_account_orders(orders_by_market)
+            .into_iter()
+            .map(ExecutionReport::Order)
+            .collect();
 
         if reports.is_empty() {
             Vec::new()
         } else {
             vec![NautilusWsMessage::ExecutionReports(reports)]
         }
+    }
+
+    fn handle_account_trades_snapshot<'a>(
+        &self,
+        trades: impl IntoIterator<Item = &'a LighterTrade>,
+    ) -> Vec<NautilusWsMessage> {
+        let Some((_account_id, account_index)) = self.exec_account else {
+            return Vec::new();
+        };
+
+        let reports: Vec<ExecutionReport> = trades
+            .into_iter()
+            .filter(|trade| {
+                (trade.bid_account_id == account_index || trade.ask_account_id == account_index)
+                    && trade.trade_type == LighterTradeType::MarketSettlement
+                    && self.is_binary_option_trade_row(trade)
+            })
+            .cloned()
+            .map(ExecutionReport::Settlement)
+            .collect();
+
+        if reports.is_empty() {
+            Vec::new()
+        } else {
+            vec![NautilusWsMessage::ExecutionReports(reports)]
+        }
+    }
+
+    fn is_binary_option_trade_row(&self, trade: &LighterTrade) -> bool {
+        let is_bo_trade = trade
+            .market_kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+        is_bo_trade
+            || self
+                .instruments
+                .get(&trade.market_id)
+                .as_deref()
+                .is_some_and(|inst| matches!(inst, InstrumentAny::BinaryOption(_)))
     }
 
     fn handle_account_trades<'a>(
@@ -2054,18 +2356,34 @@ impl FeedHandler {
         let mut reports = Vec::new();
 
         for trade in trades {
-            if !self.instruments.contains_key(&trade.market_id) {
-                log::debug!(
-                    "No instrument cached for Lighter account trade market_id={}",
-                    trade.market_id,
-                );
-                continue;
-            }
-
             // The venue shares the channel with crossed pairs the account is
             // not part of; gate the cheap account check at the handler so
             // unrelated traffic never reaches the execution consumer.
             if trade.bid_account_id != account_index && trade.ask_account_id != account_index {
+                continue;
+            }
+
+            let is_bo_trade = trade
+                .market_kind
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("bo"));
+            let cached_instrument = self.instruments.get(&trade.market_id);
+            let is_bo_instrument = cached_instrument
+                .as_deref()
+                .is_some_and(|inst| matches!(inst, InstrumentAny::BinaryOption(_)));
+
+            if trade.trade_type == LighterTradeType::MarketSettlement
+                && (is_bo_trade || is_bo_instrument)
+            {
+                reports.push(ExecutionReport::Settlement(trade.clone()));
+                continue;
+            }
+
+            if cached_instrument.is_none() {
+                log::debug!(
+                    "No instrument cached for Lighter account trade market_id={}",
+                    trade.market_id,
+                );
                 continue;
             }
 
@@ -2145,6 +2463,150 @@ impl FeedHandler {
                 skipped_market_ids,
             }],
         }
+    }
+
+    fn handle_account_bo_positions(
+        &self,
+        bo_positions: Option<
+            &LighterBinaryOptionPositions<AHashMap<Ustr, LighterBinaryOptionPosition>>,
+        >,
+        ts_init: UnixNanos,
+        frame_type: PositionFrameType,
+    ) -> Option<NautilusWsMessage> {
+        let (account_id, _) = self.exec_account?;
+        let is_snapshot = matches!(frame_type, PositionFrameType::Snapshot);
+
+        let map = match bo_positions? {
+            LighterBinaryOptionPositions::Positions(map) => map,
+            LighterBinaryOptionPositions::Malformed(_) => {
+                log::warn!(
+                    "Lighter account_all_positions returned malformed bo_positions; invalidating cached binary option position state",
+                );
+                return Some(NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot });
+            }
+        };
+
+        if !is_snapshot && map.is_empty() {
+            return None;
+        }
+
+        let mut reports = Vec::with_capacity(map.len());
+        let mut collateral_positions = Vec::with_capacity(map.len());
+        let mut skipped_market_ids = Vec::new();
+        let mut closed_market_ids = Vec::new();
+
+        for (key, position) in map {
+            if !self.process_bo_position_entry(
+                key,
+                position,
+                account_id,
+                ts_init,
+                &mut reports,
+                &mut collateral_positions,
+                &mut closed_market_ids,
+                &mut skipped_market_ids,
+            ) {
+                return Some(NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot });
+            }
+        }
+
+        if is_snapshot {
+            Some(NautilusWsMessage::BinaryOptionPositionSnapshot {
+                reports,
+                positions: collateral_positions,
+                closed_market_ids,
+                skipped_market_ids,
+            })
+        } else {
+            Some(NautilusWsMessage::BinaryOptionPositionUpdate {
+                reports,
+                positions: collateral_positions,
+                closed_market_ids,
+                skipped_market_ids,
+            })
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-entry BO position parsing appends directly into caller-owned output vectors"
+    )]
+    fn process_bo_position_entry(
+        &self,
+        key: &Ustr,
+        position: &LighterBinaryOptionPosition,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        reports: &mut Vec<PositionStatusReport>,
+        collateral_positions: &mut Vec<LighterBinaryOptionPosition>,
+        closed_market_ids: &mut Vec<i64>,
+        skipped_market_ids: &mut Vec<i64>,
+    ) -> bool {
+        let key_market_id = key.as_str().parse::<i64>().ok();
+        if position.market_id <= 0 || key_market_id != Some(position.market_id) {
+            log::warn!(
+                "Lighter account_all_positions returned mismatched binary option key `{key}` for market_id={}",
+                position.market_id,
+            );
+            return false;
+        }
+
+        if position.size < Decimal::ZERO || position.entry_quote < Decimal::ZERO {
+            log::error!(
+                "Invalid Lighter binary option position values for market_id={}: size={}, entry_quote={}",
+                position.market_id,
+                position.size,
+                position.entry_quote,
+            );
+            skipped_market_ids.push(position.market_id);
+            return true;
+        }
+
+        if position.size.is_zero() {
+            if let Some(instrument) = self.instruments.get(&position.market_id)
+                && !matches!(instrument.value(), InstrumentAny::BinaryOption(_))
+            {
+                log::error!(
+                    "Ignoring zero binary option position for non-binary-option instrument (market_id={})",
+                    position.market_id,
+                );
+                skipped_market_ids.push(position.market_id);
+                return true;
+            }
+
+            collateral_positions.push(position.clone());
+            closed_market_ids.push(position.market_id);
+            return true;
+        }
+
+        let Some(instrument) = self.instruments.get(&position.market_id) else {
+            log::debug!(
+                "No instrument cached for Lighter binary option position market_id={}",
+                position.market_id,
+            );
+            skipped_market_ids.push(position.market_id);
+            collateral_positions.push(position.clone());
+            return true;
+        };
+
+        match parse_ws_binary_option_position_status_report(
+            position,
+            instrument.value(),
+            account_id,
+            ts_init,
+            ts_init,
+        ) {
+            Ok(report) => {
+                reports.push(report);
+                collateral_positions.push(position.clone());
+            }
+            Err(e) => {
+                skipped_market_ids.push(position.market_id);
+                log::error!("Error parsing Lighter binary option position status report: {e}");
+            }
+        }
+
+        true
     }
 
     fn handle_account_assets(
@@ -2262,14 +2724,6 @@ fn subscription_error_code(value: &serde_json::Value) -> Option<u64> {
                 .and_then(|e| e.get("code"))
                 .and_then(|code| code.as_u64())
         })
-}
-
-fn typed_subscribe_topic(text: &str) -> Option<&str> {
-    let header = serde_json::from_str::<LighterWsFrameHeader<'_>>(text).ok()?;
-    header
-        .kind
-        .starts_with("subscribed/")
-        .then_some(header.channel?)
 }
 
 fn parse_send_tx_batch_response(
@@ -2441,6 +2895,17 @@ fn order_book_market_index_from_topic(topic: &str) -> Option<i64> {
     rest.parse::<i64>().ok()
 }
 
+fn binary_option_market_stats_id_from_topic(topic: &str) -> Option<i64> {
+    let (channel, rest) = topic.split_once(':')?;
+    if LighterWsChannelKind::from_wire_str(channel)
+        != Some(LighterWsChannelKind::BinaryOptionMarketStats)
+    {
+        return None;
+    }
+
+    rest.parse::<i64>().ok()
+}
+
 pub(crate) fn should_retry_lighter_ws_error(error: &LighterWsError) -> bool {
     match error {
         LighterWsError::Network(_) => true,
@@ -2478,9 +2943,9 @@ mod tests {
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
     use nautilus_model::{
-        enums::{AccountType, BookAction, RecordFlag},
+        enums::{AccountType, AssetClass, BookAction, RecordFlag},
         identifiers::{InstrumentId, Symbol, Venue},
-        instruments::{CryptoPerpetual, CurrencyPair},
+        instruments::{BinaryOption, CryptoPerpetual, CurrencyPair},
         types::{Currency, Money, Price, Quantity},
     };
     use parking_lot::Mutex;
@@ -4549,6 +5014,26 @@ mod tests {
     }
 
     #[rstest]
+    #[case::account_all(
+        r#"{"type":"update/account_all","channel":"account_all:7","bo_positions":{},"account":7}"#
+    )]
+    #[case::account_market_snapshot(r#"{"type":"subscribed/account_market","channel":"account_market:4206:7","bo_position":null,"account":7}"#)]
+    #[case::account_market(r#"{"type":"update/account_market","channel":"account_market:4206:7","bo_position":null,"account":7}"#)]
+    fn test_binary_option_wire_frames_forward_original_payload(#[case] text: &str) {
+        let mut handler = make_handler_with_account();
+        let frame: LighterWsFrame = serde_json::from_str(text).unwrap();
+        let original: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        let messages = handler.route_frame(frame, text, UnixNanos::from(11));
+
+        let [NautilusWsMessage::Raw(value)] = messages.as_slice() else {
+            panic!("expected a single raw frame");
+        };
+
+        assert_eq!(value, &original);
+    }
+
+    #[rstest]
     #[case::account_orders_snapshot(WS_ACCOUNT_ORDERS_UPDATE, "subscribed/account_orders", 0)]
     #[case::account_all_trades_update(WS_ACCOUNT_ALL_TRADES_UPDATE, "update/account_all_trades", 1)]
     #[case::account_all_trades_snapshot(
@@ -5426,6 +5911,112 @@ mod tests {
         assert!(next.is_none());
         assert!(handler.pending_subs.is_empty());
         assert!(handler.subscription_attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_book_stays_unsubscribed_when_other_consumer_leaves_first() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Message)>();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+
+        let channel = LighterWsChannel::OrderBook(0);
+        let topic = channel.topic_key();
+        handler.book.delta_subs.insert(0);
+        handler.book.depth_subs.insert(0);
+        handler.subscriptions.add_reference(&topic);
+        handler.subscriptions.add_reference(&topic);
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, channel.clone(), Some(response_tx));
+        handler
+            .handle_control_value(&serde_json::json!({"code": 30012, "channel": "order_book:0"}));
+        let rejection = response_rx.try_recv();
+
+        // The other consumer leaves while the rejected one still holds its reference
+        cmd_tx
+            .send(HandlerCommand::SetDepthSub {
+                market_index: 0,
+                subscribed: false,
+            })
+            .unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next())).is_pending());
+        handler.subscriptions.remove_reference(&topic);
+        handler.subscriptions.remove_reference(&topic);
+
+        cmd_tx
+            .send(HandlerCommand::SetBookDeltasSub {
+                market_index: 0,
+                subscribed: false,
+            })
+            .unwrap();
+
+        cmd_tx
+            .send(HandlerCommand::Subscribe {
+                channel,
+                auth: None,
+                response_tx: None,
+            })
+            .unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next())).is_pending());
+
+        assert!(matches!(rejection, Ok(Err(_))), "{rejection:?}");
+        assert!(handler.book.delta_subs.is_empty());
+        assert!(handler.subscription_attempts.is_empty());
+        assert!(handler.inflight_subs.is_empty());
+    }
+
+    #[rstest]
+    #[case::waiting(false)]
+    #[case::accepted(true)]
+    #[tokio::test]
+    async fn book_resubscribe_is_canceled_when_last_rejected_consumer_leaves(
+        #[case] accepted: bool,
+    ) {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Message)>();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+
+        let channel = LighterWsChannel::OrderBook(0);
+        handler.subscriptions.add_reference(&channel.topic_key());
+        handler.book.depth_subs.insert(0);
+        let topic = channel.topic_key();
+        mark_subscription_inflight(&mut handler, channel.clone(), None);
+
+        if accepted {
+            handler.inflight_subs.clear();
+            handler.subscription_attempts.clear();
+            handler.subscriptions.confirm_subscribe(&topic);
+        }
+
+        handler.subscriptions.remove_reference(&topic);
+        cmd_tx
+            .send(HandlerCommand::SetDepthSub {
+                market_index: 0,
+                subscribed: false,
+            })
+            .unwrap();
+
+        cmd_tx
+            .send(HandlerCommand::Subscribe {
+                channel,
+                auth: None,
+                response_tx: None,
+            })
+            .unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next())).is_pending());
+
+        assert!(handler.inflight_subs.is_empty());
+        assert!(handler.subscription_attempts.is_empty());
+        assert!(handler.book.expected.is_empty());
+        assert_eq!(handler.subscriptions.pending_unsubscribe_topics(), [topic]);
     }
 
     #[tokio::test]
@@ -6346,5 +6937,823 @@ mod tests {
         assert_eq!(candle_rx.await.unwrap(), Ok(()));
         assert!(handler.subscription_attempts.is_empty());
         assert_eq!(handler.subscriptions.len(), 2);
+    }
+
+    #[rstest]
+    #[case::trade(LighterWsChannel::Trade(8), serde_json::json!({"code": 23001}), "subscription ")]
+    #[case::wrapped(
+        LighterWsChannel::Trade(8),
+        serde_json::json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}),
+        "subscription "
+    )]
+    #[case::book(
+        LighterWsChannel::OrderBook(8),
+        serde_json::json!({"code": 23001}),
+        "client error: "
+    )]
+    #[tokio::test]
+    async fn subscription_limit_fails_only_the_rejected_subscribes(
+        #[case] rejected: LighterWsChannel,
+        #[case] value: serde_json::Value,
+        #[case] error_prefix: &str,
+    ) {
+        let mut handler = make_handler_with_account();
+        let rejected_topic = rejected.topic_key();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+        let (rejected_tx, mut rejected_rx) = tokio::sync::oneshot::channel();
+        let (other_tx, mut other_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(accepted_tx));
+        mark_subscription_inflight(&mut handler, rejected, Some(rejected_tx));
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(9), Some(other_tx));
+
+        let (matched, msg) = handler.handle_control_value(&value);
+        handler.handle_control_value(&value);
+        handler.fail_rejected_subscriptions();
+        let inflight_before_ack = handler.inflight_subs.len();
+        let rejected_before_ack = rejected_rx.try_recv();
+        handle_control_text(&mut handler, r#"{"type":"subscribed","channel":"trade:7"}"#);
+        handler.fail_rejected_subscriptions();
+
+        assert!(matched);
+        assert!(msg.is_none());
+        assert_eq!(inflight_before_ack, 3);
+        assert_eq!(
+            rejected_before_ack,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(accepted_rx.try_recv(), Ok(Ok(())));
+        let error = rejected_rx.try_recv().unwrap().unwrap_err();
+        assert!(error.starts_with(error_prefix), "{error}");
+        assert!(error.contains(&rejected_topic), "{error}");
+        assert!(
+            error.contains(
+                "venue rejected the WebSocket subscribe with code 23001: too many subscriptions"
+            ),
+            "{error}"
+        );
+        assert!(matches!(other_rx.try_recv(), Ok(Err(_))));
+        assert!(handler.inflight_subs.is_empty());
+        assert!(handler.subscription_attempts.is_empty());
+        assert!(handler.subscription_retries.is_empty());
+        assert_eq!(handler.rejected_subs, 0);
+    }
+
+    #[rstest]
+    #[case::accepted(
+        serde_json::json!({"code": 30003, "message": "Already Subscribed to : trade:7"}),
+        true
+    )]
+    #[case::rejected(serde_json::json!({"code": 23001}), false)]
+    #[tokio::test(start_paused = true)]
+    async fn subscription_limit_outlasting_book_deadline_resends_other_subscribe(
+        #[case] response: serde_json::Value,
+        #[case] accepted: bool,
+        #[values(false, true)] replacement: bool,
+    ) {
+        let mut handler = make_handler_with_account();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.set_command_sender(cmd_tx);
+        handler.book.delta_subs.insert(8);
+        let book = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&book.topic_key());
+        let (trade_tx, mut trade_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(trade_tx));
+        mark_subscription_inflight(&mut handler, book, None);
+        handler.handle_control_value(&serde_json::json!({"code": 23001}));
+
+        if replacement {
+            let (completion, _replaced) = tokio::sync::oneshot::channel();
+            handler.queue_book_replacement(
+                8,
+                BookWrite {
+                    cancel: CancellationToken::new(),
+                    gate: SnapshotGate::default(),
+                    completion,
+                },
+            );
+        } else {
+            handler.start_book_recovery(8);
+        }
+
+        handler.fail_rejected_subscriptions();
+        let before_resend = trade_rx.try_recv();
+        let (topic, generation) = handler.subscription_retries.next().await.unwrap();
+        handler.inflight_subs.insert(topic, generation);
+        handler.handle_control_value(&response);
+        handler.fail_rejected_subscriptions();
+
+        assert_eq!(
+            before_resend,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(trade_rx.try_recv().unwrap().is_ok(), accepted);
+        assert!(handler.inflight_subs.is_empty());
+        assert_eq!(handler.rejected_subs, 0);
+    }
+
+    #[tokio::test]
+    async fn subscription_limit_before_book_write_completion_fails_book_after_it() {
+        let mut handler = make_handler_with_account();
+        handler.book.delta_subs.insert(8);
+        let book = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&book.topic_key());
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        let (_, generation) = mark_subscription_inflight(&mut handler, book, Some(response_tx));
+        handler.book.expected.clear();
+
+        handler.handle_control_value(&serde_json::json!({"code": 23001}));
+        handler.fail_rejected_subscriptions();
+        let before_completion = response_rx.try_recv();
+        handler.complete_book_send(8, generation, CancellationToken::new(), None, Ok(0));
+        handler.fail_rejected_subscriptions();
+
+        assert_eq!(
+            before_completion,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        let error = response_rx.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("code 23001"), "{error}");
+        assert!(handler.inflight_subs.is_empty());
+        assert_eq!(handler.rejected_subs, 0);
+    }
+
+    #[rstest]
+    #[case::canceled(true, true)]
+    #[case::unreferenced(false, false)]
+    #[tokio::test]
+    async fn abandoned_book_write_does_not_block_later_subscription_limit(
+        #[case] referenced: bool,
+        #[case] canceled: bool,
+    ) {
+        let mut handler = make_handler_with_account();
+        let book = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&book.topic_key());
+
+        if referenced {
+            handler.book.delta_subs.insert(8);
+        }
+
+        let (_, generation) = mark_subscription_inflight(&mut handler, book, None);
+        handler.book.expected.clear();
+        let cancel = CancellationToken::new();
+        if canceled {
+            cancel.cancel();
+        }
+
+        handler.complete_book_send(8, generation, cancel, None, Ok(0));
+
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(response_tx));
+        handler.handle_control_value(&serde_json::json!({"code": 23001}));
+        handler.fail_rejected_subscriptions();
+
+        let error = response_rx.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("code 23001"), "{error}");
+        assert!(handler.inflight_subs.is_empty());
+        assert_eq!(handler.rejected_subs, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_book_write_completion_keeps_active_attempt_inflight() {
+        let mut handler = make_handler_with_account();
+        handler.book.delta_subs.insert(8);
+        let book = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&book.topic_key());
+        let (topic, generation) = mark_subscription_inflight(&mut handler, book, None);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        handler.complete_book_send(8, generation + 1, cancel, None, Ok(0));
+
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_with_unresolved_subscription_limit_resends_other_subscribe() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Message)>();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+
+        let (other_tx, mut other_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(other_tx));
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(8), None);
+        handler.handle_control_value(&serde_json::json!({"code": 23001}));
+
+        cmd_tx
+            .send(HandlerCommand::Unsubscribe {
+                channel: LighterWsChannel::Trade(8),
+            })
+            .unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next())).is_pending());
+
+        assert_eq!(
+            other_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(handler.subscription_retries.len(), 1);
+        assert_eq!(handler.rejected_subs, 0);
+        let topics: Vec<_> = handler.subscription_attempts.keys().copied().collect();
+        assert_eq!(topics, [Ustr::from("trade:7")]);
+    }
+
+    #[rstest]
+    #[case::reconnect(|handler: &mut FeedHandler| {
+        handler.reset_subscription_attempts_after_reconnect();
+        handler.pending_subs.clear();
+    })]
+    #[case::inflight_retry(|handler: &mut FeedHandler| {
+        handler.handle_control_value(&serde_json::json!({"code": 30010}));
+    })]
+    #[case::canceled(|handler: &mut FeedHandler| {
+        handler.cancel_subscription_attempt("trade:7", "canceled");
+        handler.cancel_subscription_attempt("trade:8", "canceled");
+        handler.fail_rejected_subscriptions();
+    })]
+    #[tokio::test]
+    async fn subscription_limit_count_clears_with_inflight_subscribes(
+        #[case] clear_inflight: fn(&mut FeedHandler),
+    ) {
+        let mut handler = make_handler_with_account();
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), None);
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(8), None);
+        handler.handle_control_value(&serde_json::json!({"code": 23001}));
+        let counted = handler.rejected_subs;
+
+        clear_inflight(&mut handler);
+
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        let (topic, generation) =
+            mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(9), Some(response_tx));
+        handler.fail_rejected_subscriptions();
+
+        assert_eq!(counted, 1);
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+        assert_eq!(
+            response_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_binary_option_market_stats_single_and_all_dispatch_and_complete_typed_sub() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = SubscriptionState::new(':');
+        let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, subscriptions);
+
+        let topic = Ustr::from("bo_market_stats:19109");
+        let (sub_tx, sub_rx) = tokio::sync::oneshot::channel();
+        handler.queue_subscribe(
+            LighterWsChannel::BinaryOptionMarketStats(LighterMarketSelection::Market(19_109)),
+            None,
+            Some(sub_tx),
+        );
+        let queued = handler.pending_subs.pop_front().unwrap();
+        handler.inflight_subs.insert(queued.0, queued.1);
+
+        // Unavailable quotes ("") stay None while explicit zero ("0.00") stays Some(0).
+        let subscribed_frame = json!({
+            "type": "subscribed/bo_market_stats",
+            "channel": topic.as_str(),
+            "bo_market_stats": {
+                "symbol": "ETH-UPDOWN-5M-1797643500",
+                "market_id": 19_109,
+                "mid_price": "",
+                "best_ask_price": "",
+                "best_bid_price": "0",
+                "last_trade_price": "0.00",
+                "daily_base_token_volume": 0,
+                "daily_quote_token_volume": 0,
+                "daily_price_low": 0,
+                "daily_price_high": 0,
+                "daily_price_change": 0,
+                "lifetime_quote_token_volume": 0,
+                "open_interest": "0.0000",
+                "status": "active",
+                "outcome": 0
+            },
+            "timestamp": 1_797_643_200_123_u64
+        });
+
+        raw_tx
+            .send((1, Message::Text(subscribed_frame.to_string().into())))
+            .unwrap();
+        let first = handler.next().await.expect("bo_market_stats snapshot");
+        assert_eq!(sub_rx.await.unwrap(), Ok(()));
+
+        let NautilusWsMessage::BinaryOptionMarketStats {
+            stats,
+            timestamp_ms,
+        } = first
+        else {
+            panic!("expected BinaryOptionMarketStats, was {first:?}");
+        };
+
+        assert_eq!(timestamp_ms, 1_797_643_200_123);
+        assert_eq!(stats.market_id, 19_109);
+        assert_eq!(stats.mid_price, None);
+        assert_eq!(stats.best_ask_price, None);
+        assert_eq!(stats.best_bid_price, Some(Decimal::ZERO));
+        assert_eq!(stats.last_trade_price, Decimal::ZERO);
+        assert_eq!(
+            stats.status,
+            crate::common::enums::LighterMarketStatus::Active
+        );
+
+        let update_all = json!({
+            "type": "update/bo_market_stats",
+            "channel": "bo_market_stats:all",
+            "bo_market_stats": {
+                "19109": {
+                    "symbol": "ETH-UPDOWN-5M-1797643500",
+                    "market_id": 19_109,
+                    "mid_price": "0.550",
+                    "best_ask_price": "0.560",
+                    "best_bid_price": "0.540",
+                    "last_trade_price": "0.550",
+                    "daily_base_token_volume": 10.5,
+                    "daily_quote_token_volume": 5.775,
+                    "daily_price_low": 0.45,
+                    "daily_price_high": 0.60,
+                    "daily_price_change": 0.1,
+                    "lifetime_quote_token_volume": 5.775,
+                    "open_interest": "12.0000",
+                    "status": "waiting-for-settlement",
+                    "outcome": 1
+                }
+            },
+            "timestamp": 1_797_643_500_456_u64
+        });
+        raw_tx
+            .send((1, Message::Text(update_all.to_string().into())))
+            .unwrap();
+        let second = handler.next().await.expect("bo_market_stats update");
+
+        let NautilusWsMessage::BinaryOptionMarketStats {
+            stats,
+            timestamp_ms,
+        } = second
+        else {
+            panic!("expected BinaryOptionMarketStats update, was {second:?}");
+        };
+
+        assert_eq!(timestamp_ms, 1_797_643_500_456);
+        assert_eq!(stats.best_bid_price, Some(Decimal::new(540, 3)));
+        assert_eq!(stats.best_ask_price, Some(Decimal::new(560, 3)));
+        assert_eq!(
+            stats.status,
+            crate::common::enums::LighterMarketStatus::WaitingForSettlement
+        );
+        assert_eq!(stats.outcome, 1);
+
+        drop(cmd_tx);
+    }
+
+    #[rstest]
+    fn test_handle_trades_excludes_market_settlement_rows() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+
+        let bo = InstrumentAny::BinaryOption(
+            BinaryOption::builder()
+                .instrument_id(InstrumentId::from("BTC-UPDOWN-1H-18954-BO.LIGHTER"))
+                .raw_symbol(Symbol::new("BTC-UPDOWN-1H"))
+                .asset_class(AssetClass::Alternative)
+                .currency(Currency::USDC())
+                .activation_ns(UnixNanos::from(1_000_000_000))
+                .expiration_ns(UnixNanos::from(2_000_000_000))
+                .price_precision(3)
+                .size_precision(3)
+                .price_increment(Price::from("0.001"))
+                .size_increment(Quantity::from("0.001"))
+                .ts_event(UnixNanos::from(1))
+                .ts_init(UnixNanos::from(1))
+                .build()
+                .unwrap(),
+        );
+        handler.instruments.insert(18_954, bo);
+
+        let execution: LighterTrade = serde_json::from_value(json!({
+            "trade_id": 1001,
+            "tx_hash": "abc",
+            "type": "trade",
+            "market_id": 18_954,
+            "size": "2.500",
+            "price": "0.520",
+            "usd_amount": "1.300",
+            "ask_id": 10,
+            "bid_id": 11,
+            "ask_client_id": 0,
+            "bid_client_id": 0,
+            "ask_account_id": 1,
+            "bid_account_id": 2,
+            "is_maker_ask": true,
+            "block_height": 100,
+            "timestamp": 1_797_643_210_000_i64,
+            "transaction_time": 1_797_643_210_000_000_i64
+        }))
+        .unwrap();
+        let mut settlement = execution.clone();
+        settlement.trade_id = 1002;
+        settlement.trade_type = LighterTradeType::MarketSettlement;
+        settlement.price = Decimal::new(393, 3);
+
+        let messages =
+            handler.handle_trades(&[execution, settlement.clone()], &[], UnixNanos::from(5));
+        assert_eq!(messages.len(), 1);
+
+        let NautilusWsMessage::Trades(ticks) = &messages[0] else {
+            panic!("expected Trades");
+        };
+
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].trade_id.as_str(), "1001");
+        assert_eq!(ticks[0].price.as_decimal(), Decimal::new(520, 3));
+
+        // Settlement-only frame emits no ticks at all.
+        let settlement_only = handler.handle_trades(&[settlement], &[], UnixNanos::from(6));
+        assert!(settlement_only.is_empty());
+
+        // Candles on binary option instruments are skipped to keep underlying oracle candles separate.
+        let candles = vec![
+            LighterWsCandle {
+                t: 1_797_643_200_000,
+                o: Decimal::new(50, 2),
+                h: Decimal::new(55, 2),
+                l: Decimal::new(48, 2),
+                c: Decimal::new(52, 2),
+                v: Decimal::new(10, 0),
+                quote_volume: Decimal::new(5, 0),
+                i: 1,
+            },
+            LighterWsCandle {
+                t: 1_797_643_260_000,
+                o: Decimal::new(52, 2),
+                h: Decimal::new(58, 2),
+                l: Decimal::new(51, 2),
+                c: Decimal::new(57, 2),
+                v: Decimal::new(12, 0),
+                quote_volume: Decimal::new(6, 0),
+                i: 2,
+            },
+        ];
+        let bars =
+            handler.handle_candles(Ustr::from("candle:18954:1m"), &candles, UnixNanos::from(7));
+        assert!(bars.is_empty());
+    }
+
+    #[rstest]
+    fn handle_frame_forwards_binary_option_positions_and_skips_malformed() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 7));
+
+        let snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "100.0000",
+                    "entry_quote": "65.000000",
+                    "avg_entry_price": "0.65"
+                }
+            }
+        });
+        let snapshot_frame: LighterWsFrame = serde_json::from_value(snapshot_json).unwrap();
+        let snapshot_msgs = handler.handle_frame(snapshot_frame, UnixNanos::from(10));
+
+        let bo_snapshot = snapshot_msgs.iter().find_map(|msg| match msg {
+            NautilusWsMessage::BinaryOptionPositionSnapshot {
+                positions,
+                skipped_market_ids,
+                ..
+            } => Some((positions.clone(), skipped_market_ids.clone())),
+            _ => None,
+        });
+
+        let (positions, skipped_market_ids) =
+            bo_snapshot.expect("expected BinaryOptionPositionSnapshot");
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].market_id, 4206);
+        assert_eq!(positions[0].sign, 1);
+        assert_eq!(positions[0].size, Decimal::new(100, 0));
+        assert_eq!(skipped_market_ids, vec![4206]);
+
+        // Incremental update clearing position (size = 0)
+        let update_json = json!({
+            "type": "update/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                }
+            }
+        });
+        let update_frame: LighterWsFrame = serde_json::from_value(update_json).unwrap();
+        let update_msgs = handler.handle_frame(update_frame, UnixNanos::from(11));
+
+        let bo_update = update_msgs.iter().find_map(|msg| match msg {
+            NautilusWsMessage::BinaryOptionPositionUpdate {
+                positions,
+                closed_market_ids,
+                ..
+            } => Some((positions.clone(), closed_market_ids.clone())),
+            _ => None,
+        });
+
+        let (positions, closed_market_ids) =
+            bo_update.expect("expected incremental BinaryOptionPositionUpdate");
+        assert_eq!(positions.len(), 1);
+        assert!(positions[0].size.is_zero());
+        assert_eq!(closed_market_ids, vec![4206]);
+
+        // Malformed incremental bo_positions emits invalidation
+        let malformed_json = json!({
+            "type": "update/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {"4206": {"market_id": 4206, "sign": 0, "size": "1"}}
+        });
+        let malformed_frame: LighterWsFrame = serde_json::from_value(malformed_json).unwrap();
+        let malformed_msgs = handler.handle_frame(malformed_frame, UnixNanos::from(12));
+        assert!(malformed_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot: false }
+        )));
+
+        // Malformed snapshot bo_positions emits invalidation while preserving shared Positions stream sync
+        let malformed_snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {"4206": {"market_id": 4206, "sign": 0, "size": "1"}}
+        });
+        let malformed_snapshot_frame: LighterWsFrame =
+            serde_json::from_value(malformed_snapshot_json).unwrap();
+        let malformed_snapshot_msgs =
+            handler.handle_frame(malformed_snapshot_frame, UnixNanos::from(13));
+        assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot: true }
+        )));
+
+        // Explicit zero BO row in a snapshot populates closed_market_ids, while a zero BO row
+        // naming a cached perpetual is skipped rather than emitted as a closure.
+        handler.instruments.insert(1, stub_eth_perp_instrument());
+        let zero_snapshot_json = json!({
+            "type": "subscribed/account_all_positions",
+            "channel": "account_all_positions:7",
+            "positions": {},
+            "bo_positions": {
+                "4206": {
+                    "market_id": 4206,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                },
+                "1": {
+                    "market_id": 1,
+                    "sign": 1,
+                    "size": "0.0000",
+                    "entry_quote": "0.000000",
+                    "avg_entry_price": "0.00"
+                }
+            }
+        });
+        let zero_snapshot_frame: LighterWsFrame =
+            serde_json::from_value(zero_snapshot_json).unwrap();
+        let zero_snapshot_msgs = handler.handle_frame(zero_snapshot_frame, UnixNanos::from(14));
+
+        let (closed_ids, skipped_ids, pos_ids) = zero_snapshot_msgs
+            .iter()
+            .find_map(|msg| match msg {
+                NautilusWsMessage::BinaryOptionPositionSnapshot {
+                    positions,
+                    closed_market_ids,
+                    skipped_market_ids,
+                    ..
+                } => Some((
+                    closed_market_ids.clone(),
+                    skipped_market_ids.clone(),
+                    positions.iter().map(|p| p.market_id).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            })
+            .expect("expected BinaryOptionPositionSnapshot with explicit zero");
+
+        assert_eq!(closed_ids, vec![4206]);
+        assert_eq!(skipped_ids, vec![1]);
+        assert_eq!(pos_ids, vec![4206]);
+        assert!(malformed_snapshot_msgs.iter().any(|msg| matches!(
+            msg,
+            NautilusWsMessage::AccountStreamFirstFrame(AccountStream::Positions)
+        )));
+    }
+
+    #[rstest]
+    fn handle_frame_splits_orders_snapshot_and_routes_bo_settlement_separately() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 10));
+
+        // Empty subscribed/account_all_orders emits AccountOrdersSnapshot(vec![]) + FirstFrame.
+        let snapshot_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "subscribed/account_all_orders",
+            "channel": "account_all_orders:10",
+            "orders": {},
+        }))
+        .unwrap();
+        let msgs = handler.handle_frame(snapshot_frame, UnixNanos::from(1));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            NautilusWsMessage::AccountOrdersSnapshot(orders) if orders.is_empty()
+        )));
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            NautilusWsMessage::AccountStreamFirstFrame(AccountStream::Orders)
+        )));
+
+        // account_all_trades routes BO market-settlement to ExecutionReport::Settlement
+        // (even uncached) while keeping perpetual market-settlement on ExecutionReport::Fill.
+        handler.instruments.insert(0, stub_eth_perp_instrument());
+        let trades_fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_trades.json"
+        ))
+        .unwrap();
+        let bo_settlement = trades_fixture["trades"][1].clone();
+        let mut perp_settlement = bo_settlement.clone();
+        perp_settlement["trade_id"] = json!(555_001);
+        perp_settlement["trade_id_str"] = json!("555001");
+        perp_settlement["market_id"] = json!(0);
+        perp_settlement["market_symbol"] = json!("ETH");
+        perp_settlement["market_kind"] = json!("perp");
+        perp_settlement["bid_account_id"] = json!(10);
+        perp_settlement["ask_account_id"] = json!(999);
+
+        let trades_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "update/account_all_trades",
+            "channel": "account_all_trades:10",
+            "trades": {
+                "0": [perp_settlement],
+                "17840": [bo_settlement],
+            },
+        }))
+        .unwrap();
+        let trade_msgs = handler.handle_frame(trades_frame, UnixNanos::from(2));
+
+        let reports = trade_msgs.iter().find_map(|m| match m {
+            NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+            _ => None,
+        });
+
+        let reports = reports.expect("expected ExecutionReports containing Fill and Settlement");
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().any(|r| matches!(
+            r,
+            ExecutionReport::Settlement(trade) if trade.market_id == 17_840
+        )));
+        assert!(reports.iter().any(|r| matches!(
+            r,
+            ExecutionReport::Fill(trade) if trade.market_id == 0 && trade.trade_id == 555_001
+        )));
+
+        // subscribed/account_all_trades replays owned BO market-settlement receipts while skipping regular fills.
+        let regular_bo = trades_fixture["trades"][0].clone();
+        let trades_snapshot_frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "subscribed/account_all_trades",
+            "channel": "account_all_trades:10",
+            "trades": [regular_bo, bo_settlement],
+            "total_volume": "0",
+            "monthly_volume": "0",
+            "weekly_volume": "0",
+            "daily_volume": "0",
+        }))
+        .unwrap();
+        let snap_msgs = handler.handle_frame(trades_snapshot_frame, UnixNanos::from(3));
+
+        let snap_reports = snap_msgs
+            .iter()
+            .find_map(|m| match m {
+                NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+                _ => None,
+            })
+            .expect("expected ExecutionReports containing BO Settlement from trades snapshot");
+
+        assert_eq!(snap_reports.len(), 1);
+        assert!(matches!(
+            &snap_reports[0],
+            ExecutionReport::Settlement(trade) if trade.market_id == 17_840
+        ));
+    }
+
+    #[rstest]
+    fn handle_account_orders_forwards_uncached_bo_orders_but_drops_uncached_non_bo() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler =
+            FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
+        handler.exec_account = Some((AccountId::from("LIGHTER-001"), 7));
+
+        let bo_order = json!({
+            "order_index": 8801,
+            "client_order_index": 101,
+            "order_id": "8801",
+            "client_order_id": "101",
+            "market_index": 19_999,
+            "market_kind": "bo",
+            "owner_account_index": 7,
+            "initial_base_amount": "50.0000",
+            "price": "0.60",
+            "nonce": 1,
+            "remaining_base_amount": "50.0000",
+            "is_ask": false,
+            "base_size": 500_000,
+            "base_price": 60,
+            "filled_base_amount": "0.0000",
+            "filled_quote_amount": "0.000000",
+            "side": "",
+            "type": "limit",
+            "time_in_force": "good-till-time",
+            "reduce_only": false,
+            "trigger_price": "0.00",
+            "order_expiry": 1_800_000_000_000_i64,
+            "status": "open",
+            "trigger_status": "na",
+            "trigger_time": 0,
+            "parent_order_index": 0,
+            "parent_order_id": "0",
+            "to_trigger_order_id_0": "0",
+            "to_trigger_order_id_1": "0",
+            "to_cancel_order_id_0": "0",
+            "block_height": 1,
+            "timestamp": 1_797_490_000,
+            "created_at": 1_797_490_000,
+            "updated_at": 1_797_490_000,
+            "transaction_time": 1_797_490_000_000_000_i64,
+            "integrator_fee_collector_index": "0",
+            "integrator_taker_fee": "0",
+            "integrator_maker_fee": "0"
+        });
+        let mut perp_order = bo_order.clone();
+        perp_order["order_index"] = json!(8802);
+        perp_order["order_id"] = json!("8802");
+        perp_order["market_index"] = json!(99);
+        perp_order["market_kind"] = json!("perp");
+
+        let frame: LighterWsFrame = serde_json::from_value(json!({
+            "type": "update/account_all_orders",
+            "channel": "account_all_orders:7",
+            "orders": {
+                "19999": [bo_order],
+                "99": [perp_order],
+            }
+        }))
+        .unwrap();
+
+        let msgs = handler.handle_frame(frame, UnixNanos::from(15));
+
+        let forwarded: Vec<i64> = msgs
+            .iter()
+            .filter_map(|msg| match msg {
+                NautilusWsMessage::ExecutionReports(reports) => Some(reports),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|rep| match rep {
+                ExecutionReport::Order(order) => Some(order.market_index),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(forwarded, vec![19_999]);
     }
 }

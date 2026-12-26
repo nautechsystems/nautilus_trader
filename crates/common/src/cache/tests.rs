@@ -32,7 +32,7 @@ use nautilus_model::{
     accounts::AccountAny,
     data::{
         Bar, BarSpecification, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate,
-        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
         greeks::{GreeksData, OptionGreekValues, YieldCurve},
         option_chain::OptionGreeks,
         stubs::stub_custom_data,
@@ -1212,6 +1212,17 @@ fn test_calculate_unrealized_pnl_bar_selection_by_ts_init(
     );
     let position = Position::new(&instrument, fill.into());
 
+    let index_bar_type = BarType::new(
+        instrument.id(),
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Index),
+        AggregationSource::External,
+    );
+
+    cache
+        .add_bar(bar(index_bar_type, 3_660_000_000_000.into(), "1.20000"))
+        .unwrap();
+    assert_eq!(cache.calculate_unrealized_pnl(&position), None);
+
     // 1-minute bar stamped at open: ts_event=3480, ts_init=3540, close=1.00010
     let min_bar_type = BarType::new(
         instrument.id(),
@@ -2175,6 +2186,125 @@ fn test_build_index_replaces_combined_reload_and_preserves_persisted_mappings(
     assert!(!cache.is_order_pending_cancel_local(&stale_order_id));
     assert_eq!(cache.oms_type(&stale_position_id), None);
     assert!(cache.check_integrity());
+}
+
+#[rstest]
+fn test_load_rebuilds_order_lists_from_restored_orders(#[values(false, true)] orders_only: bool) {
+    let instrument_id = InstrumentId::from("AUD/USD.SIM");
+    let strategy_id = StrategyId::from("S-001");
+    let list_id = OrderListId::from("OL-1");
+    let bracket_id = OrderListId::from("OL-2");
+    let stale_list_id = OrderListId::from("OL-STALE");
+
+    let build = |id: &str, list_id: Option<OrderListId>, parent: Option<&str>, ts_init: u64| {
+        let mut builder = OrderTestBuilder::new(OrderType::Market);
+        builder
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .quantity(Quantity::from(1))
+            .ts_init(UnixNanos::from(ts_init));
+
+        if let Some(list_id) = list_id {
+            builder.order_list_id(list_id);
+        }
+
+        if let Some(parent) = parent {
+            builder.parent_order_id(ClientOrderId::from(parent));
+        }
+
+        let order = builder.build();
+        (order.client_order_id(), order)
+    };
+
+    let spawned = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("O-9-E1"))
+        .order_list_id(list_id)
+        .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+        .exec_spawn_id(ClientOrderId::from("O-9"))
+        .quantity(Quantity::from(1))
+        .ts_init(UnixNanos::from(9))
+        .build();
+
+    let database = SnapshotBlobTestDatabase {
+        orders: AHashMap::from([
+            build("O-10", Some(list_id), None, 5),
+            build("O-9", Some(list_id), None, 5),
+            build("O-11", Some(list_id), None, 4),
+            build("O-1", Some(bracket_id), Some("O-3"), 7),
+            build("O-2", Some(bracket_id), Some("O-3"), 7),
+            build("O-3", Some(bracket_id), None, 8),
+            build("O-STANDALONE", None, None, 6),
+            (spawned.client_order_id(), spawned),
+        ]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    for order_list_id in [list_id, stale_list_id] {
+        let order_list = OrderList::new(
+            order_list_id,
+            instrument_id,
+            strategy_id,
+            vec![ClientOrderId::from("O-STALE")],
+            UnixNanos::default(),
+        );
+
+        cache.add_order_list(order_list).unwrap();
+    }
+
+    for _ in 0..2 {
+        if orders_only {
+            futures::executor::block_on(cache.cache_orders()).unwrap();
+        } else {
+            futures::executor::block_on(cache.cache_all()).unwrap();
+        }
+
+        let mut order_lists = cache.order_lists(None, None, Some(&strategy_id), None);
+        order_lists.sort_by_key(|order_list| order_list.id);
+
+        let fields = order_lists
+            .into_iter()
+            .map(|order_list| {
+                let members = order_list
+                    .client_order_ids
+                    .iter()
+                    .map(ClientOrderId::as_str)
+                    .collect::<Vec<_>>();
+
+                (
+                    order_list.id,
+                    order_list.instrument_id,
+                    order_list.strategy_id,
+                    members,
+                    order_list.ts_init.as_u64(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    list_id,
+                    instrument_id,
+                    strategy_id,
+                    vec!["O-11", "O-9", "O-10"],
+                    5
+                ),
+                (
+                    bracket_id,
+                    instrument_id,
+                    strategy_id,
+                    vec!["O-3", "O-1", "O-2"],
+                    8
+                ),
+            ]
+        );
+    }
 }
 
 #[rstest]
@@ -6130,19 +6260,6 @@ fn update_order_with_event(
     *order = cache.update_order(&event).unwrap();
 }
 
-// Test order state transitions and cache queries when an order is rejected.
-//
-// This test verifies cache behavior for the complete lifecycle: initialized -> submitted -> rejected.
-//
-// PRODUCTION CODE BUG: This test fails at line 220 with:
-//   assertion failed: cache.orders_emulated(None, None, None, None, None).is_empty()
-//
-// When an order transitions to REJECTED state, it incorrectly appears in the emulated orders
-// collection. The cache should only track emulated orders separately, not include rejected orders.
-//
-// TODO: Fix cache order state management - rejected orders should not appear in emulated list.
-// The bug is in production code (cache.rs), not in this test.
-#[ignore = "Production bug: rejected orders incorrectly showing in emulated list"]
 #[rstest]
 fn test_order_when_rejected(mut cache: Cache, audusd_sim: CurrencyPair) {
     let mut order = OrderTestBuilder::new(OrderType::Market)
@@ -6518,19 +6635,6 @@ fn test_position_ids_filtering(mut cache: Cache) {
     );
 }
 
-// Test order state transitions and cache queries when an order is filled.
-//
-// This test verifies cache behavior for the complete lifecycle: initialized -> submitted -> accepted -> filled.
-// It also tests that position creation and order-position relationships are properly cached.
-//
-// PRODUCTION CODE BUG: This test likely fails for similar reasons as test_order_when_rejected.
-// The cache may incorrectly categorize filled orders or fail to update state properly during
-// the order lifecycle transitions.
-//
-// TODO: Fix cache order state management during order lifecycle. Run this test after fixing
-// test_order_when_rejected to see the specific failure.
-// The bug is in production code (cache.rs), not in this test.
-#[ignore = "Production bug: cache state management during order lifecycle"]
 #[rstest]
 fn test_order_when_filled(mut cache: Cache, audusd_sim: CurrencyPair) {
     let audusd_sim = InstrumentAny::CurrencyPair(audusd_sim);
@@ -6563,6 +6667,7 @@ fn test_order_when_filled(mut cache: Cache, audusd_sim: CurrencyPair) {
 
     let result = cache.order(&order.client_order_id()).unwrap();
 
+    assert_eq!(result.status(), OrderStatus::Filled);
     assert!(order.is_closed());
     assert_eq!(&*result, &order);
     drop(result);
@@ -7118,6 +7223,139 @@ fn test_market_data_persistence_failure_keeps_cache_current(#[values(false, true
             "add_bar"
         ]
     );
+}
+
+#[rstest]
+#[case::all(
+    true,
+    None,
+    &[
+        "add_order_book",
+        "add_quote",
+        "add_quote",
+        "add_trade",
+        "add_trade",
+        "add_bar",
+        "add_bar",
+        "add_bar",
+        "add_funding_rate",
+        "add_funding_rate",
+    ],
+)]
+#[case::quotes(true, Some(vec![NautilusDataType::QuoteTick]), &["add_quote", "add_quote"])]
+#[case::trades(true, Some(vec![NautilusDataType::TradeTick]), &["add_trade", "add_trade"])]
+#[case::bars(true, Some(vec![NautilusDataType::Bar]), &["add_bar", "add_bar", "add_bar"])]
+#[case::funding_rates(
+    true,
+    Some(vec![NautilusDataType::FundingRateUpdate]),
+    &["add_funding_rate", "add_funding_rate"],
+)]
+#[case::mixed(
+    true,
+    Some(vec![NautilusDataType::QuoteTick, NautilusDataType::OptionGreeks, NautilusDataType::Bar]),
+    &["add_quote", "add_quote", "add_bar", "add_bar", "add_bar"],
+)]
+#[case::ignored(true, Some(vec![NautilusDataType::OptionGreeks]), &[])]
+#[case::empty(true, Some(Vec::new()), &[])]
+#[case::disabled(false, Some(vec![NautilusDataType::Bar]), &[])]
+fn test_market_data_persistence_filter(
+    #[case] save_market_data: bool,
+    #[case] market_data_types: Option<Vec<NautilusDataType>>,
+    #[case] expected_writes: &[&str],
+) {
+    let (database, calls) = SnapshotBlobTestDatabase::database_recorder();
+
+    let config = CacheConfig {
+        save_market_data,
+        market_data_types,
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(Some(config), Some(Box::new(database)));
+    let quotes = [quote_tick_with_ts(11), quote_tick_with_ts(22)];
+    let trades = [trade_tick_with_ts(33), trade_tick_with_ts(44)];
+    let bars = [bar_with_ts(55), bar_with_ts(66), bar_with_ts(77)];
+    let instrument_id = quotes[0].instrument_id;
+    let book = OrderBook::new(instrument_id, BookType::L2_MBP);
+
+    let funding_rates = [
+        funding_rate_with_ts(instrument_id, 88),
+        funding_rate_with_ts(instrument_id, 99),
+    ];
+
+    cache.add_order_book(book).unwrap();
+    cache.add_quote(quotes[0]).unwrap();
+    cache.add_quotes(&quotes[1..]).unwrap();
+    cache.add_trade(trades[0]).unwrap();
+    cache.add_trades(&trades[1..]).unwrap();
+    cache.add_bar(bars[1]).unwrap();
+    cache.add_bars(&bars[2..]).unwrap();
+    cache.add_bar_historical(bars[0]).unwrap();
+    cache.add_funding_rates(&funding_rates).unwrap();
+
+    assert_eq!(calls.lock().market_data_writes.as_slice(), expected_writes);
+    assert_eq!(
+        cache
+            .order_book(&instrument_id)
+            .map(|book| book.instrument_id),
+        Some(instrument_id)
+    );
+    assert_eq!(
+        cache.quotes(&quotes[0].instrument_id),
+        Some(vec![quotes[1], quotes[0]])
+    );
+    assert_eq!(
+        cache.trades(&trades[0].instrument_id),
+        Some(vec![trades[1], trades[0]])
+    );
+    assert_eq!(
+        cache.bars(&bars[0].bar_type),
+        Some(vec![bars[2], bars[1], bars[0]])
+    );
+    assert_eq!(cache.funding_rate(&instrument_id), Some(&funding_rates[1]));
+    assert_eq!(
+        cache.funding_rate_at_index(&instrument_id, 1),
+        Some(&funding_rates[0])
+    );
+}
+
+#[rstest]
+#[case("GreeksData", true, false)]
+#[case("YieldCurve", false, true)]
+fn test_market_data_persistence_filter_selects_custom_type(
+    #[case] type_name: &str,
+    #[case] persists_greeks: bool,
+    #[case] persists_curve: bool,
+) {
+    let database = SnapshotBlobTestDatabase::default();
+    let stored_greeks = database.greeks.clone();
+    let stored_curves = database.yield_curves.clone();
+
+    let config = CacheConfig {
+        save_market_data: true,
+        market_data_types: Some(vec![NautilusDataType::Custom {
+            type_name: type_name.to_owned(),
+        }]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(Some(config), Some(Box::new(database)));
+    let greeks = GreeksData::default();
+    let curve = YieldCurve::default();
+
+    cache.add_greeks(greeks.clone()).unwrap();
+    cache.add_yield_curve(curve.clone()).unwrap();
+
+    assert_eq!(
+        stored_greeks.lock().get(&greeks.instrument_id),
+        persists_greeks.then_some(&greeks),
+    );
+    assert_eq!(
+        stored_curves.lock().get(&curve.curve_name),
+        persists_curve.then_some(&curve),
+    );
+    assert_eq!(cache.greeks(&greeks.instrument_id), Some(greeks));
+    assert_eq!(cache.yield_curve_ref(&curve.curve_name), Some(&curve));
 }
 
 #[rstest]
@@ -8312,6 +8550,25 @@ fn test_instruments_by_parent_filters_by_root(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_cache_synthetics_formula_change_preserves_component_revision(mut cache: Cache) {
+    let mut synthetic = SyntheticInstrument::default();
+    let id = synthetic.id;
+    cache.add_synthetic(synthetic.clone()).unwrap();
+    let revision = cache.synthetics_revision();
+
+    synthetic
+        .change_formula("BTC.BINANCE - LTC.BINANCE")
+        .unwrap();
+    cache.add_synthetic(synthetic).unwrap();
+
+    assert_eq!(cache.synthetics_revision(), revision);
+    assert_eq!(
+        cache.synthetic(&id).unwrap().formula,
+        "BTC.BINANCE - LTC.BINANCE"
+    );
+}
+
+#[rstest]
 fn test_cache_synthetics_when_no_database(mut cache: Cache) {
     assert!(futures::executor::block_on(cache.cache_synthetics()).is_ok());
 }
@@ -8698,6 +8955,27 @@ fn test_pool_profilers_when_some(mut cache: Cache, test_pool_profiler: PoolProfi
 fn test_price_when_empty(cache: Cache, audusd_sim: CurrencyPair, #[case] price_type: PriceType) {
     let result = cache.price(&audusd_sim.id, price_type);
     assert!(result.is_none());
+}
+
+#[rstest]
+fn test_index_price_lookup_is_independent_of_bar_closes(mut cache: Cache) {
+    let minute = BarType::from("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL");
+    let hour = BarType::from("AUD/USD.SIM-1-HOUR-INDEX-EXTERNAL");
+    let id = minute.instrument_id();
+    let minute_bar = bar(minute, 4.into(), "1.00010");
+    let hour_bar = bar(hour, 4.into(), "1.00020");
+    cache.add_bars(&[minute_bar, hour_bar]).unwrap();
+    assert_eq!(cache.price(&id, PriceType::Index), None);
+
+    let update = IndexPriceUpdate::new(id, Price::from("1.00030"), 5.into(), 6.into());
+    cache.add_index_price(update).unwrap();
+    let late = bar(minute, 3.into(), "1.00040");
+    cache.add_bar_historical(late).unwrap();
+
+    assert_eq!(cache.bars(&minute), Some(vec![minute_bar, late]));
+    assert_eq!(cache.bars(&hour), Some(vec![hour_bar]));
+    assert_eq!(cache.index_price(&id), Some(&update));
+    assert_eq!(cache.price(&id, PriceType::Index), Some(update.value));
 }
 
 #[rstest]
@@ -10867,6 +11145,47 @@ fn test_clear_mark_xrates(mut cache: Cache) {
 fn test_set_mark_xrate_panics_on_zero(mut cache: Cache) {
     // Setting a mark xrate of zero should panic
     cache.set_mark_xrate(Currency::USD(), Currency::EUR(), 0.0);
+}
+
+#[rstest]
+fn test_algorithm_handoff_is_cleared_on_order_transition_purge_and_reset() {
+    let mut cache = Cache::default();
+    let instrument_id = audusd_sim().id();
+    let ids = ["O-HANDOFF-1", "O-HANDOFF-2"].map(ClientOrderId::from);
+
+    let [primary, other] = ids.map(|client_order_id| {
+        OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from(1))
+            .build()
+    });
+
+    for order in [&primary, &other] {
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache.mark_order_algorithm_handoff(order.client_order_id());
+    }
+
+    assert!(ids.iter().all(|id| cache.is_order_algorithm_handed_off(id)));
+    cache
+        .update_order(&TestOrderEventStubs::submitted(
+            &primary,
+            AccountId::test_default(),
+        ))
+        .unwrap();
+    assert!(!cache.is_order_algorithm_handed_off(&ids[0]));
+    assert!(cache.is_order_algorithm_handed_off(&ids[1]));
+
+    cache.purge_order(ids[1], false).unwrap();
+    assert!(!cache.is_order_algorithm_handed_off(&ids[1]));
+    cache.add_order(other, None, None, false).unwrap();
+    cache.mark_order_algorithm_handoff(ids[1]);
+    cache.reset();
+
+    assert!(
+        ids.iter()
+            .all(|id| !cache.is_order_algorithm_handed_off(id))
+    );
 }
 
 #[rstest]
@@ -13076,9 +13395,11 @@ fn test_purge_instrument_clears_synthetic_only() {
 
     assert!(cache.synthetic(&instrument_id).is_some());
 
+    assert_eq!(cache.synthetics_revision(), 1);
     cache.purge_instrument(instrument_id);
 
     assert!(cache.synthetic(&instrument_id).is_none());
+    assert_eq!(cache.synthetics_revision(), 2);
     assert!(cache.check_integrity());
 }
 
@@ -15532,6 +15853,8 @@ fn test_database_lazy_loads_cache_the_result() {
         .insert(instrument.id(), instrument.clone());
     database.synthetics.insert(synthetic.id, synthetic.clone());
     let mut cache = Cache::new(None, Some(Box::new(database)));
+    assert_eq!(cache.synthetics_revision(), 0);
+
     for _ in 0..2 {
         let loaded = cache.load_instrument(&instrument.id()).unwrap().unwrap();
         assert_eq!(
@@ -15545,6 +15868,7 @@ fn test_database_lazy_loads_cache_the_result() {
         );
     }
 
+    assert_eq!(cache.synthetics_revision(), 1);
     assert_eq!(calls.lock().instrument_loads, vec![instrument.id()]);
     assert_eq!(calls.lock().synthetic_loads, vec![synthetic.id]);
     assert!(cache.load_synthetic(&instrument.id()).is_err());

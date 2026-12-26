@@ -158,6 +158,16 @@ pub static DERIBIT_HTTP_ACCOUNT_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(5).expect("non-zero")).expect("valid constant")
 });
 
+/// Shared HTTP quota for ticker and order-book queries.
+///
+/// The [Deribit production quota](https://docs.deribit.com/articles/rate-limits)
+/// allows one request per second with a burst of five, in addition to the global quota.
+pub static DERIBIT_HTTP_TICKER_BOOK_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
+    Quota::per_second(NonZeroU32::MIN)
+        .expect("valid constant")
+        .allow_burst(NonZeroU32::new(5).expect("non-zero"))
+});
+
 /// Method-specific rate limit for `private/get_transaction_log`.
 pub static DERIBIT_HTTP_TRANSACTION_LOG_QUOTA: LazyLock<Quota> =
     LazyLock::new(|| Quota::per_second(NonZeroU32::MIN).expect("valid constant"));
@@ -170,6 +180,9 @@ pub const DERIBIT_ORDER_RATE_KEY: &str = "deribit:orders";
 
 /// Rate limit key for account information endpoints.
 pub const DERIBIT_ACCOUNT_RATE_KEY: &str = "deribit:account";
+
+/// Shared rate limit key for ticker and order-book queries.
+pub const DERIBIT_TICKER_BOOK_RATE_KEY: &str = "deribit:ticker_book";
 
 /// Deribit WebSocket subscription rate limit.
 ///

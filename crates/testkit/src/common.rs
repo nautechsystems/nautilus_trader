@@ -154,14 +154,6 @@ pub fn get_tardis_huobi_quotes_path() -> PathBuf {
         .join("huobi-dm-swap_quotes_BTC-USD.csv")
 }
 
-/// Returns the path to the Tardis Bitmex trades test data.
-#[must_use]
-pub fn get_tardis_bitmex_trades_path() -> PathBuf {
-    get_test_data_path()
-        .join("tardis")
-        .join("bitmex_trades_XBTUSD.csv")
-}
-
 /// Returns an AAPL equity instrument with ITCH-compatible precision
 /// (`price_precision=4`, `price_increment=0.0001`).
 #[must_use]

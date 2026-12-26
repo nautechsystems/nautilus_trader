@@ -69,7 +69,7 @@ order: StopMarketOrder = self.order_factory.stop_market(
 ```
 
 See the
-[`StopMarketOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.StopMarketOrder)
+[`StopMarketOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.StopMarketOrder)
 for further details.
 
 ## Related guides

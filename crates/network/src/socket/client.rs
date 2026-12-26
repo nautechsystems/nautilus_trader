@@ -685,7 +685,7 @@ impl SocketClientInner {
             combined_msg.extend_from_slice(&buffered.data);
             combined_msg.extend_from_slice(suffix);
 
-            if let Err(e) = writer.write_all(&combined_msg).await {
+            if let Err(e) = Self::write_frame(writer, &combined_msg).await {
                 if is_connection_drop_io_error(&e) {
                     log::warn!(
                         "Failed to send buffered message with suffix after reconnection: {e}, {} messages remain in buffer",
@@ -710,7 +710,7 @@ impl SocketClientInner {
     }
 
     async fn replace_writer<W>(
-        active_writer: &mut W,
+        active_writer: &mut Option<W>,
         replacement: (W, Vec<Bytes>, tokio::sync::oneshot::Sender<bool>),
         reconnect_buffer: &mut VecDeque<BufferedWrite>,
         suffix: &[u8],
@@ -719,7 +719,7 @@ impl SocketClientInner {
     ) where
         W: AsyncWrite + Unpin,
     {
-        let (new_writer, replay, tx) = replacement;
+        let (mut new_writer, replay, tx) = replacement;
         log::debug!("Received new writer");
 
         let update = async {
@@ -729,17 +729,13 @@ impl SocketClientInner {
                 return false;
             }
 
-            _ = dst::time::timeout(
-                Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
-                active_writer.shutdown(),
-            )
-            .await;
+            Self::shutdown_writer(active_writer.as_mut()).await;
 
             if ConnectionMode::from_atomic(connection_state).is_terminal() {
                 return false;
             }
 
-            *active_writer = new_writer;
+            *active_writer = None;
             log::debug!("Updated writer");
 
             let drain_result =
@@ -752,7 +748,8 @@ impl SocketClientInner {
                         let mut framed = Vec::with_capacity(replay_msg.len() + suffix.len());
                         framed.extend_from_slice(replay_msg);
                         framed.extend_from_slice(suffix);
-                        if let Err(e) = active_writer.write_all(&framed).await {
+
+                        if let Err(e) = Self::write_frame(&mut new_writer, &framed).await {
                             log::warn!("Failed to send reconnect replay: {e}");
                             return true;
                         }
@@ -760,7 +757,7 @@ impl SocketClientInner {
 
                     Self::drain_reconnect_buffer(
                         reconnect_buffer,
-                        active_writer,
+                        &mut new_writer,
                         suffix,
                         &replay,
                         connection_state,
@@ -776,6 +773,10 @@ impl SocketClientInner {
                 );
                 true
             });
+
+            if !send_error {
+                *active_writer = Some(new_writer);
+            }
 
             !send_error
         };
@@ -810,7 +811,7 @@ impl SocketClientInner {
         let check_interval = Duration::from_millis(CONNECTION_STATE_CHECK_INTERVAL_MS);
 
         tokio::task::spawn(async move {
-            let mut active_writer = writer;
+            let mut active_writer = Some(writer);
             let mut reconnect_buffer: VecDeque<BufferedWrite> = VecDeque::new();
             let mut write_buf: Vec<u8> = Vec::new();
 
@@ -832,28 +833,16 @@ impl SocketClientInner {
                 }
 
                 if mode.is_active() && !reconnect_buffer.is_empty() {
-                    let drain_result = tokio::select! {
+                    let send_error = tokio::select! {
                         biased;
                         () = wait_for_shutdown(&connection_state, &state_notify) => break,
-                        result = dst::time::timeout(
-                            Duration::from_secs(WRITE_TIMEOUT_SECS),
-                            Self::drain_reconnect_buffer(
-                                &mut reconnect_buffer,
-                                &mut active_writer,
-                                &suffix,
-                                &[],
-                                &connection_state,
-                            ),
-                        ) => result,
+                        failed = Self::drain_active_writer(
+                            &mut active_writer,
+                            &mut reconnect_buffer,
+                            &suffix,
+                            &connection_state,
+                        ) => failed,
                     };
-
-                    let send_error = drain_result.unwrap_or_else(|_| {
-                        log::warn!(
-                            "Timed out draining reconnect buffer after {WRITE_TIMEOUT_SECS}s, {} messages remain",
-                            reconnect_buffer.len()
-                        );
-                        true
-                    });
 
                     if send_error {
                         request_reconnect();
@@ -902,7 +891,7 @@ impl SocketClientInner {
                             WriterCommand::SendOrReplay { key, data } => (data, Some(key)),
                         };
 
-                        if must_buffer {
+                        let Some(writer) = active_writer.as_mut().filter(|_| !must_buffer) else {
                             let kind = if replay_key.is_some() {
                                 "replayable message"
                             } else {
@@ -920,17 +909,13 @@ impl SocketClientInner {
                                 permit,
                             );
                             continue;
-                        }
+                        };
 
-                        let write_failed = Self::write_outbound(
-                            &mut active_writer,
-                            &mut write_buf,
-                            &data,
-                            &suffix,
-                        )
-                        .await;
+                        let write_failed =
+                            Self::write_outbound(writer, &mut write_buf, &data, &suffix).await;
 
                         if write_failed {
+                            active_writer = None;
                             Self::buffer_reconnect_write(
                                 &mut reconnect_buffer,
                                 data,
@@ -951,16 +936,64 @@ impl SocketClientInner {
                 }
             }
 
-            // Attempt to shutdown the writer gracefully before exiting,
-            // we ignore any error as the writer may already be closed.
-            _ = dst::time::timeout(
-                Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
-                active_writer.shutdown(),
-            )
-            .await;
+            Self::shutdown_writer(active_writer.as_mut()).await;
 
             log_task_stopped("write");
         })
+    }
+
+    async fn drain_active_writer<W>(
+        active_writer: &mut Option<W>,
+        reconnect_buffer: &mut VecDeque<BufferedWrite>,
+        suffix: &[u8],
+        connection_state: &AtomicU8,
+    ) -> bool
+    where
+        W: AsyncWrite + Unpin,
+    {
+        // TLS shutdown can finish a frame that is still queued for replay
+        let Some(mut writer) = active_writer.take() else {
+            return true;
+        };
+
+        let drain_result = dst::time::timeout(
+            Duration::from_secs(WRITE_TIMEOUT_SECS),
+            Self::drain_reconnect_buffer(
+                reconnect_buffer,
+                &mut writer,
+                suffix,
+                &[],
+                connection_state,
+            ),
+        )
+        .await;
+
+        let send_error = drain_result.unwrap_or_else(|_| {
+            log::warn!(
+                "Timed out draining reconnect buffer after {WRITE_TIMEOUT_SECS}s, {} messages remain",
+                reconnect_buffer.len()
+            );
+            true
+        });
+
+        if !send_error {
+            *active_writer = Some(writer);
+        }
+
+        send_error
+    }
+
+    async fn shutdown_writer<W>(writer: Option<&mut W>)
+    where
+        W: AsyncWrite + Unpin,
+    {
+        if let Some(writer) = writer {
+            _ = dst::time::timeout(
+                Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
+                writer.shutdown(),
+            )
+            .await;
+        }
     }
 
     async fn write_outbound<W>(
@@ -978,7 +1011,7 @@ impl SocketClientInner {
 
         let write_result = dst::time::timeout(
             Duration::from_secs(WRITE_TIMEOUT_SECS),
-            writer.write_all(write_buf),
+            Self::write_frame(writer, write_buf),
         )
         .await;
 
@@ -998,6 +1031,16 @@ impl SocketClientInner {
                 true
             }
         }
+    }
+
+    async fn write_frame<W>(writer: &mut W, frame: &[u8]) -> std::io::Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        writer.write_all(frame).await?;
+
+        // TLS can accept the full frame while ciphertext still waits for the transport
+        writer.flush().await
     }
 
     fn buffer_reconnect_write(
@@ -2436,8 +2479,11 @@ mod rust_tests {
     #[cfg(target_os = "linux")]
     use log::Level;
     use nautilus_common::testing::wait_until_async;
+    use nautilus_cryptography::providers::cryptographic_provider;
     use parking_lot::{Condvar, Mutex};
+    use rcgen::generate_simple_self_signed;
     use rstest::rstest;
+    use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
     use tokio::{
         io::{
             AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -2448,6 +2494,7 @@ mod rust_tests {
         task::{self, yield_now},
         time::{Duration, sleep},
     };
+    use tokio_rustls::{TlsAcceptor, client, server};
 
     use super::*;
     #[cfg(target_os = "linux")]
@@ -2455,6 +2502,45 @@ mod rust_tests {
     use crate::{SocketState, socket::SocketHeartbeat};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn connect_backpressured_tls() -> (
+        client::TlsStream<DuplexStream>,
+        server::TlsStream<DuplexStream>,
+    ) {
+        let generated = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = generated.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+
+        let provider = cryptographic_provider();
+        let client_config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let (client, server) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                connector.connect("localhost".try_into().unwrap(), client_io),
+                acceptor.accept(server_io),
+            )
+        })
+        .await
+        .unwrap();
+
+        (client.unwrap(), server.unwrap())
+    }
 
     struct CondvarReleaseGuard {
         release: Arc<(Mutex<bool>, Condvar)>,
@@ -2789,14 +2875,20 @@ mod rust_tests {
         }
     }
 
-    struct FailingWriter;
+    struct FailingWriter {
+        fail_on_flush: bool,
+    }
 
     impl AsyncWrite for FailingWriter {
         fn poll_write(
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            _buf: &[u8],
+            buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
+            if self.fail_on_flush {
+                return Poll::Ready(Ok(buf.len()));
+            }
+
             Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "test writer failure",
@@ -2804,7 +2896,14 @@ mod rust_tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
+            if self.fail_on_flush {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test writer failure",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -3643,6 +3742,182 @@ mod rust_tests {
     }
 
     #[rstest]
+    #[case::delivered(true)]
+    #[case::timed_out(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_outbound_tls_flush_under_backpressure(#[case] read_peer: bool) {
+        let (mut writer, mut peer) = connect_backpressured_tls().await;
+        let data = vec![b'x'; 8192];
+        let mut write_buf = Vec::new();
+        let write = SocketClientInner::write_outbound(&mut writer, &mut write_buf, &data, b"\r\n");
+        if read_peer {
+            let mut expected = data.clone();
+            expected.extend_from_slice(b"\r\n");
+            let mut received = vec![0; expected.len()];
+            let (failed, read) = tokio::join!(
+                write,
+                tokio::time::timeout(TEST_TIMEOUT, peer.read_exact(&mut received)),
+            );
+
+            assert!(!failed);
+            read.unwrap().unwrap();
+            assert_eq!(received, expected);
+        } else {
+            let failed = tokio::time::timeout(TEST_TIMEOUT, write).await.unwrap();
+            assert!(failed);
+        }
+    }
+
+    #[rstest]
+    #[case::setup_replay(false, true)]
+    #[case::setup_timeout(false, false)]
+    #[case::buffered_replay(true, true)]
+    #[case::buffered_timeout(true, false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_reconnect_tls_flush_under_backpressure(
+        #[case] buffered: bool,
+        #[case] read_peer: bool,
+    ) {
+        type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+        let (writer, mut peer) = connect_backpressured_tls().await;
+        let active_writer: TestWriter = Box::pin(tokio::io::sink());
+        let mut active_writer = Some(active_writer);
+        let replacement: TestWriter = Box::pin(writer);
+        let (acknowledge, acknowledgment) = oneshot::channel();
+        let connection_state = AtomicU8::new(ConnectionMode::Reconnect.as_u8());
+        let state_notify = tokio::sync::Notify::new();
+        let large_frame = Bytes::from(vec![b'x'; 8192]);
+        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let mut reconnect_buffer = VecDeque::new();
+
+        let (replay, mut expected) = if buffered {
+            for data in [Bytes::from_static(b"first"), large_frame.clone()] {
+                let permit = Arc::clone(&slots).try_acquire_owned().unwrap();
+                SocketClientInner::buffer_reconnect_write(
+                    &mut reconnect_buffer,
+                    data,
+                    None,
+                    permit,
+                );
+            }
+
+            (
+                vec![Bytes::from_static(b"setup")],
+                b"setup\r\nfirst\r\n".to_vec(),
+            )
+        } else {
+            (vec![large_frame.clone()], Vec::new())
+        };
+
+        expected.extend_from_slice(&large_frame);
+        expected.extend_from_slice(b"\r\n");
+
+        let update = SocketClientInner::replace_writer(
+            &mut active_writer,
+            (replacement, replay, acknowledge),
+            &mut reconnect_buffer,
+            b"\r\n",
+            &connection_state,
+            &state_notify,
+        );
+
+        if read_peer {
+            let mut received = vec![0; expected.len()];
+            let ((), read) = tokio::join!(
+                update,
+                tokio::time::timeout(TEST_TIMEOUT, peer.read_exact(&mut received)),
+            );
+
+            read.unwrap().unwrap();
+            assert_eq!(received, expected);
+        } else {
+            tokio::time::timeout(TEST_TIMEOUT, update).await.unwrap();
+        }
+
+        assert_eq!(acknowledgment.await.unwrap(), read_peer);
+        assert_eq!(active_writer.is_some(), read_peer);
+
+        if buffered && !read_peer {
+            assert_eq!(reconnect_buffer.len(), 1);
+            assert_eq!(reconnect_buffer[0].data, large_frame);
+            assert_eq!(slots.available_permits(), 1);
+        } else {
+            assert!(reconnect_buffer.is_empty());
+            assert_eq!(slots.available_permits(), 2);
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_timed_out_tls_frame_only_reaches_replacement_peer() {
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let sink_notify = Arc::clone(&disconnected);
+
+        let sink = SocketStateSink::new(move |state| {
+            if state == SocketState::Disconnected {
+                sink_notify.notify_one();
+            }
+        });
+
+        let (writer, mut old_peer) = connect_backpressured_tls().await;
+        let (replacement, mut new_peer) = connect_backpressured_tls().await;
+        let (writer_tx, writer_rx) = writer::channel(1);
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            writer,
+            writer_rx,
+            b"\r\n".to_vec(),
+            Some(sink),
+        );
+
+        let data = Bytes::from(vec![b'x'; 8192]);
+        let expected = [data.as_ref(), b"\r\n"].concat();
+        writer_tx.send(WriterCommand::Send(data)).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, disconnected.notified())
+            .await
+            .unwrap();
+
+        let (acknowledge, acknowledgment) = oneshot::channel();
+        writer_tx
+            .send_update(WriterCommand::Update(replacement, acknowledge))
+            .unwrap();
+
+        let mut old_received = Vec::new();
+        let mut new_received = vec![0; expected.len()];
+
+        let (old_read, new_read, acknowledged) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                old_peer.read_to_end(&mut old_received),
+                new_peer.read_exact(&mut new_received),
+                acknowledgment,
+            )
+        })
+        .await
+        .unwrap();
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        state_notify.notify_waiters();
+        drop(writer_tx);
+        tokio::time::timeout(TEST_TIMEOUT, write_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(old_received.len(), 0, "Old peer received a replayed frame");
+        assert_eq!(
+            old_read.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        new_read.unwrap();
+        assert_eq!(new_received, expected);
+        assert!(acknowledged.unwrap());
+    }
+
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn test_stalled_socket_write_sends_reconnect_replay_before_buffer() {
         type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
@@ -3754,7 +4029,8 @@ mod rust_tests {
     async fn test_shutdown_keeps_original_writer_during_swap_delay() {
         let connection_state = AtomicU8::new(ConnectionMode::Reconnect.as_u8());
         let state_notify = tokio::sync::Notify::new();
-        let (mut active_writer, mut original_peer) = tokio::io::duplex(16);
+        let (writer, mut original_peer) = tokio::io::duplex(16);
+        let mut active_writer = Some(writer);
         let (replacement, _replacement_peer) = tokio::io::duplex(16);
         let mut reconnect_buffer = VecDeque::new();
         let (acknowledge, acknowledgment) = oneshot::channel();
@@ -3775,7 +4051,12 @@ mod rust_tests {
         }
 
         assert!(!acknowledgment.await.unwrap());
-        active_writer.write_all(b"original").await.unwrap();
+        active_writer
+            .as_mut()
+            .unwrap()
+            .write_all(b"original")
+            .await
+            .unwrap();
         let mut received = [0; 8];
         original_peer.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"original");
@@ -4126,7 +4407,11 @@ mod rust_tests {
         let capture = capture_logs_for(&["nautilus_network::socket::client"]).await;
         let (writer_tx, writer_rx) =
             writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
-        let failing_writer: TestWriter = Box::pin(FailingWriter);
+
+        let failing_writer: TestWriter = Box::pin(FailingWriter {
+            fail_on_flush: false,
+        });
+
         let write_task = SocketClientInner::spawn_write_task(
             Arc::clone(&connection_state),
             Arc::clone(&state_notify),
@@ -4313,8 +4598,12 @@ mod rust_tests {
     }
 
     #[rstest]
+    #[case::write(false)]
+    #[case::flush(true)]
     #[tokio::test(start_paused = true)]
-    async fn test_active_reconnect_buffer_write_failure_reconnects_and_retries() {
+    async fn test_active_reconnect_buffer_write_failure_reconnects_and_retries(
+        #[case] fail_on_flush: bool,
+    ) {
         type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
 
         let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Reconnect.as_u8()));
@@ -4342,7 +4631,7 @@ mod rust_tests {
         );
 
         let (update_tx, update_rx) = oneshot::channel();
-        let failing_writer: TestWriter = Box::pin(FailingWriter);
+        let failing_writer: TestWriter = Box::pin(FailingWriter { fail_on_flush });
         writer_tx
             .send(WriterCommand::Update(failing_writer, update_tx))
             .unwrap();

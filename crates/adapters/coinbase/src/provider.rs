@@ -17,15 +17,20 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny};
+use serde_json::Value;
 
 use crate::{
-    common::enums::{CoinbaseFuturesAssetType, CoinbaseProductType},
+    common::enums::CoinbaseProductType,
     http::{
         client::CoinbaseHttpClient,
         models::{Product, ProductsResponse},
-        parse::{is_perpetual_product, parse_instrument},
+        parse::{
+            collect_response_rows, decode_response_rows, is_perpetual_product,
+            is_supported_futures_asset, parse_instrument,
+        },
     },
 };
 
@@ -80,13 +85,26 @@ impl CoinbaseInstrumentProvider {
         product_type: Option<CoinbaseProductType>,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<Product>)> {
         let ts_init = self.client.ts_now();
-        let json = self
-            .client
-            .get_products()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch products: {e}"))?;
-
+        let json = self.fetch_products().await?;
         Self::parse_products_response(&json, product_type, ts_init)
+    }
+
+    pub(crate) async fn fetch_instrument_definitions(
+        &self,
+    ) -> anyhow::Result<InstrumentDefinitions> {
+        let ts_init = self.client.ts_now();
+        let json = self.fetch_products().await?;
+        let rows = decode_response_rows::<ProductsResponse, Product>(json, "products")
+            .context("failed to decode products response")?;
+        let (products, decode_error) = collect_response_rows(rows);
+        let rows = Self::parse_products(&products, None, ts_init);
+        let (instruments, parse_error) = collect_response_rows(rows);
+
+        Ok(InstrumentDefinitions {
+            instruments,
+            products,
+            error: decode_error.or(parse_error),
+        })
     }
 
     /// Loads all instruments of a specific product type from the REST API.
@@ -103,11 +121,15 @@ impl CoinbaseInstrumentProvider {
         Ok(instruments)
     }
 
-    /// Loads a single instrument by product ID from the REST API.
+    /// Loads and caches an instrument by product ID from the REST API.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the response cannot be parsed.
+    /// Returns an error if:
+    /// - The HTTP request fails.
+    /// - The response cannot be parsed.
+    /// - The returned product ID differs from the requested product ID.
+    /// - The product is unsupported.
     pub async fn load(&self, product_id: &str) -> anyhow::Result<InstrumentAny> {
         let (instrument, product) = self.fetch_instrument(product_id).await?;
         self.cache_instruments(std::slice::from_ref(&instrument), &[product]);
@@ -125,7 +147,7 @@ impl CoinbaseInstrumentProvider {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch product '{product_id}': {e}"))?;
 
-        Self::parse_product_response(&json, ts_init)
+        Self::parse_product_response(&json, ts_init, Some(product_id))
     }
 
     /// Parses a products list response and caches the instruments.
@@ -172,7 +194,7 @@ impl CoinbaseInstrumentProvider {
         &self,
         json: &serde_json::Value,
     ) -> anyhow::Result<InstrumentAny> {
-        let (instrument, product) = Self::parse_product_response(json, self.client.ts_now())?;
+        let (instrument, product) = Self::parse_product_response(json, self.client.ts_now(), None)?;
         self.cache_instruments(std::slice::from_ref(&instrument), &[product]);
         Ok(instrument)
     }
@@ -180,6 +202,13 @@ impl CoinbaseInstrumentProvider {
     fn cache_instruments(&self, instruments: &[InstrumentAny], products: &[Product]) {
         self.client.cache_instruments(instruments);
         self.client.record_product_aliases(products);
+    }
+
+    async fn fetch_products(&self) -> anyhow::Result<Value> {
+        self.client
+            .get_products()
+            .await
+            .context("failed to fetch products")
     }
 
     fn parse_products_response(
@@ -190,28 +219,51 @@ impl CoinbaseInstrumentProvider {
         let response: ProductsResponse =
             serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut instruments = Vec::with_capacity(response.products.len());
-        for product in &response.products {
-            if product_type.is_some_and(|kind| product.product_type != kind) {
-                continue;
-            }
 
-            if !is_supported_product(product) {
-                log::debug!("Skipping unsupported product '{}'", product.product_id);
-                continue;
-            }
-
-            instruments.push(parse_instrument(product, ts_init)?);
+        for instrument in Self::parse_products(&response.products, product_type, ts_init) {
+            let instrument = instrument?;
+            instruments.push(instrument);
         }
 
         Ok((instruments, response.products))
     }
 
+    fn parse_products(
+        products: &[Product],
+        product_type: Option<CoinbaseProductType>,
+        ts_init: UnixNanos,
+    ) -> impl Iterator<Item = anyhow::Result<InstrumentAny>> + '_ {
+        products.iter().filter_map(move |product| {
+            if product_type.is_some_and(|kind| product.product_type != kind) {
+                return None;
+            }
+
+            if !is_supported_product(product) {
+                log::debug!("Skipping unsupported product '{}'", product.product_id);
+                return None;
+            }
+
+            let result = parse_instrument(product, ts_init)
+                .with_context(|| format!("failed to parse product '{}'", product.product_id));
+            Some(result)
+        })
+    }
+
     fn parse_product_response(
         json: &serde_json::Value,
         ts_init: UnixNanos,
+        expected_product_id: Option<&str>,
     ) -> anyhow::Result<(InstrumentAny, Product)> {
         let product: Product =
             serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if let Some(expected) = expected_product_id {
+            anyhow::ensure!(
+                product.product_id.as_str() == expected,
+                "expected product '{expected}', received '{}'",
+                product.product_id,
+            );
+        }
 
         anyhow::ensure!(
             is_supported_product(&product),
@@ -229,6 +281,12 @@ impl CoinbaseInstrumentProvider {
     }
 }
 
+pub(crate) struct InstrumentDefinitions {
+    pub(crate) instruments: Vec<InstrumentAny>,
+    pub(crate) products: Vec<Product>,
+    pub(crate) error: Option<anyhow::Error>,
+}
+
 /// Returns whether a product is supported for instrument parsing.
 ///
 /// Rejects unknown product types and non-crypto futures (energy, metals, stocks).
@@ -237,16 +295,7 @@ fn is_supported_product(product: &Product) -> bool {
         CoinbaseProductType::Unknown => false,
         CoinbaseProductType::Future => {
             match &product.future_product_details {
-                Some(details) => {
-                    if details.non_crypto {
-                        return false;
-                    }
-
-                    match details.futures_asset_type {
-                        Some(CoinbaseFuturesAssetType::Crypto) | None => true,
-                        Some(_) => false,
-                    }
-                }
+                Some(details) => is_supported_futures_asset(details),
                 // Dated futures need contract_expiry from details; perpetuals
                 // can still be parsed via the display_name heuristic
                 None => is_perpetual_product(product),
@@ -301,15 +350,19 @@ mod tests {
         let mut response: serde_json::Value =
             serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
         response["price_increment"] = serde_json::json!("0.01");
-        let (latest, product) =
-            CoinbaseInstrumentProvider::parse_product_response(&response, UnixNanos::from(20))
-                .unwrap();
+        let (latest, product) = CoinbaseInstrumentProvider::parse_product_response(
+            &response,
+            UnixNanos::from(20),
+            None,
+        )
+        .unwrap();
         provider.cache_instruments(std::slice::from_ref(&latest), &[product]);
 
         response["price_increment"] = serde_json::json!("0.001");
         let (fetched, product) = CoinbaseInstrumentProvider::parse_product_response(
             &response,
             UnixNanos::from(timestamp),
+            None,
         )
         .unwrap();
 
@@ -442,6 +495,19 @@ mod tests {
         let provider = provider();
         let invalid = json!({"not_products": []});
         assert!(provider.load_from_products_response(&invalid).is_err());
+    }
+
+    #[rstest]
+    fn test_load_from_products_response_preserves_cache_on_conversion_failure() {
+        let provider = provider();
+        let fixture = load_test_fixture("http_products.json");
+        let mut response: Value = serde_json::from_str(&fixture).unwrap();
+        response["products"][1]["price_increment"] = json!("invalid");
+
+        let failure = provider.load_from_products_response(&response).unwrap_err();
+
+        assert!(format!("{failure:#}").contains("Failed to parse price 'invalid'"));
+        assert_eq!(provider.count(), 0);
     }
 
     #[rstest]
@@ -605,5 +671,29 @@ mod tests {
         assert_eq!(instruments.len(), 1);
         assert_eq!(instruments[0].id().symbol.as_str(), "BTC-USD");
         assert_eq!(provider.count(), 1);
+    }
+
+    #[rstest]
+    fn test_bulk_load_with_unknown_product_metadata() {
+        let provider = provider();
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut response: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+        let products = response["products"].as_array_mut().unwrap();
+        products[0]["product_venue"] = json!("NEW_VENUE");
+        let mut unknown_asset = products[1].clone();
+        unknown_asset["product_id"] = json!("NEW-ASSET-CDE");
+        unknown_asset["future_product_details"]["futures_asset_type"] =
+            json!("FUTURES_ASSET_TYPE_INDICES");
+        products.push(unknown_asset);
+        response["num_products"] = json!(3);
+
+        let instruments = provider.load_from_products_response(&response).unwrap();
+
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].raw_symbol().as_str(), "BIP-20DEC30-CDE");
+        assert!(matches!(instruments[0], InstrumentAny::CryptoPerpetual(_)));
+        assert_eq!(instruments[1].raw_symbol().as_str(), "BIT-24APR26-CDE");
+        assert!(matches!(instruments[1], InstrumentAny::CryptoFuture(_)));
+        assert_eq!(provider.count(), 2);
     }
 }

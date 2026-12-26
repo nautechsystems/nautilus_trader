@@ -526,6 +526,7 @@ impl HistoryRowIdentity {
             .filter_map(|position| payload.get(*position))
             .filter_map(|order| serde_json::from_str(order.get()).ok())
             .collect();
+
         let field = |name: &str, usable: fn(&str) -> bool| {
             orders.iter().find_map(|order| {
                 order
@@ -634,10 +635,10 @@ impl<'de> Deserialize<'de> for FuturesOrderHistoryEvent {
                         )?,
                         _ => {
                             let payload = map.next_value()?;
-
                             if undocumented.is_none() {
                                 undocumented = Some((key, payload));
                             }
+
                             continue;
                         }
                     });
@@ -654,6 +655,7 @@ impl<'de> Deserialize<'de> for FuturesOrderHistoryEvent {
                             (kind, identity)
                         },
                     );
+
                     FuturesOrderHistoryEvent::Unknown { kind, identity }
                 }))
             }
@@ -776,6 +778,7 @@ impl FuturesOrderHistoryResponse {
 
         let mut skipped_rows = Vec::new();
         let oldest_event_ms = elements.iter().map(|element| element.timestamp).min();
+
         let order_events = elements
             .into_iter()
             .filter_map(|element| {
@@ -784,6 +787,7 @@ impl FuturesOrderHistoryResponse {
                 } else {
                     element.timestamp
                 };
+
                 let (order, event_type) = match element.event {
                     FuturesOrderHistoryEvent::OrderPlaced(event) => {
                         (event.order, KrakenFuturesOrderEventType::Place)
@@ -880,6 +884,7 @@ impl FuturesOrderHistoryResponse {
                         } else {
                             "order type reported as Unknown"
                         };
+
                         log::warn!(
                             "Skipping order history event {} for order {} (client id {:?}) on {}: {situation}",
                             element.uid,
@@ -905,6 +910,7 @@ impl FuturesOrderHistoryResponse {
                         | KrakenFuturesHistoryOrderType::Block
                         | KrakenFuturesHistoryOrderType::Rfq
                 );
+
                 let limit_price = match kind {
                     _ if market_like => None,
                     // A stop with the placeholder price has no limit leg.
@@ -913,11 +919,13 @@ impl FuturesOrderHistoryResponse {
                     }
                     _ => order.limit_price,
                 };
+
                 let order_type = match (kind, limit_price) {
                     (KrakenFuturesHistoryOrderType::Stop, Some(_)) => KrakenFuturesOrderType::Limit,
                     (KrakenFuturesHistoryOrderType::Stop, None) => KrakenFuturesOrderType::Market,
                     (kind, _) => kind.into(),
                 };
+
                 let (time_in_force, post_only) = match kind {
                     KrakenFuturesHistoryOrderType::Ioc
                     | KrakenFuturesHistoryOrderType::HedgeImmediateOrCancel => {
@@ -1081,6 +1089,16 @@ pub struct FuturesSendStatus {
     pub cli_ord_id: Option<String>,
     #[serde(rename = "receivedTime", default)]
     pub received_time: Option<String>,
+}
+
+impl FuturesSendStatus {
+    /// Whether the order events report an execution of the order.
+    pub(crate) fn has_execution(&self) -> bool {
+        self.order_events
+            .iter()
+            .flatten()
+            .any(|event| event.event_type == KrakenFuturesOrderEventType::Execution)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2176,6 +2194,7 @@ mod tests {
                 r#"{{"uid":"{uid}","tradeable":"PF_XBTUSD","direction":"Buy","quantity":"1","filled":"0","limitPrice":"70000","orderType":"Limit","clientId":"","reduceOnly":false,"timestamp":1680876930250,"lastUpdateTimestamp":1680876930250}}"#
             )
         };
+
         let data = format!(
             r#"{{"elements":[{{"uid":"e1","timestamp":1680876930250,"event":{{"OrderUpdated":{{"oldOrder":{},"newOrder":{}}}}}}}]}}"#,
             order("o-old"),

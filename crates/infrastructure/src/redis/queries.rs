@@ -243,7 +243,7 @@ impl DatabaseQueries {
         key: &str,
         codes: &[String],
         payloads: &[Bytes],
-        references: &[String],
+        references: &[Currency],
         migration: Option<&InstrumentMigration>,
     ) -> anyhow::Result<()> {
         let instrument = key.starts_with("instruments:");
@@ -263,17 +263,15 @@ impl DatabaseQueries {
         let contracts = Self::contract_bindings(trader_key, encoding, &payloads[..codes.len()])?;
         let contract_offset = keys.len();
         keys.extend(contracts.iter().map(|(key, _)| key.clone()));
-        let write_count = keys.len();
-        let references = references
-            .iter()
-            .filter(|code| !codes.contains(code))
-            .collect::<Vec<_>>();
         let reference_offset = keys.len();
-        keys.extend(
-            references
-                .iter()
-                .map(|code| format!("{trader_key}:currencies:{code}")),
-        );
+        let mut reference_records = Vec::with_capacity(references.len());
+
+        for currency in references {
+            if !codes.iter().any(|code| currency.code == code.as_str()) {
+                reference_records.push(Self::reference_record(encoding, currency)?);
+                keys.push(format!("{trader_key}:currencies:{currency}"));
+            }
+        }
 
         for _ in 0..4 {
             let previous = Self::read_bulk(con, &keys)
@@ -313,12 +311,14 @@ impl DatabaseQueries {
                     .map(|(_, code)| Bytes::copy_from_slice(code.as_bytes())),
             );
 
-            replacement.resize(keys.len(), Bytes::new());
+            replacement.extend_from_slice(&reference_records);
+
             // Compare every snapshot before the single MSET, so a conflict writes nothing
             let mut command = redis::cmd("EVAL");
             command
                 .arg(
-                    "for i = 1, #KEYS do
+                    "local values = {}
+                for i = 1, #KEYS do
                     -- Keep command error codes intact on Redis 6.x
                     local value = redis.pcall('GET', KEYS[i])
                     if type(value) == 'table' and value.err then return value end
@@ -328,11 +328,11 @@ impl DatabaseQueries {
                     elseif value ~= ARGV[offset + 2] then
                         return 0
                     end
-                end
-                local values = {}
-                for i = 1, tonumber(ARGV[1]) do
-                    values[#values + 1] = KEYS[i]
-                    values[#values + 1] = ARGV[(i - 1) * 3 + 4]
+                    -- Store a missing reference unless it is only checked; MSET clears expirations
+                    if i <= tonumber(ARGV[1]) or (not value and ARGV[offset + 3] ~= '') then
+                        values[#values + 1] = KEYS[i]
+                        values[#values + 1] = ARGV[offset + 3]
+                    end
                 end
                 redis.call('MSET', unpack(values))
                 return 1
@@ -340,7 +340,7 @@ impl DatabaseQueries {
                 )
                 .arg(keys.len())
                 .arg(&keys)
-                .arg(write_count);
+                .arg(reference_offset);
 
             for (old, new) in previous.iter().zip(&replacement) {
                 command
@@ -356,6 +356,25 @@ impl DatabaseQueries {
         }
 
         anyhow::bail!("Token dependencies changed concurrently; retry the write")
+    }
+
+    /// Returns the record a DeFi instrument write stores for a missing currency outside its marker,
+    /// or empty bytes when the code can name a token, which the write then only checks.
+    ///
+    /// A token's record is stored only by a write that checks its contract: the token's own write, or
+    /// an instrument write whose marker names it. A token registered while this write is queued is
+    /// therefore never stored without that check or against the marker.
+    #[cfg(feature = "defi")]
+    fn reference_record(
+        encoding: SerializationEncoding,
+        currency: &Currency,
+    ) -> anyhow::Result<Bytes> {
+        if currency.code.contains('@') {
+            return Ok(Bytes::new());
+        }
+
+        let record = CurrencyRecord::from(currency);
+        Ok(Bytes::from(Self::serialize_payload(encoding, &record)?))
     }
 
     #[cfg(feature = "defi")]
@@ -2655,6 +2674,30 @@ mod tests {
         assert_eq!(restored.iso4217, 0);
         assert_eq!(restored.name.as_str(), "Redis Fixture");
         assert_eq!(restored.currency_type, CurrencyType::Crypto);
+    }
+
+    /// A DeFi instrument write only checks a currency outside its marker whose code can name a
+    /// token, even once that currency is registered as a token.
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_reference_record_only_checks_a_code_that_can_name_a_token() {
+        let metadata = TokenCurrency {
+            chain_id: 823_942,
+            address: "0x0202020202020202020202020202020202020202".to_string(),
+            symbol: "CACHE_REFERENCE".to_string(),
+            chain_name: Blockchain::Ethereum,
+        };
+        let code = metadata.code();
+        let currency = Currency::new(code.as_str(), 8, 0, "Reference", CurrencyType::Crypto);
+        let encoding = SerializationEncoding::Json;
+        let unregistered = DatabaseQueries::reference_record(encoding, &currency).unwrap();
+        let token = currency::register(currency, metadata).unwrap();
+
+        let registered = DatabaseQueries::reference_record(encoding, &token).unwrap();
+
+        assert!(currency::lookup(token.code).is_some());
+        assert!(unregistered.is_empty());
+        assert!(registered.is_empty());
     }
 
     #[cfg(feature = "defi")]

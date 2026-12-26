@@ -14,7 +14,7 @@ remainder can stay unfilled if the market moves away from the first fill price.
 ## Example
 
 **Example**: create a *Market-To-Limit* order on the Interactive Brokers
-[IdealPro](https://ibkr.info/node/1708) Forex ECN to BUY 200,000 USD using JPY.
+[IdealPro](https://www.interactivebrokers.com/support/faq/content/idealpro-35783809) Forex ECN to BUY 200,000 USD using JPY.
 
 ```rust tab="Rust"
 use nautilus_model::{
@@ -58,7 +58,7 @@ order: MarketToLimitOrder = self.order_factory.market_to_limit(
 ```
 
 See the
-[`MarketToLimitOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.MarketToLimitOrder)
+[`MarketToLimitOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.MarketToLimitOrder)
 for further details.
 
 ## Related guides

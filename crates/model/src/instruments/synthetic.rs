@@ -21,16 +21,18 @@ use std::{
 
 use nautilus_core::{UnixNanos, correctness::CorrectnessError};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 use crate::{
-    expressions::{Bindings, CompiledExpression, ExpressionError, compile_numeric},
+    expressions::{Bindings, CompiledExpression, ExpressionError, QuotePlan, compile_numeric},
     identifiers::{InstrumentId, Symbol, Venue},
     types::Price,
 };
 
 const MAX_INLINE_COMPONENTS: usize = 8;
+const MAX_VARYING_INPUTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyntheticInstrumentError {
@@ -280,6 +282,108 @@ impl SyntheticInstrument {
         self.calculate(input_values)
     }
 
+    /// Returns the lowest and highest formula prices over component bid and ask choices.
+    ///
+    /// Supply one `(bid, ask)` pair per component in definition order. Repeated references use
+    /// the same side. If the formula's direction for each component is known, two evaluations
+    /// suffice. Otherwise, the calculation checks every combination of quoted sides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input count is wrong, any input is non-finite, formula evaluation
+    /// fails, or exhaustive evaluation requires more than eight referenced inputs with distinct
+    /// bids and asks.
+    pub fn calculate_quote(
+        &self,
+        inputs: &[(f64, f64)],
+    ) -> Result<(Price, Price), SyntheticInstrumentError> {
+        self.check_input_count(inputs.len())?;
+        let mut buf = [0.0; MAX_INLINE_COMPONENTS];
+        let mut overflow;
+
+        let prices = if let Some(slice) = buf.get_mut(..inputs.len()) {
+            slice
+        } else {
+            overflow = vec![0.0; inputs.len()];
+            &mut overflow
+        };
+
+        for ((name, &(bid, ask)), price) in self
+            .component_names
+            .iter()
+            .zip(inputs)
+            .zip(prices.iter_mut())
+        {
+            check_input(name, bid)?;
+            check_input(name, ask)?;
+            *price = bid.min(ask);
+        }
+
+        match &self.compiled_formula.quote_plan {
+            QuotePlan::Monotone(decreasing) => {
+                for &slot in decreasing {
+                    let (bid, ask) = inputs[slot];
+                    prices[slot] = bid.max(ask);
+                }
+
+                let low = self.evaluate_price(prices)?;
+
+                for (price, &sides) in prices.iter_mut().zip(inputs) {
+                    *price = opposite_side(*price, sides);
+                }
+
+                Ok((low, self.evaluate_price(prices)?))
+            }
+            QuotePlan::Combinations(slots) => self.evaluate_combinations(inputs, slots, prices),
+        }
+    }
+
+    fn evaluate_combinations(
+        &self,
+        inputs: &[(f64, f64)],
+        slots: &[usize],
+        prices: &mut [f64],
+    ) -> Result<(Price, Price), SyntheticInstrumentError> {
+        let varying: SmallVec<[usize; MAX_VARYING_INPUTS]> = slots
+            .iter()
+            .copied()
+            .filter(|&slot| inputs[slot].0.to_bits() != inputs[slot].1.to_bits())
+            .take(MAX_VARYING_INPUTS + 1)
+            .collect();
+
+        if varying.len() > MAX_VARYING_INPUTS {
+            return Err(SyntheticInstrumentError::expression(
+                ExpressionError::QuoteInputLimit {
+                    max: MAX_VARYING_INPUTS,
+                },
+            ));
+        }
+
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+
+        // Gray code visits each combination once with a single side change per step
+        for step in 0..(1_usize << varying.len()) {
+            if step != 0 {
+                let slot = varying[step.trailing_zeros() as usize];
+                prices[slot] = opposite_side(prices[slot], inputs[slot]);
+            }
+
+            let value = self.evaluate_number(prices)?;
+            if !value.is_finite() {
+                // min and max ignore NaN. Preserve it for the checked price conversion.
+                low = value;
+                break;
+            }
+
+            low = low.min(value);
+            high = high.max(value);
+        }
+
+        // Rounding to a fixed precision preserves order, so only the extrema need conversion.
+        Ok((self.make_price(low)?, self.make_price(high)?))
+    }
+
     /// Calculates the price of the synthetic instrument based on the given component input prices
     /// provided as an array of `f64` values.
     ///
@@ -288,29 +392,60 @@ impl SyntheticInstrument {
     /// Returns an error if the input length does not match, any input is non-finite, or formula
     /// evaluation fails.
     pub fn calculate(&self, inputs: &[f64]) -> Result<Price, SyntheticInstrumentError> {
-        if inputs.len() != self.component_names.len() {
+        self.check_input_count(inputs.len())?;
+
+        for (name, &value) in self.component_names.iter().zip(inputs) {
+            check_input(name, value)?;
+        }
+
+        self.evaluate_price(inputs)
+    }
+
+    fn check_input_count(&self, count: usize) -> Result<(), SyntheticInstrumentError> {
+        if count != self.component_names.len() {
             return Err(SyntheticInstrumentError::InputCountMismatch {
                 expected: self.component_names.len(),
-                actual: inputs.len(),
+                actual: count,
             });
         }
 
-        for (component_name, &value) in self.component_names.iter().zip(inputs) {
-            if !value.is_finite() {
-                return Err(SyntheticInstrumentError::NonFiniteInput {
-                    component_name: component_name.clone(),
-                    value,
-                });
-            }
-        }
+        Ok(())
+    }
 
-        let price = self
-            .compiled_formula
+    fn evaluate_price(&self, inputs: &[f64]) -> Result<Price, SyntheticInstrumentError> {
+        self.make_price(self.evaluate_number(inputs)?)
+    }
+
+    fn evaluate_number(&self, inputs: &[f64]) -> Result<f64, SyntheticInstrumentError> {
+        self.compiled_formula
             .eval_number(inputs)
-            .map_err(SyntheticInstrumentError::expression)?;
-        Price::new_checked(price, self.price_precision)
+            .map_err(SyntheticInstrumentError::expression)
+    }
+
+    fn make_price(&self, value: f64) -> Result<Price, SyntheticInstrumentError> {
+        Price::new_checked(value, self.price_precision)
             .map_err(|source| SyntheticInstrumentError::InvalidPriceResult { source })
     }
+}
+
+// A formula can distinguish signed zeros through division.
+fn opposite_side(price: f64, (bid, ask): (f64, f64)) -> f64 {
+    if price.to_bits() == bid.to_bits() {
+        ask
+    } else {
+        bid
+    }
+}
+
+fn check_input(name: &str, value: f64) -> Result<(), SyntheticInstrumentError> {
+    if !value.is_finite() {
+        return Err(SyntheticInstrumentError::NonFiniteInput {
+            component_name: name.to_string(),
+            value,
+        });
+    }
+
+    Ok(())
 }
 
 fn component_names_from_components(components: &[InstrumentId]) -> Vec<String> {
@@ -331,8 +466,9 @@ fn build_bindings(component_names: &[String]) -> Result<Bindings, SyntheticInstr
     for (slot, component_name) in component_names.iter().enumerate() {
         let legacy_name = component_name.replace('-', "_");
         if legacy_name != *component_name {
-            // Best-effort: skip if alias collides with a primary binding
-            let _ = bindings.add_alias(slot, &legacy_name);
+            bindings
+                .add_alias(slot, &legacy_name)
+                .map_err(SyntheticInstrumentError::expression)?;
         }
     }
 
@@ -839,6 +975,154 @@ mod tests {
         }
 
         assert!(error.to_string().contains(expected_msg), "{error}");
+    }
+
+    #[rstest]
+    #[case("1 / (BTC.BINANCE - LTC.BINANCE)")]
+    #[case("0 / (BTC.BINANCE - LTC.BINANCE)")]
+    #[case("if(BTC.BINANCE == LTC.BINANCE, 1e30, 1)")]
+    fn test_quote_rejects_invalid_mixed_corner_unless_guarded(#[case] formula: &str) {
+        let mut synthetic = SyntheticInstrument::default();
+        let inputs = [(2.0, 4.0), (1.0, 2.0)];
+        synthetic.change_formula(formula).unwrap();
+
+        let error = synthetic.calculate_quote(&inputs).unwrap_err();
+        assert!(matches!(
+            error,
+            SyntheticInstrumentError::InvalidPriceResult { .. }
+        ));
+
+        synthetic
+            .change_formula("x = BTC.BINANCE - LTC.BINANCE; if(x == 0, -1, 3 / x)")
+            .unwrap();
+        assert_eq!(
+            synthetic.calculate_quote(&inputs).unwrap(),
+            (Price::from("-1"), Price::from("3"))
+        );
+    }
+
+    #[rstest]
+    #[case("x = BTC.BINANCE - LTC.BINANCE; x = -x; x + x", "-14", "-2")]
+    #[case("x = LTC.BINANCE; y = BTC.BINANCE - x; -y", "-7", "-1")]
+    #[case("x = BTC.BINANCE / LTC.BINANCE; x", "1.2", "4.5")]
+    fn test_quote_local_directions(#[case] formula: &str, #[case] bid: &str, #[case] ask: &str) {
+        let mut synthetic = SyntheticInstrument::default();
+        synthetic.change_formula(formula).unwrap();
+
+        let quote = synthetic
+            .calculate_quote(&[(6.0, 9.0), (2.0, 5.0)])
+            .unwrap();
+
+        assert_eq!(quote, (Price::from(bid), Price::from(ask)));
+    }
+
+    #[rstest]
+    #[case(-0.0, 0.0)]
+    #[case(0.0, -0.0)]
+    fn test_quote_distinguishes_signed_zero(#[case] bid: f64, #[case] ask: f64) {
+        let mut synthetic = SyntheticInstrument::default();
+        synthetic
+            .change_formula("if(1 / BTC.BINANCE < 0, LTC.BINANCE, -LTC.BINANCE)")
+            .unwrap();
+
+        let quote = synthetic
+            .calculate_quote(&[(bid, ask), (1.0, 2.0)])
+            .unwrap();
+
+        assert_eq!(quote, (Price::from("-2.00"), Price::from("2.00")));
+    }
+
+    #[rstest]
+    fn test_quote_limits_only_exhaustive_varying_inputs() {
+        let components: Vec<_> = (0..9)
+            .map(|i| InstrumentId::from(format!("C{i}.SIM").as_str()))
+            .collect();
+        let sum = components
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let mut synthetic = SyntheticInstrument::new_checked(
+            Symbol::from("INDEX"),
+            2,
+            components,
+            &sum,
+            0.into(),
+            0.into(),
+        )
+        .unwrap();
+        let mut inputs = [(1.0, 2.0); 9];
+        let expected = (Price::from("9.00"), Price::from("18.00"));
+        assert_eq!(synthetic.calculate_quote(&inputs).unwrap(), expected);
+
+        synthetic
+            .change_formula(&format!("total = {sum}; total / 9"))
+            .unwrap();
+        assert_eq!(
+            synthetic.calculate_quote(&inputs).unwrap(),
+            (Price::from("1.00"), Price::from("2.00"))
+        );
+
+        for formula in [
+            format!("total = {sum}; total - total"),
+            format!("abs({sum})"),
+        ] {
+            synthetic.change_formula(&formula).unwrap();
+            let error = synthetic.calculate_quote(&inputs).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Quote requires more than 8 varying inputs for exhaustive evaluation"
+            );
+        }
+
+        inputs[0] = (1.0, 1.0);
+        assert_eq!(
+            synthetic.calculate_quote(&inputs).unwrap(),
+            (Price::from("9.00"), Price::from("17.00"))
+        );
+    }
+
+    #[rstest]
+    #[case("1.2")]
+    #[case("1.e2")]
+    fn test_numeric_component_takes_precedence_over_literal(#[case] name: &str) {
+        let synthetic = SyntheticInstrument::new_checked(
+            Symbol::from("INDEX"),
+            2,
+            vec![InstrumentId::from(name)],
+            name,
+            0.into(),
+            0.into(),
+        )
+        .unwrap();
+
+        assert_eq!(synthetic.calculate(&[42.0]).unwrap(), Price::from("42.00"));
+    }
+
+    #[rstest]
+    fn test_ambiguous_alias_requires_raw_component_ids() {
+        let a = InstrumentId::from("A-B_C.SIM");
+        let b = InstrumentId::from("A_B-C.SIM");
+        let mut synthetic = SyntheticInstrument::new_checked(
+            Symbol::from("INDEX"),
+            2,
+            vec![a, b],
+            "A-B_C.SIM - A_B-C.SIM",
+            0.into(),
+            0.into(),
+        )
+        .unwrap();
+
+        let error = synthetic.change_formula("A_B_C.SIM").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Ambiguous component alias `A_B_C.SIM`, use the raw instrument ID"
+        );
+        assert_eq!(
+            synthetic.calculate(&[7.0, 2.0]).unwrap(),
+            Price::from("5.00")
+        );
     }
 
     #[rstest]

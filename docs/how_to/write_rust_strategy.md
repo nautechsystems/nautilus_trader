@@ -32,14 +32,14 @@ pub struct MyStrategy {
 
 ## Implement the constructor
 
-`StrategyConfig` takes a `strategy_id` and an `order_id_tag`. The tag is
-appended to all client order IDs from this strategy, preventing collisions
-when multiple strategies trade the same instrument.
+`StrategyConfig` takes an optional `strategy_id` and `order_id_tag`. The runtime
+uses the final hyphen-separated part of the strategy ID as the tag. When you
+supply a different `order_id_tag`, the runtime appends it to the strategy ID.
+Keep tags unique across strategies on the same trader so generated IDs stay
+distinct. Client order IDs generated in UUID mode use UUID4 values.
 
-The tag cannot contain a hyphen, because the runtime reads it back from the
-final hyphen-separated part of the strategy ID. `StrategyCore::new` panics on
-an invalid tag; use `StrategyCore::new_checked` to handle it as an error
-instead.
+The tag cannot contain a hyphen. `StrategyCore::new` panics on an invalid tag.
+Use `StrategyCore::new_checked` to handle the error.
 
 ```rust
 impl MyStrategy {
@@ -84,7 +84,8 @@ impl std::fmt::Debug for MyStrategy {
 ## Implement the DataActor trait
 
 Data handling works the same as in an actor. Subscribe in `on_start`,
-respond in handlers.
+then respond in handlers. Run this example in a backtest. It submits a market
+buy on each quote.
 
 ```rust
 impl DataActor for MyStrategy {
@@ -93,7 +94,7 @@ impl DataActor for MyStrategy {
         Ok(())
     }
 
-    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+    fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
         let order = self.order().market(
             self.instrument_id,
             OrderSide::Buy,
@@ -156,12 +157,13 @@ covers the native-traits applicability matrix and these method tables:
 
 ## Override Strategy hooks
 
-To override `Strategy` trait methods such as order or position event
-handlers, pass them in a block. The macro generates the internal plumbing
-automatically; keep `DataActor` handlers in the separate `impl DataActor`
-block.
+To override `Strategy` trait methods such as order or position event handlers,
+replace the earlier macro invocation with this form. Keep `DataActor` handlers
+in the separate `impl DataActor` block.
 
 ```rust
+use nautilus_model::events::OrderRejected;
+
 nautilus_strategy!(MyStrategy, {
     fn on_order_rejected(&mut self, event: OrderRejected) {
         log::warn!("Order rejected: {}", event.reason);
@@ -173,17 +175,17 @@ nautilus_strategy!(MyStrategy, {
 
 The `Strategy` trait provides these facade methods:
 
-| Method                | Action                                          |
-| --------------------- | ----------------------------------------------- |
-| `submit_order`        | Submit a new order to the venue.                |
-| `submit_order_list`   | Submit a list of contingent orders.             |
-| `modify_order`        | Modify price, quantity, or trigger price.       |
-| `modify_orders`       | Modify multiple orders for the same instrument. |
-| `cancel_order`        | Cancel a specific order.                        |
-| `cancel_orders`       | Cancel a filtered set of orders.                |
-| `cancel_all_orders`   | Cancel all orders for an instrument.            |
-| `close_position`      | Close a position with a market order.           |
-| `close_all_positions` | Close all open positions.                       |
+| Method                | Action                                                                   |
+| --------------------- | ------------------------------------------------------------------------ |
+| `submit_order`        | Submit a new order for execution.                                        |
+| `submit_order_list`   | Submit a list of orders for execution.                                   |
+| `modify_order`        | Modify price, quantity, or trigger price.                                |
+| `modify_orders`       | Modify multiple orders for the same instrument.                          |
+| `cancel_order`        | Cancel a specific order.                                                 |
+| `cancel_orders`       | Cancel a filtered set of orders.                                         |
+| `cancel_all_orders`   | Cancel all orders for an instrument.                                     |
+| `close_position`      | Close a position with a market order.                                    |
+| `close_all_positions` | Submit close orders for the strategy's open positions on one instrument. |
 
 ## Full examples
 

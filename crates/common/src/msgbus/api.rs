@@ -1377,8 +1377,16 @@ fn publish_typed<T: 'static>(
     let _publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
-    // Take buffer (re-entrancy safe)
-    let mut handlers = tls.with_borrow_mut(std::mem::take);
+    // Move only spilled storage to keep the empty inline buffer in place
+    let spilled_buffer = tls.with_borrow_mut(|buf| {
+        if buf.spilled() {
+            std::mem::take(buf).into_vec()
+        } else {
+            Vec::new()
+        }
+    });
+
+    let mut handlers = SmallVec::from_vec(spilled_buffer);
 
     // Borrow scope ends before dispatch to support re-entrant publishes
     let bus_rc = get_message_bus();
@@ -1394,7 +1402,16 @@ fn publish_typed<T: 'static>(
     }
 
     handlers.clear(); // Release refs before restore
-    tls.with_borrow_mut(|buf| *buf = handlers);
+    if handlers.spilled() {
+        tls.with_borrow_mut(|buf| *buf = handlers);
+    } else {
+        tls.with_borrow_mut(|buf| {
+            // An inline outer publish discards storage left by a nested publish
+            if buf.spilled() {
+                *buf = SmallVec::new();
+            }
+        });
+    }
 }
 
 /// Sends a message to an endpoint handler using runtime type dispatch (Any).
@@ -3693,6 +3710,57 @@ mod tests {
 
         assert_eq!(received.borrow().len(), 2);
         assert_eq!(msgbus.borrow().pub_count(), pub_count + 2);
+    }
+
+    #[rstest]
+    #[case::inline(false)]
+    #[case::spilled(true)]
+    fn test_nested_quote_publish_restores_outer_buffer(#[case] prewarm: bool) {
+        reset_message_bus();
+        QUOTE_HANDLERS.with_borrow_mut(|buf| *buf = SmallVec::new());
+        let outer_topic: MStr<Topic> = "data.quotes.OUTER".into();
+        let inner_topic: MStr<Topic> = "data.quotes.INNER".into();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let max_priority = u32::try_from(HANDLER_BUFFER_CAP).unwrap();
+        for priority in 0..=max_priority {
+            let received = received.clone();
+            subscribe_quotes(
+                inner_topic.into(),
+                TypedHandler::from_with_id(format!("inner-{priority}"), move |_| {
+                    received.borrow_mut().push(priority);
+                }),
+                Some(priority),
+            );
+        }
+
+        subscribe_quotes(
+            outer_topic.into(),
+            TypedHandler::from_with_id("outer", move |quote| {
+                publish_quote(inner_topic, quote);
+                assert!(QUOTE_HANDLERS.with_borrow(|buf| buf.spilled()));
+            }),
+            None,
+        );
+
+        let quote = QuoteTick::default();
+        let original_allocation = prewarm.then(|| {
+            publish_quote(inner_topic, &quote);
+            received.borrow_mut().clear();
+            QUOTE_HANDLERS.with_borrow(|buf| buf.as_ptr())
+        });
+
+        publish_quote(outer_topic, &quote);
+
+        let restored_allocation = QUOTE_HANDLERS.with_borrow(|buf| {
+            assert!(buf.is_empty());
+            buf.spilled().then(|| buf.as_ptr())
+        });
+
+        assert_eq!(restored_allocation, original_allocation);
+        assert_eq!(
+            *received.borrow(),
+            (0..=max_priority).rev().collect::<Vec<_>>()
+        );
     }
 
     #[rstest]

@@ -89,11 +89,10 @@ impl OrderBookDeltas {
     ) -> anyhow::Result<Self> {
         check_predicate_true(!deltas.is_empty(), "`deltas` cannot be empty")?;
 
-        let mismatch = deltas.iter().enumerate().find(|(_, delta)| {
-            instrument_id != delta.instrument_id
-                && (instrument_id.symbol.as_str() != delta.instrument_id.symbol.as_str()
-                    || instrument_id.venue.as_str() != delta.instrument_id.venue.as_str())
-        });
+        let mismatch = deltas
+            .iter()
+            .enumerate()
+            .find(|(_, delta)| !instrument_id.matches(&delta.instrument_id));
 
         if let Some((index, delta)) = mismatch {
             check_predicate_true(

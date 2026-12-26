@@ -90,8 +90,8 @@ use nautilus_model::{
     accounts::AccountAny,
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
-        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
-        option_chain::OptionGreeks,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
+        YieldCurve, option_chain::OptionGreeks,
     },
     enums::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType, OmsType,
@@ -141,6 +141,7 @@ pub struct Cache {
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     instrument_closes: AHashMap<InstrumentId, InstrumentClose>,
     synthetics: AHashMap<InstrumentId, SyntheticInstrument>,
+    synthetics_revision: u64,
     books: AHashMap<InstrumentId, OrderBook>,
     own_books: AHashMap<InstrumentId, OwnOrderBook>,
     quotes: AHashMap<InstrumentId, BoundedVecDeque<QuoteTick>>,
@@ -166,6 +167,7 @@ pub struct Cache {
     accounts: AHashMap<AccountId, SharedCell<AccountAny>>,
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     order_lists: AHashMap<OrderListId, OrderList>,
+    orders_algorithm_handed_off: AHashSet<ClientOrderId>,
     orders_dispatched: AHashSet<ClientOrderId>,
     orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
@@ -209,6 +211,10 @@ impl Debug for Cache {
             .field("external_exec_clients", &self.external_exec_clients)
             .field("accounts", &self.accounts)
             .field("orders", &self.orders)
+            .field(
+                "orders_algorithm_handed_off",
+                &self.orders_algorithm_handed_off,
+            )
             .field("orders_dispatched", &self.orders_dispatched)
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
@@ -262,6 +268,7 @@ impl Cache {
             instruments: AHashMap::new(),
             instrument_closes: AHashMap::new(),
             synthetics: AHashMap::new(),
+            synthetics_revision: 0,
             books: AHashMap::new(),
             own_books: AHashMap::new(),
             quotes: AHashMap::new(),
@@ -287,6 +294,7 @@ impl Cache {
             accounts: AHashMap::new(),
             orders: AHashMap::new(),
             order_lists: AHashMap::new(),
+            orders_algorithm_handed_off: AHashSet::new(),
             orders_dispatched: AHashSet::new(),
             orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
@@ -429,6 +437,12 @@ impl Cache {
             .map(|(&client_id, &(venue, oms_type))| (client_id, venue, oms_type))
     }
 
+    /// Returns the explicit OMS override registered for the strategy.
+    #[must_use]
+    pub fn strategy_oms_type(&self, strategy_id: StrategyId) -> Option<OmsType> {
+        self.strategy_oms_types.get(&strategy_id).copied()
+    }
+
     /// Iterates over strategy OMS overrides in arbitrary order.
     pub fn strategy_oms_types(&self) -> impl ExactSizeIterator<Item = (&StrategyId, &OmsType)> {
         self.strategy_oms_types.iter()
@@ -514,12 +528,7 @@ impl Cache {
         strategy_id: StrategyId,
         fallback: impl FnOnce() -> OmsType,
     ) -> OmsType {
-        let oms_type = self
-            .strategy_oms_types
-            .get(&strategy_id)
-            .copied()
-            .unwrap_or_else(fallback);
-
+        let oms_type = self.strategy_oms_type(strategy_id).unwrap_or_else(fallback);
         if oms_type == OmsType::Unspecified && strategy_id.is_external() {
             OmsType::Netting
         } else {
@@ -652,6 +661,13 @@ impl Cache {
     /// The loaded instrument closes, Greeks, and yield curves replace their corresponding maps in
     /// memory, including values added directly before the persistent cache is loaded.
     ///
+    /// Order lists are not persisted, so they are rebuilt from the loaded orders that share an
+    /// [`OrderListId`], except orders spawned by an execution algorithm. Members without a parent
+    /// order come first, then members sort by `ts_init`, client order ID length, and client order
+    /// ID. The first member supplies the list's instrument and strategy, and the latest member
+    /// supplies its `ts_init`. These values and the member order can differ from the submitted
+    /// list, for example when its members have different instruments.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading cache data fails or a loaded yield curve fails
@@ -703,7 +719,7 @@ impl Cache {
         self.currencies = cache_map.currencies;
         self.instruments = cache_map.instruments;
         self.instrument_closes = cache_map.instrument_closes;
-        self.synthetics = cache_map.synthetics;
+        *self.synthetics_mut() = cache_map.synthetics;
         self.greeks = cache_map.greeks;
         self.yield_curves = cache_map.yield_curves;
         self.accounts = cache_map
@@ -717,7 +733,9 @@ impl Cache {
             .map(|(id, order)| (id, SharedCell::new(order)))
             .collect();
 
+        self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
+        self.restore_order_lists();
         self.restore_positions(cache_map.positions);
 
         if let Some(order_indexes) = order_indexes {
@@ -772,7 +790,7 @@ impl Cache {
     ///
     /// Returns an error if loading synthetic instruments cache fails.
     pub async fn cache_synthetics(&mut self) -> anyhow::Result<()> {
-        self.synthetics = match &mut self.database {
+        *self.synthetics_mut() = match &mut self.database {
             Some(db) => db.load_synthetics().await?,
             None => AHashMap::new(),
         };
@@ -809,6 +827,8 @@ impl Cache {
 
     /// Clears and reloads the order cache from the database.
     ///
+    /// Rebuilds the order lists from the loaded orders as [`Self::cache_all`] does.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading orders cache fails.
@@ -823,7 +843,9 @@ impl Cache {
             None => AHashMap::new(),
         };
 
+        self.orders_algorithm_handed_off.clear();
         self.orders_purged.clear();
+        self.restore_order_lists();
 
         if let Some(db) = &self.database {
             let order_position = db.load_index_order_position()?;
@@ -835,6 +857,51 @@ impl Cache {
 
         self.assign_position_ids_to_contingencies();
         Ok(())
+    }
+
+    fn restore_order_lists(&mut self) {
+        let mut orders: Vec<_> = self
+            .orders
+            .values()
+            .map(|order_cell| order_cell.borrow())
+            .filter(|order| order.order_list_id().is_some() && !order.is_spawned())
+            .collect();
+
+        // Comparing lengths first keeps generated sequence 9 ahead of 10
+        orders.sort_by_key(|order| {
+            let client_order_id = order.client_order_id();
+
+            (
+                order.parent_order_id().is_some(),
+                order.ts_init(),
+                client_order_id.as_str().len(),
+                client_order_id,
+            )
+        });
+
+        let mut order_lists: AHashMap<OrderListId, OrderList> = AHashMap::new();
+
+        for order in orders {
+            let Some(order_list_id) = order.order_list_id() else {
+                continue;
+            };
+
+            let order_list = order_lists.entry(order_list_id).or_insert_with(|| {
+                OrderList::new(
+                    order_list_id,
+                    order.instrument_id(),
+                    order.strategy_id(),
+                    Vec::new(),
+                    order.ts_init(),
+                )
+            });
+
+            order_list.client_order_ids.push(order.client_order_id());
+            order_list.ts_init = order_list.ts_init.max(order.ts_init());
+        }
+
+        log::debug!("Restored {} order list(s)", order_lists.len());
+        self.order_lists = order_lists;
     }
 
     fn sanitize_order_position_index(
@@ -1258,7 +1325,8 @@ impl Cache {
 
         let synthetic = database.load_synthetic_sync(instrument_id)?;
         if let Some(synthetic) = &synthetic {
-            self.synthetics.insert(synthetic.id, synthetic.clone());
+            self.synthetics_mut()
+                .insert(synthetic.id, synthetic.clone());
         }
 
         Ok(synthetic)
@@ -1464,29 +1532,27 @@ impl Cache {
 
         // Bars closing together rank in the fallback order above, then mid, then the opposite quote
         // side, then by bar type, so the choice never depends on cache iteration order.
-        let bar_rank = |bar: &Bar| {
-            let bar_price_type = bar.bar_type.spec().price_type;
-            if bar_price_type == price_type {
-                0
-            } else {
-                match bar_price_type {
-                    PriceType::Mark => 1,
-                    PriceType::Last => 2,
-                    PriceType::Mid => 3,
-                    PriceType::Bid | PriceType::Ask => 4,
-                }
-            }
-        };
-
         // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
         let bar_close = || {
             self.bars
                 .iter()
                 .filter(|(bar_type, _)| bar_type.instrument_id() == *instrument_id)
-                .filter_map(|(_, bars)| bars.front())
-                .filter(|bar| fallback_is_valid(&bar.close))
-                .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
-                .map(|bar| bar.close)
+                .filter_map(|(bar_type, bars)| {
+                    let rank = match bar_type.spec().price_type {
+                        PriceType::Index => return None,
+                        bar_price_type if bar_price_type == price_type => 0,
+                        PriceType::Mark => 1,
+                        PriceType::Last => 2,
+                        PriceType::Mid => 3,
+                        PriceType::Bid | PriceType::Ask => 4,
+                    };
+
+                    bars.front()
+                        .filter(|bar| fallback_is_valid(&bar.close))
+                        .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
+                })
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, close)| close)
         };
 
         // Use exit price for mark-to-market: longs exit at bid, shorts exit at ask.
@@ -1898,6 +1964,7 @@ impl Cache {
         self.accounts.clear();
         self.orders.clear();
         self.order_lists.clear();
+        self.orders_algorithm_handed_off.clear();
         self.orders_dispatched.clear();
         self.orders_purged.clear();
         self.positions.clear();
@@ -1913,7 +1980,7 @@ impl Cache {
             self.defi.clear_currencies();
             self.currencies.clear();
             self.instruments.clear();
-            self.synthetics.clear();
+            self.synthetics_mut().clear();
         }
 
         #[cfg(feature = "defi")]
@@ -1995,6 +2062,7 @@ impl Cache {
         log::debug!("Adding `OrderBook` {}", book.instrument_id);
 
         if self.config.save_market_data
+            && self.config.market_data_types.is_none()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2031,10 +2099,6 @@ impl Cache {
     pub fn add_mark_price(&mut self, mark_price: MarkPriceUpdate) -> anyhow::Result<()> {
         log::debug!("Adding `MarkPriceUpdate` for {}", mark_price.instrument_id);
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let mark_prices_deque = self
             .mark_prices
             .entry(mark_price.instrument_id)
@@ -2055,10 +2119,6 @@ impl Cache {
             "Adding `IndexPriceUpdate` for {}",
             index_price.instrument_id
         );
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let index_prices_deque = self
             .index_prices
@@ -2081,10 +2141,6 @@ impl Cache {
             funding_rate.instrument_id
         );
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let funding_rates_deque = self
             .funding_rates
             .entry(funding_rate.instrument_id)
@@ -2105,7 +2161,9 @@ impl Cache {
 
         log::debug!("Adding `FundingRateUpdate`[{}]", funding_rates.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::FundingRateUpdate)
             && let Some(database) = &mut self.database
         {
             for funding_rate in funding_rates {
@@ -2136,10 +2194,6 @@ impl Cache {
     )]
     pub fn add_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentStatus` for {}", status.instrument_id);
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let statuses_deque = self
             .instrument_statuses
@@ -2187,7 +2241,9 @@ impl Cache {
     pub fn add_quote(&mut self, quote: QuoteTick) -> anyhow::Result<()> {
         log::debug!("Adding `QuoteTick` {}", quote.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::QuoteTick)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2216,7 +2272,9 @@ impl Cache {
 
         log::debug!("Adding `QuoteTick`[{}]", quotes.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::QuoteTick)
             && let Some(database) = &mut self.database
         {
             for quote in quotes {
@@ -2248,7 +2306,9 @@ impl Cache {
     pub fn add_trade(&mut self, trade: TradeTick) -> anyhow::Result<()> {
         log::debug!("Adding `TradeTick` {}", trade.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::TradeTick)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2277,7 +2337,9 @@ impl Cache {
 
         log::debug!("Adding `TradeTick`[{}]", trades.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::TradeTick)
             && let Some(database) = &mut self.database
         {
             for trade in trades {
@@ -2312,7 +2374,9 @@ impl Cache {
     pub fn add_bar(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding `Bar` {}", bar.bar_type);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2341,7 +2405,9 @@ impl Cache {
 
         log::debug!("Adding `Bar`[{}]", bars.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             for bar in bars {
@@ -2376,7 +2442,9 @@ impl Cache {
     pub fn add_bar_historical(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding historical `Bar` {}", bar.bar_type);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2418,7 +2486,9 @@ impl Cache {
     pub fn add_greeks(&mut self, greeks: GreeksData) -> anyhow::Result<()> {
         log::debug!("Adding `GreeksData` {}", greeks.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_custom_market_data::<GreeksData>()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2462,7 +2532,9 @@ impl Cache {
 
         log::debug!("Adding `YieldCurve` {}", yield_curve.curve_name);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_custom_market_data::<YieldCurve>()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2614,18 +2686,20 @@ impl Cache {
             )?;
         }
 
-        self.synthetics.insert(synthetic.id, synthetic);
+        if let Some(current) = self.synthetics.get_mut(&synthetic.id)
+            && current.components == synthetic.components
+        {
+            *current = synthetic;
+        } else {
+            self.synthetics_mut().insert(synthetic.id, synthetic);
+        }
+
         Ok(())
     }
 
-    /// The currencies an account state references: its balances, its margins and its base currency.
-    fn state_currencies(state: &AccountState) -> impl Iterator<Item = Currency> + '_ {
-        state
-            .balances
-            .iter()
-            .map(|balance| balance.currency)
-            .chain(state.margins.iter().map(|margin| margin.currency))
-            .chain(state.base_currency)
+    fn synthetics_mut(&mut self) -> &mut AHashMap<InstrumentId, SyntheticInstrument> {
+        self.synthetics_revision += 1;
+        &mut self.synthetics
     }
 
     /// Persists the currencies an account references, so a restart can restore them.
@@ -2639,7 +2713,7 @@ impl Cache {
             return Ok(());
         };
 
-        for currency in Self::state_currencies(&state) {
+        for currency in state.currencies() {
             self.add_currency(currency)?;
         }
 
@@ -2800,10 +2874,6 @@ impl Cache {
                 format_args!("persist order {client_order_id}"),
                 database.add_order(&order.borrow(), client_id),
             )?;
-            // TODO: Implement
-            // if self.config.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())
@@ -2838,6 +2908,10 @@ impl Cache {
         self.index_order_venue_ids(&order, old_order_cell.is_some())?;
         if let Some(old_order_cell) = &old_order_cell {
             self.clear_replaced_order_indexes(old_order_cell, &order, position_id);
+        }
+
+        if !order.is_active_local() {
+            self.orders_algorithm_handed_off.remove(&client_order_id);
         }
 
         self.index.orders.insert(client_order_id);
@@ -3595,14 +3669,6 @@ impl Cache {
                 format_args!("persist position {position_id}"),
                 database.add_position_with_oms(&position_cell.borrow(), oms_type),
             )?;
-            // TODO: Implement position snapshots
-            // if self.snapshot_positions {
-            //     database.snapshot_position_state(
-            //         position,
-            //         position.ts_last,
-            //         self.calculate_unrealized_pnl(&position),
-            //     )?;
-            // }
         }
 
         Ok(())
@@ -3692,7 +3758,7 @@ impl Cache {
         // Retain an account taken out by the caller even if a referenced currency fails validation
         let currencies: Vec<Currency> = account
             .last_event()
-            .map_or_default(|state| Self::state_currencies(&state).collect());
+            .map_or_default(|state| state.currencies().collect());
         self.cache_account_owned(account);
 
         for currency in currencies {
@@ -3735,7 +3801,7 @@ impl Cache {
 
         // The event carries every currency the account references after it, so the account
         // itself is not cloned on this path.
-        for currency in Self::state_currencies(event) {
+        for currency in event.currencies() {
             self.add_currency(currency)?;
         }
 
@@ -3984,6 +4050,7 @@ impl Cache {
             self.index.orders_active_local.insert(client_order_id);
         } else {
             self.index.orders_active_local.remove(&client_order_id);
+            self.orders_algorithm_handed_off.remove(&client_order_id);
         }
 
         // Update in-flight state
@@ -4037,10 +4104,6 @@ impl Cache {
                 format_args!("persist order {}", order.client_order_id()),
                 database.update_order_from_state(order),
             )?;
-            // TODO: Implement order snapshots
-            // if self.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())
@@ -4093,10 +4156,6 @@ impl Cache {
                 format_args!("persist position {}", position.id),
                 database.update_position(position),
             )?;
-            // TODO: Implement order snapshots
-            // if self.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
         }
 
         Ok(())
@@ -5643,6 +5702,19 @@ impl Cache {
         }
     }
 
+    /// Records an order's handoff from its execution algorithm to risk.
+    ///
+    /// The process-local record protects the cached order while its status is active locally.
+    pub fn mark_order_algorithm_handoff(&mut self, client_order_id: ClientOrderId) {
+        self.orders_algorithm_handed_off.insert(client_order_id);
+    }
+
+    /// Returns whether an execution algorithm handed the order to risk.
+    #[must_use]
+    pub fn is_order_algorithm_handed_off(&self, client_order_id: &ClientOrderId) -> bool {
+        self.orders_algorithm_handed_off.contains(client_order_id)
+    }
+
     /// Records execution client handoffs until their first status transitions.
     ///
     /// Records are process-local and may refer to uncached external orders.
@@ -6954,6 +7026,8 @@ impl Cache {
     /// otherwise `p`, rounded half-even if necessary. The fallback applies when the precision
     /// limit or raw range rules out `p + 1`, and when `p` is the maximum float precision (16),
     /// so a midpoint of a float-convertible quote stays float-convertible.
+    ///
+    /// For `Index`, returns the most recently added index price update's value, or `None` if absent.
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
         match price_type {
@@ -7007,7 +7081,49 @@ impl Cache {
             }),
             PriceType::Last => self.trade(instrument_id).map(|trade| trade.price),
             PriceType::Mark => self.mark_price(instrument_id).map(|mark| mark.value),
+            PriceType::Index => self.index_price(instrument_id).map(|index| index.value),
         }
+    }
+
+    /// Returns the reference price for a market order.
+    ///
+    /// Uses the ask for a buy or bid for a sell, then the last trade, then the latest
+    /// external bar close for the order side or last price.
+    #[must_use]
+    pub fn market_order_price(
+        &self,
+        instrument_id: &InstrumentId,
+        order_side: OrderSide,
+    ) -> Option<Price> {
+        let price_type = match order_side {
+            OrderSide::Buy => PriceType::Ask,
+            OrderSide::Sell => PriceType::Bid,
+        };
+
+        if let Some(price) = self.price(instrument_id, price_type) {
+            return Some(price);
+        }
+
+        if let Some(price) = self.price(instrument_id, PriceType::Last) {
+            return Some(price);
+        }
+
+        let bar_price = |price_type| {
+            self.bar_types(
+                Some(instrument_id),
+                Some(&price_type),
+                AggregationSource::External,
+            )
+            .into_iter()
+            .filter_map(|bar_type| {
+                self.bar(bar_type)
+                    .map(|bar| (bar.ts_init, *bar_type, bar.close))
+            })
+            .max_by_key(|(ts_init, bar_type, _)| (*ts_init, *bar_type))
+            .map(|(_, _, price)| price)
+        };
+
+        bar_price(price_type).or_else(|| bar_price(PriceType::Last))
     }
 
     /// Returns cached quotes for the `instrument_id` in reverse insertion order.
@@ -7849,6 +7965,14 @@ impl Cache {
         self.synthetics.keys().collect()
     }
 
+    /// Returns the revision used to refresh synthetic component routing.
+    ///
+    /// Replacing a definition with the same components preserves the revision.
+    #[must_use]
+    pub const fn synthetics_revision(&self) -> u64 {
+        self.synthetics_revision
+    }
+
     /// Returns references to all synthetic instruments contained in the cache.
     #[must_use]
     pub fn synthetics(&self) -> Vec<&SyntheticInstrument> {
@@ -8022,7 +8146,7 @@ impl Cache {
         };
 
         let own_book_order = order.to_own_book_order();
-        if order.is_closed() {
+        if order.is_closed() || own_book_order.size.is_zero() {
             if let Err(e) = own_book.delete(own_book_order) {
                 log::debug!(
                     "Failed to delete order {} from own book: {e}",

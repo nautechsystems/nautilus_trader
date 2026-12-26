@@ -869,8 +869,7 @@ mod tests {
     use nautilus_serialization::arrow::{ArrowSchemaProvider, EncodeToRecordBatch};
     use nautilus_testkit::common::{
         get_tardis_binance_snapshot5_path, get_tardis_binance_snapshot25_path,
-        get_tardis_bitmex_trades_path, get_tardis_deribit_book_l2_path,
-        get_tardis_huobi_quotes_path,
+        get_tardis_deribit_book_l2_path, get_tardis_huobi_quotes_path,
     };
     #[cfg(feature = "arrow")]
     use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
@@ -1192,25 +1191,42 @@ deribit,BTC-9JUN20-9875-P,1591574399413000,1591574400196008,put,9875,15916896000
     #[rstest]
     #[case(Some(1), Some(0))] // Explicit precisions
     #[case(None, None)] // Inferred precisions
-    pub fn test_read_trades(
+    pub fn test_load_trades_from_local_file(
         #[case] price_precision: Option<u8>,
         #[case] size_precision: Option<u8>,
     ) {
-        let filepath = get_tardis_bitmex_trades_path();
+        let filepath = get_test_data_path("csv/trades_1.csv");
         let trades =
             load_trades(filepath, price_precision, size_precision, None, Some(100)).unwrap();
 
-        assert_eq!(trades.len(), 10);
-        assert_eq!(trades[0].instrument_id, InstrumentId::from("XBTUSD.BITMEX"));
-        assert_eq!(trades[0].price, Price::from("8531.5"));
-        assert_eq!(trades[0].size, Quantity::from("2152"));
-        assert_eq!(trades[0].aggressor_side, AggressorSide::Sell);
-        assert_eq!(
-            trades[0].trade_id,
-            TradeId::new("ccc3c1fa-212c-e8b0-1706-9b9c4f3d5ecf")
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+
+        let first = TradeTick::new(
+            instrument_id,
+            Price::from("6433.0"),
+            Quantity::from(20),
+            AggressorSide::Buy,
+            TradeId::new("70745472"),
+            UnixNanos::from(1_585_699_231_005_000_000),
+            UnixNanos::from(1_585_699_231_021_094_000),
         );
-        assert_eq!(trades[0].ts_event, 1_583_020_803_145_000_000);
-        assert_eq!(trades[0].ts_init, 1_583_020_803_307_160_000);
+
+        let last = TradeTick::new(
+            instrument_id,
+            Price::from("6434.0"),
+            Quantity::from(250),
+            AggressorSide::Sell,
+            TradeId::new("70745486"),
+            UnixNanos::from(1_585_699_244_361_000_000),
+            UnixNanos::from(1_585_699_244_376_785_000),
+        );
+
+        assert_eq!(trades.len(), 10);
+        assert_eq!(trades[0], first);
+        assert_eq!(trades[0].price.precision, 1);
+        assert_eq!(trades[0].size.precision, 0);
+        assert_eq!(trades[1].price, Price::from("6433.5"));
+        assert_eq!(trades[9], last);
     }
 
     #[rstest]
@@ -1270,15 +1286,6 @@ binance,BTCUSDT,1640995203000000,1640995203100000,trade4,sell,49999.123,3.0";
         assert_eq!(trades[2].trade_id, TradeId::new("trade4"));
 
         std::fs::remove_file(&temp_file).ok();
-    }
-
-    #[rstest]
-    pub fn test_load_trades_from_local_file() {
-        let filepath = get_test_data_path("csv/trades_1.csv");
-        let trades = load_trades(filepath, Some(1), Some(0), None, None).unwrap();
-        assert_eq!(trades.len(), 2);
-        assert_eq!(trades[0].price, Price::from("8531.5"));
-        assert_eq!(trades[1].size, Quantity::from("1000"));
     }
 
     #[rstest]

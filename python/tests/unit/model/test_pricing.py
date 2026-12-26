@@ -21,8 +21,10 @@ from collections.abc import Callable
 
 import pytest
 
+from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import BlackScholesGreeksResult
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OptionChainLegSource
 from nautilus_trader.model import OptionChainSlice
 from nautilus_trader.model import OptionGreeks
 from nautilus_trader.model import OptionSeriesId
@@ -31,6 +33,8 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrikeRange
+from nautilus_trader.model import TradeId
+from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
 from nautilus_trader.model import black_scholes_greeks
 from nautilus_trader.model import imply_vol
@@ -154,8 +158,46 @@ def test_option_greeks_and_strike_data_properties() -> None:
     assert greeks.underlying_price == pytest.approx(50_000.0)
     assert greeks.open_interest == pytest.approx(42.0)
     assert strike.quote == quote
+    assert strike.trade is None
     assert strike.greeks.instrument_id == instrument_id
     assert strike.greeks.mark_iv == pytest.approx(0.6)
+
+
+def test_option_chain_leg_source_enum() -> None:
+    """
+    Parse leg sources using the standard case-insensitive enum conventions.
+    """
+    source = OptionChainLegSource.from_str("quotes_and_trades")
+
+    assert source == OptionChainLegSource.QUOTES_AND_TRADES
+    assert str(source) == "QUOTES_AND_TRADES"
+    assert source.name == "QUOTES_AND_TRADES"
+    assert list(OptionChainLegSource.variants()) == [
+        OptionChainLegSource.QUOTES,
+        OptionChainLegSource.TRADES,
+        OptionChainLegSource.QUOTES_AND_TRADES,
+    ]
+
+
+def test_option_strike_data_with_trade_only() -> None:
+    """
+    Expose the trade and leave the quote and Greeks empty.
+    """
+    trade = TradeTick(
+        instrument_id=InstrumentId.from_str("BTC-20240329-50000-C.DERIBIT"),
+        price=Price.from_str("118.625"),
+        size=Quantity.from_str("3.2"),
+        aggressor_side=AggressorSide.BUY,
+        trade_id=TradeId("fill-12"),
+        ts_event=19,
+        ts_init=21,
+    )
+
+    strike = OptionStrikeData(trade=trade)
+
+    assert strike.trade == trade
+    assert strike.quote is None
+    assert strike.greeks is None
 
 
 def test_option_chain_slice_empty_state_and_lookups() -> None:

@@ -100,6 +100,13 @@ impl InstrumentId {
         Self { symbol, venue }
     }
 
+    // Ustr pointers can differ across FFI boundaries even for identical identifiers.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self == other
+            || (self.symbol.as_str() == other.symbol.as_str()
+                && self.venue.as_str() == other.venue.as_str())
+    }
+
     #[must_use]
     pub fn is_synthetic(&self) -> bool {
         self.venue.is_synthetic()

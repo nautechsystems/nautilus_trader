@@ -91,7 +91,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
-    reports::{FillReport, OrderStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
@@ -145,6 +145,7 @@ fn test_emitter() -> (
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
 ) {
     let clock = get_atomic_clock_realtime();
+
     let mut emitter = ExecutionEventEmitter::new(
         clock,
         TraderId::from("TESTER-001"),
@@ -152,6 +153,7 @@ fn test_emitter() -> (
         AccountType::Margin,
         None,
     );
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     emitter.set_sender(tx);
     (emitter, rx)
@@ -220,9 +222,11 @@ fn load_order_messages(fixture: &str) -> (OKXWebSocketArg, Vec<OKXOrderMsg>) {
         .join(fixture);
     let content = std::fs::read_to_string(path).unwrap();
     let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
     let OKXWsFrame::Data { arg, data } = frame else {
         panic!("Expected private order data frame");
     };
+
     let order_msgs = serde_json::from_value(data).unwrap();
     (arg, order_msgs)
 }
@@ -303,6 +307,7 @@ fn drain_events(
     while let Ok(e) = rx.try_recv() {
         events.push(e);
     }
+
     events
 }
 
@@ -631,6 +636,7 @@ async fn test_local_modify_validation_failure_emits_order_modify_denied() {
 
     let client_order_id = ClientOrderId::new("OLOCALMODIFYREJECT1");
     let order = cache_limit_order(&cache, client_order_id);
+
     let cmd = ModifyOrder::new(
         TraderId::from("TESTER-001"),
         Some(*OKX_CLIENT_ID),
@@ -767,6 +773,7 @@ fn state_with_order_identity(
             order_type: OrderType::Limit,
         },
     );
+
     state
 }
 
@@ -1072,6 +1079,7 @@ fn test_dispatch_spread_order_accept_then_cancel() {
 
     let accepted = drain_events(&mut rx);
     assert_eq!(accepted.len(), 1);
+
     match &accepted[0] {
         ExecutionEvent::Order(OrderEventAny::Accepted(event)) => {
             assert_eq!(event.client_order_id, cid);
@@ -1095,6 +1103,7 @@ fn test_dispatch_spread_order_accept_then_cancel() {
 
     let canceled = drain_events(&mut rx);
     assert_eq!(canceled.len(), 1);
+
     match &canceled[0] {
         ExecutionEvent::Order(OrderEventAny::Canceled(event)) => {
             assert_eq!(event.client_order_id, cid);
@@ -1132,6 +1141,7 @@ fn test_dispatch_spread_order_cancel_synthesizes_accepted() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 2);
+
     match (&events[0], &events[1]) {
         (
             ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
@@ -1193,6 +1203,7 @@ fn test_dispatch_spread_order_live_update_emits_updated() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match &events[0] {
         ExecutionEvent::Order(OrderEventAny::Updated(event)) => {
             assert_eq!(event.client_order_id, cid);
@@ -1242,7 +1253,10 @@ fn test_dispatch_spread_order_fill_fails_closed_without_fee() {
     );
     assert!(state.order_identities.get(&cid).is_some());
     assert!(!state.contains_filled(&cid));
-    assert!(!state.check_and_insert_trade(TradeId::new("TSPRD001")));
+    assert!(!state.check_and_insert_trade(
+        InstrumentId::from("BCH-USDT_BCH-USDT-SWAP.OKX"),
+        TradeId::new("TSPRD001")
+    ));
 
     dispatch_spread_message(
         fill,
@@ -1300,6 +1314,7 @@ fn test_dispatch_tracked_algo_child_fill_with_empty_client_order_id(#[case] send
             order_type: OrderType::StopLimit,
         },
     );
+
     state.insert_accepted(client_order_id, VenueOrderId::new("2497956918703120500"));
     state.insert_triggered(client_order_id);
 
@@ -1371,6 +1386,7 @@ fn test_dispatch_tracked_algo_child_fill_with_empty_client_order_id(#[case] send
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), if send_live { 1 } else { 2 });
     let filled_index = usize::from(!send_live);
+
     if !send_live {
         assert_venue_order_id_update(&events[0]);
     }
@@ -1395,6 +1411,7 @@ fn test_dispatch_tracked_algo_child_fill_with_empty_client_order_id(#[case] send
         }
         other => panic!("Expected tracked OrderFilled, was {other:?}"),
     }
+
     assert!(state.order_identities.get(&client_order_id).is_none());
     assert!(state.contains_filled(&client_order_id));
     assert!(state.contains_terminal(&client_order_id));
@@ -1492,6 +1509,7 @@ fn test_dispatch_untracked_algo_child_fill_with_empty_client_order_id_as_report(
         }
         other => panic!("Expected untracked child order with fills, was {other:?}"),
     }
+
     assert!(state.order_identities.is_empty());
     assert!(state.contains_filled(&client_order_id));
     assert_eq!(
@@ -1634,6 +1652,114 @@ fn test_dispatch_venue_initiated_order_fill_as_report(#[case] case: VenueFillCas
 }
 
 #[rstest]
+#[case::tracked(true)]
+#[case::untracked(false)]
+fn test_dispatch_order_fills_with_shared_trade_id_across_instruments(#[case] tracked: bool) {
+    // OKX scopes trade IDs per instrument, see #6009
+    let trade_id = TradeId::new("100003");
+    let btc_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let eth_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
+    let client_order_id = ClientOrderId::new("OSHAREDTRADEID001");
+    let (_, mut btc_msgs) = load_order_messages("ws_orders_liquidation.json");
+    let (_, mut eth_msgs) = load_order_messages("ws_orders_adl.json");
+    btc_msgs[0].trade_id = trade_id.to_string();
+    eth_msgs[0].trade_id = trade_id.to_string();
+
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::default();
+
+    if tracked {
+        eth_msgs[0].cl_ord_id = client_order_id.to_string();
+        state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                client_order_id,
+                instrument_id: eth_id,
+                strategy_id: StrategyId::from("STRATEGY-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Market,
+            },
+        );
+
+        state.insert_accepted(client_order_id, VenueOrderId::new("2497956918703121000"));
+    }
+
+    let instruments = AtomicMap::new();
+    for (instrument_id, raw_symbol) in [(btc_id, "BTC-USDT-SWAP"), (eth_id, "ETH-USDT-SWAP")] {
+        instruments.insert(
+            Ustr::from(raw_symbol),
+            order_instrument(OKXInstrumentType::Swap, instrument_id, raw_symbol),
+        );
+    }
+
+    // Fresh parser caches per delivery leave the trade ID as the only replay guard
+    let dispatch = |msgs: &[OKXOrderMsg]| {
+        dispatch_ws_message(
+            OKXWsMessage::Orders(msgs.to_vec()),
+            &emitter,
+            &state,
+            AccountId::from("OKX-001"),
+            AccountType::Margin,
+            &instruments,
+            &mut FeeCache::new(),
+            &mut FilledQtyCache::new(),
+            &mut AHashMap::new(),
+            get_atomic_clock_realtime(),
+        );
+    };
+
+    dispatch(&btc_msgs);
+    dispatch(&eth_msgs);
+    let events = drain_events(&mut rx);
+
+    dispatch(&btc_msgs);
+    dispatch(&eth_msgs);
+    let replay_events = drain_events(&mut rx);
+
+    let fills: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => (
+                Some(fill.client_order_id),
+                fill.instrument_id,
+                fill.trade_id,
+                fill.last_qty,
+            ),
+            ExecutionEvent::Report(CommonExecutionReport::OrderWithFills(_, fills)) => {
+                assert_eq!(fills.len(), 1);
+                let fill = &fills[0];
+
+                (
+                    fill.client_order_id,
+                    fill.instrument_id,
+                    fill.trade_id,
+                    fill.last_qty,
+                )
+            }
+            other => panic!("Expected fill, was {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (None, btc_id, trade_id, Quantity::from("0.500")),
+            (
+                tracked.then_some(client_order_id),
+                eth_id,
+                trade_id,
+                Quantity::from("0.300")
+            ),
+        ]
+    );
+    assert_eq!(
+        matches!(events[1], ExecutionEvent::Order(OrderEventAny::Filled(_))),
+        tracked
+    );
+    assert!(replay_events.is_empty(), "was {replay_events:?}");
+}
+
+#[rstest]
 fn test_dispatch_positions_channel_emits_position_report() {
     let content = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1642,9 +1768,11 @@ fn test_dispatch_positions_channel_emits_position_report() {
     )
     .unwrap();
     let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
     let OKXWsFrame::Data { arg, data } = frame else {
         panic!("Expected data frame");
     };
+
     assert_eq!(arg.channel, OKXWsChannel::Positions);
 
     let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
@@ -1674,6 +1802,7 @@ fn test_dispatch_positions_channel_emits_position_report() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match &events[0] {
         ExecutionEvent::Report(CommonExecutionReport::Position(report)) => {
             assert_eq!(report.account_id, AccountId::from("OKX-001"));
@@ -1698,9 +1827,11 @@ fn test_dispatch_liquidation_warning_logs_only() {
     )
     .unwrap();
     let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
     let OKXWsFrame::Data { arg, data } = frame else {
         panic!("Expected data frame");
     };
+
     assert_eq!(arg.channel, OKXWsChannel::LiquidationWarning);
 
     let warnings: Vec<OKXLiquidationWarningMsg> = serde_json::from_value(data).unwrap();
@@ -1765,9 +1896,11 @@ fn test_dispatch_tracked_post_only_cancel_from_fixture(
         .join(fixture);
     let content = std::fs::read_to_string(path).unwrap();
     let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
     let OKXWsFrame::Data { arg, data } = frame else {
         panic!("Expected private order data frame");
     };
+
     assert_eq!(arg.channel, OKXWsChannel::Orders);
     assert_eq!(arg.inst_type, Some(expected_instrument_type));
 
@@ -1819,6 +1952,7 @@ fn test_dispatch_tracked_post_only_cancel_from_fixture(
 
     let untracked_events = drain_events(&mut untracked_rx);
     assert_eq!(untracked_events.len(), 1);
+
     match &untracked_events[0] {
         ExecutionEvent::Report(CommonExecutionReport::Order(report)) => {
             assert_eq!(report.account_id, AccountId::from("OKX-001"));
@@ -1872,6 +2006,7 @@ fn test_dispatch_tracked_post_only_cancel_from_fixture(
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match events[0] {
         ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) => {
             assert_eq!(rejected.trader_id, TraderId::from("TESTER-001"));
@@ -1922,9 +2057,11 @@ fn test_dispatch_rpi_canceled_first_emits_rejection_without_acceptance() {
         .join("ws_orders_rpi_canceled_first.json");
     let content = std::fs::read_to_string(path).unwrap();
     let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
     let OKXWsFrame::Data { arg, data } = frame else {
         panic!("Expected private RPI order data frame");
     };
+
     let order_msgs: Vec<OKXOrderMsg> = serde_json::from_value(data).unwrap();
     let message = &order_msgs[0];
     let client_order_id = ClientOrderId::new("ORPICANCEL001");
@@ -1970,6 +2107,7 @@ fn test_dispatch_rpi_canceled_first_emits_rejection_without_acceptance() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match &events[0] {
         ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) => {
             assert_eq!(rejected.trader_id, TraderId::from("TESTER-001"));
@@ -1986,6 +2124,7 @@ fn test_dispatch_rpi_canceled_first_emits_rejection_without_acceptance() {
         }
         other => panic!("Expected one OrderRejected, was {other:?}"),
     }
+
     assert!(!events.iter().any(|event| matches!(
         event,
         ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_))
@@ -2048,6 +2187,7 @@ fn test_dispatch_spread_post_only_cancel_emits_rejected() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match &events[0] {
         ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
             assert_eq!(event.client_order_id, cid);
@@ -2080,6 +2220,7 @@ fn test_dispatch_untracked_spread_order_emits_status_report() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
+
     match &events[0] {
         ExecutionEvent::Report(CommonExecutionReport::Order(report)) => {
             assert_eq!(report.client_order_id, Some(cid));
@@ -2138,11 +2279,12 @@ fn make_fill_report_with_trade_id(cid: &str, trade_id: &str) -> FillReport {
 #[rstest]
 fn test_trade_dedup_state_sequence() {
     let state = WsDispatchState::default();
+    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
     let trade_id = TradeId::new("t-100");
 
-    assert!(!state.check_and_insert_trade(trade_id));
-    assert!(state.check_and_insert_trade(trade_id));
-    assert!(!state.check_and_insert_trade(TradeId::new("t-200")));
+    assert!(!state.check_and_insert_trade(instrument_id, trade_id));
+    assert!(state.check_and_insert_trade(instrument_id, trade_id));
+    assert!(!state.check_and_insert_trade(instrument_id, TradeId::new("t-200")));
 }
 
 #[rstest]
@@ -2239,7 +2381,6 @@ async fn test_algo_cancel_rejection_preserves_other_command(#[case] reverse: boo
     .unwrap();
 
     let mut causes = [UUID4::new(), UUID4::new()];
-
     for cause in causes {
         let mut pending = OrderPendingCancelSpec::builder()
             .trader_id(TraderId::from("TESTER-001"))
@@ -2393,6 +2534,7 @@ async fn test_cancel_algo_order_venue_rejection_emits_order_cancel_rejected() {
                 Json(load_test_data("http_cancel_algo_order_rejected.json")).into_response()
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -2400,6 +2542,7 @@ async fn test_cancel_algo_order_venue_rejection_emits_order_cancel_rejected() {
             .await
             .unwrap();
     });
+
     let base_url = format!("http://{addr}");
     let (mut client, mut rx, cache) = create_test_execution_client(&base_url);
     client.start().unwrap();
@@ -2414,6 +2557,7 @@ async fn test_cancel_algo_order_venue_rejection_emits_order_cancel_rejected() {
         .borrow_mut()
         .add_order(order.clone(), None, Some(*OKX_CLIENT_ID), false)
         .unwrap();
+
     let cmd = CancelOrder {
         trader_id,
         client_id: Some(*OKX_CLIENT_ID),
@@ -2588,6 +2732,7 @@ async fn test_trade_dedup_concurrent_inserts_only_one_wins() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let state = Arc::new(WsDispatchState::default());
+    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
     let trade_id = TradeId::new("t-race");
     let new_count = Arc::new(AtomicUsize::new(0));
 
@@ -2598,7 +2743,7 @@ async fn test_trade_dedup_concurrent_inserts_only_one_wins() {
         let counter = Arc::clone(&new_count);
 
         handles.push(tokio::spawn(async move {
-            if !state.check_and_insert_trade(trade_id) {
+            if !state.check_and_insert_trade(instrument_id, trade_id) {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
         }));
@@ -2621,12 +2766,14 @@ async fn test_dispatch_fill_reports_claim_trade_id_across_tasks() {
     let (emitter, mut rx) = test_emitter();
     let state = Arc::new(WsDispatchState::default());
     let fill = make_fill_report_with_trade_id("O-001", "t-race-dispatch");
+    let (instrument_id, trade_id) = (fill.instrument_id, fill.trade_id);
     let mut handles = Vec::new();
 
     for _ in 0..8 {
         let emitter = emitter.clone();
         let state = Arc::clone(&state);
         let fill = fill.clone();
+
         handles.push(tokio::spawn(async move {
             dispatch_execution_reports(vec![ExecutionReport::Fill(fill)], &emitter, &state);
         }));
@@ -2635,10 +2782,11 @@ async fn test_dispatch_fill_reports_claim_trade_id_across_tasks() {
     for handle in handles {
         handle.await.unwrap();
     }
+
     let events = drain_events(&mut rx);
 
     assert_eq!(events.len(), 1, "exactly one fill should be emitted");
-    assert!(state.contains_trade(&TradeId::new("t-race-dispatch")));
+    assert!(state.contains_trade(instrument_id, trade_id));
 }
 
 fn load_test_data(filename: &str) -> serde_json::Value {
@@ -2670,6 +2818,7 @@ fn regular_order_detail_response(params: &HashMap<String, String>) -> serde_json
         .or_else(|| params.get("ordId"))
         .map(String::as_str)
         .expect("expected clOrdId or ordId query parameter");
+
     let (algo_client_order_id, client_order_id, venue_order_id, order_type, state, price) =
         match query_id {
             "regular-venue-id" => (
@@ -2742,6 +2891,7 @@ fn regular_order_detail_response(params: &HashMap<String, String>) -> serde_json
             "external-venue-id" => ("", "", "external-venue-id", "limit", "live", "2000.00"),
             other => panic!("unexpected regular order detail query: {other}"),
         };
+
     let is_filled = state == "filled";
 
     order["accFillSz"] = json!(if is_filled { "1" } else { "0" });
@@ -2836,6 +2986,7 @@ struct QueryOrderRouteState {
 async fn start_exec_query_order_test_server(state: Arc<QueryOrderRouteState>) -> SocketAddr {
     let regular_state = Arc::clone(&state);
     let algo_state = state;
+
     let router = create_exec_test_router()
         .route(
             "/api/v5/public/instruments",
@@ -2849,6 +3000,7 @@ async fn start_exec_query_order_test_server(state: Arc<QueryOrderRouteState>) ->
             "/api/v5/trade/order",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&regular_state);
+
                 async move {
                     let query_id = params
                         .get("clOrdId")
@@ -2881,6 +3033,7 @@ async fn start_exec_query_order_test_server(state: Arc<QueryOrderRouteState>) ->
             "/api/v5/trade/order-algo",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&algo_state);
+
                 async move {
                     let query_id = params
                         .get("algoClOrdId")
@@ -2894,9 +3047,9 @@ async fn start_exec_query_order_test_server(state: Arc<QueryOrderRouteState>) ->
                 }
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -2915,6 +3068,7 @@ async fn create_query_order_test_client() -> (
     let state = Arc::new(QueryOrderRouteState::default());
     let addr = start_exec_query_order_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, mut rx, cache) =
         create_test_execution_client_configured(&base_url, |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -3041,6 +3195,7 @@ async fn handle_exec_ws_socket(mut socket: WebSocket, path: String, state: Arc<W
             break;
         }
     }
+
     state.closed.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -3081,6 +3236,7 @@ async fn start_exec_session_failure_server() -> (SocketAddr, Arc<WsTeardownState
             .await
             .unwrap();
     });
+
     (addr, ws_state)
 }
 
@@ -3095,6 +3251,7 @@ struct ReportRouteState {
     regular_pending_response: Option<serde_json::Value>,
     balance_response: Option<serde_json::Value>,
     position_response: Option<serde_json::Value>,
+    position_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_detail_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_pending_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_history_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -3111,7 +3268,6 @@ async fn start_exec_test_server() -> SocketAddr {
     let router = create_exec_test_router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -3137,7 +3293,6 @@ async fn start_exec_report_test_server(state: Arc<ReportRouteState>) -> SocketAd
     let router = create_exec_report_test_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -3195,6 +3350,7 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             "/api/v5/trade/orders-pending",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&regular_pending_state);
+
                 async move {
                     let is_swap = params.get("instType").is_some_and(|value| value == "SWAP");
                     let is_spot = params.get("instType").is_some_and(|value| value == "SPOT");
@@ -3221,6 +3377,7 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             "/api/v5/trade/orders-history",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&regular_history_state);
+
                 async move {
                     let is_spot = params.get("instType").is_some_and(|value| value == "SPOT");
                     let is_swap = params.get("instType").is_some_and(|value| value == "SWAP");
@@ -3261,6 +3418,7 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             "/api/v5/trade/orders-algo-history",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&algo_history_state);
+
                 async move {
                     let returns_parent =
                         params.get("instType").is_some_and(|value| value == "SPOT")
@@ -3325,6 +3483,7 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             "/api/v5/trade/fills",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&regular_fill_state);
+
                 async move {
                     let is_spot = params.get("instType").is_some_and(|value| value == "SPOT");
                     state.regular_fill_queries.lock().await.push(params);
@@ -3365,9 +3524,10 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
         )
         .route(
             "/api/v5/account/positions",
-            get(move || {
+            get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&position_state);
                 async move {
+                    state.position_queries.lock().await.push(params);
                     Json(
                         state
                             .position_response
@@ -3382,6 +3542,7 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             "/api/v5/account/balance",
             get(move || {
                 let state = Arc::clone(&balance_state);
+
                 async move {
                     Json(
                         state
@@ -3429,6 +3590,7 @@ fn create_test_execution_client_configured(
         api_passphrase: Some("test_passphrase".into()),
         ..Default::default()
     };
+
     configure(&mut config);
 
     let core = ExecutionClientCore::new(
@@ -3543,6 +3705,7 @@ fn add_open_spot_position(client: &mut OKXExecutionClient, cache: &Rc<RefCell<Ca
         UnixNanos::default(),
         None,
     );
+
     cache
         .borrow_mut()
         .add_account(AccountAny::Margin(MarginAccount::new(account_state, true)))
@@ -3752,6 +3915,7 @@ async fn test_generate_position_status_reports_with_spot_position_reports(
         None,
         None,
     );
+
     let reports = client
         .generate_position_status_reports(&command)
         .await
@@ -3926,11 +4090,13 @@ async fn test_margin_only_restart_recovers_spot_order_status_reports() {
     let state = Arc::new(ReportRouteState::default());
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Margin];
         config.margin_mode = Some(OKXMarginMode::Cross);
         config.use_spot_margin = true;
     });
+
     client.on_instrument(make_margin_spot_report_instrument());
 
     let cmd = GenerateOrderStatusReports::new(
@@ -3974,11 +4140,13 @@ async fn test_margin_only_restart_recovers_spot_fill_reports() {
     let state = Arc::new(ReportRouteState::default());
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Margin];
         config.margin_mode = Some(OKXMarginMode::Cross);
         config.use_spot_margin = true;
     });
+
     client.on_instrument(make_margin_spot_report_instrument());
 
     let cmd = GenerateFillReports::new(
@@ -4066,6 +4234,7 @@ async fn test_query_order_routes_cached_regular_pretrigger_algo_and_unknown_orde
             )
         })
         .collect();
+
     assert!(
         unexpected_reports.is_empty(),
         "query_order emitted duplicate reports: {unexpected_reports:?}"
@@ -4430,6 +4599,7 @@ async fn test_generate_order_status_reports_honors_open_only(
 
     let mut reports = if worker {
         let task = client.generate_order_status_reports_task(&cmd).unwrap();
+
         nautilus_common::live::get_runtime()
             .spawn(task.collection)
             .await
@@ -4443,7 +4613,6 @@ async fn test_generate_order_status_reports_honors_open_only(
     let pending_queries = state.regular_order_pending_queries.lock().await;
     let history_queries = state.regular_order_history_queries.lock().await;
     let mut expected_query = HashMap::from([("instType".to_string(), "SWAP".to_string())]);
-
     if instrument_id.is_some() {
         expected_query.insert("instId".to_string(), "BTC-USDT-SWAP".to_string());
     }
@@ -4501,6 +4670,7 @@ async fn test_generate_order_status_reports_honors_open_only(
             historical.ts_init,
             Some(historical.report_id),
         );
+
         expected_historical.avg_px = Some(dec!(103698.9));
         expected_historical.venue_position_id = Some(PositionId::from("BTC-USDT-SWAP.OKX-LONG"));
         assert_eq!(historical, &expected_historical);
@@ -4624,7 +4794,6 @@ async fn test_generate_open_order_reports_recovers_triggered_child(
         .with_price(Price::from("1901.25"));
 
         expected.reduce_only = true;
-
         if triggered {
             expected.trigger_price = Some(Price::from("1887.00"));
             expected.trigger_type = Some(TriggerType::MarkPrice);
@@ -4745,10 +4914,12 @@ async fn test_generate_order_status_reports_includes_spreads_when_enabled(
     let state = Arc::new(ReportRouteState::default());
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
         config.load_spreads = true;
     });
+
     client.on_instrument(make_report_spread_instrument());
 
     let cmd = GenerateOrderStatusReports::new(
@@ -4836,10 +5007,12 @@ async fn test_generate_fill_reports_includes_spreads_when_enabled(
     let state = Arc::new(ReportRouteState::default());
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
         config.load_spreads = true;
     });
+
     client.on_instrument(make_report_spread_instrument());
 
     let cmd = GenerateFillReports::new(
@@ -4855,6 +5028,7 @@ async fn test_generate_fill_reports_includes_spreads_when_enabled(
 
     let reports = if worker {
         let task = client.generate_fill_reports_task(&cmd).unwrap();
+
         nautilus_common::live::get_runtime()
             .spawn(task.collection)
             .await
@@ -5093,6 +5267,7 @@ fn collect_order_denied_events(events: Vec<ExecutionEvent>) -> HashMap<ClientOrd
             by_cid.insert(denied.client_order_id, denied.reason.to_string());
         }
     }
+
     by_cid
 }
 
@@ -5219,6 +5394,7 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
 
     let trader_id = TraderId::from("TESTER-001");
     let strategy_id = StrategyId::from("STRATEGY-001");
+
     let ids = [
         ClientOrderId::from("OLISTVALID001"),
         ClientOrderId::from("OLISTINVALID002"),
@@ -5361,6 +5537,7 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
 
     let trader_id = TraderId::from("TESTER-001");
     let strategy_id = StrategyId::from("STRATEGY-001");
+
     let ids = [
         ClientOrderId::from("OPRICEINVALID"),
         ClientOrderId::from("OPRICEVALID"),
@@ -5397,6 +5574,7 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
             ids.to_vec(),
             UnixNanos::default(),
         );
+
         let params = Params::new([("px_usd".to_string(), json!(100.5))].into());
         client
             .submit_order_list(SubmitOrderList::new(
@@ -5706,9 +5884,11 @@ async fn test_submit_spread_order_denies_reduce_only() {
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1, "events: {events:?}");
+
     let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = &events[0] else {
         panic!("Expected OrderDenied, was {:?}", events[0]);
     };
+
     assert_eq!(denied.client_order_id, client_order_id);
     assert_eq!(denied.reason, "UNSUPPORTED_REDUCE_ONLY");
 }
@@ -5763,9 +5943,11 @@ async fn test_submit_spot_order_denies_reduce_only(
 
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1, "events: {events:?}");
+
     let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = &events[0] else {
         panic!("Expected OrderDenied, was {:?}", events[0]);
     };
+
     assert_eq!(denied.client_order_id, client_order_id);
     assert_eq!(denied.reason, "UNSUPPORTED_REDUCE_ONLY");
 }
@@ -5840,7 +6022,6 @@ async fn test_submit_order_list_denies_every_leg_when_any_clord_id_invalid() {
     let order_a = build_test_limit_order(instrument_id, cid_valid_a);
     let order_invalid = build_test_limit_order(instrument_id, cid_invalid);
     let order_b = build_test_limit_order(instrument_id, cid_valid_b);
-
     for order in [&order_a, &order_invalid, &order_b] {
         cache
             .borrow_mut()
@@ -5855,11 +6036,13 @@ async fn test_submit_order_list_denies_every_leg_when_any_clord_id_invalid() {
         vec![cid_valid_a, cid_invalid, cid_valid_b],
         UnixNanos::default(),
     );
+
     let order_inits = vec![
         OrderInitialized::from(&order_a),
         OrderInitialized::from(&order_invalid),
         OrderInitialized::from(&order_b),
     ];
+
     let cmd = SubmitOrderList::new(
         trader_id,
         Some(*OKX_CLIENT_ID),
@@ -5933,6 +6116,7 @@ async fn test_submit_order_list_errors_before_events_when_order_is_missing() {
         vec![cached_id, missing_id],
         UnixNanos::default(),
     );
+
     let cmd = SubmitOrderList::new(
         trader_id,
         Some(*OKX_CLIENT_ID),
@@ -5978,7 +6162,6 @@ async fn test_submit_order_list_denies_spread_instrument() {
 
     let order_a = build_test_limit_order(instrument_id, cid_a);
     let order_b = build_test_limit_order(instrument_id, cid_b);
-
     for order in [&order_a, &order_b] {
         cache
             .borrow_mut()
@@ -5993,10 +6176,12 @@ async fn test_submit_order_list_denies_spread_instrument() {
         vec![cid_a, cid_b],
         UnixNanos::default(),
     );
+
     let order_inits = vec![
         OrderInitialized::from(&order_a),
         OrderInitialized::from(&order_b),
     ];
+
     let cmd = SubmitOrderList::new(
         trader_id,
         Some(*OKX_CLIENT_ID),
@@ -6017,6 +6202,7 @@ async fn test_submit_order_list_denies_spread_instrument() {
 
     let denied = collect_order_denied_events(drain_events(&mut rx));
     assert_eq!(denied.len(), 2, "denied: {denied:?}");
+
     for cid in [&cid_a, &cid_b] {
         let reason = denied.get(cid).expect("missing denied leg");
         assert!(
@@ -6073,6 +6259,7 @@ async fn test_generate_order_status_report_uses_targeted_lookup(
 
     let report = if worker {
         let task = client.generate_order_status_report_task(&command).unwrap();
+
         nautilus_common::live::get_runtime()
             .spawn(task.collection)
             .await
@@ -6156,6 +6343,7 @@ async fn test_generate_mass_status_sets_report_window(
     let state = Arc::new(ReportRouteState::default());
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -6195,6 +6383,7 @@ async fn test_generate_mass_status_sets_report_window(
         assert_eq!(extended_fill_queries.len(), 1);
         &extended_fill_queries[0]
     };
+
     assert_eq!(
         fill_query.get("begin").map(String::as_str),
         Some(expected_begin.as_str())
@@ -6213,6 +6402,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_orders_are_unavailabl
     let pending_attempts = Arc::new(AtomicUsize::new(0));
     let handler_attempts = Arc::clone(&pending_attempts);
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6233,6 +6423,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_orders_are_unavailabl
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6240,6 +6431,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_orders_are_unavailabl
             .await
             .unwrap();
     });
+
     let (client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6269,6 +6461,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_pagination_is_incompl
         "data": vec![pending_order; 100],
     });
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6277,6 +6470,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_pagination_is_incompl
             get(move || {
                 let attempts = Arc::clone(&handler_attempts);
                 let page = pending_page.clone();
+
                 async move {
                     attempts.fetch_add(1, Ordering::Relaxed);
                     Json(page).into_response()
@@ -6290,6 +6484,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_pagination_is_incompl
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6297,6 +6492,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_pagination_is_incompl
             .await
             .unwrap();
     });
+
     let (client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6315,6 +6511,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_pagination_is_incompl
 #[tokio::test]
 async fn test_generate_mass_status_fails_when_pending_algo_report_conversion_is_incomplete() {
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6340,6 +6537,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_report_conversion_is_
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6347,6 +6545,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_report_conversion_is_
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6366,6 +6565,7 @@ async fn test_generate_mass_status_fails_when_pending_algo_report_conversion_is_
 #[tokio::test]
 async fn test_generate_mass_status_fails_when_old_pending_algo_state_is_unknown() {
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6392,6 +6592,7 @@ async fn test_generate_mass_status_fails_when_old_pending_algo_state_is_unknown(
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6399,6 +6600,7 @@ async fn test_generate_mass_status_fails_when_old_pending_algo_state_is_unknown(
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6428,6 +6630,7 @@ async fn test_public_algo_report_request_preserves_http_error_identity() {
             .await
             .unwrap();
     });
+
     let client = OKXHttpClient::with_credentials(
         Some("api_key".to_string()),
         Some("api_secret".to_string()),
@@ -6468,6 +6671,7 @@ async fn test_generate_order_status_reports_fails_after_pending_not_found(
     #[values(false, true)] task: bool,
 ) {
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6496,6 +6700,7 @@ async fn test_generate_order_status_reports_fails_after_pending_not_found(
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6503,6 +6708,7 @@ async fn test_generate_order_status_reports_fails_after_pending_not_found(
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6542,6 +6748,7 @@ async fn test_generate_order_status_reports_fails_after_pending_not_found(
 #[tokio::test]
 async fn test_generate_order_status_reports_preserves_pending_after_history_not_found() {
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -6579,6 +6786,7 @@ async fn test_generate_order_status_reports_preserves_pending_after_history_not_
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -6586,6 +6794,7 @@ async fn test_generate_order_status_reports_preserves_pending_after_history_not_
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -6997,6 +7206,7 @@ async fn test_partial_order_history_preserves_authoritative_pending_reports(
     let router = Router::new().fallback(get(move |uri: Uri| {
         let pending = pending.clone();
         let history = history.clone();
+
         async move {
             if uri.path() == pending_path {
                 return Json(pending).into_response();
@@ -7179,9 +7389,11 @@ async fn test_malformed_pending_order_is_not_hidden_by_terminal_history(
     history["data"][0]["state"] = json!("canceled");
     let mut pending = pending;
     pending["data"][0]["sz"] = json!("invalid");
+
     let router = Router::new().fallback(get(move |uri: Uri| {
         let pending = pending.clone();
         let history = history.clone();
+
         async move {
             if uri.path() == pending_path {
                 return Json(pending).into_response();
@@ -7293,6 +7505,7 @@ async fn start_order_report_response_server(
     let router = Router::new().fallback(get(move |uri: Uri| {
         let response = response.clone();
         let queries = Arc::clone(&queries);
+
         async move {
             if uri.path() == "/api/v5/trade/order" {
                 queries.fetch_add(1, Ordering::Relaxed);
@@ -7325,6 +7538,7 @@ async fn start_order_report_response_server(
 #[tokio::test]
 async fn test_generate_order_status_reports_excludes_old_terminal_pending_record() {
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -7345,6 +7559,7 @@ async fn test_generate_order_status_reports_excludes_old_terminal_pending_record
             }),
         )
         .route("/api/v5/trade/orders-algo-history", empty.clone());
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -7352,6 +7567,7 @@ async fn test_generate_order_status_reports_excludes_old_terminal_pending_record
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -7388,6 +7604,7 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
     let history_attempts = Arc::new(AtomicUsize::new(0));
     let history_handler_attempts = Arc::clone(&history_attempts);
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -7413,6 +7630,7 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
             "/api/v5/trade/orders-algo-history",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let attempts = Arc::clone(&history_handler_attempts);
+
                 async move {
                     let is_target = params
                         .get("ordType")
@@ -7436,6 +7654,7 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -7443,6 +7662,7 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -7466,45 +7686,161 @@ async fn test_generate_mass_status_preserves_reports_when_algo_history_is_unavai
 }
 
 #[rstest]
+#[case::spot_unqueried_swap(OKXInstrumentType::Spot, "swap", false, None, OmsType::Netting)]
+#[case::swap_flat(
+    OKXInstrumentType::Swap,
+    "swap",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::swap_open(
+    OKXInstrumentType::Swap,
+    "swap",
+    true,
+    Some(PositionSide::Short),
+    OmsType::Netting
+)]
+#[case::futures_flat(
+    OKXInstrumentType::Futures,
+    "futures",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::option_flat(
+    OKXInstrumentType::Option,
+    "option",
+    false,
+    Some(PositionSide::Flat),
+    OmsType::Netting
+)]
+#[case::cached_hedge(OKXInstrumentType::Swap, "swap", false, None, OmsType::Hedging)]
 #[tokio::test]
-async fn test_generate_mass_status_does_not_invent_net_flat_for_cached_hedge_position() {
-    let state = Arc::new(ReportRouteState::default());
-    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
-    let base_url = format!("http://{addr}");
-    let (mut client, _rx, cache) = create_test_execution_client_configured(&base_url, |config| {
-        config.instrument_types = vec![OKXInstrumentType::Swap];
+async fn test_generate_mass_status_position_coverage(
+    #[case] configured_type: OKXInstrumentType,
+    #[case] fixture_type: &str,
+    #[case] venue_reports_position: bool,
+    #[case] expected_side: Option<PositionSide>,
+    #[case] cached_oms_type: OmsType,
+) {
+    let definitions = load_test_data(&format!("http_get_instruments_{fixture_type}.json"));
+    let definition: OKXInstrument = serde_json::from_value(definitions["data"][0].clone()).unwrap();
+    let instrument = parse_instrument_any(&definition, None, None, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    let instrument_id = instrument.id();
+    let account_id = AccountId::from("OKX-001");
+
+    let state = Arc::new(ReportRouteState {
+        position_response: venue_reports_position.then(|| {
+            let mut response = load_test_data("http_get_positions.json");
+            let row = &mut response["data"][0];
+            row["instId"] = json!(instrument_id.symbol.as_str());
+            row["posSide"] = json!("net");
+            row["pos"] = json!("-7");
+            response
+        }),
+        ..Default::default()
     });
 
-    let instrument = swap_instrument("ETH-USDT-SWAP");
+    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![configured_type];
+            config.oms_type = Some(cached_oms_type);
+            if configured_type == OKXInstrumentType::Option {
+                config.instrument_families = Some(vec!["BTC-USD".to_string()]);
+            }
+        });
+
     client.on_instrument(instrument.clone());
 
     let order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument.id())
+        .instrument_id(instrument_id)
         .side(OrderSide::Buy)
-        .quantity(Quantity::from("1"))
+        .quantity(instrument.size_increment())
         .build();
     let fill = TestOrderEventStubs::filled(
         &order,
         &instrument,
-        Some(TradeId::from("T-HEDGE-001")),
-        Some(PositionId::from("P-HEDGE-001")),
-        Some(Price::from("2000")),
-        Some(Quantity::from("1")),
+        Some(TradeId::from("T-POSITION-001")),
+        Some(PositionId::from("P-POSITION-001")),
+        Some(instrument.price_increment()),
+        Some(instrument.size_increment()),
         Some(LiquiditySide::Taker),
-        Some(Money::from("0.01 USDT")),
         None,
-        Some(AccountId::from("OKX-001")),
+        None,
+        Some(account_id),
     );
     let position = Position::new(&instrument, fill.into());
     cache
         .borrow_mut()
-        .add_position(&position, OmsType::Hedging)
+        .add_position(&position, cached_oms_type)
         .unwrap();
 
     let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
 
     assert!(mass_status.reports_complete());
-    assert!(mass_status.position_reports().is_empty());
+    let position_queries = state.position_queries.lock().await;
+
+    if configured_type == OKXInstrumentType::Spot {
+        assert!(position_queries.is_empty());
+    } else {
+        assert_eq!(
+            position_queries.as_slice(),
+            [HashMap::from([(
+                "instType".to_string(),
+                configured_type.to_string().to_uppercase()
+            )])],
+        );
+    }
+
+    let reports = mass_status.position_reports();
+
+    let Some(expected_side) = expected_side else {
+        assert!(reports.is_empty());
+        return;
+    };
+
+    assert_eq!(reports.len(), 1);
+
+    let [report] = reports[&instrument_id].as_slice() else {
+        panic!("expected one position report");
+    };
+
+    let (quantity, ts_last, ts_init, avg_px_open) = if venue_reports_position {
+        (
+            Quantity::from_decimal_dp(dec!(7), instrument.size_precision()).unwrap(),
+            UnixNanos::from(1_622_559_930_237_000_000),
+            report.ts_init,
+            Some(dec!(10000)),
+        )
+    } else {
+        (
+            Quantity::zero(0),
+            mass_status.ts_init,
+            mass_status.ts_init,
+            None,
+        )
+    };
+
+    assert_eq!(report.quantity.precision, quantity.precision);
+    assert_eq!(
+        *report,
+        PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            expected_side,
+            quantity,
+            ts_last,
+            ts_init,
+            Some(report.report_id),
+            None,
+            avg_px_open,
+        ),
+    );
 }
 
 #[rstest]
@@ -7516,6 +7852,7 @@ async fn test_generate_mass_status_fails_on_malformed_fill_quantity() {
     fill["instType"] = json!("SWAP");
     fill["ts"] = json!(jiff::Timestamp::now().as_millisecond().to_string());
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
+
     let router = Router::new()
         .route("/api/v5/trade/orders-pending", empty.clone())
         .route("/api/v5/trade/orders-history", empty.clone())
@@ -7533,6 +7870,7 @@ async fn test_generate_mass_status_fails_on_malformed_fill_quantity() {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -7540,6 +7878,7 @@ async fn test_generate_mass_status_fails_on_malformed_fill_quantity() {
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -7571,6 +7910,7 @@ async fn test_generate_mass_status_recovers_historical_triggered_child_status() 
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -7646,6 +7986,7 @@ async fn test_generate_mass_status_preserves_triggered_child_status(
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -7685,6 +8026,7 @@ async fn test_generate_mass_status_uses_live_child_quantity_for_close_fraction_p
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -7749,7 +8091,6 @@ async fn test_generate_mass_status_uses_linked_position_size_for_pending_close_f
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7823,7 +8164,6 @@ async fn test_generate_mass_status_fails_when_close_fraction_position_lookup_is_
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
@@ -7867,6 +8207,7 @@ async fn test_generate_mass_status_preserves_external_triggered_child_identity()
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -7974,6 +8315,7 @@ async fn test_generate_mass_status_omits_unresolved_triggered_child(
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8007,6 +8349,7 @@ async fn test_generate_mass_status_preserves_rejected_algo_parent() {
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8045,6 +8388,7 @@ async fn test_generate_mass_status_preserves_regular_child_for_ambiguous_algo_pa
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8084,6 +8428,7 @@ async fn test_generate_mass_status_preserves_external_regular_child_when_detail_
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8123,6 +8468,7 @@ async fn test_generate_mass_status_recovers_sole_listed_child_order_id() {
     )
     .await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8149,6 +8495,7 @@ async fn test_generate_mass_status_bounds_triggered_child_recovery() {
     let detail_query_count = Arc::new(AtomicUsize::new(0));
     let addr = start_mass_status_recovery_cap_server(Arc::clone(&detail_query_count)).await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -8220,6 +8567,7 @@ async fn start_mass_status_triggered_child_server(
             } else {
                 order["ordIdList"] = json!(child_order_ids);
             }
+
             order["ordPx"] = json!("850.00");
             order["posSide"] = json!("net");
             order["side"] = json!("buy");
@@ -8230,6 +8578,7 @@ async fn start_mass_status_triggered_child_server(
             } else {
                 order["sz"] = json!("1");
             }
+
             order["tdMode"] = json!("cross");
             order["triggerPx"] = json!("900.00");
             let now_ms = jiff::Timestamp::now().as_millisecond().to_string();
@@ -8239,13 +8588,16 @@ async fn start_mass_status_triggered_child_server(
             Json(response).into_response()
         },
     );
+
     let order_detail = get(move |Query(params): Query<HashMap<String, String>>| {
         let detail_queries = Arc::clone(&detail_queries);
         async move {
             detail_queries.lock().await.push(params.clone());
+
             let Some(child_state) = child_state else {
                 return Json(json!({"code": "0", "msg": "", "data": []})).into_response();
             };
+
             let mut response = regular_order_detail_response(&params);
             let order = &mut response["data"][0];
             order["accFillSz"] = json!(filled_qty);
@@ -8267,6 +8619,7 @@ async fn start_mass_status_triggered_child_server(
             if let Some(response_venue_order_id) = response_venue_order_id {
                 order["ordId"] = json!(response_venue_order_id);
             }
+
             order["state"] = json!(state);
             let now_ms = jiff::Timestamp::now().as_millisecond().to_string();
             order["cTime"] = json!(&now_ms);
@@ -8278,9 +8631,11 @@ async fn start_mass_status_triggered_child_server(
                     .unwrap()
                     .resize(detail_record_count, duplicate);
             }
+
             Json(response).into_response()
         }
     });
+
     let regular_history = get(move || async move {
         if !bulk_regular_child {
             return Json(json!({"code": "0", "msg": "", "data": []})).into_response();
@@ -8308,6 +8663,7 @@ async fn start_mass_status_triggered_child_server(
         order["uTime"] = json!(now_ms);
         Json(response).into_response()
     });
+
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
     let router = Router::new()
         .route("/api/v5/trade/order", order_detail)
@@ -8324,12 +8680,12 @@ async fn start_mass_status_triggered_child_server(
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
             .unwrap();
     });
+
     addr
 }
 
@@ -8350,6 +8706,7 @@ async fn start_mass_status_recovery_cap_server(detail_query_count: Arc<AtomicUsi
 
             let template = load_test_data("http_get_orders_algo_history.json")["data"][0].clone();
             let now_ms = jiff::Timestamp::now().as_millisecond().to_string();
+
             let data: Vec<_> = (0..101)
                 .map(|index| {
                     let mut order = template.clone();
@@ -8380,6 +8737,7 @@ async fn start_mass_status_recovery_cap_server(detail_query_count: Arc<AtomicUsi
             Json(json!({"code": "0", "msg": "", "data": data})).into_response()
         },
     );
+
     let order_detail = get(move |Query(params): Query<HashMap<String, String>>| {
         let detail_query_count = Arc::clone(&detail_query_count);
         async move {
@@ -8387,6 +8745,7 @@ async fn start_mass_status_recovery_cap_server(detail_query_count: Arc<AtomicUsi
             Json(regular_order_detail_response(&params)).into_response()
         }
     });
+
     let empty = get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() });
     let router = Router::new()
         .route("/api/v5/trade/order", order_detail)
@@ -8403,12 +8762,12 @@ async fn start_mass_status_recovery_cap_server(detail_query_count: Arc<AtomicUsi
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
         axum::serve(listener, router.into_make_service())
             .await
             .unwrap();
     });
+
     addr
 }
 
@@ -8439,6 +8798,7 @@ async fn start_live_order_report_server(inst_type: &'static str) -> SocketAddr {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -8446,6 +8806,7 @@ async fn start_live_order_report_server(inst_type: &'static str) -> SocketAddr {
             .await
             .unwrap();
     });
+
     addr
 }
 
@@ -8454,9 +8815,11 @@ async fn start_live_order_report_server(inst_type: &'static str) -> SocketAddr {
 async fn test_in_scope_open_order_cache_miss_fails_report_request() {
     let addr = start_live_order_report_server("SWAP").await;
     let base_url = format!("http://{addr}");
+
     let (client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
+
     let cmd = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -8481,11 +8844,13 @@ async fn test_in_scope_open_order_cache_miss_fails_report_request() {
 async fn test_margin_only_open_spot_cache_miss_fails_report_request() {
     let addr = start_live_order_report_server("SPOT").await;
     let base_url = format!("http://{addr}");
+
     let (client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Margin];
         config.margin_mode = Some(OKXMarginMode::Cross);
         config.use_spot_margin = true;
     });
+
     let cmd = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -8545,6 +8910,7 @@ async fn start_stale_pending_order_report_server() -> SocketAddr {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -8552,6 +8918,7 @@ async fn start_stale_pending_order_report_server() -> SocketAddr {
             .await
             .unwrap();
     });
+
     addr
 }
 
@@ -8564,7 +8931,6 @@ async fn test_bootstrap_waits_for_every_scope(#[case] families: bool) {
     let (mut client, mut rx, cache) = server.client(families);
     assert!(!client.is_connected());
     let mut connect = Box::pin(client.connect());
-
     for scope in 0..2 {
         let request = server.next_request(&mut connect).await;
         assert_eq!(request.params, bootstrap_scope(families, scope));
@@ -8602,10 +8968,10 @@ async fn test_bootstrap_failure_retries_all_scopes(
     let mut server = BootstrapServer::start().await;
     let (mut client, mut rx, cache) = server.client(families);
     let mut connect = Box::pin(client.connect());
-
     for scope in 0..=failed_scope {
         let request = server.next_request(&mut connect).await;
         assert_eq!(request.params, bootstrap_scope(families, scope));
+
         if scope == failed_scope {
             request.respond(if request_failure {
                 StatusCode::BAD_REQUEST.into_response()
@@ -8637,22 +9003,27 @@ async fn test_bootstrap_failure_retries_all_scopes(
             }
         }
     };
+
     drop(connect);
     let scope = bootstrap_scope(families, failed_scope);
+
     let instrument_type = if families || failed_scope == 0 {
         "Swap"
     } else {
         "Spot"
     };
+
     let context = scope.get("instFamily").map_or_else(
         || instrument_type.to_string(),
         |family| format!("{instrument_type} family {family}"),
     );
+
     let expected = if request_failure {
         format!("failed to request OKX instruments for {context}")
     } else {
         format!("No usable instruments for {context}, cannot initialize execution client")
     };
+
     assert_eq!(error.to_string(), expected);
     assert!(!client.is_connected());
     assert_eq!(server.ws.opened.load(Ordering::Relaxed), 0);
@@ -8664,6 +9035,7 @@ async fn test_bootstrap_failure_retries_all_scopes(
         assert_eq!(request.params, bootstrap_scope(families, scope));
         request.respond(bootstrap_response(families, scope));
     }
+
     finish_bootstrap_connect(connect, &mut rx, &cache)
         .await
         .unwrap();
@@ -8680,11 +9052,13 @@ async fn test_bootstrap_failure_retries_all_scopes(
 #[tokio::test]
 async fn test_bootstrap_wholly_empty_scope_stays_disconnected(#[case] preopen: bool) {
     let mut server = BootstrapServer::start().await;
+
     let (mut client, mut rx, _) =
         create_test_execution_client_configured(&format!("http://{}", server.addr), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
             config.max_retries = 0;
         });
+
     let mut connect = Box::pin(client.connect());
     let request = server.next_request(&mut connect).await;
     assert_eq!(request.params, bootstrap_scope(false, 0));
@@ -8696,6 +9070,7 @@ async fn test_bootstrap_wholly_empty_scope_stays_disconnected(#[case] preopen: b
     } else {
         response["data"] = json!([]);
     }
+
     request.respond(Json(response).into_response());
     let error = connect.await.unwrap_err();
     assert_eq!(
@@ -9512,7 +9887,6 @@ async fn test_connect_subscribes_position_channels(
     let mut connect = Box::pin(client.connect());
     for _ in 0..instrument_types.len().max(1) {
         let request = server.next_request(&mut connect).await;
-
         let fixture = match request.params["instType"].as_str() {
             "SPOT" | "MARGIN" => "http_get_instruments_spot.json",
             "SWAP" => "http_get_instruments_swap.json",
@@ -9769,11 +10143,13 @@ async fn test_initial_position_snapshot_recovers_in_batches_without_blocking_con
         .collect();
     expected_registered.sort();
     orders.sort();
+
     let mut expected_orders = [
         ready_id,
         last_id,
         InstrumentId::from(format!("{}.OKX", symbols[65]).as_str()),
     ];
+
     expected_orders.sort();
     let connected = client.is_connected();
     client.disconnect().await.unwrap();
@@ -9861,6 +10237,7 @@ impl BootstrapServer {
                 "/api/v5/public/instruments",
                 get(move |Query(params): Query<HashMap<String, String>>| {
                     let tx = instruments_tx.clone();
+
                     async move {
                         let (response, rx) = tokio::sync::oneshot::channel();
                         tx.send(BootstrapRequest { params, response }).unwrap();
@@ -9876,6 +10253,7 @@ impl BootstrapServer {
                 "/api/v5/sprd/spreads",
                 get(move |Query(params): Query<HashMap<String, String>>| {
                     let tx = tx.clone();
+
                     async move {
                         let (response, rx) = tokio::sync::oneshot::channel();
                         tx.send(BootstrapRequest { params, response }).unwrap();
@@ -10078,6 +10456,7 @@ fn bootstrap_scope(families: bool, scope: usize) -> HashMap<String, String> {
             if scope == 0 { "BTC-USDT" } else { "ETH-USDT" }.to_string(),
         );
     }
+
     params
 }
 
@@ -10164,6 +10543,7 @@ async fn assert_bootstrap_reports(client: &OKXExecutionClient, families: bool) {
 async fn test_failed_connect_tears_down_websockets_before_retry() {
     let (addr, ws_state) = start_exec_session_failure_server().await;
     let ws_base = format!("ws://{addr}");
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -10211,6 +10591,7 @@ async fn test_open_order_outside_report_window_is_reported(
 ) {
     let addr = start_stale_pending_order_report_server().await;
     let base_url = format!("http://{addr}");
+
     let (mut client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Swap];
     });
@@ -10261,9 +10642,11 @@ async fn test_open_order_outside_report_window_is_reported(
 async fn test_out_of_scope_open_order_cache_miss_is_dropped() {
     let addr = start_live_order_report_server("SWAP").await;
     let base_url = format!("http://{addr}");
+
     let (client, _rx, _cache) = create_test_execution_client_configured(&base_url, |config| {
         config.instrument_types = vec![OKXInstrumentType::Spot];
     });
+
     let cmd = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -10308,6 +10691,7 @@ async fn test_generate_order_status_report_http_failure_is_error() {
                     .into_response()
             }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -10315,6 +10699,7 @@ async fn test_generate_order_status_report_http_failure_is_error() {
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -10388,6 +10773,7 @@ async fn test_generate_mass_status_marks_historical_cache_miss_incomplete() {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -10395,6 +10781,7 @@ async fn test_generate_mass_status_marks_historical_cache_miss_incomplete() {
             .await
             .unwrap();
     });
+
     let (client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
@@ -10438,6 +10825,7 @@ async fn test_generate_order_status_reports_fails_on_open_algo_cache_miss() {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -10445,10 +10833,12 @@ async fn test_generate_order_status_reports_fails_on_open_algo_cache_miss() {
             .await
             .unwrap();
     });
+
     let (client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
         });
+
     let cmd = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -10474,6 +10864,7 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
     let mut fill = load_test_data("http_get_spread_trades.json");
     fill["data"][0]["fee"] = json!("");
     fill["data"][0]["sprdId"] = json!("BCH-USDT_BCH-USDT-SWAP");
+
     let router = Router::new()
         .route(
             "/api/v5/trade/fills",
@@ -10490,6 +10881,7 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
             "/api/v5/account/balance",
             get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
         );
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -10497,12 +10889,15 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
             .await
             .unwrap();
     });
+
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Swap];
             config.load_spreads = true;
         });
+
     client.on_instrument(make_spread_instrument());
+
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -10527,14 +10922,14 @@ fn test_dispatch_fill_claims_trade_id() {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::default();
     let fill = make_fill_report("O-ROUTE-1");
-    let trade_id = fill.trade_id;
+    let (instrument_id, trade_id) = (fill.instrument_id, fill.trade_id);
 
-    assert!(!state.contains_trade(&trade_id));
+    assert!(!state.contains_trade(instrument_id, trade_id));
     dispatch_execution_reports(vec![ExecutionReport::Fill(fill)], &emitter, &state);
     let events = drain_events(&mut rx);
 
     assert_eq!(events.len(), 1);
-    assert!(state.contains_trade(&trade_id));
+    assert!(state.contains_trade(instrument_id, trade_id));
 }
 
 #[rstest]
@@ -10696,6 +11091,7 @@ async fn start_history_page_test_server(state: Arc<HistoryPageState>) -> SocketA
     let router = Router::new().fallback(get(
         move |uri: Uri, Query(params): Query<HashMap<String, String>>| {
             let state = Arc::clone(&state);
+
             async move {
                 let path = uri.path();
                 let key = format!(
@@ -10805,6 +11201,8 @@ async fn start_history_page_test_server(state: Arc<HistoryPageState>) -> SocketA
                         if path == "/api/v5/trade/fills" || path == "/api/v5/trade/fills-history" {
                             record["instId"] = json!("BTC-USDT-SWAP");
                             record["instType"] = json!("SWAP");
+                            record["tradeId"] = json!((9_000_000 + page * 100 + index).to_string());
+                            record["fillTime"] = json!("1625097599990");
                         }
 
                         if !pending {
@@ -10894,6 +11292,14 @@ async fn test_generate_mass_status_history_page_limits(
     assert_eq!(count(&format!("{fill_path}::")), expected_queries);
     assert_eq!(count(&format!("{unused_fill_path}::")), 0);
 
+    if let Some(fill_queries) = queries.get(&format!("{fill_path}::")) {
+        assert!(!fill_queries[0].contains_key("after"));
+
+        for (page, query) in fill_queries.iter().skip(1).enumerate() {
+            assert_eq!(query["after"], (7_000_099 + page * 100).to_string());
+        }
+    }
+
     for ord_type in ["oco", "conditional", "trigger", "move_order_stop"] {
         for state in ["effective", "canceled", "order_failed"] {
             assert_eq!(
@@ -10940,9 +11346,21 @@ async fn test_generate_mass_status_history_page_limits(
         Quantity::from("0.5")
     );
     let history_pages = full_pages.min(max_pages.unwrap_or(50).min(50) as usize);
+    let fill_reports = status.fill_reports();
     assert_eq!(
-        status.fill_reports().values().map(Vec::len).sum::<usize>(),
+        fill_reports.values().map(Vec::len).sum::<usize>(),
         200 * history_pages
+    );
+    let ordinary_fills: Vec<_> = fill_reports
+        .values()
+        .flatten()
+        .filter(|report| report.instrument_id == InstrumentId::from("BTC-USDT-SWAP.OKX"))
+        .collect();
+    assert_eq!(ordinary_fills.len(), 100 * history_pages);
+    assert!(
+        ordinary_fills
+            .iter()
+            .all(|report| report.ts_event.as_u64() == 1_625_097_599_990_000_000)
     );
     assert_eq!(
         order_reports
@@ -11055,6 +11473,7 @@ async fn test_history_page_limit_leaves_standalone_reports_unchanged(
         None,
         None,
     );
+
     let report = client
         .generate_order_status_report(&target)
         .await
@@ -11193,6 +11612,7 @@ async fn test_filtered_execution_recovers_current_instrument(
             "/api/v5/public/instruments",
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let count = Arc::clone(&query_count);
+
                 async move {
                     assert_eq!(
                         params.get("instId").map(String::as_str),

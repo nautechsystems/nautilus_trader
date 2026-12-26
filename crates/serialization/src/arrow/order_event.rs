@@ -220,6 +220,7 @@ const ORDER_PENDING_UPDATE_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("causation_id", true),
+    JsonFieldSpec::utf8("quantity", true),
 ];
 
 const ORDER_RELEASED_FIELDS: &[JsonFieldSpec] = &[
@@ -351,11 +352,16 @@ macro_rules! impl_order_event_arrow {
                 metadata: &HashMap<String, String>,
                 record_batch: RecordBatch,
             ) -> Result<Vec<Self>, EncodingError> {
-                if record_batch.column_by_name("causation_id").is_none() {
+                let is_missing_optional = |field: &JsonFieldSpec| {
+                    matches!(field.name, "causation_id" | "quantity")
+                        && field.nullable
+                        && record_batch.column_by_name(field.name).is_none()
+                };
+                if $fields.iter().any(is_missing_optional) {
                     let fields: Vec<_> = $fields
                         .iter()
                         .copied()
-                        .filter(|field| field.name != "causation_id")
+                        .filter(|field| !is_missing_optional(field))
                         .collect();
                     return decode_batch(metadata, &record_batch, &fields, Some($type_name));
                 }
@@ -638,7 +644,40 @@ mod tests {
     #[rstest]
     fn test_order_pending_update_round_trip(mut order_pending_update: OrderPendingUpdate) {
         order_pending_update.causation_id = Some(UUID4::new());
+        order_pending_update.quantity = Some(Quantity::from("15.5"));
         roundtrip(order_pending_update);
+    }
+
+    #[rstest]
+    fn test_order_pending_update_legacy_decode_without_optional_columns(
+        order_pending_update: OrderPendingUpdate,
+        #[values(false, true)] include_causation: bool,
+    ) {
+        let mut expected = order_pending_update;
+        expected.causation_id = include_causation.then(UUID4::new);
+        expected.quantity = None;
+
+        let legacy_fields: Vec<_> = ORDER_PENDING_UPDATE_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| {
+                field.name != "quantity" && (include_causation || field.name != "causation_id")
+            })
+            .collect();
+
+        let metadata = expected.metadata();
+        let batch = encode_batch(
+            "OrderPendingUpdate",
+            &metadata,
+            std::iter::once(&expected),
+            &legacy_fields,
+        )
+        .unwrap();
+        let decoded =
+            OrderPendingUpdate::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
+
+        assert_eq!(decoded, vec![expected]);
     }
 
     #[rstest]

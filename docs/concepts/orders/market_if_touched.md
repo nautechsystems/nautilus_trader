@@ -69,7 +69,7 @@ order: MarketIfTouchedOrder = self.order_factory.market_if_touched(
 ```
 
 See the
-[`MarketIfTouchedOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.MarketIfTouchedOrder)
+[`MarketIfTouchedOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.MarketIfTouchedOrder)
 for further details.
 
 ## Related guides

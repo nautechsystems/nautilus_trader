@@ -15,7 +15,7 @@
 
 //! A `QuoteTick` data type representing a top-of-book state.
 
-use std::{cmp, collections::HashMap, fmt::Display, hash::Hash};
+use std::{collections::HashMap, fmt::Display, hash::Hash};
 
 use derive_builder::Builder;
 use indexmap::IndexMap;
@@ -32,7 +32,7 @@ use crate::{
     identifiers::InstrumentId,
     types::{
         Price, Quantity,
-        fixed::{FIXED_DECIMAL, FIXED_PRECISION},
+        fixed::{FIXED_DECIMAL, FIXED_PRECISION, check_float_precision},
     },
 };
 
@@ -200,15 +200,24 @@ impl QuoteTick {
                 let a = self.bid_price.raw();
                 let b = self.ask_price.raw();
                 let mid_raw = a.midpoint(b);
-                Price::from_raw(
-                    mid_raw,
-                    cmp::min(self.bid_price.precision + 1, FIXED_PRECISION),
-                )
+                Price::from_raw(mid_raw, midpoint_precision(self.bid_price.precision))
             }
             _ => anyhow::bail!("Cannot extract price from quote with price type {price_type}"),
         };
 
         Ok(price)
+    }
+
+    /// Returns the selected quote price as an `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::extract_price`] fails or the price exceeds the
+    /// maximum float precision.
+    pub fn extract_price_f64(&self, price_type: PriceType) -> anyhow::Result<f64> {
+        let price = self.extract_price(price_type)?;
+        check_float_precision(price.precision)?;
+        Ok(price.as_f64())
     }
 
     /// Returns the [`Quantity`] for this quote depending on the given `price_type`.
@@ -225,15 +234,20 @@ impl QuoteTick {
                 let a = self.bid_size.raw();
                 let b = self.ask_size.raw();
                 let mid_raw = a.midpoint(b);
-                Quantity::from_raw(
-                    mid_raw,
-                    cmp::min(self.bid_size.precision + 1, FIXED_PRECISION),
-                )
+                Quantity::from_raw(mid_raw, midpoint_precision(self.bid_size.precision))
             }
             _ => anyhow::bail!("Cannot extract size from quote with price type {price_type}"),
         };
 
         Ok(size)
+    }
+}
+
+fn midpoint_precision(precision: u8) -> u8 {
+    if precision < FIXED_PRECISION {
+        precision + 1
+    } else {
+        precision
     }
 }
 
@@ -464,6 +478,7 @@ mod tests {
         let quote = quote_ethusdt_binance;
         let result = quote.extract_price(input).unwrap();
         assert_eq!(result, expected);
+        assert_eq!(quote.extract_price_f64(input).unwrap(), expected.as_f64());
     }
 
     #[rstest]
@@ -484,6 +499,13 @@ mod tests {
     fn test_extract_price_invalid_type() {
         let quote = create_test_quote();
         let error = quote.extract_price(PriceType::Last).unwrap_err();
+        assert_eq!(
+            quote
+                .extract_price_f64(PriceType::Last)
+                .unwrap_err()
+                .to_string(),
+            error.to_string(),
+        );
         assert_eq!(
             error.to_string(),
             "Cannot extract price from quote with price type LAST",
@@ -551,6 +573,41 @@ mod tests {
 
         assert_eq!(quote.ts_event, UnixNanos::from(u64::MAX));
         assert_eq!(quote.ts_init, UnixNanos::from(u64::MAX));
+    }
+
+    #[rstest]
+    #[cfg(feature = "defi")]
+    #[case("1.00000000000000000", "3.00000000000000000", "2.00000000000000000")]
+    #[case("1.000000000000000001", "3.000000000000000003", "2.000000000000000002")]
+    fn test_extract_mid_native_scale(#[case] bid: &str, #[case] ask: &str, #[case] expected: &str) {
+        let quote = QuoteTick::new(
+            InstrumentId::from("TEST.SIM"),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid),
+            Quantity::from(ask),
+            1.into(),
+            2.into(),
+        );
+
+        assert_eq!(
+            quote.extract_price(PriceType::Mid).unwrap().to_string(),
+            expected
+        );
+        assert_eq!(
+            quote
+                .extract_price_f64(PriceType::Mid)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Fixed-point precision {} exceeds maximum float precision 16",
+                quote.bid_price.precision
+            )
+        );
+        assert_eq!(
+            quote.extract_size(PriceType::Mid).unwrap().to_string(),
+            expected
+        );
     }
 
     #[rstest]

@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, fmt::Display, num::NonZeroUsize, time::Duration};
 
-use nautilus_common::live::dst::time::{self, Instant};
+use nautilus_common::live::dst::time::Instant;
 use nautilus_core::{
     UnixNanos,
     datetime::{
@@ -33,7 +33,7 @@ use crate::{
         data_types::{AperiodicRowSource, interval_close, recovered_row},
         series::{AperiodicChannel, AperiodicInterval, AperiodicSeries},
     },
-    loaders::AperiodicDataLoader,
+    loaders::{AperiodicDataLoader, HistoryRange},
 };
 
 pub(super) const MAX_PENDING_REPLAYS: usize = 4;
@@ -374,16 +374,15 @@ pub(super) async fn recover(
 
     let first_close = interval_close(first, series.interval)?;
     let last_close = interval_close(last, series.interval)?;
-    let mut rows = time::timeout(
-        RECOVERY_TIMEOUT,
-        history.request_series(
+    let range = HistoryRange::new(first_close, last_close)?;
+    let mut rows = history
+        .request_series_range(
             series,
-            first_close,
-            last_close,
+            range,
             NonZeroUsize::new(MAX_RECOVERY_INTERVALS),
-        ),
-    )
-    .await??;
+            RECOVERY_TIMEOUT,
+        )
+        .await?;
 
     let receipt = get_atomic_clock_realtime().get_time_ns();
     for row in &mut rows {

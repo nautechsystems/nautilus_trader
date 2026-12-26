@@ -64,9 +64,13 @@ The check uses the order price or current bid to calculate contract units for
 quote-sized sells. Trigger-style market and trailing orders can convert at a
 different price when they fill, changing the contract quantity.
 
-An entry contributes inventory to its contingent exits only as fills execute. By default, `oto_full_trigger`
-is `false`, so a full-size exit can be rejected after a partial entry fill. Set `oto_full_trigger` to `true`
-to release the exit only after the full entry fill. This also applies when position updates are deferred.
+An entry contributes inventory to its contingent exits only as fills execute, even when position updates
+are deferred. By default, the first partial fill releases the exits, so the venue can reject a full-size
+exit for insufficient inventory. To wait for the full entry fill, use the setting for your environment:
+
+- **Backtest**: Set `oto_trigger_mode=OtoTriggerMode.FULL` on `BacktestVenueConfig` or in
+  `BacktestEngine.add_venue()`. The default is `OtoTriggerMode.PARTIAL`.
+- **Sandbox**: Set `oto_full_trigger=True` on `SandboxExecutionClientConfig`. The default is `False`.
 
 This submission check does not reserve inventory for other working sells or
 revalidate later quantity changes.

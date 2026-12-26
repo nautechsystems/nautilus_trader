@@ -1542,7 +1542,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         _client_order_id: ClientOrderId,
         _venue_order_id: VenueOrderId,
     ) -> anyhow::Result<()> {
-        todo!()
+        anyhow::bail!("Postgres venue order ID indexing is not supported")
     }
 
     fn index_order_position(
@@ -2016,6 +2016,39 @@ mod tests {
         );
         assert_eq!(book.instrument_id, instrument_id);
         assert_eq!(book.book_type, book_type);
+    }
+
+    #[tokio::test]
+    async fn test_index_venue_order_id_returns_unsupported_error() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async {});
+
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx),
+            handle,
+        };
+
+        let client_order_id = ClientOrderId::from("O-1");
+        let venue_order_id = VenueOrderId::from("V-1");
+        let error = database
+            .index_venue_order_id(client_order_id, venue_order_id)
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Postgres venue order ID indexing is not supported"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

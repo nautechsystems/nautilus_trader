@@ -20,7 +20,7 @@ use std::{collections::BinaryHeap, fmt::Debug, ops::ControlFlow};
 use ahash::AHashMap;
 use indexmap::IndexMap;
 use nautilus_core::UnixNanos;
-use nautilus_model::data::{BatchView, Data, DataBatch, DataRef, HasTsInit};
+use nautilus_model::data::{Bar, BatchView, Data, DataBatch, DataRef, HasTsInit};
 #[cfg(feature = "defi")]
 use nautilus_model::defi::DefiData;
 
@@ -369,6 +369,30 @@ impl DataIterator {
                 None => ReplayPoll::Complete,
             },
         })
+    }
+
+    /// Returns buffered unread bars at the given initialization timestamp without consuming rows.
+    ///
+    /// This does not poll sources or guarantee that all bars at the timestamp are buffered.
+    pub fn buffered_bars_at(&self, ts_init: UnixNanos) -> impl Iterator<Item = &Bar> {
+        self.streams
+            .values()
+            .filter(|cursor| {
+                matches!(
+                    cursor.data,
+                    ReplayBatch::Compatibility(_) | ReplayBatch::Typed(DataBatch::Bar(_))
+                )
+            })
+            .flat_map(move |cursor| {
+                (cursor.index..)
+                    .map_while(|index| cursor.data.get(index))
+                    .skip_while(move |row| row.ts_init() < ts_init)
+                    .take_while(move |row| row.ts_init() == ts_init)
+                    .filter_map(|row| match row {
+                        DataRef::Bar(bar) => Some(bar),
+                        _ => None,
+                    })
+            })
     }
 
     /// Consumes an eligible buffered row without polling a source.

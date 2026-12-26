@@ -144,6 +144,7 @@ pub mod enums;
 pub mod factories;
 pub mod generators;
 pub mod greeks;
+pub mod latency;
 pub mod logging;
 pub mod messages;
 pub mod msgbus;

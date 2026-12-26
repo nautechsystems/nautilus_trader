@@ -20,7 +20,7 @@ use nautilus_core::{datetime::NANOSECONDS_IN_MILLISECOND, nanos::UnixNanos};
 use nautilus_model::identifiers::{InstrumentId, Symbol};
 use ustr::Ustr;
 
-use crate::common::consts::DERIBIT_VENUE;
+use crate::{common::consts::DERIBIT_VENUE, websocket::parse::parse_deribit_closed_order_status};
 
 /// Instruments a reconciliation read treats as in scope.
 ///
@@ -59,22 +59,27 @@ impl ReconciliationScope {
     }
 }
 
-/// Reports from one reconciliation read, plus in-window historical instrument misses.
-#[derive(Clone, Debug)]
+/// Reports and in-window omissions from one reconciliation read.
+#[derive(Debug)]
 pub(crate) struct ReportRead<T> {
     pub reports: Vec<T>,
     pub historical_misses: Vec<InstrumentId>,
+    pub historical_parse_error: Option<anyhow::Error>,
 }
 
 impl<T> ReportRead<T> {
     /// Returns whether an in-scope historical record was omitted.
     #[must_use]
     pub(crate) fn historical_incomplete(&self) -> bool {
-        !self.historical_misses.is_empty()
+        !self.historical_misses.is_empty() || self.historical_parse_error.is_some()
     }
 
     pub(crate) fn into_reports(self) -> anyhow::Result<Vec<T>> {
-        if self.historical_incomplete() {
+        if let Some(e) = self.historical_parse_error {
+            return Err(e);
+        }
+
+        if !self.historical_misses.is_empty() {
             anyhow::bail!(historical_miss_message(&self.historical_misses));
         }
 
@@ -88,16 +93,10 @@ pub(crate) fn instrument_id_from_name(instrument_name: Ustr) -> InstrumentId {
     InstrumentId::new(Symbol::from_ustr_unchecked(instrument_name), *DERIBIT_VENUE)
 }
 
-/// Returns whether a Deribit order state is closed or otherwise historical.
-///
-/// Unknown states are not historical. The order parser treats them as accepted, so a miss fails
-/// the read rather than omitting a possibly open order.
+/// Returns whether a Deribit order state establishes that the order is closed.
 #[must_use]
 pub(crate) fn is_historical_order_state(order_state: &str) -> bool {
-    matches!(
-        order_state,
-        "filled" | "rejected" | "cancelled" | "canceled" | "expired"
-    )
+    parse_deribit_closed_order_status(order_state).is_some()
 }
 
 /// Records one in-window historical instrument miss and warns once.
@@ -140,8 +139,8 @@ pub(crate) fn timestamp_in_window(
 
 /// Returns whether a venue timestamp in milliseconds falls inside the request window.
 ///
-/// A timestamp that cannot be represented is inside the window, so a historical miss still marks
-/// bounded history incomplete.
+/// Treats a timestamp that cannot be represented as inside the window so the read records the
+/// historical omission.
 #[must_use]
 pub(crate) fn millis_in_window(
     timestamp_ms: u64,
@@ -198,6 +197,7 @@ mod tests {
     #[case("expired", true)]
     #[case("open", false)]
     #[case("untriggered", false)]
+    #[case("triggered", false)]
     #[case("unknown", false)]
     fn historical_order_state_matches_closed_states(#[case] state: &str, #[case] historical: bool) {
         assert_eq!(is_historical_order_state(state), historical);

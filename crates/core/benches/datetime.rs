@@ -18,7 +18,7 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use nautilus_core::{
     UnixNanos,
-    datetime::{unix_nanos_to_iso8601, unix_nanos_to_iso8601_millis},
+    datetime::{iso8601_to_unix_nanos, unix_nanos_to_iso8601, unix_nanos_to_iso8601_millis},
 };
 
 const EPOCH: u64 = 0;
@@ -46,6 +46,22 @@ fn bench_unix_nanos_to_iso8601(c: &mut Criterion) {
     for (name, nanos) in cases {
         group.bench_with_input(BenchmarkId::from_parameter(name), &nanos, |b, &nanos| {
             b.iter(|| unix_nanos_to_iso8601(UnixNanos::from(black_box(nanos))));
+        });
+    }
+
+    group.finish();
+}
+
+fn bench_iso8601_to_unix_nanos(c: &mut Criterion) {
+    let mut group = c.benchmark_group("datetime/iso8601_to_unix_nanos");
+
+    for (name, input, expected) in [
+        ("rfc3339", "2024-02-10T15:18:43.456789123Z", CURRENT_SAMPLE),
+        ("date", "2024-02-10", 1_707_523_200_000_000_000),
+    ] {
+        assert_eq!(iso8601_to_unix_nanos(input).unwrap().as_u64(), expected);
+        group.bench_with_input(BenchmarkId::from_parameter(name), input, |b, input| {
+            b.iter(|| iso8601_to_unix_nanos(black_box(input)).unwrap());
         });
     }
 
@@ -85,6 +101,7 @@ fn bench_logging_style_line(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_unix_nanos_to_iso8601,
+    bench_iso8601_to_unix_nanos,
     bench_unix_nanos_to_iso8601_millis,
     bench_logging_style_line,
 );

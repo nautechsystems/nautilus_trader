@@ -67,11 +67,11 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderName;
-use nautilus_core::string::secret::REDACTED;
+use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_cryptography::providers::install_cryptographic_provider;
-use parking_lot::RwLock;
 #[cfg(all(feature = "transport-sockudo", not(feature = "turmoil")))]
-use rustls::ClientConfig;
+use nautilus_cryptography::tls::create_tls_config;
+use parking_lot::RwLock;
 #[cfg(feature = "transport-sockudo")]
 use sockudo_ws::{
     Config as SockudoConfig, Http1, Role, Stream as SockudoStream,
@@ -97,12 +97,14 @@ use super::{
     },
     frame::FrameStream,
     types::{
-        CloseHandler, EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader,
-        MessageWriter, PingHandler, WriterCommand,
+        CloseHandler, EpochMessageHandler, EpochPingHandler, HeaderProvider, MessageHandler,
+        MessageReader, MessageWriter, PingHandler, WriterCommand,
     },
 };
 #[cfg(feature = "transport-sockudo")]
 use crate::net::TcpStream;
+#[cfg(feature = "transport-sockudo")]
+use crate::transport::headers::{ZeroizingHeaders, merge_upgrade_headers};
 #[cfg(feature = "transport-sockudo")]
 use crate::transport::sockudo::{
     PrefixedIo, SockudoTransport, client_handshake_with_headers, validate_extra_headers,
@@ -119,11 +121,11 @@ use crate::{
         ConnectionMode, ControllerLifecycle, ReadSessionFence, ReconnectOutcome,
         ReconnectRequestOutcome,
     },
-    ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
+    ratelimiter::{BurstCapacityError, RateLimiter, clock::MonotonicClock, quota::Quota},
     retry::{RetryConfig, RetryError, RetryManager},
     transport::{
         BoxedWsTransport, CloseFrame, Message, TransportError, error::retryable_status,
-        tungstenite::TungsteniteTransport,
+        headers::validate_provider_headers, tungstenite::TungsteniteTransport,
     },
     writer::{DEFAULT_WRITER_CAPACITY, WriterReceiver, WriterSender},
 };
@@ -162,6 +164,7 @@ const MAX_CONTROL_FRAME_PAYLOAD_BYTES: usize = 125;
 pub struct WebSocketClientInner {
     config: WebSocketConfig,
     reconnect_headers: ReconnectHeaders,
+    header_provider: Option<HeaderProvider>,
     handler: Option<IncomingHandler>,
     ping_handler: Option<IncomingPingHandler>,
     close_handler: Option<CloseHandler>,
@@ -193,10 +196,85 @@ struct ConnectionRateLimit {
     keys: Arc<[Ustr]>,
 }
 
+impl ConnectionRateLimit {
+    async fn acquire(&self) -> Result<(), TransportError> {
+        self.limiter
+            .await_keys_ready(Some(&self.keys))
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into())
+    }
+}
+
 #[derive(Default)]
 struct InitialConnectOptions {
     retry_policy: Option<InitialConnectRetryPolicy>,
     cancellation_token: Option<CancellationToken>,
+}
+
+type HeaderResolver<'a> =
+    dyn Fn() -> Result<Vec<(String, SecretString)>, ConnectAttemptError> + Send + Sync + 'a;
+
+#[derive(Debug)]
+enum ConnectAttemptError {
+    Transport(TransportError),
+    Aborted,
+    InvalidProviderHeaders(&'static str),
+}
+
+impl From<TransportError> for ConnectAttemptError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<std::io::Error> for ConnectAttemptError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Transport(TransportError::from(error))
+    }
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for ConnectAttemptError {
+    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::Transport(TransportError::from(error))
+    }
+}
+
+impl ConnectAttemptError {
+    fn into_initial_connect_error(self) -> TransportError {
+        match self {
+            Self::Transport(e) => e,
+            Self::Aborted => initial_connect_cancelled(),
+            Self::InvalidProviderHeaders(reason) => TransportError::Handshake(reason.to_string()),
+        }
+    }
+
+    fn into_transport_error(self) -> TransportError {
+        match self {
+            Self::Transport(e) => e,
+            Self::Aborted => TransportError::ConnectionClosed,
+            Self::InvalidProviderHeaders(reason) => TransportError::Handshake(reason.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "transport-sockudo")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ephemeral stack buffer dropped before network I/O to avoid heap allocation"
+)]
+enum ResolvedHeaders {
+    Static(Vec<(String, String)>),
+    Merged(ZeroizingHeaders),
+}
+
+#[cfg(feature = "transport-sockudo")]
+impl AsRef<[(String, String)]> for ResolvedHeaders {
+    fn as_ref(&self) -> &[(String, String)] {
+        match self {
+            Self::Static(headers) => headers,
+            Self::Merged(headers) => headers,
+        }
+    }
 }
 
 impl WebSocketClientInner {
@@ -288,6 +366,7 @@ impl WebSocketClientInner {
         Ok(Self {
             config,
             reconnect_headers,
+            header_provider: None,
             handler: None, // Stream mode has no handler
             ping_handler: None,
             close_handler: None,
@@ -334,16 +413,22 @@ impl WebSocketClientInner {
             None,
             None,
             None,
+            None,
             InitialConnectOptions::default(),
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "handler callbacks and connection controls are independent options"
+    )]
     async fn connect_url_with_handler(
         config: WebSocketConfig,
         handler: Option<IncomingHandler>,
         ping_handler: Option<IncomingPingHandler>,
         close_handler: Option<CloseHandler>,
+        header_provider: Option<HeaderProvider>,
         state_sink: Option<SocketStateSink>,
         connection_rate_limit: Option<ConnectionRateLimit>,
         initial_connect_options: InitialConnectOptions,
@@ -402,11 +487,23 @@ impl WebSocketClientInner {
             async {
                 await_initial_connect_attempt(&cancellation_token, async {
                     if let Some(rate_limit) = &connection_rate_limit {
-                        rate_limit
-                            .limiter
-                            .await_keys_ready(Some(&rate_limit.keys))
-                            .await;
+                        rate_limit.acquire().await?;
                     }
+
+                    let resolver = header_provider.as_ref().map(|provider| {
+                        let cancellation_token = &cancellation_token;
+                        move || -> Result<Vec<(String, SecretString)>, ConnectAttemptError> {
+                            if cancellation_token.is_cancelled() {
+                                return Err(ConnectAttemptError::Aborted);
+                            }
+
+                            provider().map_err(|reason| {
+                                ConnectAttemptError::Transport(TransportError::Handshake(
+                                    reason.to_string(),
+                                ))
+                            })
+                        }
+                    });
 
                     // Bound only the dial: the connection rate-limit wait has its own venue timing
                     Self::connect_with_config(
@@ -415,8 +512,12 @@ impl WebSocketClientInner {
                         frame_activity.clone(),
                         connect_timeout,
                         "connection",
+                        resolver
+                            .as_ref()
+                            .map(|resolver| resolver as &HeaderResolver<'_>),
                     )
                     .await
+                    .map_err(ConnectAttemptError::into_initial_connect_error)
                 })
                 .await
                 .map_err(InitialConnectError)
@@ -516,6 +617,7 @@ impl WebSocketClientInner {
         Ok(Self {
             config,
             reconnect_headers,
+            header_provider,
             handler,
             ping_handler,
             close_handler,
@@ -580,8 +682,10 @@ impl WebSocketClientInner {
             max_message_size_bytes,
             max_frame_size_bytes,
             None,
+            None,
         )
         .await
+        .map_err(ConnectAttemptError::into_transport_error)
     }
 
     async fn connect_with_config(
@@ -590,7 +694,8 @@ impl WebSocketClientInner {
         frame_activity: Option<Arc<AtomicBool>>,
         timeout: Duration,
         operation: &str,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         dst::time::timeout(
             timeout,
             Box::pin(Self::connect_with_server_activity(
@@ -601,17 +706,22 @@ impl WebSocketClientInner {
                 config.max_message_size_bytes,
                 config.max_frame_size_bytes,
                 frame_activity,
+                header_resolver,
             )),
         )
         .await
         .map_err(|_| {
-            TransportError::Io(std::io::Error::new(
+            ConnectAttemptError::Transport(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("{operation} timed out after {}s", timeout.as_secs_f64()),
-            ))
+            )))
         })?
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "backend dispatch forwards independent transport limits and header resolver"
+    )]
     async fn connect_with_server_activity(
         url: &str,
         headers: Vec<(String, String)>,
@@ -620,19 +730,22 @@ impl WebSocketClientInner {
         max_message_size_bytes: Option<usize>,
         max_frame_size_bytes: Option<usize>,
         frame_activity: Option<Arc<AtomicBool>>,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         #[cfg(all(feature = "simulation", madsim))]
         if backend == TransportBackend::Sockudo {
             return Err(TransportError::Other(
                 "Sockudo timers are unsupported under simulation; select Tungstenite".into(),
-            ));
+            )
+            .into());
         }
 
         #[cfg(all(feature = "simulation", madsim))]
         if proxy_url.is_some() || !url.starts_with("ws://") {
             return Err(TransportError::InvalidUrl(
                 "WebSocket simulation requires plaintext ws:// endpoints without a proxy".into(),
-            ));
+            )
+            .into());
         }
 
         let limits = InboundConfig {
@@ -645,21 +758,31 @@ impl WebSocketClientInner {
             TransportBackend::Tungstenite => match proxy_url {
                 Some(proxy) => {
                     Box::pin(Self::connect_tungstenite_via_proxy(
-                        url, headers, proxy, limits,
+                        url,
+                        headers,
+                        proxy,
+                        limits,
+                        header_resolver,
                     ))
                     .await
                 }
-                None => Self::connect_tungstenite(url, headers, limits).await,
+                None => Self::connect_tungstenite(url, headers, limits, header_resolver).await,
             },
             TransportBackend::Sockudo => {
                 #[cfg(feature = "transport-sockudo")]
                 {
                     match proxy_url {
                         Some(proxy) => {
-                            Box::pin(Self::connect_sockudo_via_proxy(url, headers, proxy, limits))
-                                .await
+                            Box::pin(Self::connect_sockudo_via_proxy(
+                                url,
+                                headers,
+                                proxy,
+                                limits,
+                                header_resolver,
+                            ))
+                            .await
                         }
-                        None => Self::connect_sockudo(url, headers, limits).await,
+                        None => Self::connect_sockudo(url, headers, limits, header_resolver).await,
                     }
                 }
 
@@ -669,7 +792,8 @@ impl WebSocketClientInner {
                         "sockudo backend selected but the transport-sockudo \
                          Cargo feature is not enabled"
                             .to_string(),
-                    ))
+                    )
+                    .into())
                 }
             }
         }
@@ -679,7 +803,8 @@ impl WebSocketClientInner {
         url: &str,
         headers: Vec<(String, String)>,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         let request = tungstenite_request(url, headers)?;
         let mode = tokio_tungstenite::tungstenite::client::uri_mode(request.uri())?;
         let host = request
@@ -695,7 +820,7 @@ impl WebSocketClientInner {
         #[cfg(not(all(feature = "simulation", madsim)))]
         crate::net::apply_socket_options(&socket);
         let socket = crate::tls::tcp_tls(&request, mode, socket, None).await?;
-        Self::finish_tungstenite_handshake(request, socket, limits).await
+        Self::finish_tungstenite_handshake(request, socket, limits, header_resolver).await
     }
 
     /// Connects via an HTTP `CONNECT` proxy and performs the WebSocket
@@ -711,7 +836,8 @@ impl WebSocketClientInner {
         headers: Vec<(String, String)>,
         proxy_url: &str,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         let proxy = ProxyTarget::parse(proxy_url)?;
 
         let request = tungstenite_request(url, headers)?;
@@ -722,7 +848,13 @@ impl WebSocketClientInner {
         // `ProxiedStream` implements the IO traits over all four variants, so one
         // instantiation covers every tunnel shape. The future is boxed because
         // `client_async` produces a large state machine.
-        Box::pin(Self::finish_tungstenite_handshake(request, stream, limits)).await
+        Box::pin(Self::finish_tungstenite_handshake(
+            request,
+            stream,
+            limits,
+            header_resolver,
+        ))
+        .await
     }
 
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not supported
@@ -740,20 +872,37 @@ impl WebSocketClientInner {
         _headers: Vec<(String, String)>,
         _proxy_url: &str,
         _limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        _header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         Err(TransportError::Other(
             "proxy_url is not supported under the turmoil simulator".to_string(),
-        ))
+        )
+        .into())
     }
 
     async fn finish_tungstenite_handshake<S>(
-        request: Request,
+        mut request: Request,
         stream: S,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError>
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        if let Some(resolver) = header_resolver {
+            let extra = resolver()?;
+            let validated = validate_provider_headers(&extra)
+                .map_err(ConnectAttemptError::InvalidProviderHeaders)?;
+
+            for (name, value) in validated {
+                request.headers_mut().try_insert(name, value).map_err(|_| {
+                    ConnectAttemptError::InvalidProviderHeaders(
+                        "upgrade header count exceeds map capacity",
+                    )
+                })?;
+            }
+        }
+
         let stream = FrameStream::new(stream, limits.frame_activity.clone());
         let (ws, _) = tokio_tungstenite::client_async_with_config(
             request,
@@ -779,7 +928,8 @@ impl WebSocketClientInner {
         url: &str,
         headers: Vec<(String, String)>,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         let target = SockudoTarget::parse(url)?;
         validate_extra_headers(&headers).map_err(TransportError::from)?;
 
@@ -787,7 +937,8 @@ impl WebSocketClientInner {
         if target.is_tls {
             return Err(TransportError::Tls(
                 "wss:// is not supported under the turmoil simulator; use ws://".to_string(),
-            ));
+            )
+            .into());
         }
 
         let tcp_stream = TcpStream::connect((target.host.as_str(), target.port))
@@ -798,22 +949,24 @@ impl WebSocketClientInner {
 
         #[cfg(not(feature = "turmoil"))]
         if target.is_tls {
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(std::sync::Arc::new(config));
+            let connector = TlsConnector::from(create_tls_config());
             let domain = rustls::pki_types::ServerName::try_from(target.host.clone())
                 .map_err(|e| TransportError::Tls(format!("Invalid DNS name: {e}")))?;
             let tls_stream = connector
                 .connect(domain, tcp_stream)
                 .await
                 .map_err(TransportError::Io)?;
-            return Self::finish_sockudo_handshake(tls_stream, &target, &headers, limits).await;
+            return Self::finish_sockudo_handshake(
+                tls_stream,
+                &target,
+                headers,
+                limits,
+                header_resolver,
+            )
+            .await;
         }
 
-        Self::finish_sockudo_handshake(tcp_stream, &target, &headers, limits).await
+        Self::finish_sockudo_handshake(tcp_stream, &target, headers, limits, header_resolver).await
     }
 
     /// Connects via an HTTP `CONNECT` proxy and performs the sockudo WebSocket
@@ -828,7 +981,8 @@ impl WebSocketClientInner {
         headers: Vec<(String, String)>,
         proxy_url: &str,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         let proxy = ProxyTarget::parse(proxy_url)?;
 
         let target = SockudoTarget::parse(url)?;
@@ -840,7 +994,7 @@ impl WebSocketClientInner {
         let ws_target = WsTarget::parse(url)?;
         let stream = tunnel_via_proxy(&ws_target, &proxy).await?;
 
-        Self::finish_sockudo_handshake(stream, &target, &headers, limits).await
+        Self::finish_sockudo_handshake(stream, &target, headers, limits, header_resolver).await
     }
 
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not modeled under
@@ -858,29 +1012,46 @@ impl WebSocketClientInner {
         _headers: Vec<(String, String)>,
         _proxy_url: &str,
         _limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError> {
+        _header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
         Err(TransportError::Other(
             "proxy_url is not supported under the turmoil simulator".to_string(),
-        ))
+        )
+        .into())
     }
 
     #[cfg(feature = "transport-sockudo")]
     async fn finish_sockudo_handshake<S>(
         stream: S,
         target: &SockudoTarget,
-        headers: &[(String, String)],
+        headers: Vec<(String, String)>,
         limits: InboundConfig,
-    ) -> Result<(MessageWriter, MessageReader), TransportError>
+        header_resolver: Option<&HeaderResolver<'_>>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let resolved_headers = match header_resolver {
+            Some(resolver) => {
+                let extra = resolver()?;
+                let merged = merge_upgrade_headers(headers, extra)
+                    .map_err(ConnectAttemptError::InvalidProviderHeaders)?;
+                ResolvedHeaders::Merged(merged)
+            }
+            None => ResolvedHeaders::Static(headers),
+        };
+
         // Use one path for uniform error logging and ownership of stream
         // construction; sockudo's handshake error drops the rejection status
         // the retry policy needs.
         let mut stream = FrameStream::new(stream, limits.frame_activity.clone());
-        let handshake =
-            client_handshake_with_headers(&mut stream, &target.host_header, &target.path, headers)
-                .await?;
+        let handshake = client_handshake_with_headers(
+            &mut stream,
+            &target.host_header,
+            &target.path,
+            resolved_headers,
+        )
+        .await?;
 
         // Reading the HTTP 101 may also read the first WebSocket frame prefix;
         // replay it only when present so the ordinary path stays unwrapped.
@@ -1380,26 +1551,32 @@ impl SockudoTarget {
 }
 
 impl WebSocketClientInner {
-    /// Reconnect with server.
+    /// Reconnects a handler-mode client with a new writer and reader.
     ///
-    /// Make a new connection with server. Use the new read and write halves
-    /// to update self writer and read and heartbeat tasks.
+    /// In stream mode ([`WebSocketClient::stream_builder`]), the caller owns the reader.
+    /// This method marks the client closed and returns `Ok(())`. To reconnect, create a new
+    /// connection.
     ///
-    /// For stream-based clients (created via [`WebSocketClient::stream_builder`]), reconnection is
-    /// disabled because the reader is owned by the caller and cannot be replaced. Stream users
-    /// should handle disconnections by creating a new connection.
-    ///
-    /// The reconnect timeout bounds only connection establishment, so it cannot
-    /// drop the replacement reader during the writer swap. The writer task bounds
-    /// the old writer's close separately. Shutdown can cancel the swap.
+    /// `connect_timeout_ms` bounds only connection establishment. The old writer closes under a
+    /// separate timeout. A failed connection attempt leaves the existing transport in place.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The reconnection attempt times out.
-    /// - The connection to the server fails.
+    /// - A connection rate-limit key repeats beyond its burst capacity.
+    /// - The connection attempt times out or fails.
+    /// - The handler-mode client is disconnecting or closed before reconnect completes.
     pub async fn reconnect(&mut self) -> Result<(), TransportError> {
-        Box::pin(self.reconnect_with_outcome()).await.map(|_| ())
+        let outcome = Box::pin(self.reconnect_with_outcome())
+            .await
+            .map_err(ConnectAttemptError::into_transport_error)?;
+
+        match outcome {
+            ReconnectOutcome::Aborted if self.handler.is_some() => {
+                Err(TransportError::ConnectionClosed)
+            }
+            ReconnectOutcome::Reconnected | ReconnectOutcome::Aborted => Ok(()),
+        }
     }
 
     async fn wait_for_reconnect_publication(&self) -> bool {
@@ -1425,7 +1602,7 @@ impl WebSocketClientInner {
         }
     }
 
-    async fn reconnect_with_outcome(&mut self) -> Result<ReconnectOutcome, TransportError> {
+    async fn reconnect_with_outcome(&mut self) -> Result<ReconnectOutcome, ConnectAttemptError> {
         log::info!("Reconnecting");
 
         if self.handler.is_none() {
@@ -1447,16 +1624,13 @@ impl WebSocketClientInner {
             return Ok(ReconnectOutcome::Aborted);
         }
 
-        if ConnectionMode::from_atomic(&self.connection_mode).is_disconnect() {
-            log::debug!("Reconnect aborted due to disconnect state");
+        if ConnectionMode::from_atomic(&self.connection_mode).is_terminal() {
+            log::debug!("Reconnect aborted due to terminal state");
             return Ok(ReconnectOutcome::Aborted);
         }
 
         if let Some(rate_limit) = &self.connection_rate_limit {
-            rate_limit
-                .limiter
-                .await_keys_ready(Some(&rate_limit.keys))
-                .await;
+            rate_limit.acquire().await?;
         }
 
         if ConnectionMode::from_atomic(&self.connection_mode).is_disconnect() {
@@ -1468,17 +1642,41 @@ impl WebSocketClientInner {
             .heartbeat_timeout
             .map(|_| Arc::new(AtomicBool::new(false)));
 
+        let resolver = self.header_provider.as_ref().map(|provider| {
+            let connection_mode = &self.connection_mode;
+            move || -> Result<Vec<(String, SecretString)>, ConnectAttemptError> {
+                if ConnectionMode::from_atomic(connection_mode).is_terminal() {
+                    return Err(ConnectAttemptError::Aborted);
+                }
+
+                provider().map_err(|reason| {
+                    ConnectAttemptError::Transport(TransportError::Handshake(reason.to_string()))
+                })
+            }
+        });
+
         // Keep the replacement reader available during the writer swap
-        let (new_writer, reader) = Self::connect_with_config(
+        let (new_writer, reader) = match Self::connect_with_config(
             &self.config,
             self.reconnect_headers.snapshot(),
             frame_activity.clone(),
             self.connect_timeout,
             "reconnection",
+            resolver
+                .as_ref()
+                .map(|resolver| resolver as &HeaderResolver<'_>),
         )
-        .await?;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(ConnectAttemptError::Aborted) => {
+                log::debug!("Reconnect aborted before upgrade write");
+                return Ok(ReconnectOutcome::Aborted);
+            }
+            Err(e) => return Err(e),
+        };
 
-        if ConnectionMode::from_atomic(&self.connection_mode).is_disconnect() {
+        if ConnectionMode::from_atomic(&self.connection_mode).is_terminal() {
             log::debug!("Reconnect aborted mid-flight (after connect)");
             return Ok(ReconnectOutcome::Aborted);
         }
@@ -1499,7 +1697,8 @@ impl WebSocketClientInner {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 format!("Failed to send update command: {e}"),
-            )));
+            ))
+            .into());
         }
 
         // Wait for writer to confirm it accepted the new socket
@@ -1516,16 +1715,31 @@ impl WebSocketClientInner {
                 return Err(TransportError::Io(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "Writer task dropped response channel",
-                )));
+                ))
+                .into());
             }
         };
 
         // Delay before closing connection
         dst::time::sleep(Duration::from_millis(GRACEFUL_SHUTDOWN_DELAY_MS)).await;
 
-        if ConnectionMode::from_atomic(&self.connection_mode).is_disconnect() {
-            log::debug!("Reconnect aborted mid-flight (after delay)");
-            return Ok(ReconnectOutcome::Aborted);
+        // Cancelling an unacknowledged writer update can leave the original socket open
+        match ConnectionMode::from_atomic(&self.connection_mode) {
+            ConnectionMode::Active => {
+                _ = request_websocket_reconnect(
+                    &self.connection_mode,
+                    &self.reconnect_published,
+                    self.state_sink.as_ref(),
+                    &self.auth_tracker,
+                    &self.controller_notify,
+                    || {},
+                );
+            }
+            ConnectionMode::Reconnect => {}
+            ConnectionMode::Disconnect | ConnectionMode::Closed => {
+                log::debug!("Reconnect aborted mid-flight (after delay)");
+                return Ok(ReconnectOutcome::Aborted);
+            }
         }
 
         self.end_read_session();
@@ -1579,6 +1793,36 @@ impl WebSocketClientInner {
             Some(read_task) => !read_task.is_finished() && !self.write_task.is_finished(),
             None => !self.write_task.is_finished(),
         }
+    }
+
+    fn close_on_reconnect_rejection(&self) {
+        if ConnectionMode::close_websocket_on_loss(&self.connection_mode, self.state_sink.as_ref())
+        {
+            fail_registered_auth(self.auth_tracker.as_ref(), "WebSocket client closed");
+        }
+
+        self.state_notify.notify_waiters();
+    }
+
+    async fn handle_reconnect_error(&mut self, e: TransportError) {
+        if let TransportError::Io(ref cause) = e
+            && cause
+                .get_ref()
+                .is_some_and(|cause| cause.is::<BurstCapacityError>())
+        {
+            log::warn!("Reconnect rejected: {cause}");
+            self.close_on_reconnect_rejection();
+            return;
+        }
+
+        let duration = self.backoff.next_duration();
+        log::warn!(
+            "Reconnect attempt {} failed: {}",
+            self.reconnect_attempt_count,
+            e.redacted_message()
+        );
+
+        _ = wait_backoff(duration, &self.connection_mode, &self.state_notify).await;
     }
 
     fn end_read_session(&mut self) {
@@ -1656,9 +1900,16 @@ impl WebSocketClientInner {
                 }
 
                 match read_result {
+                    Ok(Some(Ok(Message::Text(_) | Message::Binary(_))))
+                        if idle_timeout_exceeded(idle_timeout, || {
+                            last_frame_time.duration_since(last_data_time)
+                        }) =>
+                    {
+                        break;
+                    }
                     Ok(Some(Ok(Message::Binary(data)))) => {
                         log::trace!("Received message <binary> {} bytes", data.len());
-                        last_data_time = dst::time::Instant::now();
+                        last_data_time = last_frame_time;
 
                         if !read_fence.can_deliver(&connection_state) {
                             log::debug!(
@@ -1674,7 +1925,7 @@ impl WebSocketClientInner {
                     }
                     Ok(Some(Ok(Message::Text(data)))) => {
                         log::trace!("Received text frame ({} bytes)", data.len());
-                        last_data_time = dst::time::Instant::now();
+                        last_data_time = last_frame_time;
 
                         if !read_fence.can_deliver(&connection_state) {
                             log::debug!(
@@ -1706,7 +1957,7 @@ impl WebSocketClientInner {
                             handler.handle(connection_epoch, ping_data.to_vec());
                         }
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -1714,7 +1965,7 @@ impl WebSocketClientInner {
                         log::trace!("Received pong");
                         // Do not reset last_data_time: pongs are keep-alive replies (not data)
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -1753,7 +2004,7 @@ impl WebSocketClientInner {
                             break;
                         }
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -2312,11 +2563,11 @@ fn heartbeat_timeout_exceeded(
 }
 
 fn idle_timeout_exceeded(
-    last_data_time: dst::time::Instant,
     idle_timeout: Option<Duration>,
+    elapsed: impl FnOnce() -> Duration,
 ) -> bool {
     if let Some(timeout) = idle_timeout {
-        let idle_duration = last_data_time.elapsed();
+        let idle_duration = elapsed();
         if idle_duration >= timeout {
             log::warn!(
                 "Read idle timeout: no data received for {:.1}s",
@@ -2825,8 +3076,10 @@ impl WebSocketClient {
             None,
             connect_timeout,
             "connection",
+            None,
         )
-        .await?;
+        .await
+        .map_err(ConnectAttemptError::into_transport_error)?;
 
         // Create inner without connecting (we'll provide the writer)
         let inner =
@@ -2851,6 +3104,8 @@ impl WebSocketClient {
     /// Set `rate_limiter` to share message quota state across clients. Otherwise, the client
     /// creates one from `default_quota` and `keyed_quotas`. `connection_rate_limiter` gates the
     /// initial connection and reconnects using `connection_rate_keys`.
+    /// If a quota change leaves a connection rate-limit key repeated beyond its burst capacity,
+    /// the client closes on its next automatic reconnect attempt.
     ///
     /// Without `initial_connect_retry_policy` the builder makes exactly one connection attempt.
     /// With one, failures classified as retryable are retried up to its `max_attempts`; see
@@ -2863,6 +3118,15 @@ impl WebSocketClient {
     ///
     /// Set `close_handler` to observe peer close frames and decide whether automatic reconnection
     /// continues. Close frames are not delivered to the message handler.
+    ///
+    /// Set `header_provider` to supply one fresh header batch immediately before each
+    /// HTTP upgrade write (on initial attempts, startup retries, and every reconnect) after
+    /// connection-quota acquisition, TCP connect, optional proxy `CONNECT`, and TLS setup.
+    /// Provider headers override matching base headers (including any later
+    /// [`ReconnectHeaders::update`]) case-insensitively for that attempt only and are never
+    /// persisted to [`ReconnectHeaders`]. On the Tungstenite backend, do not enable `TRACE` for
+    /// target `tungstenite::handshake::client` (or a broader `TRACE` sink without filtering that
+    /// module) when returning secret headers.
     ///
     /// The message handler is required:
     ///
@@ -2879,12 +3143,14 @@ impl WebSocketClient {
     /// - The configuration is invalid or the connection cannot be established.
     /// - A shared rate limiter is combined with quota configuration.
     /// - The connection rate limiter and its keys are not configured together.
+    /// - A connection rate-limit key repeats beyond its burst capacity.
     #[builder(finish_fn = connect)]
     pub async fn builder(
         config: WebSocketConfig,
         message_handler: MessageHandler,
         ping_handler: Option<PingHandler>,
         close_handler: Option<CloseHandler>,
+        header_provider: Option<HeaderProvider>,
         #[builder(default)] keyed_quotas: Vec<(String, Quota)>,
         default_quota: Option<Quota>,
         rate_limiter: Option<Arc<RateLimiter<Ustr, MonotonicClock>>>,
@@ -2902,6 +3168,7 @@ impl WebSocketClient {
             IncomingHandler::Message(message_handler),
             ping_handler.map(IncomingPingHandler::Ping),
             close_handler,
+            header_provider,
             rate_limiter,
             state_sink,
             connection_rate_limit,
@@ -2921,7 +3188,7 @@ impl WebSocketClient {
     /// outgoing message to one of those epochs.
     /// Rate-limit, state, initial-connect retry, and cancellation options match [`Self::builder`].
     /// Set either `ping_handler` or `epoch_ping_handler` when custom ping handling is required.
-    /// `close_handler` has the same behavior as [`Self::builder`].
+    /// `close_handler` and `header_provider` have the same behavior as [`Self::builder`].
     ///
     /// The epoch handler is required:
     ///
@@ -2938,6 +3205,7 @@ impl WebSocketClient {
     /// - The configuration is invalid or the connection cannot be established.
     /// - A shared rate limiter is combined with quota configuration.
     /// - The connection rate limiter and its keys are not configured together.
+    /// - A connection rate-limit key repeats beyond its burst capacity.
     /// - Both `ping_handler` and `epoch_ping_handler` are configured.
     #[builder(
         builder_type = WebSocketClientEpochBuilder,
@@ -2949,6 +3217,7 @@ impl WebSocketClient {
         ping_handler: Option<PingHandler>,
         epoch_ping_handler: Option<EpochPingHandler>,
         close_handler: Option<CloseHandler>,
+        header_provider: Option<HeaderProvider>,
         #[builder(default)] keyed_quotas: Vec<(String, Quota)>,
         default_quota: Option<Quota>,
         rate_limiter: Option<Arc<RateLimiter<Ustr, MonotonicClock>>>,
@@ -2978,6 +3247,7 @@ impl WebSocketClient {
             IncomingHandler::Epoch(epoch_handler),
             ping_handler,
             close_handler,
+            header_provider,
             rate_limiter,
             state_sink,
             connection_rate_limit,
@@ -3045,6 +3315,7 @@ impl WebSocketClient {
         handler: IncomingHandler,
         ping_handler: Option<IncomingPingHandler>,
         close_handler: Option<CloseHandler>,
+        header_provider: Option<HeaderProvider>,
         rate_limiter: Arc<RateLimiter<Ustr, MonotonicClock>>,
         state_sink: Option<SocketStateSink>,
         connection_rate_limit: Option<ConnectionRateLimit>,
@@ -3056,6 +3327,7 @@ impl WebSocketClient {
             Some(handler),
             ping_handler,
             close_handler,
+            header_provider,
             state_sink,
             connection_rate_limit,
             initial_connect_options,
@@ -3248,7 +3520,9 @@ impl WebSocketClient {
 
         tokio::select! {
             biased;
-            () = self.rate_limiter.await_keys_ready(keys) => Ok(()),
+            result = self.rate_limiter.await_keys_ready(keys) => {
+                result.map_err(|e| SendError::InvalidInput(e.to_string()))
+            }
             () = async {
                 loop {
                     // Enable before the state check: an unpolled Notified is unregistered and misses notifies
@@ -3405,7 +3679,8 @@ impl WebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writer capacity is exhausted, or if the client cannot send.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the writer capacity
+    /// is exhausted, or the client cannot send.
     pub async fn send_text(&self, data: String, keys: Option<&[Ustr]>) -> Result<(), SendError> {
         self.check_not_terminal()?;
 
@@ -3426,6 +3701,7 @@ impl WebSocketClient {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A rate-limit key repeats beyond its burst capacity.
     /// - The shared control allowance is full.
     /// - The client closes.
     /// - The active wait times out before the write starts.
@@ -3540,7 +3816,8 @@ impl WebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writer capacity is exhausted, or if the client cannot send.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the writer capacity
+    /// is exhausted, or the client cannot send.
     pub async fn send_bytes(&self, data: Vec<u8>, keys: Option<&[Ustr]>) -> Result<(), SendError> {
         self.check_not_terminal()?;
 
@@ -3561,6 +3838,7 @@ impl WebSocketClient {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A rate-limit key repeats beyond its burst capacity.
     /// - The shared control allowance is full.
     /// - The client closes.
     /// - The active wait times out before the write starts.
@@ -3810,18 +4088,15 @@ impl WebSocketClient {
                                 log::debug!("Skipping reconnect handlers due to disconnect state");
                             }
                         }
-                        Some(Ok(ReconnectOutcome::Aborted)) => {
+                        Some(Ok(ReconnectOutcome::Aborted) | Err(ConnectAttemptError::Aborted)) => {
                             log::debug!("Reconnect aborted");
                         }
-                        Some(Err(e)) => {
-                            let duration = inner.backoff.next_duration();
-                            log::warn!(
-                                "Reconnect attempt {} failed: {}",
-                                inner.reconnect_attempt_count,
-                                e.redacted_message()
-                            );
-
-                            _ = wait_backoff(duration, &connection_mode, &state_notify).await;
+                        Some(Err(ConnectAttemptError::InvalidProviderHeaders(reason))) => {
+                            log::error!("Reconnect rejected: {reason}");
+                            inner.close_on_reconnect_rejection();
+                        }
+                        Some(Err(ConnectAttemptError::Transport(e))) => {
+                            inner.handle_reconnect_error(e).await;
                         }
                     }
                 }
@@ -3902,7 +4177,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use log::Level;
     use nautilus_common::testing::wait_until_async;
-    use nautilus_core::string::secret::REDACTED;
+    use nautilus_core::string::secret::{REDACTED, SecretString};
     use parking_lot::Mutex;
     use rstest::rstest;
     use tokio::{
@@ -3921,18 +4196,24 @@ mod tests {
         },
     };
 
-    use super::wait_backoff;
+    #[cfg(feature = "transport-sockudo")]
+    use super::SockudoTarget;
+    use super::{
+        ConnectAttemptError, InboundConfig, IncomingHandler, InitialConnectOptions,
+        tungstenite_request, wait_backoff,
+    };
     use crate::{
         RECONNECTED, SocketState, SocketStateSink,
         error::SendError,
         http::{HttpClient, Method},
         logging::tests::capture_logs_for,
-        mode::{ConnectionMode, ReadSessionFence},
+        mode::{ConnectionMode, ReadSessionFence, ReconnectOutcome},
         ratelimiter::quota::Quota,
         transport::{CloseFrame, Message, TransportError},
         websocket::{
-            AuthTracker, CloseHandler, InitialConnectRetryPolicy, PingHandler, ReconnectHeaders,
-            TransportBackend, WebSocketClient, WebSocketClientInner, WebSocketConfig,
+            AuthTracker, CloseHandler, HeaderProvider, InitialConnectRetryPolicy, PingHandler,
+            ReconnectHeaders, TransportBackend, WebSocketClient, WebSocketClientInner,
+            WebSocketConfig,
             auth::AuthState,
             types::{WriterCommand, channel_epoch_message_handler, channel_message_handler},
         },
@@ -5384,6 +5665,412 @@ mod tests {
         server_task.abort();
     }
 
+    #[cfg(feature = "transport-sockudo")]
+    #[rstest]
+    #[tokio::test]
+    async fn test_header_provider_sockudo_trace_logs_omit_secrets() {
+        const SECRET_KEY: &str = "SYN-SECRET-KEY-918273";
+        const SECRET_SIG: &str = "SYN-SECRET-SIG-465738";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+
+        let server_task = task::spawn(async move {
+            // Connection 1: accept and close on trigger
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(conn).await.unwrap();
+            let _ = done_tx.send(1_usize);
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(&msg, WsMessage::Text(text) if text.as_str() == "close-now") {
+                    let _ = ws.close(None).await;
+                    break;
+                }
+            }
+
+            // Connection 2: reject with 401 to exercise handshake rejection logging
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            let _ = conn
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = done_tx.send(2_usize);
+        });
+
+        let capture = capture_logs_for(&[
+            "nautilus_network::websocket::client",
+            "nautilus_network::transport::sockudo",
+            "sockudo_ws",
+        ])
+        .await;
+
+        let provider: HeaderProvider = Arc::new(|| {
+            Ok(vec![
+                ("X-Access-Key".to_string(), SecretString::from(SECRET_KEY)),
+                ("X-Access-Sig".to_string(), SecretString::from(SECRET_SIG)),
+            ])
+        });
+
+        let config = WebSocketConfig {
+            url: format!("ws://127.0.0.1:{port}"),
+            headers: vec![],
+            heartbeat_interval_secs: None,
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(1_000),
+            reconnect_delay_initial_ms: Some(25),
+            reconnect_delay_max_ms: Some(25),
+            reconnect_backoff_factor: Some(1.0),
+            reconnect_jitter_ms: Some(0),
+            reconnect_max_attempts: Some(1),
+            heartbeat_timeout_secs: None,
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend: TransportBackend::Sockudo,
+            proxy_url: None,
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        };
+
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(Arc::new(|_| {}))
+            .header_provider(provider)
+            .connect()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), done_rx.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+
+        client.send_text("close-now".into(), None).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), done_rx.recv())
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        wait_until_async(|| async { client.is_closed() }, Duration::from_secs(3)).await;
+        client.disconnect().await;
+        server_task.abort();
+
+        let messages = capture.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|(level, msg)| *level == Level::Error && msg.contains("401")),
+            "expected Sockudo 401 handshake rejection log at ERROR"
+        );
+
+        for (_, message) in &messages {
+            assert!(
+                !message.contains(SECRET_KEY) && !message.contains(SECRET_SIG),
+                "secret header value leaked into log: {message}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::tungstenite(TransportBackend::Tungstenite)]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo(TransportBackend::Sockudo)
+    )]
+    #[tokio::test]
+    async fn test_header_resolver_aborts_reconnect_when_terminal_before_upgrade_write(
+        #[case] backend: TransportBackend,
+    ) {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let (reconnect_bytes_tx, mut reconnect_bytes_rx) = mpsc::unbounded_channel();
+
+        let ws_server = task::spawn(async move {
+            let (conn1, _) = ws_listener.accept().await.unwrap();
+            let _ws1 = accept_async(conn1).await.unwrap();
+
+            let (mut conn2, _) = ws_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let _ = conn2.read_to_end(&mut buf).await;
+            let _ = reconnect_bytes_tx.send(buf.len());
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (connect_seen_tx, mut connect_seen_rx) = mpsc::unbounded_channel();
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        let release_loop = Arc::clone(&release_gate);
+
+        let proxy_server = task::spawn(async move {
+            loop {
+                let Ok((stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+
+                let connect_seen_tx = connect_seen_tx.clone();
+                let release = Arc::clone(&release_loop);
+
+                task::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                            .await
+                            .unwrap_or(0);
+
+                        if n == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+
+                    let _ = connect_seen_tx.send(());
+                    release.notified().await;
+
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(ws_addr).await else {
+                        return;
+                    };
+
+                    if write_half
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+
+                    let _ = write_half.flush().await;
+
+                    let (mut up_read, mut up_write) = upstream.split();
+                    let mut client_read = reader.into_inner();
+
+                    let c2u = async {
+                        let mut buf = [0_u8; 1024];
+                        loop {
+                            let n = client_read.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+
+                            up_write.write_all(&buf[..n]).await?;
+                        }
+
+                        Ok::<_, std::io::Error>(())
+                    };
+
+                    let u2c = async {
+                        let mut buf = [0_u8; 1024];
+                        loop {
+                            let n = up_read.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+
+                            write_half.write_all(&buf[..n]).await?;
+                        }
+
+                        Ok::<_, std::io::Error>(())
+                    };
+
+                    tokio::select! {
+                        _ = c2u => {}
+                        _ = u2c => {}
+                    }
+                });
+            }
+        });
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls_cb = Arc::clone(&provider_calls);
+        let provider: HeaderProvider = Arc::new(move || {
+            provider_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("X-Auth".to_string(), SecretString::from("fresh"))])
+        });
+
+        let config = WebSocketConfig {
+            url: format!("ws://{ws_addr}/ws"),
+            headers: vec![],
+            heartbeat_interval_secs: None,
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(2_000),
+            reconnect_delay_initial_ms: Some(25),
+            reconnect_delay_max_ms: Some(50),
+            reconnect_backoff_factor: Some(1.0),
+            reconnect_jitter_ms: Some(0),
+            reconnect_max_attempts: None,
+            heartbeat_timeout_secs: None,
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend,
+            proxy_url: Some(format!("http://{proxy_addr}")),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        };
+
+        let (handler, _rx) = channel_message_handler();
+
+        let init_task = task::spawn(WebSocketClientInner::connect_url_with_handler(
+            config,
+            Some(IncomingHandler::Message(handler)),
+            None,
+            None,
+            Some(provider),
+            None,
+            None,
+            InitialConnectOptions::default(),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), connect_seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        release_gate.notify_one();
+        let mut inner = tokio::time::timeout(Duration::from_secs(3), init_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+
+        let capture = capture_logs_for(&["nautilus_network::websocket::client"]).await;
+        let connection_mode = Arc::clone(&inner.connection_mode);
+        connection_mode.store(ConnectionMode::Reconnect.as_u8(), Ordering::SeqCst);
+
+        // Drive reconnect_with_outcome directly so transport setup finishes after terminal
+        // Disconnect is set and exercises the resolver's terminal check.
+        let reconnect_task = task::spawn(async move {
+            let outcome = inner.reconnect_with_outcome().await;
+            (inner, outcome)
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), connect_seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        connection_mode.store(ConnectionMode::Disconnect.as_u8(), Ordering::SeqCst);
+        release_gate.notify_one();
+
+        let (_inner, outcome) = tokio::time::timeout(Duration::from_secs(3), reconnect_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let received_bytes =
+            tokio::time::timeout(Duration::from_secs(3), reconnect_bytes_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+        assert!(
+            matches!(outcome, Ok(ReconnectOutcome::Aborted)),
+            "expected Ok(ReconnectOutcome::Aborted), was {outcome:?}"
+        );
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            received_bytes, 0,
+            "no upgrade bytes may be written after terminal abort"
+        );
+        assert!(
+            !capture
+                .messages()
+                .iter()
+                .any(|(level, msg)| *level == Level::Warn && msg.contains("Reconnect attempt")),
+            "terminal abort before upgrade write must not log a reconnect failure warning"
+        );
+
+        proxy_server.abort();
+        ws_server.abort();
+    }
+
+    #[rstest]
+    #[case::tungstenite(TransportBackend::Tungstenite)]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo(TransportBackend::Sockudo)
+    )]
+    #[tokio::test]
+    async fn test_header_resolver_aborts_initial_connect_when_cancelled_before_upgrade_write(
+        #[case] backend: TransportBackend,
+    ) {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls_cb = Arc::clone(&provider_calls);
+        let provider: HeaderProvider = Arc::new(move || {
+            provider_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("X-Auth".to_string(), SecretString::from("fresh"))])
+        });
+
+        let resolver = {
+            let token = &token;
+            move || -> Result<Vec<(String, SecretString)>, ConnectAttemptError> {
+                if token.is_cancelled() {
+                    return Err(ConnectAttemptError::Aborted);
+                }
+
+                provider().map_err(|reason| {
+                    ConnectAttemptError::Transport(TransportError::Handshake(reason.to_string()))
+                })
+            }
+        };
+
+        let limits = InboundConfig::default();
+        let url = "ws://localhost/ws";
+
+        let result = match backend {
+            TransportBackend::Tungstenite => {
+                let request = tungstenite_request(url, vec![]).unwrap();
+                WebSocketClientInner::finish_tungstenite_handshake(
+                    request,
+                    client_io,
+                    limits,
+                    Some(&resolver),
+                )
+                .await
+            }
+            #[cfg(feature = "transport-sockudo")]
+            TransportBackend::Sockudo => {
+                let target = SockudoTarget::parse(url).unwrap();
+                WebSocketClientInner::finish_sockudo_handshake(
+                    client_io,
+                    &target,
+                    Vec::new(),
+                    limits,
+                    Some(&resolver),
+                )
+                .await
+            }
+            #[cfg(not(feature = "transport-sockudo"))]
+            TransportBackend::Sockudo => unreachable!(),
+        };
+
+        let Err(e) = result else {
+            panic!("cancelled resolver must abort handshake");
+        };
+
+        let e = e.into_initial_connect_error();
+        let mut received = Vec::new();
+        server_io.read_to_end(&mut received).await.unwrap();
+
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            received.is_empty(),
+            "no upgrade bytes may be written on cancellation"
+        );
+        assert!(
+            matches!(
+                e,
+                TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Interrupted
+            ),
+            "expected Interrupted cancellation error, was {e:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_rate_limiter() {
         let server = TestServer::setup().await;
@@ -5630,10 +6317,8 @@ mod rust_tests {
     use rstest::rstest;
     #[cfg(feature = "transport-sockudo")]
     use sockudo_ws::handshake as sockudo_handshake;
-    #[cfg(feature = "transport-sockudo")]
-    use tokio::io::AsyncRead;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
         sync::oneshot,
         task::{self, JoinHandle},
@@ -6316,7 +7001,8 @@ mod rust_tests {
             None,
             vec![(key, Quota::with_period(Duration::from_secs(1)).unwrap())],
         ));
-        limiter.await_keys_ready(Some(&[key])).await;
+
+        limiter.await_keys_ready(Some(&[key])).await.unwrap();
 
         let rate_limit = ConnectionRateLimit {
             limiter,
@@ -6329,6 +7015,7 @@ mod rust_tests {
         let initial = WebSocketClientInner::connect_url_with_handler(
             config,
             Some(IncomingHandler::Message(handler)),
+            None,
             None,
             None,
             None,
@@ -6369,7 +7056,8 @@ mod rust_tests {
             None,
             vec![(key, Quota::with_period(Duration::from_secs(1)).unwrap())],
         ));
-        limiter.await_keys_ready(Some(&[key])).await;
+
+        limiter.await_keys_ready(Some(&[key])).await.unwrap();
 
         let rate_limit = ConnectionRateLimit {
             limiter,
@@ -6382,6 +7070,7 @@ mod rust_tests {
         let connect = WebSocketClientInner::connect_url_with_handler(
             reconnect_test_config(1),
             Some(IncomingHandler::Message(handler)),
+            None,
             None,
             None,
             None,
@@ -6401,6 +7090,133 @@ mod rust_tests {
         assert!(
             matches!(error, TransportError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
         );
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn initial_connect_rejects_connection_weight_above_burst() {
+        let key = Ustr::from("connection-attempt");
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let limiter = Arc::new(RateLimiter::new_with_quota(None, vec![(key, quota)]));
+        let (handler, _rx) = channel_message_handler();
+
+        let connect = WebSocketClient::builder()
+            .config(reconnect_test_config(1))
+            .message_handler(handler)
+            .connection_rate_limiter(Arc::clone(&limiter))
+            .connection_rate_keys(Arc::from([key; 2]))
+            .initial_connect_retry_policy(initial_connect_retry_policy(5, 30_000))
+            .connect();
+        tokio::pin!(connect);
+
+        let std::task::Poll::Ready(Err(TransportError::Io(error))) =
+            futures_util::poll!(&mut connect)
+        else {
+            panic!("Expected an immediate admission error");
+        };
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "Rate limit reservation weight 2 exceeds burst capacity 1"
+        );
+        assert_eq!(limiter.check_key(&key), Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reconnect_closes_when_connection_weight_exceeds_updated_burst() {
+        #[cfg(target_os = "linux")]
+        let capture = capture_logs_for(&["nautilus_network::websocket::client"]).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close, close_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            close_rx.await.unwrap();
+            socket.close(None).await.unwrap();
+            listener
+        });
+
+        let key = Ustr::from("connection-attempt");
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+
+        let limiter = Arc::new(RateLimiter::new_with_quota(
+            Some(quota.allow_burst(std::num::NonZeroU32::new(2).unwrap())),
+            vec![],
+        ));
+
+        let (handler, _rx) = channel_message_handler();
+        let ws_client = WebSocketClient::builder()
+            .config(reconnect_test_config(port))
+            .message_handler(handler)
+            .connection_rate_limiter(Arc::clone(&limiter))
+            .connection_rate_keys(Arc::from([key; 2]))
+            .connect()
+            .await
+            .unwrap();
+
+        limiter.add_quota_for_key(key, quota);
+        close.send(()).unwrap();
+        let listener = server.await.unwrap();
+        wait_until_async(|| async { ws_client.is_closed() }, Duration::from_secs(3)).await;
+
+        assert!(futures_util::poll!(std::pin::pin!(listener.accept())).is_pending());
+        assert_eq!(limiter.check_key(&key), Ok(()));
+        #[cfg(target_os = "linux")]
+        assert!(
+            capture.messages().contains(&(
+                log::Level::Warn,
+                "Reconnect rejected: Rate limit reservation weight 2 exceeds burst capacity 1"
+                    .to_string(),
+            ))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn send_rejects_weight_above_burst_before_enqueue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap()
+        });
+
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let limiter = Arc::new(RateLimiter::new_with_quota(Some(quota), vec![]));
+        let (handler, _rx) = channel_message_handler();
+        let ws_client = WebSocketClient::builder()
+            .config(reconnect_test_config(port))
+            .message_handler(handler)
+            .rate_limiter(Arc::clone(&limiter))
+            .connect()
+            .await
+            .unwrap();
+        let key = Ustr::from("messages");
+        let keys = [key; 2];
+
+        let send = ws_client.send_text("rejected".to_string(), Some(&keys));
+        tokio::pin!(send);
+        assert!(matches!(
+            futures_util::poll!(&mut send),
+            std::task::Poll::Ready(Err(SendError::InvalidInput(message)))
+                if message == "Rate limit reservation weight 2 exceeds burst capacity 1"
+        ));
+        assert_eq!(limiter.check_key(&key), Ok(()));
+
+        ws_client
+            .send_text("accepted".to_string(), None)
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message, WsMessage::Text("accepted".into()));
     }
 
     #[cfg(target_os = "linux")]
@@ -6502,8 +7318,180 @@ mod rust_tests {
     }
 
     #[rstest]
+    #[case::tungstenite(TransportBackend::Tungstenite)]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo(TransportBackend::Sockudo)
+    )]
     #[tokio::test]
-    async fn test_reconnect_outcome_is_aborted_before_connect() {
+    async fn test_direct_reconnect_restores_handler_after_peer_close(
+        #[case] backend: TransportBackend,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close_tx, close_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut first = accept_async(stream).await.unwrap();
+            first
+                .send(WsMessage::Text("original".into()))
+                .await
+                .unwrap();
+            first.close(None).await.unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut second = accept_async(stream).await.unwrap();
+            second
+                .send(WsMessage::Text("replacement".into()))
+                .await
+                .unwrap();
+            close_rx.await.unwrap();
+            second.close(None).await.unwrap();
+        });
+
+        let mut config = reconnect_test_config(port);
+        config.backend = backend;
+        let (handler, mut rx) = channel_message_handler();
+        let mut inner = WebSocketClientInner::connect_url(config, Some(handler), None)
+            .await
+            .unwrap();
+
+        let original = tokio::time::timeout(TEST_TIMEOUT, rx.recv()).await.unwrap();
+        assert_eq!(original, Some(WsMessage::Text("original".into())));
+        tokio::time::timeout(TEST_TIMEOUT, inner.read_task.as_mut().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!inner.is_alive());
+
+        tokio::time::timeout(TEST_TIMEOUT, inner.reconnect())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let replacement = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+            .await
+            .expect("direct reconnect did not restore handler delivery");
+        assert_eq!(replacement, Some(WsMessage::Text("replacement".into())));
+        assert!(inner.is_alive());
+
+        close_tx.send(()).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, inner.read_task.as_mut().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+        await_task_termination(server, "server").await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_direct_reconnect_keeps_handler_after_upgrade_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_tx, send_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws_client = accept_async(stream).await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            _ = read_http_request(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(stream);
+
+            send_rx.await.unwrap();
+            ws_client
+                .send(WsMessage::Text("original".into()))
+                .await
+                .unwrap();
+            ws_client.close(None).await.unwrap();
+        });
+
+        let (handler, mut rx) = channel_message_handler();
+        let mut inner =
+            WebSocketClientInner::connect_url(reconnect_test_config(port), Some(handler), None)
+                .await
+                .unwrap();
+        let error = inner.reconnect().await.unwrap_err();
+
+        assert!(matches!(error, TransportError::UpgradeRejected(503)));
+        assert_eq!(
+            ConnectionMode::from_atomic(&inner.connection_mode),
+            ConnectionMode::Active
+        );
+
+        send_tx.send(()).unwrap();
+        let original = tokio::time::timeout(TEST_TIMEOUT, rx.recv()).await.unwrap();
+        assert_eq!(original, Some(WsMessage::Text("original".into())));
+        await_task_termination(server, "server").await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_direct_reconnect_keeps_handler_when_update_is_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_tx, send_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws_client = accept_async(stream).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let _replacement = accept_async(stream).await.unwrap();
+
+            send_rx.await.unwrap();
+            ws_client
+                .send(WsMessage::Text("original".into()))
+                .await
+                .unwrap();
+            ws_client.close(None).await.unwrap();
+        });
+
+        let (handler, mut rx) = channel_message_handler();
+        let mut inner =
+            WebSocketClientInner::connect_url(reconnect_test_config(port), Some(handler), None)
+                .await
+                .unwrap();
+        let (writer_tx, mut writer_rx) = crate::writer::channel(1);
+        let _original_writer_tx = std::mem::replace(&mut inner.writer_tx, writer_tx);
+
+        let update = {
+            let reconnect = inner.reconnect();
+            tokio::pin!(reconnect);
+            tokio::select! {
+                result = &mut reconnect => panic!("Reconnect finished before writer update: {result:?}"),
+                update = tokio::time::timeout(TEST_TIMEOUT, writer_rx.recv()) => update.unwrap().unwrap(),
+            }
+        };
+
+        let (WriterCommand::Update(_writer, acknowledgment), _permit) = update else {
+            panic!("Expected a reconnect writer update");
+        };
+
+        assert!(acknowledgment.is_closed());
+        assert_eq!(
+            ConnectionMode::from_atomic(&inner.connection_mode),
+            ConnectionMode::Active
+        );
+
+        send_tx.send(()).unwrap();
+        let original = tokio::time::timeout(TEST_TIMEOUT, rx.recv()).await.unwrap();
+        assert_eq!(original, Some(WsMessage::Text("original".into())));
+        await_task_termination(server, "server").await;
+    }
+
+    #[rstest]
+    #[case(ConnectionMode::Disconnect)]
+    #[case(ConnectionMode::Closed)]
+    #[tokio::test]
+    async fn test_reconnect_is_aborted_in_terminal_mode(#[case] mode: ConnectionMode) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -6517,19 +7505,22 @@ mod rust_tests {
             WebSocketClientInner::connect_url(reconnect_test_config(port), Some(handler), None)
                 .await
                 .unwrap();
-        inner
-            .connection_mode
-            .store(ConnectionMode::Disconnect.as_u8(), Ordering::SeqCst);
+        inner.connection_mode.store(mode.as_u8(), Ordering::SeqCst);
 
-        let outcome = inner.reconnect_with_outcome().await.unwrap();
+        let outcome = inner.reconnect_with_outcome().await;
+        let direct = inner.reconnect().await;
 
-        assert_eq!(outcome, ReconnectOutcome::Aborted);
+        assert_eq!(outcome.unwrap(), ReconnectOutcome::Aborted);
+        assert!(matches!(direct, Err(TransportError::ConnectionClosed)));
+        assert_eq!(ConnectionMode::from_atomic(&inner.connection_mode), mode);
         server.abort();
     }
 
     #[rstest]
+    #[case::direct(true)]
+    #[case::internal(false)]
     #[tokio::test]
-    async fn test_stream_reconnect_outcome_is_aborted_and_notifies_closed() {
+    async fn test_stream_reconnect_notifies_closed(#[case] direct: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -6545,9 +7536,13 @@ mod rust_tests {
         let mut notified = std::pin::pin!(state_notify.notified());
         notified.as_mut().enable();
 
-        let outcome = inner.reconnect_with_outcome().await.unwrap();
+        if direct {
+            inner.reconnect().await.unwrap();
+        } else {
+            let outcome = inner.reconnect_with_outcome().await.unwrap();
+            assert_eq!(outcome, ReconnectOutcome::Aborted);
+        }
 
-        assert_eq!(outcome, ReconnectOutcome::Aborted);
         assert_eq!(
             ConnectionMode::from_atomic(&inner.connection_mode),
             ConnectionMode::Closed
@@ -6579,6 +7574,7 @@ mod rust_tests {
         let mut inner = WebSocketClientInner::connect_url_with_handler(
             reconnect_test_config(port),
             Some(IncomingHandler::Epoch(epoch_handler)),
+            None,
             None,
             None,
             None,
@@ -6684,7 +7680,6 @@ mod rust_tests {
         connections: Arc<AtomicUsize>,
     }
 
-    #[cfg(feature = "transport-sockudo")]
     async fn read_http_request<S>(stream: &mut S) -> Vec<u8>
     where
         S: AsyncRead + Unpin,
@@ -8218,6 +9213,88 @@ mod rust_tests {
         // (documented behavior - stream mode clients close instead of reconnecting)
 
         server.abort();
+    }
+
+    #[rstest]
+    #[case::tungstenite(TransportBackend::Tungstenite)]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo(TransportBackend::Sockudo)
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_timeout_rejects_late_data(
+        #[case] backend: TransportBackend,
+        #[values(WsMessage::Text("data".into()), WsMessage::Binary(vec![1, 2, 3].into()))]
+        message: WsMessage,
+        #[values(5, 7)] gap_ms: u64,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let url = "ws://localhost/";
+
+        let connect = async {
+            let limits = InboundConfig::default();
+
+            match backend {
+                TransportBackend::Tungstenite => {
+                    let request = tungstenite_request(url, vec![]).unwrap();
+                    WebSocketClientInner::finish_tungstenite_handshake(
+                        request, client_io, limits, None,
+                    )
+                    .await
+                }
+                #[cfg(feature = "transport-sockudo")]
+                TransportBackend::Sockudo => {
+                    let target = SockudoTarget::parse(url).unwrap();
+                    WebSocketClientInner::finish_sockudo_handshake(
+                        client_io,
+                        &target,
+                        Vec::new(),
+                        limits,
+                        None,
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "transport-sockudo"))]
+                TransportBackend::Sockudo => unreachable!(),
+            }
+        };
+
+        let (client, server) = tokio::join!(connect, accept_async(server_io));
+        let (_writer, reader) = client.unwrap();
+        let mut server = server.unwrap();
+        let (handler, mut rx) = channel_message_handler();
+        let read_task = WebSocketClientInner::spawn_message_handler_task(
+            Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8())),
+            Arc::new(tokio::sync::Notify::new()),
+            ReadSessionFence::new(),
+            reader,
+            0,
+            Some(&IncomingHandler::Message(handler)),
+            None,
+            None,
+            None,
+            Some(5),
+            None,
+            None,
+        );
+
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_millis(4)).await;
+            server.send(message.clone()).await.unwrap();
+            let delivered = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+                .await
+                .expect("in-window message should reach the handler");
+            assert_eq!(delivered, Some(message.clone()));
+        }
+
+        tokio::time::advance(Duration::from_millis(gap_ms)).await;
+        server.send(message).await.unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_millis(1), rx.recv())
+            .await
+            .expect("reader should stop before the next periodic check");
+        assert_eq!(delivered, None);
+        read_task.await.unwrap();
     }
 
     #[rstest]
@@ -10058,6 +11135,7 @@ mod rust_tests {
         let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
         let (writer_tx, mut writer_rx) =
             crate::writer::channel(crate::writer::DEFAULT_WRITER_CAPACITY);
+        let started = tokio::time::Instant::now();
         let task = WebSocketClientInner::spawn_heartbeat_task(
             Arc::clone(&connection_state),
             1,
@@ -10065,11 +11143,20 @@ mod rust_tests {
             writer_tx,
         );
 
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let cmd = writer_rx
-            .recv()
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            writer_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let cmd = tokio::time::timeout(Duration::from_secs(1), writer_rx.recv())
             .await
-            .expect("heartbeat task should enqueue");
+            .expect("heartbeat task should enqueue at its interval")
+            .expect("writer channel should remain open");
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
 
         match cmd.0 {
             WriterCommand::Heartbeat(msg) => assert_eq!(msg, expected),

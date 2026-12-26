@@ -82,10 +82,16 @@ All instrument IDs should include the `.DERIBIT` suffix when referencing them
 
 ### Quantity units
 
-Nautilus quantities map to Deribit's `amount` field, not the optional `contracts` field. Deribit reports
-perpetual and inverse futures amounts in USD units, and reports options and linear futures amounts in the
-underlying base currency. The Deribit `contract_size` field converts between `amount` and contract count. The
-adapter does not apply it again as the Nautilus multiplier.
+Nautilus quantities map directly to Deribit's `amount` field. Inverse futures, including perpetuals
+and futures spreads, use USD. Spot, linear derivatives, options, and option spreads use the base
+currency. For inverse USD amounts, the adapter sends the same quantity with either value of
+`quote_quantity`. Deribit's `contract_size` converts between `amount` and the optional `contracts` field.
+The Nautilus multiplier is one.
+
+For derivatives, `is_inverse` is true when `instrument_type` is `reversed` and false when the field
+is `linear`, `null`, or omitted. A single-instrument lookup fails on any other string, including an
+empty string. Bulk lookups log a warning and skip that definition while returning the other valid
+instruments.
 
 ### Perpetual futures
 
@@ -157,7 +163,7 @@ The adapter rejects these features locally for routed pairs:
 - Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
 - Time in force other than `GTC`, `IOC`, and `FOK`.
 - Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
-- Reduce-only, iceberg, and contingent orders, including brackets.
+- Reduce-only and contingent orders, including brackets.
 - Public trade and bar history requests and subscriptions.
 
 Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
@@ -180,9 +186,8 @@ Examples:
 InstrumentId.from_str("BTC-FS-25DEC26_PERP.DERIBIT")
 ```
 
-The adapter models future combos as `CryptoFuturesSpread`, priced in USD as the spread
-between legs, with crypto settlement currency and `is_inverse` set per the upstream
-`instrument_type`.
+The adapter models future combos as `CryptoFuturesSpread`. It prices the spread between legs in USD
+and uses a crypto settlement currency.
 
 ### Option combos
 
@@ -345,12 +350,37 @@ Order book data remains available.
 
 | Nautilus request             | Deribit endpoint                                | Notes                                               |
 | ---------------------------- | ----------------------------------------------- | --------------------------------------------------- |
+| Instrument                   | `public/get_instrument`                         | Uses the symbol from a single `InstrumentId`.       |
 | Instruments                  | `public/get_instruments`                        | Scoped to the configured `product_types`.           |
 | Trades                       | `public/get_last_trades_by_instrument_and_time` | Accepts combo instrument names.                     |
 | Bars                         | `public/get_tradingview_chart_data`             | See [Bars](#bars).                                  |
+| Funding rates                | `public/get_funding_rate_history`               | See [Funding rates](#funding-rates).                |
 | Book snapshot                | `public/get_order_book`                         | Requires the instrument in the client cache.        |
 | Option-chain reference price | `public/ticker`                                 | Used internally to bootstrap dynamic strike ranges. |
 | `DeribitBookSummary`         | `public/get_book_summary_by_currency`           | Custom data; see [Book summaries](#book-summaries). |
+
+The adapter completes each accepted request for instruments (single or bulk), trades, bars, funding
+rates, book snapshots, and book summaries once with its original request ID. If a lookup for a
+configured product type fails, the bulk instrument response carries any usable instruments in `data`
+along with `failure_reason`.
+See [Historical completion](../concepts/actors.md#historical-completion).
+
+### Notification coalescing
+
+Deribit documents a minimum 10 ms send interval for the channels below, with an immediate send
+for the first change after a quiet period. See the [Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+- Raw book notifications can combine multiple price-level changes.
+- Public raw trade notifications can carry multiple distinct trades.
+- Quote notifications carry the latest top of book.
+- Raw order notifications retain the latest state per order, so intermediate states can be skipped.
+
+The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
+outside the announced 10 ms rule.
+
+Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
+best ask, or instrument state can prompt an immediate send.
+See the [Deribit ticker channel](https://docs.deribit.com/subscriptions/market-data/tickerinstrument_nameinterval).
 
 ### Bars
 
@@ -379,32 +409,30 @@ Deribit publishes L2 (market-by-price) book data only, so `subscribe_book_deltas
 `subscribe_book_depth` reject any book type other than `BookType.L2_MBP`. Two feed families
 are available, each suited to different use cases.
 
-### Raw feeds (tick-by-tick)
+### Raw feeds
 
-Raw channels deliver every single update as an individual message. Subscribing to a raw order book
-gives you a notification for every order insertion, update, or deletion in the book.
+Raw order book channels require authentication to limit abuse. They send an initial full snapshot
+followed by incremental changes. See [Notification coalescing](#notification-coalescing) for send
+timing and batching.
 
-- Requires authenticated connection (safeguard against abuse).
-- Use when you need every price level change for HFT or market making.
-- Higher message volume.
-- Delivers one initial snapshot of the full book, then incremental deltas.
+### Aggregated feeds
 
-### Aggregated feeds (batched)
-
-Aggregated channels deliver updates in batches at a fixed interval (e.g., every 100ms).
-This groups multiple order book changes into single messages.
+Grouped channels deliver complete depth-limited snapshots at the selected interval, such as
+100 ms. Each snapshot replaces the subscribed book.
 
 - Available without authentication.
 - Recommended for most use cases.
 - Lower message volume, easier to process.
-- Default unauthenticated interval: 100ms.
-- Every message is a complete depth-limited snapshot, so each update replaces the book
-  rather than patching it.
+- The data client defaults to grouped 100 ms snapshots without authentication.
 
 `subscribe_book_depth` emits `OrderBookDepth` snapshots with up to 10 levels per side and zero order counts
 because Deribit does not supply counts. These snapshots do not replace a raw-delta book or change its
 sequence tracking. Grouped `subscribe_book_deltas` subscriptions emit deltas that replace the subscribed
 book, including when they share a channel with a depth subscription.
+
+The lower-level `DeribitWebSocketClient::subscribe_book` defaults to the non-grouped
+`book.{instrument}.100ms` channel. That channel sends an initial snapshot followed by incremental
+updates linked by `prev_change_id`.
 
 ### Subscription parameters
 
@@ -451,17 +479,12 @@ Raw order book feeds require an authenticated WebSocket connection. Ensure API c
 configured before subscribing to raw feeds.
 :::
 
-:::tip
-For most strategies, the 100ms aggregated feed provides sufficient granularity with lower message
-overhead. Set `params={"interval": "100ms"}` when you provide credentials but do not need raw
-tick-by-tick book updates.
-:::
-
 ### Sequence gap recovery
 
 The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
 update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
-snapshot. Grouped channels stream standalone snapshots that need no chain validation.
+snapshot. The numeric `change_id` can jump while this chain remains intact. Grouped channels stream
+standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
 or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
@@ -538,9 +561,27 @@ credentials and continuous flow, so the live harness does not cover them.
 
 ## Funding rates
 
-Deribit exchanges funding continuously (every few seconds) rather than at fixed intervals
-like most other exchanges. The `interval` field on `FundingRateUpdate` is `None` for
-Deribit because this continuous model does not map to a discrete period.
+Deribit exchanges funding continuously, so live and historical `FundingRateUpdate` values leave
+`interval` and `next_funding_ns` unset.
+See [Deribit funding specifications](https://support.deribit.com/hc/en-us/articles/31424939178397-Funding-Specifications).
+
+Call `request_funding_rates()` for a loaded perpetual. Historical rows use Deribit's hourly
+`interest_1h` for `rate`. The adapter converts the venue observation time from milliseconds to
+nanoseconds for both `ts_event` and `ts_init`. Deribit reports the rolling eight-hour value
+separately in `interest_8h`.
+See [Deribit funding history API](https://docs.deribit.com/api-reference/market-data/public-get_funding_rate_history).
+
+- Both time bounds are inclusive. If you omit `end`, it defaults to the time the adapter starts
+  the request. If you omit `start`, it defaults to one hour before the effective end.
+- `limit` keeps the newest eligible rows. The callback returns rows in chronological order.
+- The adapter reads windows of up to 31 days, newest first, and stops once it can satisfy the limit.
+
+Use `on_funding_rate()` for current `interest` updates and `on_historical_funding_rates()` for hourly
+history. `cache.funding_rate(instrument_id)` returns the last inserted value, which can be an older
+hourly observation after a history request.
+
+If a history request fails or is canceled after collecting rows, `on_historical_funding_rates()`
+receives those rows before `on_data_response()` reports `failure_reason`.
 
 ## Deribit specific data
 
@@ -550,7 +591,7 @@ Request `DeribitBookSummary` custom data to fetch one bulk snapshot filtered by 
 kind. Each response item includes the Nautilus instrument ID, implied volatility, open interest,
 prices, volume, and other fields returned by `public/get_book_summary_by_currency`.
 
-The actor or strategy receives the complete response through one `on_historical_data` callback.
+On success, the actor or strategy receives one `on_historical_data` callback.
 Each item is a `CustomData` wrapper containing a `DeribitBookSummary` in its `data` field:
 
 ```python
@@ -582,9 +623,12 @@ def on_historical_data(self, data: list[CustomData]) -> None:
 
 The `currency` metadata field is required. The optional `kind` field defaults to `option`.
 Decimal-backed venue fields, such as `mark_iv` and `open_interest`, are exposed to Python as strings
-or `None`. An empty response invokes `on_historical_data` once with an empty list. A failed venue
-request also invokes the callback with an empty list after logging an error. A request rejected
-before it reaches the venue, such as one missing `currency`, produces no callback.
+or `None`.
+
+- When Deribit returns an empty result, `on_historical_data` receives an empty list, followed by
+  `on_data_response`.
+- Venue errors, adapter shutdown cancellations, and adapter rejections such as missing `currency`
+  skip `on_historical_data`. The `on_data_response` hook receives `data=None` with `failure_reason` set.
 
 ### Volatility index
 
@@ -617,17 +661,20 @@ self.subscribe_data(
 
 An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
-For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
-and returns `Ok(())` without sending the order. If any other validation fails or the adapter
-cannot queue an event, it returns an error without sending the order. The execution engine
-handles that error as `OrderDenied`.
+For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` without sending the order.
+
+- `UNSUPPORTED_ORDER_TYPE` for an unsupported order type.
+- `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
+- `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
+
+For other validation or event-queue failures, the adapter returns an error without sending the order.
+The execution engine handles that error as `OrderDenied`.
 
 For order lists, the adapter skips closed members. It validates the remaining members and queues
 all `OrderSubmitted` events before sending any member. A validation or queuing failure prevents
-all venue requests for that list. If the first validation failure is an unsupported order type,
-the adapter queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials
-are queued. The offending member receives `UNSUPPORTED_ORDER_TYPE` and the other members receive
-`ORDER_LIST_DENIED`.
+all venue requests for that list. If the first failure matches one of the cases above, the adapter
+queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
+The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
 Below are the order types, execution instructions, and time-in-force options supported on Deribit.
 Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
@@ -649,10 +696,12 @@ under [Spot](#spot).
 
 ### Execution instructions
 
-| Instruction   | Supported | Notes                                                                            |
-| ------------- | --------- | -------------------------------------------------------------------------------- |
-| `post_only`   | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`. |
-| `reduce_only` | ✓         | Order can only reduce an existing position.                                      |
+| Instruction      | Supported | Notes                                                                                   |
+| ---------------- | --------- | --------------------------------------------------------------------------------------- |
+| `post_only`      | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`.        |
+| `reduce_only`    | ✓         | Order can only reduce an existing position.                                             |
+| `quote_quantity` | ✓         | USD-quoted inverse perpetuals, inverse dated futures, and inverse futures spreads only. |
+| `display_qty`    | -         | *Not currently implemented*. The adapter denies iceberg and other display instructions. |
 
 ### Time in force
 
@@ -841,15 +890,30 @@ server-side checks.
 
 ### HTTP limits
 
-Every HTTP request consumes the global bucket and a `deribit:{method}` bucket. Per-method buckets
-default to the global quota. Order and account methods also consume their category bucket.
+Every HTTP request consumes `deribit:global`. Ticker and book snapshot requests use the shared
+`deribit:ticker_book` bucket in place of `deribit:{method}`. Order and account methods also
+consume their category buckets.
 
-| Bucket / key       | Adapter bucket        | Notes                                                          |
-| ------------------ | --------------------- | -------------------------------------------------------------- |
-| `deribit:global`   | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
-| `deribit:orders`   | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
-| `deribit:account`  | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
-| `deribit:{method}` | 20 req/sec, 100 burst | Per-method bucket; falls back to the global quota.             |
+| Bucket / key          | Adapter bucket        | Notes                                                          |
+| --------------------- | --------------------- | -------------------------------------------------------------- |
+| `deribit:global`      | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
+| `deribit:orders`      | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
+| `deribit:account`     | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
+| `deribit:ticker_book` | 1 req/sec, 5 burst    | Shared by HTTP ticker and book snapshot requests.              |
+| `deribit:{method}`    | 20 req/sec, 100 burst | Default per-method quota for other HTTP requests.              |
+
+Deribit applies a combined production limit of 1 request per second with a burst of 5 to
+`public/ticker`, `public/get_order_book`, and `public/get_order_book_by_instrument_id`.
+Each call also counts against the default non-matching-engine budget. Deribit counts
+authenticated requests per sub-account and unauthenticated requests per IP address.
+Production and Testnet use separate venue credit pools. See the
+[Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+The adapter applies this local limit to unauthenticated `public/ticker` and `public/get_order_book`
+requests on both networks. Each HTTP client has its own local buckets, which its clones share.
+Clients on the same network and outgoing IP address can draw from the same venue pool.
+
+Use ticker and book WebSocket subscriptions for continuous updates.
 
 ### WebSocket limits
 
@@ -900,6 +964,7 @@ The Nautilus adapter implements broad token bucket rate limiters configured as:
 - `DERIBIT_HTTP_REST_QUOTA`: 20 req/sec with 100 burst (global and per-method HTTP)
 - `DERIBIT_HTTP_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine HTTP)
 - `DERIBIT_HTTP_ACCOUNT_QUOTA`: 5 req/sec with 5 burst (account HTTP)
+- `DERIBIT_HTTP_TICKER_BOOK_QUOTA`: 1 req/sec with 5 burst (HTTP ticker and book snapshots combined)
 - `DERIBIT_HTTP_TRANSACTION_LOG_QUOTA`: 1 req/sec (`private/get_transaction_log`)
 - `DERIBIT_WS_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine WebSocket)
 - `DERIBIT_WS_SUBSCRIPTION_QUOTA`: 3 req/sec with 10 burst (subscribe, unsubscribe, and other non-order requests)
@@ -908,7 +973,7 @@ For more details, see the
 [Rate limits article](https://docs.deribit.com/articles/rate-limits).
 
 :::warning
-Deribit returns error code `10028` (too_many_requests) when you exceed the allowed quota.
+When credits run out, Deribit returns `too_many_requests` (code `10028`) and can close the session.
 Repeated violations may result in temporary throttling.
 :::
 
@@ -949,6 +1014,17 @@ This session-based approach allows:
 - Independent token management per client type.
 - Isolated failure domains (data auth failure does not affect execution).
 - Clear audit trail in Deribit's session logs.
+
+### Connection readiness
+
+`is_connected()` requires an active WebSocket. When credentials are configured, the data client also
+requires successful authentication on that socket. The execution client requires authentication and
+confirmation of the order, trade, and portfolio subscriptions. If re-authentication fails, public
+feeds can resume while the credentialed client remains unready.
+
+A repeated `connect()` uses the existing session. After any required account or instrument bootstrap,
+it waits up to 10 seconds for WebSocket readiness. It returns an error if the transport closes,
+re-authentication exhausts its retries, or the wait times out.
 
 ### Best practices
 
@@ -1112,19 +1188,30 @@ are logged and the WebSocket subscribe is skipped.
 `Sockudo` when the `transport-sockudo` Cargo feature is enabled, as in published Python wheels. A Rust build
 without that feature defaults to `Tungstenite`.
 
-Set the same `load_ids` on the data and execution clients. A non-empty set is the only reconciliation
-scope: records for other instruments are omitted, including instruments `product_types` already loaded.
-With `load_ids` unset or empty, an unresolved open order or non-flat position fails the report request.
-An unresolved closed order or fill inside the request window fails a direct report request. A bounded
-mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
-`reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
-position as flat.
+Set the same `load_ids` on the data and execution clients. A non-empty set limits reconciliation to
+those instruments, including when `product_types` loads other instruments. With `load_ids` unset or
+empty, every instrument is in scope. Set `reconciliation_instrument_ids` to the same set, or a
+continuous position check can treat an omitted position as flat.
+
+Report requests fail when the adapter cannot resolve the instrument for an in-scope order that may
+be active or an in-scope non-flat position. Bulk order reads also fail when the adapter cannot parse
+an in-scope order from an open orders endpoint or an in-scope history order that may be active.
+
+For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
+or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
+status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
+logs missing historical instruments and fails on closed history parse errors.
+See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
-account to appear in the engine cache. Connect fails if the account is still missing. If the private
-WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
-confirm its order, trade, and portfolio subscriptions.
+account to appear in the engine cache. Connect fails if the account is still missing.
+
+After the private WebSocket reconnects, the execution client can defer reduce-only orders
+until the replacement socket authenticates. It rejects an unsent order if the connection drops or
+re-authentication fails after its retries or times out.
+During [live node shutdown](../concepts/live.md#submission-recovery-at-shutdown), `delay_post_stop`
+limits when the client can dispatch deferred orders. The client rejects orders still waiting at
+disconnect, which can leave positions open.
 
 During startup the execution client spends up to five seconds trying to load missing definitions for
 in-scope open orders and non-flat positions. It publishes the definitions it loads before
@@ -1133,9 +1220,10 @@ not fetch missing definitions.
 
 After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
 even if they are cached. A new connection after stop also reloads the instruments needed by current
-account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
-disconnected. A connected client keeps its definitions to decode order and fill updates and
-republishes retained account definitions missing from the engine cache on the next connect.
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches when the client
+has no established session. A client that retains its session keeps its definitions to decode
+order and fill updates. It republishes retained account definitions missing from the engine cache
+on the next connect.
 
 ### Production configuration
 

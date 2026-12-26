@@ -37,6 +37,8 @@ pub(crate) enum ExpressionError {
     UnterminatedBlockComment { position: usize },
     #[error("Missing closing `)` for `(` at position {position}")]
     MissingClosingParen { position: usize },
+    #[error("Ambiguous component alias `{name}`, use the raw instrument ID")]
+    AmbiguousAlias { name: String },
     #[error("Unknown symbol `{name}`")]
     UnknownSymbol { name: String },
     #[error("Unknown function `{name}`")]
@@ -69,6 +71,8 @@ pub(crate) enum ExpressionError {
     },
     #[error("Input length mismatch: expected at least {expected}, found {actual}")]
     InputCountMismatch { expected: usize, actual: usize },
+    #[error("Quote requires more than {max} varying inputs for exhaustive evaluation")]
+    QuoteInputLimit { max: usize },
     #[error("Expression requires {depth} stack slots, maximum is {max}")]
     StackOverflow { depth: usize, max: usize },
     #[error(

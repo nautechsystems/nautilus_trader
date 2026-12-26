@@ -48,8 +48,10 @@ same-binary performance paths or internal runtime wiring.
 
 ## Strategy implementation
 
-A trading strategy inherits from `Strategy`, so you must define a constructor.
-At minimum, initialize the base class:
+A strategy can inherit `Strategy.__init__` directly. If you define your own constructor, call
+`super().__init__()`. The base initializer stores a weak reference to the Python instance for event
+dispatch and derives the initial actor ID from the class name and order ID tag if you omit `strategy_id`.
+The trader stores the instance reference again during registration.
 
 ```python
 from nautilus_trader.trading import Strategy
@@ -57,7 +59,7 @@ from nautilus_trader.trading import Strategy
 
 class MyStrategy(Strategy):
     def __init__(self) -> None:
-        super().__init__()  # <-- the superclass must be called to initialize the strategy
+        super().__init__()
 ```
 
 From here, you can implement handlers as necessary to perform actions based on state transitions
@@ -77,9 +79,12 @@ These methods use the `on_*` prefix. Implement any or all of them as your strate
 Multiple handlers exist for similar event types to give you control over granularity.
 Respond to a specific event with a dedicated handler, or use a generic handler for a range
 of related events (using typical switch statement logic).
-The system calls handlers in sequence from **most specific to most general**.
+The system calls handlers in sequence from **most specific to most general**. During queued delivery,
+Python rechecks the strategy's lifecycle before calling the aggregate order or position handler.
+If the specific handler stops the strategy, Python skips the aggregate handler for that event, even if
+the strategy resumes in the meantime. Native Rust strategies still call the aggregate handler in this case.
 
-Subscribed data, order, and position handlers dispatch only while the strategy is `RUNNING`.
+The strategy must be `RUNNING` when it starts handling subscribed data, order events, or position events.
 Messages that arrive in any other state are logged but not passed to your handlers. Request
 responses are not gated this way: an `on_historical_*` handler still runs if its response lands
 after the strategy stops.
@@ -95,6 +100,14 @@ Lifecycle state changes trigger these handlers. Recommendations:
 - Use the `on_start` method to initialize your strategy (for example, fetch instruments, subscribe to data).
 - Use the `on_stop` method for cleanup tasks (for example, cancel open orders, close open positions,
   unsubscribe from data).
+
+The trader starts [execution algorithms](execution/algorithms.md#lifecycle) before `on_start`.
+During normal shutdown, it keeps them running through `on_stop`, even if a [managed market exit](#market-exit)
+delays that callback.
+
+Don't rely on an order callback to confirm a command sent from `on_stop`. During
+[live shutdown](live.md#submission-recovery-at-shutdown), dispatch to an algorithm doesn't guarantee
+delivery to the venue.
 
 ```python
 def on_start(self) -> None:
@@ -213,18 +226,17 @@ def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
 def on_order_updated(self, event: OrderUpdated) -> None:
 def on_order_filled(self, event: OrderFilled) -> None:
 def on_order_fill_voided(self, event: OrderFillVoided) -> None:
-def on_order_event(self, event: Any) -> None:  # All order event messages are eventually passed to this handler
+def on_order_event(self, event: Any) -> None:
 ```
 
 :::note
-The Python API does not export an `OrderEvent` base type. `on_order_event(...)` receives the same
-concrete event object the specific handler received, such as an `OrderAccepted`.
+The Python API does not export an `OrderEvent` base type. Both handlers receive the same event
+as separate Python objects of the concrete type, such as `OrderAccepted`. Use `event_id` to match them.
 :::
 
 #### Position management
 
-These handlers receive events related to positions.
-`PositionEvent` type messages are passed to handlers in the following sequence:
+For `PositionOpened`, `PositionChanged`, and `PositionClosed`, the strategy calls these handlers in order:
 
 1. Specific handler (for example, `on_position_opened`, `on_position_changed`, etc.)
 2. `on_position_event(...)`
@@ -239,11 +251,12 @@ from nautilus_trader.model import PositionOpened
 def on_position_opened(self, event: PositionOpened) -> None:
 def on_position_changed(self, event: PositionChanged) -> None:
 def on_position_closed(self, event: PositionClosed) -> None:
-def on_position_event(self, event: Any) -> None:  # All position event messages are eventually passed to this handler
+def on_position_event(self, event: Any) -> None:
 ```
 
-As with order events, the Python API does not export a `PositionEvent` base type, so
-`on_position_event(...)` receives the concrete event object.
+The Python API does not export a `PositionEvent` base type, so `on_position_event(...)` receives
+the concrete event object. `PositionAdjusted` bypasses both handlers. Read `position.adjustments()`
+to inspect [position adjustments](positions.md#position-adjustments).
 
 Use `on_time_event()` for timer events, `on_order_event()` for aggregate order events, and
 `on_position_event()` for aggregate position events. The Python API does not expose a generic
@@ -276,13 +289,16 @@ def on_start(self) -> None:
     self.register_indicator_for_bars(self.bar_type, self.slow_ema)
 
     # Get historical data and subscribe to live data
-    self.request_bars(self.bar_type)
+    self.request_bars(self.bar_type, params={"update_subscriptions": True})
     self.subscribe_bars(self.bar_type)
     self.subscribe_quotes(self.instrument_id)
 ```
 
 Registered indicators receive the bars from a request response before `on_historical_bars()` runs,
-so a request hydrates them. Check `indicators_initialized()` before acting on indicator values.
+so a request hydrates them. With `update_subscriptions`, live bars that arrive before the response
+wait until it completes, so the indicators read the history first. See
+[Actors: live bars during bar requests](actors.md#live-bars-during-bar-requests).
+Check `indicators_initialized()` before acting on indicator values.
 
 ### Clock and timers
 
@@ -774,13 +790,14 @@ With this option, calling `stop()` first performs a market exit, then stops the 
 once flat or once `market_exit_max_attempts` is reached. Reaching the attempt limit can leave
 orders or positions outstanding.
 
-:::warning
-In a backtest, a managed stop requested at the end of the run cannot complete. `market_exit()` schedules its
-first completion check `market_exit_interval_ms` after the current time. This falls beyond the requested end,
-and the engine has already performed its final timer flush by then. No callback runs to observe that the exit
-is done. Thus, the strategy ends the run still `RUNNING` and is reported at `ERROR` even when it is already
-flat.
-:::
+At the end of a backtest, the engine advances simulated time to process component timers and
+delayed orders while a managed stop is pending. If the strategy hasn't stopped within
+`delay_post_stop`, the engine forces it to stop and reports a shutdown error. The engine processes any remaining
+delayed orders together at their latest arrival time, which can extend the backtest past that deadline.
+
+Market data replay ends at the cutoff. If shutdown crosses a funding payment or instrument expiry
+after that cutoff, the results may omit it. To include a scheduled event in your results, run the
+backtest through the event before requesting shutdown.
 
 Configuration options in `StrategyConfig`:
 

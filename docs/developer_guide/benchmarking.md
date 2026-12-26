@@ -250,6 +250,69 @@ results must record those controls when they differ from the normal host state.
 iai runs under Cachegrind's virtual CPU model, so host quiescence, frequency scaling, and ASLR do
 not affect its instruction counts. Run iai without the Criterion noise controls.
 
+### Compare fresh executable copies
+
+Byte-identical executables can give consistently different timings. Repeating the same pair can
+preserve that difference even when Criterion reports narrow confidence intervals for each run.
+
+In a local diagnostic, one copy of `TradeBatch::decode/msgpack/1000` ran slower in all six pairs
+despite alternating the run order. The median paired increase in elapsed time was 12.09%. Both copies
+had the same SHA-256 hash and ran on the same core of a shared AMD Ryzen 9 7950X. The host ran Linux 6.8
+with ASLR enabled and the `powersave` governor. The build used Rust 1.100.1, `bench-lto`, and the
+`sbe` and `high-precision` features. Reloading executable pages changed timings on this host, but
+the underlying mechanism remains uncertain. Measure the variation for each workload.
+
+Use incremental builds and quick relinks that reuse artifacts in a shared target directory only to
+select candidates. To decide whether to keep an optimization, use the machine controls above and
+compare clean builds in blocks of three runs.
+
+1. Build each revision from scratch in a separate, empty Cargo target directory. Match the toolchain,
+   features, benchmark source, and `bench-lto` profile. Add `--no-run` to the `cargo bench` command
+   above and use the executable path Cargo prints. The example uses `-p nautilus-serialization`
+   and `--bench serialization_comparison`. Its trade batch cases require `--features sbe`.
+1. For each block, create two fresh copies of the baseline executable (A and B) and one of the candidate (C).
+   Randomize creation order and verify each copy against its build's hash. Hard links share the
+   same file and cannot serve as independent copies. Use the same filesystem for all runs. Keep
+   executable paths equal in byte length and do the same for results paths. Different argument
+   and environment lengths can shift the initial stack.
+1. Run at least six blocks. Shuffle the six possible run orders and use each once per six blocks.
+   Run each copy once with the same inputs and Criterion settings. Pass `--bench` to collect timings.
+   Without it, Criterion runs in test mode.
+
+   To run the example case on Linux, set `CPU` to the same logical CPU for all runs. Set `COPY`
+   to the executable path and `RUN_DIR` to a separate results directory for each run.
+
+   ```bash
+   CRITERION_HOME="$RUN_DIR" taskset -c "$CPU" setarch "$(uname -m)" -R "$COPY" \
+       --bench '^TradeBatch::decode/msgpack/1000$'
+   ```
+
+   For an optimization comparison, widen the filter to include a case that bypasses the changed code.
+
+1. Verify that the workload produces the expected results. For each case, read `median.point_estimate`
+   from `$RUN_DIR/<case>/new/estimates.json`. For this example, `<case>` is `TradeBatch__decode/msgpack/1000`.
+1. Use each run's median elapsed time to calculate two ratios per block. `B / A` measures variation
+   without a code change (an A/A comparison). `C / sqrt(A * B)` compares the candidate with the
+   geometric mean of both baselines.
+1. For each ratio, calculate the percentage change across blocks as `100 * (geometric mean - 1)`.
+   Resample whole blocks with replacement, keeping the block count fixed. Recompute both changes
+   for each resample. Use the 2.5th and 97.5th percentiles of each change for its 95% bootstrap
+   confidence interval. Report both estimates and intervals, the block and resample counts, and
+   the range of `B / A` across blocks.
+
+Evaluate each case separately. Treat the result as inconclusive if the candidate interval includes
+zero or the A/A interval excludes zero. The latter signals possible bias in the procedure.
+
+With few blocks, intervals can understate uncertainty. If identical copies show differences as large
+as the apparent change, extend the comparison to at least 12 blocks. In that case, also repeat the
+procedure with a third baseline copy in place of C. Keep the result inconclusive until you can
+distinguish the candidate's effect from the variation in these comparisons.
+
+The comparison measures the two builds. Link layout can also affect elapsed time. If cases that
+bypass the changed code show a similar shift, treat the cause as inconclusive. Use a profile or
+iai instruction counts to check whether small effects match the expected change in work.
+Investigate apparent regressions before discarding an optimization.
+
 ---
 
 ## Generating a flamegraph
@@ -316,10 +379,10 @@ use `panic = "abort"` and are built via `[profile.release]`).
 
 ## Templates
 
-Starter files live in [`docs/dev_templates/`](../dev_templates/):
+Starter files live in [`docs/dev_templates/`](https://github.com/nautechsystems/nautilus_trader/tree/develop/docs/dev_templates):
 
-- **Criterion**: [`criterion_template.rs`](../dev_templates/criterion_template.rs)
-- **iai**: [`iai_template.rs`](../dev_templates/iai_template.rs)
+- **Criterion**: [`criterion_template.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/dev_templates/criterion_template.rs)
+- **iai**: [`iai_template.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/dev_templates/iai_template.rs)
 
 Copy the template into the target crate's `benches/`, adjust imports and
 group names, register in `Cargo.toml`, and start measuring.

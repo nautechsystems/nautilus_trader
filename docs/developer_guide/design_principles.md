@@ -167,6 +167,22 @@ interfaces and immutable messages. Ports and adapters keep venue transport and b
 implementations outside the shared trading core, so custom integrations preserve the same domain
 contracts.
 
+### Behavioral model traits
+
+Define each behavioral model trait in the lowest crate that owns its domain types and can express
+the contract with its existing dependencies. This lets custom models implement the trait without
+depending on the execution engine.
+
+| Trait          | Defining module            | Why it belongs there                                            |
+| -------------- | -------------------------- | --------------------------------------------------------------- |
+| `FeeModel`     | `nautilus_model::fees`     | `nautilus-model` defines orders, prices, quantities, and money. |
+| `FillModel`    | `nautilus_model::fills`    | `nautilus-model` defines orders and order books.                |
+| `LatencyModel` | `nautilus_common::latency` | `nautilus-common` defines `TradingCommand`.                     |
+
+`nautilus-execution` re-exports all three traits and owns their built-in implementations and runtime
+handles. Keep implementation details such as random number generation for probabilistic fills in
+`nautilus-execution`.
+
 ## Backtest and live behavior
 
 Backtest, sandbox, and live environments share core trading components and behavioral contracts.

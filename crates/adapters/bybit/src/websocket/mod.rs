@@ -23,4 +23,6 @@ pub mod handler;
 pub mod messages;
 pub mod parse;
 
+mod option_subscriptions;
+
 pub use parse::parse_bybit_ws_frame;

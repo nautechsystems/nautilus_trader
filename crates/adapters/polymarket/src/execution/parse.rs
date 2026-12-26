@@ -15,11 +15,13 @@
 
 //! Parsing functions for Polymarket execution reports.
 
+use std::ops::RangeInclusive;
+
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
-    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+    STACKSTR_CAPACITY, UUID4, UnixNanos,
+    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -46,6 +48,9 @@ use crate::{
     http::models::{ClobBookLevel, PolymarketOpenOrder, PolymarketTradeReport},
 };
 
+const COMPOSITE_ORDER_SUFFIX_LEN: usize = 8;
+const COMPOSITE_TRADE_PREFIX_LEN: usize = STACKSTR_CAPACITY - COMPOSITE_ORDER_SUFFIX_LEN - 1;
+
 /// Converts a [`PolymarketLiquiditySide`] to a Nautilus [`LiquiditySide`].
 pub const fn parse_liquidity_side(side: PolymarketLiquiditySide) -> LiquiditySide {
     match side {
@@ -56,13 +61,18 @@ pub const fn parse_liquidity_side(side: PolymarketLiquiditySide) -> LiquiditySid
 
 /// Resolves the Nautilus order status from Polymarket status and event type.
 ///
-/// Venue-initiated cancellations arrive as `status=Invalid, event_type=Cancellation`
-/// (e.g. sport market resolution). These map to `Canceled`, not `Rejected`.
+/// A cancellation can report `Invalid` when the venue removes the order or `Matched`
+/// when the venue cancels its unfilled remainder.
 pub fn resolve_order_status(
     status: PolymarketOrderStatus,
     event_type: PolymarketEventType,
 ) -> OrderStatus {
-    if status == PolymarketOrderStatus::Invalid && event_type == PolymarketEventType::Cancellation {
+    if event_type == PolymarketEventType::Cancellation
+        && matches!(
+            status,
+            PolymarketOrderStatus::Invalid | PolymarketOrderStatus::Matched
+        )
+    {
         OrderStatus::Canceled
     } else {
         OrderStatus::from(status)
@@ -109,14 +119,54 @@ pub fn make_composite_trade_id(trade_id: &str, venue_order_id: &str) -> TradeId 
 }
 
 pub(super) fn composite_trade_id_value(trade_id: &str, venue_order_id: &str) -> String {
-    let prefix_len = trade_id.len().min(27);
-    let suffix_len = venue_order_id.len().min(8);
+    let prefix_len = trade_id.len().min(COMPOSITE_TRADE_PREFIX_LEN);
+    let suffix_len = venue_order_id.len().min(COMPOSITE_ORDER_SUFFIX_LEN);
     let suffix_start = venue_order_id.len().saturating_sub(suffix_len);
     format!(
         "{}-{}",
         &trade_id[..prefix_len],
         &venue_order_id[suffix_start..]
     )
+}
+
+pub(super) fn checked_taker_trade_id(
+    trade_id: &str,
+    venue_order_id: VenueOrderId,
+) -> anyhow::Result<TradeId> {
+    if is_nex_trade_id(trade_id) {
+        let order_id = venue_order_id.as_str();
+        // The discarded order ID prefix can contain a NUL byte
+        anyhow::ensure!(
+            !order_id.as_bytes().contains(&0),
+            "taker order ID contains an interior NUL byte",
+        );
+        return Ok(TradeId::new_checked(composite_trade_id_value(
+            trade_id, order_id,
+        ))?);
+    }
+
+    Ok(TradeId::new_checked(trade_id)?)
+}
+
+pub(crate) fn is_nex_trade_id(trade_id: &str) -> bool {
+    trade_id
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(super) fn is_composite_taker_trade_id(trade_id: TradeId) -> bool {
+    let Some((prefix, suffix)) = trade_id
+        .as_str()
+        .split_at_checked(COMPOSITE_TRADE_PREFIX_LEN)
+    else {
+        return false;
+    };
+
+    suffix.len() > 1
+        && suffix.starts_with('-')
+        && prefix
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Parses a [`PolymarketOpenOrder`] into an [`OrderStatusReport`].
@@ -223,22 +273,17 @@ pub(crate) fn parse_expiration_nanos(value: &str) -> Option<u64> {
     secs.checked_mul(NANOSECONDS_IN_SECOND)
 }
 
-// panics-doc-ok (transitive via validating identifier constructors)
 /// Parses a [`PolymarketTradeReport`] into a [`FillReport`].
 ///
-/// Produces one fill report for the overall trade. The `trade_id` is
-/// derived from the Polymarket trade ID. Commission is computed from the
+/// Produces one fill report for the overall trade. A 32-byte `0x`-prefixed hex venue trade ID
+/// uses a composite of the trade and taker order IDs. Commission is computed from the
 /// instrument's effective taker fee rate, fee exponent, and fill notional.
 ///
 /// # Errors
 ///
-/// Returns an error if the price or quantity cannot be represented by its domain type,
-/// fee inputs are invalid, fee arithmetic overflows, or commission cannot be represented
-/// as [`Money`].
-///
-/// # Panics
-///
-/// Panics if the trade identifiers are invalid.
+/// Returns an error if an identifier is invalid, the price or quantity cannot be represented
+/// by its domain type, fee inputs are invalid, fee arithmetic overflows, or commission cannot
+/// be represented as [`Money`].
 #[expect(clippy::too_many_arguments)]
 pub fn parse_fill_report(
     trade: &PolymarketTradeReport,
@@ -252,20 +297,22 @@ pub fn parse_fill_report(
     fee_exponent: Decimal,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    let venue_order_id = VenueOrderId::new_checked(trade.taker_order_id.as_str())?;
+    let trade_id = checked_taker_trade_id(trade.id.as_str(), venue_order_id)?;
     parse_validated_fill_report(
         trade,
         TakerFillParseContext {
             instrument_id,
             account_id,
             client_order_id,
-            venue_order_id: VenueOrderId::from(trade.taker_order_id.as_str()),
-            trade_id: TradeId::from(trade.id.as_str()),
+            venue_order_id,
+            trade_id,
             price_precision,
             size_precision,
             currency,
             taker_fee_rate,
             fee_exponent,
-            ts_event: parse_timestamp(&trade.match_time).unwrap_or(ts_init),
+            ts_event: parse_trade_match_time(trade).unwrap_or(ts_init),
             ts_init,
         },
     )
@@ -1043,6 +1090,42 @@ pub fn parse_timestamp(ts_str: &str) -> Option<UnixNanos> {
     Some(UnixNanos::from(u64::try_from(dt.as_nanosecond()).ok()?))
 }
 
+/// Parses the venue match time of a REST trade.
+///
+/// Uses `match_time_micro` when it falls in the `match_time` second, otherwise `match_time`.
+pub(crate) fn parse_trade_match_time(trade: &PolymarketTradeReport) -> Option<UnixNanos> {
+    let match_time = parse_timestamp(&trade.match_time)?;
+
+    let micro_time = trade
+        .match_time_micro
+        .as_deref()
+        .and_then(|micros| micros.parse::<u64>().ok())
+        .and_then(|micros| micros.checked_mul(NANOSECONDS_IN_MICROSECOND))
+        .map(UnixNanos::from)
+        .filter(|micro_time| {
+            micro_time.as_u64() / NANOSECONDS_IN_SECOND
+                == match_time.as_u64() / NANOSECONDS_IN_SECOND
+        });
+
+    Some(micro_time.unwrap_or(match_time))
+}
+
+/// Returns the instants a venue match time can denote.
+///
+/// A time on a whole second can come from a second-precision field, so it spans that second.
+pub(crate) fn match_time_span(ts_event: UnixNanos) -> RangeInclusive<UnixNanos> {
+    let latest = if ts_event.as_u64().is_multiple_of(NANOSECONDS_IN_SECOND) {
+        ts_event
+            .as_u64()
+            .saturating_add(NANOSECONDS_IN_SECOND - 1)
+            .into()
+    } else {
+        ts_event
+    };
+
+    ts_event..=latest
+}
+
 #[cfg(test)]
 mod tests {
     use indexmap::IndexMap;
@@ -1330,6 +1413,7 @@ mod tests {
                 Quantity::from("100.00"),
                 Price::from(price),
                 &instrument,
+                None,
             )
             .unwrap();
 
@@ -1804,6 +1888,52 @@ mod tests {
     }
 
     #[rstest]
+    #[case::micro_in_second(
+        "1797667253",
+        Some("1797667253895127"),
+        Some(1_797_667_253_895_127_000)
+    )]
+    #[case::second_only("1797667253", None, Some(1_797_667_253_000_000_000))]
+    #[case::micro_in_other_second(
+        "1797667253",
+        Some("1797667254100000"),
+        Some(1_797_667_253_000_000_000)
+    )]
+    #[case::micro_finer_than_millis(
+        "1797667253123",
+        Some("1797667253123456"),
+        Some(1_797_667_253_123_456_000)
+    )]
+    #[case::micro_unparsable("1797667253", Some("not-micros"), Some(1_797_667_253_000_000_000))]
+    #[case::match_time_invalid("not-a-timestamp", Some("1797667253895127"), None)]
+    fn test_parse_trade_match_time(
+        #[case] match_time: &str,
+        #[case] match_time_micro: Option<&str>,
+        #[case] expected: Option<u64>,
+    ) {
+        let mut trade: PolymarketTradeReport =
+            serde_json::from_str(include_str!("../../test_data/http_trade_report.json")).unwrap();
+        trade.match_time = match_time.to_string();
+        trade.match_time_micro = match_time_micro.map(str::to_string);
+
+        assert_eq!(
+            parse_trade_match_time(&trade),
+            expected.map(UnixNanos::from)
+        );
+    }
+
+    #[rstest]
+    #[case::whole_second(1_000_000_000, 1_999_999_999)]
+    #[case::subsecond(1_750_000_000, 1_750_000_000)]
+    #[case::max_whole_second(18_446_744_073_000_000_000, u64::MAX)]
+    fn test_match_time_span(#[case] ts_event: u64, #[case] latest: u64) {
+        let span = match_time_span(UnixNanos::from(ts_event));
+
+        assert_eq!(*span.start(), UnixNanos::from(ts_event));
+        assert_eq!(*span.end(), UnixNanos::from(latest));
+    }
+
+    #[rstest]
     fn test_parse_liquidity_side_maker() {
         assert_eq!(
             parse_liquidity_side(PolymarketLiquiditySide::Maker),
@@ -2234,11 +2364,18 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_fill_report_from_fixture() {
+    #[case::legacy("trade-0xabcdef1234", "trade-0xabcdef1234")]
+    #[case::nex(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        "0x18f111d20c52b5175062b5047-abcdef12"
+    )]
+    fn test_parse_fill_report_from_fixture(#[case] trade_id: &str, #[case] expected: &str) {
         let path = "test_data/http_trade_report.json";
         let content = std::fs::read_to_string(path).expect("Failed to read test data");
-        let trade: PolymarketTradeReport =
+        let mut trade: PolymarketTradeReport =
             serde_json::from_str(&content).expect("Failed to parse test data");
+        trade.id = trade_id.to_string();
+        trade.match_time_micro = Some("1704067200750000".to_string());
 
         let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
         let account_id = AccountId::from("POLYMARKET-001");
@@ -2260,9 +2397,14 @@ mod tests {
 
         assert_eq!(report.account_id, account_id);
         assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.trade_id, TradeId::from(expected));
         assert_eq!(report.order_side, OrderSide::Buy);
         assert_eq!(report.liquidity_side, LiquiditySide::Taker);
         assert_eq!(report.commission.as_decimal(), dec!(0.0));
+        assert_eq!(
+            report.ts_event,
+            UnixNanos::from(1_704_067_200_750_000_000_u64)
+        );
     }
 
     #[rstest]
@@ -2450,6 +2592,19 @@ mod tests {
         let venue_order_id = "b".repeat(20);
         let result = make_composite_trade_id(&trade_id, &venue_order_id);
         assert!(result.as_str().len() <= 36);
+    }
+
+    #[rstest]
+    fn test_checked_taker_trade_id_rejects_nul_outside_composite_suffix() {
+        let trade_id = "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10";
+        let venue_order_id = VenueOrderId::from("taker\0abcdef12");
+
+        let error = checked_taker_trade_id(trade_id, venue_order_id).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "taker order ID contains an interior NUL byte"
+        );
     }
 
     #[rstest]

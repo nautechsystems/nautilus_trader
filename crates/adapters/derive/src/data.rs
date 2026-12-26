@@ -114,7 +114,7 @@ pub struct DeriveDataClient {
     http_client: DeriveHttpClient,
     provider: DeriveInstrumentProvider,
     ws_client: DeriveWebSocketClient,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -209,7 +209,7 @@ impl DeriveDataClient {
             http_client,
             provider,
             ws_client,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: CancellationToken::new(),
             session_tasks,
             pending_tasks,
@@ -295,7 +295,7 @@ impl DeriveDataClient {
             tokio::join!(self.join_session_tasks(), self.join_pending_tasks());
         self.clear_subscription_state();
         self.channel_subscriptions.clear_transitions();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -336,7 +336,7 @@ impl DeriveDataClient {
         };
 
         let cancellation = self.cancellation_token.clone();
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
 
         self.session_tasks.spawn(async move {
             loop {
@@ -350,7 +350,7 @@ impl DeriveDataClient {
                         match maybe_msg {
                             Some(msg) => {
                                 if matches!(&msg, DeriveWsMessage::SessionRecoveryFailed(_)) {
-                                    is_connected.store(false, Ordering::Release);
+                                    session_established.store(false, Ordering::Release);
                                 }
                                 Self::handle_ws_message(msg, &ctx);
                             }
@@ -363,7 +363,7 @@ impl DeriveDataClient {
                 }
             }
 
-            is_connected.store(false, Ordering::Release);
+            session_established.store(false, Ordering::Release);
 
             if !cancellation.is_cancelled() {
                 log::warn!("Derive data WebSocket stream ended unexpectedly");
@@ -1012,7 +1012,7 @@ impl DataClient for DeriveDataClient {
         self.abort_session_tasks();
         self.abort_pending_tasks();
         self.book_sync.clear();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1022,7 +1022,7 @@ impl DataClient for DeriveDataClient {
 
         self.abort_session_tasks();
         self.abort_pending_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         // Leave the cancellation token cancelled; connect() refreshes it
         // (and tears down the inner WS client) on the next lifecycle start.
@@ -1042,7 +1042,7 @@ impl DataClient for DeriveDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1115,7 +1115,7 @@ impl DataClient for DeriveDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!(
             "Connected Derive data client ({:?})",
@@ -3264,7 +3264,7 @@ mod tests {
         let client =
             DeriveDataClient::new(*DERIVE_CLIENT_ID, DeriveDataClientConfig::default()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.spawn_stream_task(rx).unwrap();
         assert!(client.is_connected());
         drop(tx);
@@ -3764,7 +3764,7 @@ mod tests {
 
         let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config).unwrap();
         let (ws_tx, ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.spawn_stream_task(ws_rx).unwrap();
 
         ws_tx
@@ -4794,7 +4794,7 @@ mod tests {
         client.active_index_subs.insert(instrument_id);
         client.active_funding_subs.insert(instrument_id);
         client.active_greeks_subs.insert(instrument_id);
-        client.is_connected.store(true, Ordering::Relaxed);
+        client.session_established.store(true, Ordering::Relaxed);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel::<()>();
         client

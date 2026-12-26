@@ -13,17 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use indexmap::IndexMap;
-
 use super::{
     BAR_AGGREGATOR_PRIORITY, BarAggregatorSubscription, BarBarHandler, BarQuoteHandler,
     BarTradeHandler, BarType, BarsResponse, ClientId, Context, ContinuousFutureRequest,
     ContinuousFutureRequestState, ContinuousFutureSegment, ContinuousFutureSource, DataCommand,
     DataEngine, DataResponse, DataResponseEnvelope, Debug, FromStr, InstrumentAny, InstrumentId,
     Params, Rc, RefCell, RequestBars, RequestCommand, RequestQuotes, RequestTrades, SubscribeBars,
-    SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeEvent, TimeEventCallback, TypedHandler,
-    UUID4, UnixNanos, UnsubscribeBars, UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades,
-    Venue, WeakCell, bar_aggregator_key, continuous_future_request_from_bars,
+    SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeBarAggregator, TimeEvent,
+    TimeEventCallback, TypedHandler, UUID4, UnixNanos, UnsubscribeBars, Venue, WeakCell,
+    bar_aggregator_key, continuous_future_request_from_bars,
     continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus, response_params,
     switchboard,
 };
@@ -174,17 +172,18 @@ impl DataEngine {
         };
 
         self.apply_continuous_future_adjustment(request_id, &state.request, segment.index)?;
-        let child = self.build_continuous_future_child_request(request_id, &state, segment);
+        let source = state.request.source_for_segment(segment.instrument_id);
+        let child = self.build_continuous_future_child_request(request_id, &state, segment, source);
         if let Some(active) = self.continuous_future_requests.get_mut(&request_id) {
             active.cursor_ns = UnixNanos::from(segment.end_ns.saturating_add(1));
         }
 
         let child_id = *child.request_id();
-        self.continuous_future_parent_request_id
-            .insert(child_id, request_id);
+        self.continuous_future_child_requests
+            .insert(child_id, (request_id, source));
         if let Err(e) = self.execute_request_inner(child) {
             self.inflight_requests.remove(&child_id);
-            self.continuous_future_parent_request_id.remove(&child_id);
+            self.continuous_future_child_requests.remove(&child_id);
             return Err(e);
         }
 
@@ -216,8 +215,8 @@ impl DataEngine {
         request_id: UUID4,
         state: &ContinuousFutureRequestState,
         segment: ContinuousFutureSegment,
+        source: ContinuousFutureSource,
     ) -> RequestCommand {
-        let source = state.request.source_for_segment(segment.instrument_id);
         let start = Some(UnixNanos::from(segment.start_ns).to_datetime_utc());
         let end = Some(UnixNanos::from(segment.end_ns).to_datetime_utc());
         let child_params = Some(
@@ -295,24 +294,37 @@ impl DataEngine {
         &mut self,
         envelope: &DataResponseEnvelope,
     ) -> bool {
-        let Some(&parent_id) = self
-            .continuous_future_parent_request_id
+        let Some(&(parent_id, source)) = self
+            .continuous_future_child_requests
             .get(envelope.correlation_id())
         else {
             return false;
         };
 
+        if envelope.completed() {
+            self.continuous_future_child_requests
+                .remove(envelope.correlation_id());
+        }
+
+        // A rejected segment can still send responses until it completes
+        if !self.continuous_future_requests.contains_key(&parent_id) {
+            return true;
+        }
+
         if let Some(response) = envelope.response() {
             self.response_count += 1;
+
+            if let Err(e) = ensure_continuous_future_response_source(source, response) {
+                self.fail_continuous_future_request(parent_id, e.to_string());
+                return true;
+            }
+
             self.process_continuous_future_payload(parent_id, response);
         }
 
         if !envelope.completed() {
             return true;
         }
-
-        self.continuous_future_parent_request_id
-            .remove(envelope.correlation_id());
 
         if let Some(reason) = envelope.failure_reason() {
             self.fail_continuous_future_request(parent_id, reason.to_owned());
@@ -329,8 +341,6 @@ impl DataEngine {
             return;
         }
 
-        self.continuous_future_parent_request_id
-            .retain(|_, id| *id != parent_id);
         self.cleanup_request_bar_aggregators(&parent_id);
         self.process_response_envelope(DataResponseEnvelope::terminal(parent_id, Some(reason)));
     }
@@ -344,16 +354,6 @@ impl DataEngine {
 
         if let Some(state) = self.continuous_future_requests.get_mut(&parent_id) {
             state.data_count += data_count;
-        }
-
-        if !matches!(
-            resp,
-            DataResponse::Quotes(_) | DataResponse::Trades(_) | DataResponse::Bars(_)
-        ) {
-            log::error!(
-                "Continuous future child response {parent_id} must contain quotes, trades, or bars"
-            );
-            return;
         }
 
         self.handle_response_payload(resp);
@@ -442,6 +442,7 @@ impl DataEngine {
             None,
             None,
             request.request_bar_aggregation.time_zone.clone(),
+            request.request_bar_aggregation.time_bars_origin_offset,
         )?;
 
         if self
@@ -490,36 +491,31 @@ impl DataEngine {
         let next_transition_index =
             (segment.index < request.transitions.len()).then_some(segment.index);
 
+        let child_params = request.child_params(cmd.params.as_ref(), cmd.command_id);
+        let child = continuous_future_source_command(
+            source,
+            segment.instrument_id,
+            cmd.client_id,
+            child_params,
+            cmd.command_id,
+            cmd.ts_init,
+        );
         self.continuous_future_subscriptions.insert(
             target_key,
             ContinuousFutureSubscriptionState {
                 target_bar_type,
                 client_id: cmd.client_id,
-                venue: cmd.venue,
                 command_id: cmd.command_id,
                 params: cmd.params.clone(),
                 request,
-                active_segment_instrument_id: segment.instrument_id,
-                active_source: source,
+                active_source_command: Some(child.clone()),
                 active_source_subscription: Some(source_subscription),
                 next_transition_index,
                 timer_name: None,
             },
         );
 
-        let child_cmd = self.build_continuous_future_subscribe_command(
-            &target_key,
-            source,
-            segment.instrument_id,
-            cmd.command_id,
-            cmd.ts_init,
-            true,
-        );
-
-        if let Some(child) = child_cmd {
-            self.execute(child);
-        }
-
+        self.execute(DataCommand::Subscribe(child));
         self.schedule_continuous_future_transition(target_key);
 
         Ok(())
@@ -543,29 +539,14 @@ impl DataEngine {
         }
 
         let ts_init = self.clock.borrow().timestamp_ns();
-        let segment_instrument_id = state.active_segment_instrument_id;
-        let source = state.active_source;
-        let source_subscription = state.active_source_subscription.take();
-        let client_id = state.client_id;
-        let venue = state.venue;
-        let params = state.params.clone();
         let target_bar_type = state.target_bar_type;
-        drop(state);
-
-        if let Some(subscription) = source_subscription {
+        if let Some(subscription) = state.active_source_subscription {
             self.unsubscribe_continuous_future_source(target_bar_type, subscription);
         }
 
-        let child_cmd = build_continuous_future_unsubscribe_command(
-            source,
-            segment_instrument_id,
-            client_id,
-            venue,
-            params.as_ref(),
-            cmd.command_id,
-            ts_init,
-        );
-        self.execute(child_cmd);
+        if let Some(source) = state.active_source_command {
+            self.release_source_subscription(source, ts_init, Some(cmd.command_id));
+        }
 
         if let Err(e) = self.stop_bar_aggregator(target_bar_type, None) {
             log::error!("Error stopping continuous future aggregator for {target_bar_type}: {e}");
@@ -603,18 +584,13 @@ impl DataEngine {
             return;
         }
 
-        let prev_segment_instrument_id = state.active_segment_instrument_id;
         let next_segment_instrument_id = state.request.transitions[next_index].post_instrument_id;
         let new_segment_index = next_index + 1;
-        state.active_segment_instrument_id = next_segment_instrument_id;
         state.next_transition_index =
             (new_segment_index < state.request.transitions.len()).then_some(new_segment_index);
 
-        let old_source = state.active_source;
+        let old_source_command = state.active_source_command.take();
         let old_source_subscription = state.active_source_subscription.take();
-        let client_id = state.client_id;
-        let venue = state.venue;
-        let params = state.params.clone();
         let command_id = state.command_id;
         let target_bar_type = state.target_bar_type;
 
@@ -624,16 +600,9 @@ impl DataEngine {
             self.unsubscribe_continuous_future_source(target_bar_type, subscription);
         }
 
-        let unsub_child = build_continuous_future_unsubscribe_command(
-            old_source,
-            prev_segment_instrument_id,
-            client_id,
-            venue,
-            params.as_ref(),
-            command_id,
-            ts_init,
-        );
-        self.execute(unsub_child);
+        if let Some(source) = old_source_command {
+            self.release_source_subscription(source, ts_init, Some(command_id));
+        }
 
         if let Err(e) = self
             .apply_continuous_future_subscription_adjustment_for(target_bar_type, new_segment_index)
@@ -642,14 +611,22 @@ impl DataEngine {
             return;
         }
 
-        let new_source = {
-            let Some(state) = self.continuous_future_subscriptions.get(&target_key) else {
-                return;
-            };
-
-            state.request.source_for_segment(next_segment_instrument_id)
+        let Some(state) = self.continuous_future_subscriptions.get(&target_key) else {
+            return;
         };
 
+        let new_source = state.request.source_for_segment(next_segment_instrument_id);
+        let child_params = state
+            .request
+            .child_params(state.params.as_ref(), command_id);
+        let child = continuous_future_source_command(
+            new_source,
+            next_segment_instrument_id,
+            state.client_id,
+            child_params,
+            command_id,
+            ts_init,
+        );
         let new_subscription = self.subscribe_continuous_future_source(
             target_bar_type,
             new_source,
@@ -657,23 +634,11 @@ impl DataEngine {
         );
 
         if let Some(state) = self.continuous_future_subscriptions.get_mut(&target_key) {
-            state.active_source = new_source;
+            state.active_source_command = Some(child.clone());
             state.active_source_subscription = Some(new_subscription);
         }
 
-        let sub_child = self.build_continuous_future_subscribe_command(
-            &target_key,
-            new_source,
-            next_segment_instrument_id,
-            command_id,
-            ts_init,
-            true,
-        );
-
-        if let Some(child) = sub_child {
-            self.execute(child);
-        }
-
+        self.execute(DataCommand::Subscribe(child));
         self.schedule_continuous_future_transition(target_key);
     }
 
@@ -764,6 +729,17 @@ impl DataEngine {
             }
         };
 
+        if let Some(aggregator) = aggregator
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+        {
+            aggregator.set_subscription_source(matches!(
+                subscription,
+                BarAggregatorSubscription::Trade { .. } | BarAggregatorSubscription::Quote { .. }
+            ));
+        }
+
         self.bar_aggregator_handlers
             .entry(key)
             .or_default()
@@ -782,55 +758,7 @@ impl DataEngine {
             subs.retain(|registered| !same_subscription(registered, &subscription));
         }
 
-        match subscription {
-            BarAggregatorSubscription::Bar { topic, handler } => {
-                msgbus::unsubscribe_bars(topic.into(), &handler);
-            }
-            BarAggregatorSubscription::Trade { topic, handler } => {
-                msgbus::unsubscribe_trades(topic.into(), &handler);
-            }
-            BarAggregatorSubscription::Quote { topic, handler } => {
-                msgbus::unsubscribe_quotes(topic.into(), &handler);
-            }
-        }
-    }
-
-    fn build_continuous_future_subscribe_command(
-        &self,
-        target_key: &BarType,
-        source: ContinuousFutureSource,
-        segment_instrument_id: InstrumentId,
-        command_id: UUID4,
-        ts_init: UnixNanos,
-        subscribe: bool,
-    ) -> Option<DataCommand> {
-        let state = self.continuous_future_subscriptions.get(target_key)?;
-
-        if !subscribe {
-            return Some(build_continuous_future_unsubscribe_command(
-                source,
-                segment_instrument_id,
-                state.client_id,
-                state.venue,
-                state.params.as_ref(),
-                command_id,
-                ts_init,
-            ));
-        }
-
-        let child_params = state
-            .request
-            .child_params(state.params.as_ref(), command_id);
-
-        Some(build_continuous_future_subscribe_inner(
-            source,
-            segment_instrument_id,
-            state.client_id,
-            state.venue,
-            child_params,
-            command_id,
-            ts_init,
-        ))
+        subscription.unsubscribe();
     }
 
     fn schedule_continuous_future_transition(&mut self, target_key: BarType) {
@@ -910,15 +838,38 @@ impl ContinuousFutureRoller {
 pub(super) struct ContinuousFutureSubscriptionState {
     pub(super) target_bar_type: BarType,
     client_id: Option<ClientId>,
-    venue: Option<Venue>,
     command_id: UUID4,
     params: Option<Params>,
     request: ContinuousFutureRequest,
-    active_segment_instrument_id: InstrumentId,
-    active_source: ContinuousFutureSource,
+    active_source_command: Option<SubscribeCommand>,
     pub(super) active_source_subscription: Option<BarAggregatorSubscription>,
     next_transition_index: Option<usize>,
     pub(super) timer_name: Option<String>,
+}
+
+fn ensure_continuous_future_response_source(
+    source: ContinuousFutureSource,
+    response: &DataResponse,
+) -> anyhow::Result<()> {
+    match (source, response) {
+        (ContinuousFutureSource::Bars(expected), DataResponse::Bars(bars))
+            if bars.bar_type == expected
+                && bars.data.iter().all(|bar| bar.bar_type == expected) =>
+        {
+            Ok(())
+        }
+        (ContinuousFutureSource::Quotes, DataResponse::Quotes(_))
+        | (ContinuousFutureSource::Trades, DataResponse::Trades(_)) => Ok(()),
+        (ContinuousFutureSource::Bars(expected), _) => {
+            anyhow::bail!("Continuous future segment response must contain only {expected} bars")
+        }
+        (ContinuousFutureSource::Quotes, _) => {
+            anyhow::bail!("Continuous future segment response must contain only quotes")
+        }
+        (ContinuousFutureSource::Trades, _) => {
+            anyhow::bail!("Continuous future segment response must contain only trades")
+        }
+    }
 }
 
 fn same_subscription(a: &BarAggregatorSubscription, b: &BarAggregatorSubscription) -> bool {
@@ -947,21 +898,20 @@ fn parse_transition_timer_name(name: &str) -> Option<(BarType, usize)> {
     Some((bar_type, index))
 }
 
-fn build_continuous_future_subscribe_inner(
+fn continuous_future_source_command(
     source: ContinuousFutureSource,
     segment_instrument_id: InstrumentId,
     client_id: Option<ClientId>,
-    _venue: Option<Venue>,
     child_params: Params,
     correlation_id: UUID4,
     ts_init: UnixNanos,
-) -> DataCommand {
+) -> SubscribeCommand {
     let command_id = UUID4::new();
     let child_venue = Some(segment_instrument_id.venue);
 
     match source {
         ContinuousFutureSource::Bars(source_bar_type) => {
-            DataCommand::Subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            SubscribeCommand::Bars(SubscribeBars::new(
                 source_bar_type,
                 client_id,
                 child_venue,
@@ -969,86 +919,26 @@ fn build_continuous_future_subscribe_inner(
                 ts_init,
                 Some(correlation_id),
                 Some(child_params),
-            )))
+            ))
         }
-        ContinuousFutureSource::Trades => {
-            DataCommand::Subscribe(SubscribeCommand::Trades(SubscribeTrades::new(
-                segment_instrument_id,
-                client_id,
-                child_venue,
-                command_id,
-                ts_init,
-                Some(correlation_id),
-                Some(child_params),
-            )))
-        }
-        ContinuousFutureSource::Quotes => {
-            DataCommand::Subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
-                segment_instrument_id,
-                client_id,
-                child_venue,
-                command_id,
-                ts_init,
-                Some(correlation_id),
-                Some(child_params),
-            )))
-        }
-    }
-}
-
-fn build_continuous_future_unsubscribe_command(
-    source: ContinuousFutureSource,
-    segment_instrument_id: InstrumentId,
-    client_id: Option<ClientId>,
-    _venue: Option<Venue>,
-    parent_params: Option<&Params>,
-    correlation_id: UUID4,
-    ts_init: UnixNanos,
-) -> DataCommand {
-    let mut child_params = parent_params.map_or_default(|params| IndexMap::clone(params));
-    child_params.shift_remove("continuous_future_transitions");
-    child_params.shift_remove("continuous_future_adjustment_mode");
-    child_params.shift_remove("last_post_instrument_id");
-    child_params.shift_remove("first_pre_instrument_id");
-    child_params.shift_remove("bar_types");
-    let child_params = Params::new(child_params);
-    let command_id = UUID4::new();
-    let child_venue = Some(segment_instrument_id.venue);
-
-    match source {
-        ContinuousFutureSource::Bars(source_bar_type) => {
-            DataCommand::Unsubscribe(UnsubscribeCommand::Bars(UnsubscribeBars::new(
-                source_bar_type,
-                client_id,
-                child_venue,
-                command_id,
-                ts_init,
-                Some(correlation_id),
-                Some(child_params),
-            )))
-        }
-        ContinuousFutureSource::Trades => {
-            DataCommand::Unsubscribe(UnsubscribeCommand::Trades(UnsubscribeTrades::new(
-                segment_instrument_id,
-                client_id,
-                child_venue,
-                command_id,
-                ts_init,
-                Some(correlation_id),
-                Some(child_params),
-            )))
-        }
-        ContinuousFutureSource::Quotes => {
-            DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
-                segment_instrument_id,
-                client_id,
-                child_venue,
-                command_id,
-                ts_init,
-                Some(correlation_id),
-                Some(child_params),
-            )))
-        }
+        ContinuousFutureSource::Trades => SubscribeCommand::Trades(SubscribeTrades::new(
+            segment_instrument_id,
+            client_id,
+            child_venue,
+            command_id,
+            ts_init,
+            Some(correlation_id),
+            Some(child_params),
+        )),
+        ContinuousFutureSource::Quotes => SubscribeCommand::Quotes(SubscribeQuotes::new(
+            segment_instrument_id,
+            client_id,
+            child_venue,
+            command_id,
+            ts_init,
+            Some(correlation_id),
+            Some(child_params),
+        )),
     }
 }
 

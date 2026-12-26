@@ -16,7 +16,8 @@
 //! Data transfer objects for deserializing Bybit HTTP API payloads.
 
 use nautilus_core::{
-    serialization::deserialize_empty_string_as_none, string::secret::SecretString,
+    serialization::{decimal, deserialize_empty_string_as_none},
+    string::secret::SecretString,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,8 @@ use crate::common::{
     },
     models::{
         BybitCursorList, BybitCursorListResponse, BybitListResponse, BybitResponse, LeverageFilter,
-        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, SpotLotSizeFilter,
-        SpotPriceFilter,
+        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, OptionPriceFilter,
+        SpotLotSizeFilter, SpotPriceFilter,
     },
     parse::{
         bool_or_int, deserialize_decimal_or_zero, deserialize_i32_or_string,
@@ -652,6 +653,8 @@ pub struct BybitInstrumentLinear {
     /// Market region of the underlying, which sets its trading calendar (TradFi only).
     #[serde(default, deserialize_with = "deserialize_empty_string_as_none")]
     pub market_region: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for inverse contracts.
@@ -680,6 +683,8 @@ pub struct BybitInstrumentInverse {
     pub symbol_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_symbol_type")]
     pub symbol_type: Option<BybitSymbolType>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for option contracts.
@@ -698,7 +703,7 @@ pub struct BybitInstrumentOption {
     pub launch_time: String,
     pub delivery_time: String,
     pub delivery_fee_rate: String,
-    pub price_filter: LinearPriceFilter,
+    pub price_filter: OptionPriceFilter,
     pub lot_size_filter: OptionLotSizeFilter,
     #[serde(default)]
     pub symbol_id: Option<i64>,
@@ -1340,6 +1345,8 @@ pub struct BybitPosition {
     pub updated_time: String,
     #[serde(default)]
     pub open_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_delta_ratio: Option<String>,
 }
 
 const fn default_position_seq() -> i64 {
@@ -1529,7 +1536,250 @@ impl BybitWithdrawalRecordsResult {
 /// - <https://bybit-exchange.github.io/docs/v5/asset/withdraw/withdraw-record>
 pub type BybitWithdrawalRecordsResponse = BybitResponse<BybitWithdrawalRecordsResult>;
 
+/// A single entry of the unified account transaction log.
+///
+/// Decimal fields keep the venue's exact values; an empty value is `None`, distinct from zero.
+///
+/// # References
+///
+/// - <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.bybit")
+)]
+pub struct BybitTransactionLog {
+    /// Entry ID as Bybit provides it. Bybit's own documented example repeats an ID across
+    /// entries, so do not rely on it being unique.
+    pub id: String,
+    pub symbol: Ustr,
+    /// Product category, such as `linear` or `spot`; empty for entries without one. Kept as the
+    /// venue string because responses can carry categories that [`BybitProductType`] does not cover.
+    pub category: Ustr,
+    /// `Buy`, `Sell` or `None`.
+    pub side: Ustr,
+    /// Entry time in milliseconds.
+    pub transaction_time: String,
+    /// The transaction type, such as `TRADE`, `SETTLEMENT` or `TRANSFER_IN`.
+    #[serde(rename = "type")]
+    pub transaction_type: Ustr,
+    #[serde(default)]
+    pub trans_sub_type: String,
+    pub currency: Ustr,
+    /// Quantity of the entry: signed for spot (negative when the currency decreased), unsigned for derivatives. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub qty: Option<Decimal>,
+    /// Position size after the entry, negative for a short. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub size: Option<Decimal>,
+    /// Trade price. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub trade_price: Option<Decimal>,
+    /// Funding fee: positive when received, negative when paid. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub funding: Option<Decimal>,
+    /// Trading fee: positive for an expense, negative for a rebate. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub fee: Option<Decimal>,
+    /// Cash flow from a position close, settlement or transfer, excluding trading and funding fees. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub cash_flow: Option<Decimal>,
+    /// Wallet change of the entry: `cash_flow + funding - fee`. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub change: Option<Decimal>,
+    /// Wallet balance after the entry. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub cash_balance: Option<Decimal>,
+    /// Trading fee rate for a trade, or the funding rate for a settlement. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub fee_rate: Option<Decimal>,
+    /// Change of bonus. `None` when Bybit leaves it empty.
+    #[serde(default, deserialize_with = "deserialize_optional_exact_decimal")]
+    pub bonus_change: Option<Decimal>,
+    pub trade_id: String,
+    pub order_id: String,
+    pub order_link_id: String,
+    #[serde(default)]
+    pub extra_fees: String,
+    #[serde(default)]
+    pub display_type: String,
+}
+
+#[cfg(feature = "python")]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
+impl BybitTransactionLog {
+    #[getter]
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn symbol(&self) -> &str {
+        self.symbol.as_str()
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn category(&self) -> &str {
+        self.category.as_str()
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn side(&self) -> &str {
+        self.side.as_str()
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn transaction_time(&self) -> &str {
+        &self.transaction_time
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn transaction_type(&self) -> &str {
+        self.transaction_type.as_str()
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn trans_sub_type(&self) -> &str {
+        &self.trans_sub_type
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn currency(&self) -> &str {
+        self.currency.as_str()
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn qty(&self) -> Option<Decimal> {
+        self.qty
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn size(&self) -> Option<Decimal> {
+        self.size
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn trade_price(&self) -> Option<Decimal> {
+        self.trade_price
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn funding(&self) -> Option<Decimal> {
+        self.funding
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn fee(&self) -> Option<Decimal> {
+        self.fee
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn cash_flow(&self) -> Option<Decimal> {
+        self.cash_flow
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn change(&self) -> Option<Decimal> {
+        self.change
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn cash_balance(&self) -> Option<Decimal> {
+        self.cash_balance
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn fee_rate(&self) -> Option<Decimal> {
+        self.fee_rate
+    }
+
+    #[getter]
+    #[must_use]
+    pub const fn bonus_change(&self) -> Option<Decimal> {
+        self.bonus_change
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn trade_id(&self) -> &str {
+        &self.trade_id
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn order_id(&self) -> &str {
+        &self.order_id
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn order_link_id(&self) -> &str {
+        &self.order_link_id
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn extra_fees(&self) -> &str {
+        &self.extra_fees
+    }
+
+    #[getter]
+    #[must_use]
+    pub fn display_type(&self) -> &str {
+        &self.display_type
+    }
+}
+
+/// Deserializes an optional decimal string exactly, mapping an empty string or null to `None`.
+///
+/// Rejects a value that [`Decimal`] cannot hold exactly instead of rounding it.
+fn deserialize_optional_exact_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)?.as_deref() {
+        None | Some("") => Ok(None),
+        Some(value) => decimal::parse(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+/// Response alias for transaction log queries.
+///
+/// # References
+///
+/// - <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+pub type BybitTransactionLogResponse = BybitCursorListResponse<BybitTransactionLog>;
+
 /// API key permissions.
+///
+/// `FiatBitPay` contains `FaitPayOrder` when the queried, listed, or updated key has Bybit Pay
+/// Orders permission. Omitted list categories default to empty lists. An omitted `Compliance`
+/// category stays absent. An empty list indicates no grant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
@@ -1563,9 +1813,6 @@ pub struct BybitApiKeyPermissions {
     pub nft: Vec<String>,
     #[serde(default)]
     pub affiliate: Vec<String>,
-    // Newer permission buckets. Master-account responses populate them, sub-key
-    // responses typically omit or return empty arrays - both cases deserialize
-    // to an empty `Vec` via `serde(default)`.
     #[serde(default)]
     pub earn: Vec<String>,
     // Bybit uses `"FiatP2P"` - PascalCase rename would emit `"FiatP2p"`.
@@ -1584,6 +1831,8 @@ pub struct BybitApiKeyPermissions {
     // Bybit uses `"ByXPost"` - PascalCase rename would emit `"ByxPost"`.
     #[serde(rename = "ByXPost", default)]
     pub byx_post: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compliance: Option<Vec<String>>,
 }
 
 /// Account details from API key info.
@@ -2456,13 +2705,34 @@ mod tests {
 
         let response: BybitPositionListResponse = serde_json::from_str(json)
             .expect("Failed to parse position list with missing conditional fields");
-
         let position = &response.result.list[0];
+        let serialized = serde_json::to_value(position).unwrap();
+
         assert!(!position.is_reduce_only);
         assert_eq!(position.seq, -1);
         assert_eq!(position.mmr_sys_updated_time, "");
         assert_eq!(position.leverage_sys_updated_time, "");
         assert_eq!(position.open_time, 0);
+        assert_eq!(position.net_delta_ratio, None);
+        assert_eq!(serialized.get("netDeltaRatio"), None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::populated("0.01234567890123456789")]
+    fn deserialize_position_net_delta_ratio(#[case] expected: &str) {
+        let mut json: serde_json::Value = serde_json::from_str(&load_test_json(
+            "http_get_positions_portfolio_margin_linear.json",
+        ))
+        .unwrap();
+        json["result"]["list"][0]["netDeltaRatio"] = serde_json::json!(expected);
+
+        let response: BybitPositionListResponse = serde_json::from_value(json).unwrap();
+
+        assert_eq!(
+            response.result.list[0].net_delta_ratio.as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]
@@ -2567,24 +2837,36 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_sub_api_keys_response() {
+    #[case::granted("http_get_user_sub_apikeys_bybit_pay.json", true, &["FaitPayOrder"])]
+    #[case::omitted("http_get_user_sub_apikeys.json", false, &[])]
+    fn deserialize_sub_api_keys_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] fiat_bit_pay: &[&str],
+    ) {
         // `readOnly` arrives as a bool here; the masked `"******"` secret
         // collapses to `None` through the `masked_secret` Serde adapter.
-        let json = load_test_json("http_get_user_sub_apikeys.json");
+        let json = load_test_json(fixture);
         let response: BybitSubApiKeysResponse =
             serde_json::from_str(&json).expect("parse sub apikeys");
         assert_eq!(response.result.keys.len(), 1);
         let key = &response.result.keys[0];
         let debug = format!("{key:?}");
 
-        assert!(!key.read_only);
+        assert_eq!(key.read_only, read_only);
         assert_eq!(key.secret, None);
         assert_eq!(key.key_type, BybitApiKeyType::Hmac);
         assert_eq!(key.flag, "hmac");
         assert_eq!(key.deadline_day, Some(21));
         assert_eq!(key.permissions.contract_trade, vec!["Order", "Position"]);
         assert_eq!(key.permissions.spot, vec!["SpotTrade"]);
+        assert_eq!(
+            key.permissions.wallet,
+            vec!["AccountTransfer", "SubMemberTransferList"]
+        );
+        assert_eq!(key.permissions.fiat_bit_pay, fiat_bit_pay);
         assert!(key.permissions.earn.is_empty());
+        assert_eq!(key.permissions.compliance, None);
         assert_eq!(response.result.next_page_cursor.as_deref(), Some(""));
         assert!(!response.result.has_more_pages());
         assert!(debug.contains("api_key: <redacted>"));
@@ -2593,17 +2875,28 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_update_sub_api_response() {
-        let json = load_test_json("http_post_user_update_sub_api.json");
+    #[case::empty("http_post_user_update_sub_api_bybit_pay.json", true, &[])]
+    #[case::omitted("http_post_user_update_sub_api.json", false, &["AccountTransfer"])]
+    fn deserialize_update_sub_api_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] wallet: &[&str],
+    ) {
+        let json = load_test_json(fixture);
         let response: BybitUpdateSubApiResponse =
             serde_json::from_str(&json).expect("parse update sub api");
         let debug = format!("{:?}", response.result);
 
-        assert!(!response.result.read_only);
+        assert_eq!(response.result.read_only, read_only);
         assert_eq!(response.result.secret, None);
         assert_eq!(response.result.ips, vec!["*"]);
         assert_eq!(response.result.permissions.spot, vec!["SpotTrade"]);
-        assert_eq!(response.result.permissions.wallet, vec!["AccountTransfer"]);
+        assert_eq!(response.result.permissions.wallet, wallet);
+        assert_eq!(
+            response.result.permissions.fiat_bit_pay,
+            Vec::<String>::new()
+        );
+        assert_eq!(response.result.permissions.compliance, None);
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: None"));
         assert!(!debug.contains("xxxxxx"));
@@ -2625,6 +2918,29 @@ mod tests {
         assert_eq!(perms.copy_trading, vec!["CopyTrading"]);
         assert!(perms.earn.is_empty());
         assert_eq!(perms.nft, vec!["NFTQueryProductList"]);
+        assert_eq!(perms.compliance, Some(vec!["ComplianceAppeal".to_string()]));
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some(vec![]))]
+    #[case::granted(Some(vec!["ComplianceAppeal"]))]
+    #[case::unknown(Some(vec!["ComplianceAppeal", "FutureCompliancePermission"]))]
+    fn roundtrip_compliance_permissions(#[case] compliance: Option<Vec<&str>>) {
+        let fixture = load_test_json("http_get_user_query_api.json");
+        let response: BybitAccountDetailsResponse = serde_json::from_str(&fixture).unwrap();
+        let mut wire = serde_json::to_value(&response.result.permissions).unwrap();
+        match compliance {
+            Some(values) => wire["Compliance"] = serde_json::json!(values),
+            None => {
+                wire.as_object_mut().unwrap().remove("Compliance");
+            }
+        }
+
+        let parsed: BybitApiKeyPermissions = serde_json::from_value(wire.clone()).unwrap();
+        let parsed = serde_json::to_value(parsed).unwrap();
+
+        assert_eq!(parsed, wire);
     }
 
     #[rstest]
@@ -2663,9 +2979,125 @@ mod tests {
         );
         assert_eq!(response.result.permissions.bit_card, vec!["BitCard"]);
         assert_eq!(response.result.permissions.byx_post, vec!["ByXPost"]);
+        assert_eq!(
+            response.result.permissions.compliance,
+            Some(vec!["ComplianceAppeal".to_string()]),
+        );
+        assert_eq!(response.result.read_only, 0);
         assert_eq!(response.result.unified, Some(0));
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: <redacted>"));
         assert!(!debug.contains("api_key: \"XXXXXXXX\""));
+    }
+
+    #[rstest]
+    fn deserialize_transaction_log_keeps_exact_values_and_empty_fields() {
+        let json = load_test_json("http_get_transaction_log.json");
+        let response: BybitTransactionLogResponse = serde_json::from_str(&json).unwrap();
+        let entries = &response.result.list;
+
+        assert_eq!(
+            response.result.next_page_cursor.as_deref(),
+            Some("1001%3A1%2C1001%3A1")
+        );
+        assert_eq!(entries.len(), 3);
+
+        let transfer = &entries[0];
+        assert_eq!(transfer.transaction_type, "TRANSFER_IN");
+        assert_eq!(transfer.category, "");
+        assert_eq!(transfer.symbol, "");
+        assert_eq!(transfer.side, "None");
+        assert_eq!(transfer.cash_flow, Some(dec!(100)));
+        assert_eq!(transfer.funding, Some(Decimal::ZERO));
+        assert_eq!(transfer.trade_price, None);
+        assert_eq!(transfer.size, None);
+        assert_eq!(transfer.fee_rate, None);
+
+        let trade = &entries[1];
+        assert_eq!(trade.transaction_type, "TRADE");
+        assert_eq!(trade.category, "linear");
+        assert_eq!(trade.side, "Buy");
+        assert_eq!(trade.transaction_time, "1765450800000");
+        assert_eq!(trade.funding, None);
+        assert_eq!(trade.fee, Some(dec!(-0.0075)));
+        assert_eq!(trade.fee_rate, Some(dec!(-0.000005)));
+        assert_eq!(trade.change, Some(dec!(-1.4925)));
+        assert_eq!(trade.cash_balance, Some(dec!(9998.51984567)));
+        assert_eq!(trade.bonus_change, Some(dec!(-0.1430544)));
+        assert_eq!(trade.order_link_id, "test-close-1");
+
+        let settlement = &entries[2];
+        assert_eq!(settlement.transaction_type, "SETTLEMENT");
+        assert_eq!(settlement.funding, Some(dec!(0.01234567)));
+        assert_eq!(settlement.fee, None);
+        assert_eq!(settlement.size, Some(dec!(-0.5)));
+        assert_eq!(settlement.trade_price, Some(dec!(2469.1340)));
+        assert_eq!(settlement.trade_price.unwrap().scale(), 4);
+        assert_eq!(settlement.trans_sub_type, "");
+        assert_eq!(settlement.display_type, "");
+    }
+
+    #[rstest]
+    fn deserialize_transaction_log_rejects_a_malformed_amount() {
+        let json = load_test_json("http_get_transaction_log.json")
+            .replace("\"0.01234567\",\n", "\"0.0123x\",\n");
+        assert!(serde_json::from_str::<BybitTransactionLogResponse>(&json).is_err());
+    }
+
+    #[rstest]
+    fn deserialize_transaction_log_rejects_precision_beyond_decimal() {
+        // Syntactically valid, but 31 fractional digits exceed what `Decimal` can hold exactly
+        let json = load_test_json("http_get_transaction_log.json").replace(
+            "\"0.01234567\",\n",
+            "\"0.0000000000000000000000000000001\",\n",
+        );
+        assert!(serde_json::from_str::<BybitTransactionLogResponse>(&json).is_err());
+    }
+
+    #[rstest]
+    fn deserialize_transaction_log_keeps_the_full_decimal_scale() {
+        let json = load_test_json("http_get_transaction_log.json")
+            .replace("\"0.01234567\",\n", "\"0.1234567890123456789012345678\",\n");
+        let response: BybitTransactionLogResponse = serde_json::from_str(&json).unwrap();
+        let funding = response.result.list[2].funding.unwrap();
+
+        assert_eq!(funding, dec!(0.1234567890123456789012345678));
+        assert_eq!(funding.scale(), 28);
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest]
+    fn transaction_log_python_getters_return_decimal_or_none() {
+        use pyo3::prelude::*;
+
+        let json = load_test_json("http_get_transaction_log.json");
+        let response: BybitTransactionLogResponse = serde_json::from_str(&json).unwrap();
+        let settlement = response.result.list[2].clone();
+
+        Python::initialize();
+        Python::attach(|py| {
+            let entry = Py::new(py, settlement).unwrap();
+            let entry = entry.bind(py);
+            let funding = entry.getattr("funding").unwrap();
+
+            assert_eq!(
+                funding
+                    .get_type()
+                    .fully_qualified_name()
+                    .unwrap()
+                    .to_string(),
+                "decimal.Decimal"
+            );
+            assert_eq!(funding.str().unwrap().to_string(), "0.01234567");
+            assert!(entry.getattr("fee").unwrap().is_none());
+            assert_eq!(
+                entry
+                    .getattr("transaction_type")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "SETTLEMENT"
+            );
+        });
     }
 }

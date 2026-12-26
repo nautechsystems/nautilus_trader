@@ -211,7 +211,7 @@ impl InteractiveBrokersExecutionClient {
         let commission_cache = Arc::clone(&self.commission_cache);
         let pending_execution_cache = Arc::clone(&self.pending_execution_cache);
         let position_tracker = Arc::clone(&self.position_tracker);
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let tasks = self
             .session_tasks
             .spawner()
@@ -262,7 +262,7 @@ impl InteractiveBrokersExecutionClient {
 
             if outcome == OrderUpdateLoopOutcome::TransportShutdown {
                 tracing::error!("IB transport shut down; execution client is disconnected");
-                is_connected.store(false, Ordering::Relaxed);
+                session_established.store(false, Ordering::Relaxed);
             }
         };
 
@@ -286,7 +286,7 @@ impl InteractiveBrokersExecutionClient {
         let clock = get_atomic_clock_realtime();
         let account_id = self.core.account_id;
         let orders = self.orders.clone();
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let tasks = self
             .session_tasks
             .spawner()
@@ -309,7 +309,7 @@ impl InteractiveBrokersExecutionClient {
                             tracing::warn!(
                                 "IB global notice stream ended; execution client is disconnected"
                             );
-                            is_connected.store(false, Ordering::Relaxed);
+                            session_established.store(false, Ordering::Relaxed);
                             return;
                         };
 

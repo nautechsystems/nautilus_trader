@@ -45,11 +45,15 @@ Examples include dated BTC or ETH futures on crypto derivatives venues.
 - Prices can be zero or negative, except for inverse futures.
 - Use `CryptoPerpetual` for crypto derivatives with no expiration.
 
-**Settlement style**: the currency set determines the settlement style.
+**Settlement style** depends on `is_inverse` and the contract currencies.
 
 - **Linear**: typically sets `is_inverse=False` and settles in the quote currency.
 - **Inverse**: sets `is_inverse=True` and typically settles in the underlying currency.
-- **Quanto**: settles in a third currency that differs from both underlying and quote.
+- **Quanto**: the settlement currency differs from the underlying and is not equivalent to the quote currency.
+
+For the quanto check, Nautilus treats `BUSD`, `FDUSD`, `pUSD`, `TUSD`, `USD`, `USDC`, `USDC.e`, `USDP`,
+and `USDT` as equivalent. For example, a non-inverse BTC future quoted in USD and settled in USDC
+uses USD as its cost currency.
 
 ## Example
 

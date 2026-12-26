@@ -24,3 +24,4 @@ pub mod symbol;
 pub mod urls;
 
 pub(crate) mod deployment;
+pub(crate) mod settlement;

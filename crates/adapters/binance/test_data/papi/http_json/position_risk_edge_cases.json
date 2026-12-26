@@ -1,0 +1,55 @@
+{
+  "zero_and_absent": [
+    {
+      "symbol": "ETHUSDT",
+      "positionSide": "BOTH",
+      "positionAmt": "0.000",
+      "entryPrice": "",
+      "markPrice": null,
+      "updateTime": 0
+    }
+  ],
+  "empty": [],
+  "object": {
+    "symbol": "ETHUSDT",
+    "positionSide": "BOTH"
+  },
+  "missing_symbol": [
+    {
+      "positionSide": "BOTH"
+    }
+  ],
+  "missing_side": [
+    {
+      "symbol": "ETHUSDT"
+    }
+  ],
+  "invalid_decimal": [
+    {
+      "symbol": "ETHUSDT",
+      "positionSide": "BOTH",
+      "markPrice": "unavailable"
+    }
+  ],
+  "numeric_decimal": [
+    {
+      "symbol": "ETHUSDT",
+      "positionSide": "BOTH",
+      "positionAmt": 7
+    }
+  ],
+  "excess_precision": [
+    {
+      "symbol": "ETHUSDT",
+      "positionSide": "BOTH",
+      "positionAmt": "-0.00000000000000000000000000019"
+    }
+  ],
+  "invalid_time": [
+    {
+      "symbol": "ETHUSDT",
+      "positionSide": "BOTH",
+      "updateTime": "7"
+    }
+  ]
+}

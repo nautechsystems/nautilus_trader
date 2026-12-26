@@ -51,7 +51,9 @@ pub(super) struct TestServerState {
     pub(super) trade_batch_ret_code: Arc<AtomicUsize>,
     pub(super) trade_order_requests: Arc<AtomicUsize>,
     pub(super) trade_order_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    pub(super) place_order_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) amend_order_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    pub(super) acknowledge_amend_order: Arc<AtomicBool>,
     pub(super) trade_order_req_id_present: Arc<AtomicBool>,
     pub(super) authenticated: Arc<AtomicBool>,
     pub(super) spot_fee_rate_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
@@ -71,7 +73,7 @@ pub(super) struct TestServerState {
     pub(super) orders_realtime_requests: Arc<AtomicUsize>,
     pub(super) cancel_order_ret_code: Arc<AtomicUsize>,
     pub(super) cancel_order_requests: Arc<AtomicUsize>,
-    pub(super) cancel_order_reports: Arc<tokio::sync::Mutex<HashMap<String, VecDeque<Value>>>>,
+    pub(super) order_query_responses: Arc<tokio::sync::Mutex<HashMap<String, VecDeque<Value>>>>,
     pub(super) orders_history_requests: Arc<AtomicUsize>,
     pub(super) cancel_all_requests: Arc<AtomicUsize>,
     pub(super) execution_response: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -102,7 +104,9 @@ impl Default for TestServerState {
             trade_batch_ret_code: Arc::new(AtomicUsize::new(0)),
             trade_order_requests: Arc::new(AtomicUsize::new(0)),
             trade_order_payloads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            place_order_payloads: Arc::default(),
             amend_order_payloads: Arc::default(),
+            acknowledge_amend_order: Arc::default(),
             trade_order_req_id_present: Arc::new(AtomicBool::new(false)),
             authenticated: Arc::new(AtomicBool::new(false)),
             spot_fee_rate_gate: Arc::default(),
@@ -122,7 +126,7 @@ impl Default for TestServerState {
             orders_realtime_requests: Arc::new(AtomicUsize::new(0)),
             cancel_order_ret_code: Arc::new(AtomicUsize::new(0)),
             cancel_order_requests: Arc::new(AtomicUsize::new(0)),
-            cancel_order_reports: Arc::default(),
+            order_query_responses: Arc::default(),
             orders_history_requests: Arc::default(),
             cancel_all_requests: Arc::new(AtomicUsize::new(0)),
             execution_response: Arc::default(),
@@ -340,7 +344,7 @@ async fn handle_get_orders_realtime(
     }
 
     if let Some(response) = state
-        .cancel_order_reports
+        .order_query_responses
         .lock()
         .await
         .get_mut(query.get("orderId").map_or("", String::as_str))
@@ -428,7 +432,11 @@ async fn handle_get_orders_realtime(
     Json(orders).into_response()
 }
 
-async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
+async fn handle_post_order(
+    State(state): State<TestServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
     if !has_auth_headers(&headers) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -455,7 +463,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
             .into_response();
     };
 
-    Json(json!({
+    let response = json!({
         "retCode": 0,
         "retMsg": "OK",
         "result": {
@@ -464,8 +472,9 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
         },
         "retExtInfo": {},
         "time": 1_704_470_400_123_i64
-    }))
-    .into_response()
+    });
+    state.place_order_payloads.lock().await.push(order_req);
+    Json(response).into_response()
 }
 
 async fn handle_cancel_order(
@@ -520,11 +529,23 @@ async fn handle_amend_order(
     State(state): State<TestServerState>,
     headers: HeaderMap,
     body: Bytes,
-) -> StatusCode {
+) -> Response {
     assert!(has_auth_headers(&headers));
     let payload: Value = serde_json::from_slice(&body).unwrap();
+    let order_id = payload["orderId"].clone();
     state.amend_order_payloads.lock().await.push(payload);
-    StatusCode::NOT_FOUND
+
+    if state.acknowledge_amend_order.load(Ordering::Relaxed) {
+        Json(json!({
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {"orderId": order_id},
+            "time": 1_704_470_400_123_i64,
+        }))
+        .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 async fn handle_cancel_all_orders(

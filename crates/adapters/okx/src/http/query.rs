@@ -208,6 +208,16 @@ pub struct GetSpreadTradesParams {
     pub limit: Option<u32>,
 }
 
+/// Parameters for the GET /api/v5/public/delta-hedge-currencies endpoint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
+#[builder(default)]
+#[builder(setter(into, strip_option))]
+pub struct GetDeltaHedgeCurrenciesParams {
+    /// Currency code to filter by. Omit to return all rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ccy: Option<String>,
+}
+
 /// Parameters for the GET /api/v5/public/event-contract/series endpoint.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]

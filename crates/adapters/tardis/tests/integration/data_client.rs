@@ -166,10 +166,14 @@ async fn test_stop_then_disconnect_completes() {
 }
 
 #[rstest]
-#[case(false)]
-#[case(true)]
+#[case::replay(TardisExchange::Deribit, false)]
+#[case::replay_with_stream_options(TardisExchange::Deribit, true)]
+#[case::historical_only_with_stream_options(TardisExchange::Bitmex, true)]
 #[tokio::test]
-async fn test_connect_uses_tardis_http_url_override(#[case] with_stream_options: bool) {
+async fn test_connect_uses_tardis_http_url_override(
+    #[case] exchange: TardisExchange,
+    #[case] with_stream_options: bool,
+) {
     use axum::{
         Router,
         extract::{
@@ -222,8 +226,8 @@ async fn test_connect_uses_tardis_http_url_override(#[case] with_stream_options:
         tardis_ws_url: Some(format!("ws://{ws_addr}").into()),
         tardis_http_url: Some(format!("http://{http_addr}").into()),
         options: vec![ReplayNormalizedRequestOptions {
-            exchange: TardisExchange::Bitmex,
-            symbols: Some(vec!["XBTUSD".to_string()]),
+            exchange,
+            symbols: None,
             from: jiff::civil::Date::new(2024, 1, 1).unwrap(),
             to: jiff::civil::Date::new(2024, 1, 2).unwrap(),
             data_types: vec!["trade".to_string()],
@@ -231,8 +235,8 @@ async fn test_connect_uses_tardis_http_url_override(#[case] with_stream_options:
         }],
         stream_options: if with_stream_options {
             vec![StreamNormalizedRequestOptions {
-                exchange: TardisExchange::Bitmex,
-                symbols: Some(vec!["XBTUSD".to_string()]),
+                exchange,
+                symbols: None,
                 data_types: vec!["trade".to_string()],
                 with_disconnect_messages: None,
                 timeout_interval_ms: None,

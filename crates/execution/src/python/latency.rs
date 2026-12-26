@@ -104,10 +104,6 @@ impl LatencyModel for PythonLatencyModel {
     ) -> anyhow::Result<DurationNanos> {
         self.call_latency("get_delete_latency", command, ts_now)
     }
-
-    fn get_base_latency(&self) -> DurationNanos {
-        DurationNanos::ZERO
-    }
 }
 
 impl PythonLatencyModel {

@@ -25,10 +25,10 @@ use nautilus_model::{
     types::Currency,
 };
 
-/// Base implementation for execution clients providing identity and connection state.
+/// Base implementation for execution clients providing identity and session state.
 ///
 /// This struct provides the foundation for all execution clients, holding
-/// client identity, connection state, and read-only cache access. Execution
+/// client identity, session state, and read-only cache access. Execution
 /// clients use this as a base and extend it with venue-specific implementations.
 ///
 /// For event generation, use `OrderEventFactory` from `nautilus_common::factories`.
@@ -44,7 +44,7 @@ pub struct ExecutionClientCore {
     pub account_id: AccountId,
     pub account_type: AccountType,
     pub base_currency: Option<Currency>,
-    connected: AtomicBool,
+    session_established: AtomicBool,
     started: AtomicBool,
     instruments_initialized: AtomicBool,
     cache: CacheView,
@@ -60,7 +60,7 @@ impl Clone for ExecutionClientCore {
             account_id: self.account_id,
             account_type: self.account_type,
             base_currency: self.base_currency,
-            connected: AtomicBool::new(self.connected.load(Ordering::Acquire)),
+            session_established: AtomicBool::new(self.session_established()),
             started: AtomicBool::new(self.started.load(Ordering::Acquire)),
             instruments_initialized: AtomicBool::new(
                 self.instruments_initialized.load(Ordering::Acquire),
@@ -92,7 +92,7 @@ impl ExecutionClientCore {
             account_id,
             account_type,
             base_currency,
-            connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             started: AtomicBool::new(false),
             instruments_initialized: AtomicBool::new(false),
             cache: cache.into(),
@@ -126,26 +126,22 @@ impl ExecutionClientCore {
             .collect()
     }
 
-    /// Returns `true` if the client is connected.
+    /// Returns `true` if the client has established its session and has yet to clear it.
+    ///
+    /// The session flag can stay set while a transport reconnects.
     #[must_use]
-    pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+    pub fn session_established(&self) -> bool {
+        self.session_established.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if the client is disconnected.
-    #[must_use]
-    pub fn is_disconnected(&self) -> bool {
-        !self.is_connected()
+    /// Records that the client has established its session.
+    pub fn set_session_established(&self) {
+        self.session_established.store(true, Ordering::Release);
     }
 
-    /// Sets the client as connected.
-    pub fn set_connected(&self) {
-        self.connected.store(true, Ordering::Release);
-    }
-
-    /// Sets the client as disconnected.
-    pub fn set_disconnected(&self) {
-        self.connected.store(false, Ordering::Release);
+    /// Clears the client's session flag.
+    pub fn clear_session_established(&self) {
+        self.session_established.store(false, Ordering::Release);
     }
 
     /// Returns `true` if the client has been started.

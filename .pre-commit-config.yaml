@@ -91,7 +91,7 @@ repos:
       - id: yamlfmt
 
   - repo: https://github.com/AleksaC/hadolint-py
-    rev: v2.15.1
+    rev: v2.16.1
     hooks:
       - id: hadolint
         name: dockerfile-lint
@@ -497,7 +497,7 @@ repos:
         types: [python]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff
         name: ruff
@@ -535,7 +535,7 @@ repos:
         files: "\\.py$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.10 # Must match [uv] in .nautilus-engineering/tools.toml
+    rev: 0.13.13 # Must match [uv] in .nautilus-engineering/tools.toml
     hooks:
       - id: uv-lock
         args: ["--project", "python"]
@@ -593,6 +593,7 @@ repos:
         description: Validates Mermaid diagrams embedded in Markdown files
         entry: mermaid-lint
         language: node
-        additional_dependencies: ["@mermaid-lint/cli@0.35.0"]
+        language_version: "24.24.0"
+        additional_dependencies: ["@mermaid-lint/cli@0.68.0"]
         args: [--fix, --no-semantic, --quiet]
         types: [markdown]

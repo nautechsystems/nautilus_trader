@@ -5884,7 +5884,10 @@ mod tests {
         assert_eq!(position.ts_opened, 0);
         assert_eq!(position.avg_px_open, dec!(1.0));
         assert_eq!(position.events.len(), 2);
-        // assert_eq!(position.trade_ids, vec![fill1.trade_id, fill2.trade_id]);  // TODO
+        assert_eq!(
+            position.trade_ids,
+            AHashSet::from([TradeId::new("1"), TradeId::new("2")])
+        );
         assert_eq!(position.ts_closed, Some(UnixNanos::default()));
         assert_eq!(position.avg_px_close, Some(dec!(1.0)));
         assert!(!position.is_long());

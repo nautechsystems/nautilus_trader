@@ -15,7 +15,7 @@
 
 //! Live execution client implementation for the Derive adapter.
 //!
-//! An [`ExecutionClientCore`] holds identity and connection state, an
+//! An [`ExecutionClientCore`] holds identity and session state, an
 //! [`ExecutionEventEmitter`] publishes order/account events back to the live
 //! engine, and the venue clients ([`DeriveHttpClient`], [`DeriveWebSocketClient`])
 //! handle the wire. All state-changing requests are EIP-712 typed-data signed
@@ -177,7 +177,7 @@ pub struct DeriveExecutionClient {
     instruments: Arc<AtomicMap<InstrumentId, Arc<DeriveInstrument>>>,
     nonce_manager: Arc<NonceManager>,
     signing: SigningContext,
-    is_connected: Arc<AtomicBool>,
+    session_established: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -285,7 +285,7 @@ impl DeriveExecutionClient {
             instruments: Arc::new(AtomicMap::new()),
             nonce_manager: Arc::new(NonceManager::new()),
             signing,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             cancellation_token: CancellationToken::new(),
             session_tasks,
             pending_tasks,
@@ -1121,8 +1121,8 @@ impl DeriveExecutionClient {
 
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
-        self.core.set_disconnected();
-        self.is_connected.store(false, Ordering::Release);
+        self.core.clear_session_established();
+        self.session_established.store(false, Ordering::Release);
 
         if let Err(e) = session_result {
             self.shutdown_errors.push(e.to_string());
@@ -1237,8 +1237,8 @@ impl DeriveExecutionClient {
             "Derive execution WebSocket session unavailable at startup"
         );
 
-        self.core.set_connected();
-        self.is_connected.store(true, Ordering::Release);
+        self.core.set_session_established();
+        self.session_established.store(true, Ordering::Release);
         self.start_ws_dispatch(rx)
             .context("failed to register Derive execution WebSocket dispatch task")
     }
@@ -1268,7 +1268,7 @@ impl DeriveExecutionClient {
         );
 
         *self.reconciliation_request.lock() = request.clone();
-        let is_connected = Arc::clone(&self.is_connected);
+        let session_established = Arc::clone(&self.session_established);
         let reconnect = Arc::new(tokio::sync::Notify::new());
         let socket = self
             .ws_client
@@ -1361,7 +1361,7 @@ impl DeriveExecutionClient {
                 cancellation.cancel();
             }
 
-            is_connected.store(false, Ordering::Release);
+            session_established.store(false, Ordering::Release);
         })?;
 
         Ok(())
@@ -1443,7 +1443,7 @@ impl DeriveExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeriveExecutionClient {
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn client_id(&self) -> ClientId {
@@ -1605,8 +1605,8 @@ impl ExecutionClient for DeriveExecutionClient {
         self.abort_pending_tasks();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
-        self.is_connected.store(false, Ordering::Release);
+        self.core.clear_session_established();
+        self.session_established.store(false, Ordering::Release);
 
         log::info!("Derive execution client stopped");
         Ok(())
@@ -2074,13 +2074,16 @@ impl ExecutionClient for DeriveExecutionClient {
             // Pre-flight debug log so a venue 11012-style rejection can be
             // diagnosed without re-running with full payload tracing.
             log::debug!(
-                "Derive submit payload client_order_id={client_order_id} instrument_name={} direction={} order_type={} time_in_force={} amount={} limit_price={}",
+                "Derive submit payload client_order_id={client_order_id} instrument_name={} direction={} order_type={} time_in_force={} amount={} limit_price={} trigger_price={:?} trigger_type={:?} trigger_price_type={:?}",
                 payload.instrument_name.as_str(),
                 payload.direction,
                 payload.order_type,
                 payload.time_in_force,
                 payload.amount,
                 payload.limit_price,
+                payload.trigger_price,
+                payload.trigger_type,
+                payload.trigger_price_type,
             );
 
             let outcome = ws_exec
@@ -7321,12 +7324,12 @@ fn market_order_limit_price(
         OrderSide::Sell => quote.bid_price.as_decimal() * (one - bps / scale),
     };
 
-    let rounded = round_to_tick(raw, tick_size, side);
-    if rounded <= Decimal::ZERO {
+    if raw <= Decimal::ZERO {
         return None;
     }
 
-    Some(rounded)
+    // A positive sell bound below one tick floors to zero, so clamp it to the lowest valid price
+    Some(round_to_tick(raw, tick_size, side).max(tick_size))
 }
 
 fn trigger_market_limit_price(
@@ -7343,12 +7346,12 @@ fn trigger_market_limit_price(
         OrderSide::Sell => trigger_price * (one - bps / scale),
     };
 
-    let rounded = round_to_tick(raw, tick_size, side);
-    if rounded <= Decimal::ZERO {
+    if raw <= Decimal::ZERO {
         return None;
     }
 
-    Some(rounded)
+    // A positive sell bound below one tick floors to zero, so clamp it to the lowest valid price
+    Some(round_to_tick(raw, tick_size, side).max(tick_size))
 }
 
 fn is_derive_trigger_order_type(order_type: OrderType) -> bool {
@@ -8194,7 +8197,7 @@ mod tests {
         nautilus_common::live::runner::replace_exec_event_sender(sender);
         let client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.start_ws_dispatch(rx).unwrap();
         tx.send(DeriveWsMessage::SessionRecoveryFailed(
             "SYN-secret-provider-reason".to_string(),
@@ -8236,7 +8239,7 @@ mod tests {
         nautilus_common::live::runner::replace_exec_event_sender(sender);
         let client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
         client.start_ws_dispatch(rx).unwrap();
         assert!(client.is_connected());
         drop(tx);
@@ -8550,6 +8553,33 @@ mod tests {
         assert_eq!(buy, dec!(3618));
         assert_eq!(sell, dec!(3582));
         assert!(zero.is_none());
+    }
+
+    #[rstest]
+    #[case::bid_at_one_tick("0.1", 50)]
+    #[case::max_slippage("12.3", 9_999)]
+    fn test_limit_price_sell_clamps_sub_tick_bound_to_tick(
+        #[case] bid: &str,
+        #[case] slippage_bps: u32,
+    ) {
+        let bid = Price::from(bid);
+
+        let quote = QuoteTick::new(
+            InstrumentId::from("ETH-20270101-1800-C.DERIVE"),
+            bid,
+            Price::from("15.0"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(0),
+            UnixNanos::from(0),
+        );
+
+        let market = market_order_limit_price(&quote, OrderSide::Sell, slippage_bps, dec!(0.1));
+        let trigger =
+            trigger_market_limit_price(bid.as_decimal(), OrderSide::Sell, slippage_bps, dec!(0.1));
+
+        assert_eq!(market, Some(dec!(0.1)));
+        assert_eq!(trigger, Some(dec!(0.1)));
     }
 
     #[rstest]
@@ -9470,8 +9500,8 @@ mod tests {
     #[tokio::test]
     async fn test_lifecycle_shutdown_closes_owned_generations(#[case] operation: u8) {
         let mut client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
-        client.core.set_connected();
-        client.is_connected.store(true, Ordering::Release);
+        client.core.set_session_established();
+        client.session_established.store(true, Ordering::Release);
         let session_spawner = client.session_tasks.spawner().unwrap();
         let pending_spawner = client.pending_tasks.spawner().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9507,7 +9537,7 @@ mod tests {
             !client.session_tasks.is_open(),
             !client.pending_tasks.is_open(),
             client.cancellation_token.is_cancelled(),
-            client.core.is_disconnected(),
+            !client.core.session_established(),
             !client.is_connected(),
         );
 

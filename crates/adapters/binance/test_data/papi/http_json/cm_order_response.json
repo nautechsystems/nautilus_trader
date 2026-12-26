@@ -1,0 +1,20 @@
+{
+  "symbol": "ETHUSD_PERP",
+  "orderId": 9007199254741051,
+  "clientOrderId": "cm-order-51",
+  "pair": "ETHUSD",
+  "origQty": "14",
+  "executedQty": "7",
+  "cumBase": "0.022507528393490001",
+  "price": "3110.25",
+  "avgPrice": "3110.07",
+  "side": "BUY",
+  "positionSide": "LONG",
+  "status": "PARTIALLY_FILLED",
+  "timeInForce": "GTC",
+  "type": "LIMIT",
+  "origType": "TAKE_PROFIT",
+  "reduceOnly": false,
+  "time": 1790000051842,
+  "updateTime": 1790000052906
+}

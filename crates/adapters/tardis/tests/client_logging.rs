@@ -33,10 +33,15 @@ use nautilus_tardis::{
     },
 };
 use rstest::rstest;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpSocket, TcpStream},
+};
+use tokio_tungstenite::{connect_async, tungstenite::handshake::client::generate_key};
 
 #[path = "../../../network/tests/integration/common/client_logging.rs"]
 mod client_logging;
-use client_logging::{capture_logs, messages, start_server};
+use client_logging::{REQUEST_TARGET, accept_websocket, capture_logs, messages, start_server};
 
 #[rstest]
 #[case(false)]
@@ -146,7 +151,10 @@ async fn test_http_and_data_connection_logging() {
         .unwrap();
     assert!(instruments.is_empty());
     assert_eq!(
-        request_rx.recv().await.unwrap(),
+        tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
         "/URL_SECRET_PATH/instruments/deribit"
     );
     let server = start_server(1, None).await;
@@ -197,9 +205,9 @@ async fn test_http_and_data_connection_logging() {
 #[tokio::test]
 async fn test_http_transport_error_omits_url_credentials() {
     let _capture = capture_logs().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let url = format!("http://URL_SECRET_USER:URL_SECRET_PASSWORD@{addr}/URL_SECRET_PATH");
     let client =
         TardisHttpClient::new(Some("URL_SECRET_API_KEY"), Some(&url), Some(1), true, None).unwrap();
@@ -217,6 +225,60 @@ async fn test_http_transport_error_omits_url_credentials() {
             .any(|(_, message)| message.contains("URL_SECRET")),
         "logs: {logs:?}"
     );
+}
+
+#[tokio::test]
+async fn test_websocket_fixture_ignores_incomplete_handshakes() {
+    let server = start_server(1, None).await;
+    let addr = server.origin.strip_prefix("ws://").unwrap();
+    let timeout = Duration::from_secs(5);
+
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(timeout, peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+    );
+
+    let idle_peer = TcpStream::connect(addr).await.unwrap();
+    let (_ws_client, _) = tokio::time::timeout(timeout, connect_async(&server.url))
+        .await
+        .expect("WebSocket handshake blocked by an idle peer")
+        .unwrap();
+    let requests = tokio::time::timeout(timeout, server.requests)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(idle_peer);
+    server.task.abort();
+
+    assert_eq!(requests, vec![REQUEST_TARGET.to_string()]);
+}
+
+#[rstest]
+#[case::upgrade(None)]
+#[case::rejection(Some(401))]
+#[tokio::test]
+async fn test_websocket_fixture_ignores_failed_handshake_responses(#[case] status: Option<u16>) {
+    let request = format!(
+        "GET /test HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {}\r\n\r\n",
+        generate_key(),
+    );
+    let (writer, peer) = tokio::io::duplex(256);
+    drop(peer);
+    let stream = tokio::io::join(request.as_bytes(), writer);
+
+    let handshake = accept_websocket(stream, status).await;
+    assert!(handshake.is_none());
 }
 
 #[rstest]

@@ -42,11 +42,12 @@ Examples include `ETHUSDT-PERP.BINANCE`, `BTCUSD.BYBIT`, and `BTC-USD-SWAP.OKX`.
 - `CryptoPerpetual` has asset class `Cryptocurrency` and instrument class `Swap`.
 - It has no activation or expiration timestamp.
 
-**Settlement style**: the currency set determines the settlement style.
+**Settlement style** depends on `is_inverse` and the contract currencies.
 
 - **Linear**: typically sets `is_inverse=False` and settles in the quote currency.
 - **Inverse**: sets `is_inverse=True` and typically settles in the base currency.
-- **Quanto**: settles in a third currency that differs from both base and quote.
+- **Quanto**: the settlement currency differs from the base and is not equivalent to the quote currency.
+  The same [USD equivalence rules](crypto_future.md#behavior) apply as for dated crypto futures.
 
 **Cost currency**: base for inverse contracts, settlement for quanto contracts, and quote otherwise.
 

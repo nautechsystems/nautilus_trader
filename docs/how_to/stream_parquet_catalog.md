@@ -27,10 +27,20 @@ engine_config = BacktestEngineConfig(streaming=streaming)
 Pass `engine_config` as the `engine` argument to `BacktestRunConfig`. The runtime owns the sink: a backtest closes it
 when the run ends, and a live node flushes it on stop and closes it on dispose, so events processed during shutdown are
 still staged. Run data stages under `<writer_path>/<backtest|sandbox|live>/<instance_id>`, which must be
-local because the writer appends to open files. The catalog holds the promoted data used by queries
-and can be local or remote, such as `DataCatalogConfig(path="bucket/catalog", fs_protocol="s3")`.
-The catalog's `catalog_backend` selects the writer that promotes into it. The Parquet writer
-creates a missing local catalog directory.
+local because the writer appends to open files.
+
+To stage files on a Windows network share, use `\\server\share\stream` or its equivalent
+`file:////server/share/stream` for `writer_path`. Both forms resolve to the same run directory.
+The `file://server/share/stream` form resolves relative to the working directory on Windows.
+When `replace_existing=True`, the writer clears that run directory before staging.
+For a `localhost` share, give the Parquet writer the local disk path behind the share.
+The writer rejects a `localhost` UNC target before clearing an existing run directory.
+
+The catalog holds the promoted data used by queries and can be local or remote, such as
+`DataCatalogConfig(path="bucket/catalog", fs_protocol="s3")`. The catalog's `catalog_backend`
+selects the writer that promotes into it. The Parquet writer creates a missing local catalog
+directory. To query a catalog on a Windows network share, map the share to a drive letter and use
+the drive path in `DataCatalogConfig.path`.
 
 | Setting                          | Default | Meaning                                                   |
 | -------------------------------- | ------- | --------------------------------------------------------- |
@@ -46,6 +56,8 @@ The runtime validates the config before it opens the writer. Without a `catalog`
 To stage runs inside the catalog directory, set `writer_path` and the catalog `path` to the same
 local directory. `ParquetDataCatalog.convert_stream_to_data()` writes into the catalog it is opened
 on, so manual conversion of a run staged elsewhere writes into a catalog opened at `writer_path`.
+For manual conversion on a Windows network share, map the share to a drive letter and pass the
+drive path to `ParquetDataCatalog`.
 
 ### Rotate files
 
@@ -141,8 +153,12 @@ being imported again. The active deletion policy also applies when a restarted w
 identical source whose promotion is already recorded.
 
 Use explicit close and handle its error. Dropping a writer only provides best-effort cleanup and is
-not evidence of successful promotion. If a promotion fails, preserve its staged files and investigate
-the error before retrying. With `promote_on_close=False`, closing can intentionally leave a completed
+not evidence of successful promotion. Python `LiveNode.dispose()` reports streaming writer close
+errors after attempting teardown. If stopping the node or cleaning up Python clients also fails,
+inspect the exception's `__cause__` for the close error.
+
+If a promotion fails, preserve its staged files and investigate the error before retrying promotion.
+With `promote_on_close=False`, closing can intentionally leave a completed
 run staged for later conversion through `ParquetDataCatalog.convert_stream_to_data()`. Pass the
 run's `environment`, such as `Environment.LIVE`, to convert a run outside the default backtest
 folder.
@@ -153,10 +169,11 @@ promotions skip it. The promotion that refuses a file fails and names it, and a 
 the run warns with every refused file. While a refused file remains, the run manifest records the
 run as `failed`, including when a writer reopens and closes the run. `read_live_run()` and
 `read_backtest()` still return the refused rows. When only the catalog's own files overlap, the
-staged file stays queued, so it promotes after the catalog is repaired. After resolving the overlap,
-remove the refused file's `.refused` suffix and restart the writer on the run, which promotes it. A
-running writer does not pick it up, and `ParquetDataCatalog.convert_stream_to_data()` stops at an
-earlier retained file the catalog already holds.
+staged file stays queued, so it promotes after the catalog is repaired. To retry a refused file,
+resolve the overlap, stop the writer, and remove the file's `.refused` suffix. Reopen the same run
+with `replace_existing=False` so the next configured interval or close-time promotion can pick it
+up. A running writer does not rescan for restored files. `ParquetDataCatalog.convert_stream_to_data()`
+can stop at an earlier retained file that overlaps data already in the catalog.
 
 A writer holds an exclusive lock on each `.feather.partial` file until it seals the file, so a
 crashed process leaves its open files unlocked. Recovery seals each unlocked regular partial file: it keeps
@@ -216,8 +233,8 @@ any catalog file from that Feather source is written. The staged Feather source 
 promotion identity is recorded for that source. Automatic promotion and
 `ParquetDataCatalog.convert_stream_to_data()` plan each Feather file the same way. A storage error
 after that check, or a later Feather file in the same run, can still leave files already written;
-promotion is not a snapshot transaction. A repeated promotion of a file that was already written is
-skipped.
+promotion is not a snapshot transaction. Automatic promotion skips sources whose successful
+promotion it has already recorded.
 
 See the [catalog guide](../concepts/data/catalog.md) for query and storage behavior and
 [Parquet migration](migrate_parquet_catalog.md) for importing older catalogs.

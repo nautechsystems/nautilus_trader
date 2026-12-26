@@ -1,0 +1,36 @@
+{
+  "empty": [],
+  "missing_algo_id": {},
+  "numeric_quantity": {
+    "quantity": 0.072
+  },
+  "inexact_actual_price": {
+    "algoId": 9007199254740997,
+    "clientAlgoId": "eth-stop-271",
+    "algoType": "CONDITIONAL",
+    "orderType": "STOP",
+    "symbol": "ETHUSDT",
+    "side": "BUY",
+    "positionSide": "SHORT",
+    "timeInForce": "GTD",
+    "quantity": "0.072",
+    "algoStatus": "TRIGGERED",
+    "actualOrderId": "9007199254741053",
+    "actualPrice": "2175.15000000000000000000000000001",
+    "triggerPrice": "2175.12",
+    "price": "2175.17",
+    "selfTradePreventionMode": "EXPIRE_BOTH",
+    "workingType": "MARK_PRICE",
+    "priceMatch": "NONE",
+    "closePosition": false,
+    "priceProtect": true,
+    "reduceOnly": false,
+    "createTime": 1783123101007,
+    "updateTime": 1783123102781,
+    "triggerTime": 1783123102691,
+    "goodTillDate": 1783124101000
+  },
+  "invalid_child_id": {
+    "actualOrderId": "9223372036854775808"
+  }
+}

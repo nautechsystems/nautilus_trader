@@ -14,7 +14,10 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_model::{
-    enums::BarIntervalType::{self, LeftOpen, RightOpen},
+    enums::{
+        BarAggregation,
+        BarIntervalType::{self, LeftOpen, RightOpen},
+    },
     instruments::stubs::equity_aapl,
 };
 
@@ -499,11 +502,241 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
 }
 
 #[rstest]
+#[case::configured(None, 10_100_000_000)]
+#[case::override_positive(Some(500_000_000_i64), 10_500_000_000)]
+#[case::override_negative(Some(-300_000_000_i64), 10_700_000_000)]
+#[case::override_zero(Some(0), 11_000_000_000)]
+fn test_request_scoped_time_bar_origin_offset_override(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] offset: Option<i64>,
+    #[case] close: u64,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let config = DataEngineConfig::builder()
+        .time_bars_origin_offset([(BarAggregation::Second, Duration::from_millis(100))].into())
+        .build();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-1-SECOND-LAST-INTERNAL").as_str());
+    let (handler, saver) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+
+    let request_id = UUID4::new();
+    let mut params = json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": false,
+    });
+
+    if let Some(offset) = offset {
+        params["origin_offset"] = json!(offset);
+    }
+    let params = params_from_json(params);
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        Some(client_id),
+        request_id,
+        UnixNanos::default(),
+        Some(params.clone()),
+    );
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(request)));
+
+    let make_trade = |ts: u64, trade_id: &str, price: &str, size: &str| {
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from(size),
+            AggressorSide::Buy,
+            TradeId::new(trade_id),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![
+            make_trade(close - 50_000_000, "historical-1", "0.65000", "1000"),
+            make_trade(close, "historical-2", "0.65010", "2000"),
+        ],
+        None,
+        None,
+        UnixNanos::from(close),
+        Some(params),
+    )));
+
+    assert_eq!(
+        cache.borrow().bar(&bar_type).copied(),
+        Some(Bar::new(
+            bar_type,
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Quantity::from("3000"),
+            close.into(),
+            close.into(),
+        )),
+    );
+    assert!(saver.get_messages().is_empty());
+}
+
+#[rstest]
+#[case::day_positive(
+    "DAY",
+    7_200_000_000_000,
+    "2026-11-01T07:00:00Z",
+    "2026-11-02T07:00:00Z"
+)]
+#[case::day_negative("DAY", -3_600_000_000_000, "2026-11-01T03:00:00Z", "2026-11-02T04:00:00Z")]
+#[case::week_negative("WEEK", -3_600_000_000_000, "2026-10-26T03:00:00Z", "2026-11-02T04:00:00Z")]
+#[case::month_negative("MONTH", -3_600_000_000_000, "2026-11-01T03:00:00Z", "2026-12-01T04:00:00Z")]
+#[case::month_negative_days(
+    "MONTH",
+    -432_000_000_000_000,
+    "2026-02-24T05:00:00Z",
+    "2026-03-27T04:00:00Z"
+)]
+#[case::year_negative("YEAR", -3_600_000_000_000, "2026-01-01T04:00:00Z", "2027-01-01T04:00:00Z")]
+fn test_request_scoped_calendar_bar_origin_offset(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] aggregation: &str,
+    #[case] offset_ns: i64,
+    #[case] open: &str,
+    #[case] close: &str,
+) {
+    let _ = stub_msgbus;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig::builder()
+        .time_bars_timestamp_on_close(false)
+        .build();
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder = Rc::default();
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        client_id,
+        instrument_id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-1-{aggregation}-LAST-INTERNAL").as_str());
+    let open = UnixNanos::from(open.parse::<jiff::Timestamp>().unwrap());
+    let close = UnixNanos::from(close.parse::<jiff::Timestamp>().unwrap());
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [bar_type.to_string()],
+        "time_zone": "America/New_York",
+        "origin_offset": offset_ns,
+    }));
+    engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        )))
+        .unwrap();
+    let trades = vec![
+        make_trade(
+            instrument_id,
+            "0.65000",
+            1000,
+            "historical-1",
+            open.as_u64() + 1,
+        ),
+        make_trade(
+            instrument_id,
+            "0.65010",
+            2000,
+            "historical-2",
+            close.as_u64(),
+        ),
+    ];
+    engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        trades,
+        None,
+        None,
+        close,
+        Some(params),
+    )));
+    assert_eq!(
+        cache.borrow().bars(&bar_type),
+        Some(vec![Bar::new(
+            bar_type,
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Quantity::from("3000"),
+            open,
+            close,
+        )])
+    );
+}
+
+#[rstest]
+#[case("1-TICK-LAST-INTERNAL@1-TICK-EXTERNAL", 1_000, "1000")]
+#[case("2-SECOND-MARK-INTERNAL@1-SECOND-EXTERNAL", 2_000_000_000, "0")]
+#[case("2-SECOND-INDEX-INTERNAL@1-SECOND-EXTERNAL", 2_000_000_000, "0")]
 fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
+    #[case] specification: &str,
+    #[case] ts: u64,
+    #[case] volume: &str,
 ) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -528,8 +761,7 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         &mut data_engine,
     );
 
-    let composite =
-        BarType::from(format!("{instrument_id}-1-TICK-LAST-INTERNAL@1-TICK-EXTERNAL").as_str());
+    let composite = BarType::from(format!("{instrument_id}-{specification}").as_str());
     let source = composite.composite();
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
@@ -556,9 +788,9 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         Price::from("0.65000"),
         Price::from("0.65000"),
         Price::from("0.65000"),
-        Quantity::from("1000"),
-        UnixNanos::from(1_000),
-        UnixNanos::from(1_000),
+        Quantity::from(volume),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
     );
     data_engine.response(DataResponse::Bars(BarsResponse::new(
         request_id,
@@ -567,17 +799,90 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         vec![bar],
         None,
         None,
-        UnixNanos::from(1_000),
+        UnixNanos::from(ts),
         Some(params),
     )));
 
-    // Aggregated bars are cached under the standard bar type (v1 parity)
+    let expected = Bar {
+        bar_type: composite.standard(),
+        ..bar
+    };
+
+    assert_eq!(cache.borrow().bar(&composite.standard()), Some(&expected),);
+}
+
+#[rstest]
+#[case("MARK")]
+#[case("INDEX")]
+fn test_historical_reference_bar_rejects_quote_request(
+    data_engine: Rc<RefCell<DataEngine>>,
+    client_id: ClientId,
+    #[case] source: &str,
+    #[values("", "@1-SECOND-EXTERNAL")] composite: &str,
+) {
+    let mut engine = data_engine.borrow_mut();
+    let id = InstrumentId::from("AUD/USD.SIM");
+    let bar_type = format!("{id}-1-MINUTE-{source}-INTERNAL{composite}");
+    let params: Params = serde_json::from_value(json!({"bar_types": [&bar_type]})).unwrap();
+
+    let quotes = RequestQuotes::new(
+        id,
+        None,
+        None,
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    let e = engine
+        .execute_request(RequestCommand::Quotes(quotes))
+        .unwrap_err();
     assert_eq!(
-        cache
-            .borrow()
-            .bar(&composite.standard())
-            .map(|bar| bar.ts_event),
-        Some(UnixNanos::from(1_000)),
+        e.to_string(),
+        format!(
+            "Cannot request {bar_type}: historical MARK and INDEX aggregation requires source bars"
+        ),
+    );
+    assert_eq!(engine.bar_aggregation_snapshots(id).count(), 0);
+}
+
+#[rstest]
+fn test_historical_reference_bar_rejects_mismatched_bar_interval(
+    data_engine: Rc<RefCell<DataEngine>>,
+    client_id: ClientId,
+) {
+    let mut engine = data_engine.borrow_mut();
+    let target = "AUD/USD.SIM-5-MINUTE-INDEX-INTERNAL@1-SECOND-EXTERNAL";
+    let source = BarType::from("AUD/USD.SIM-1-MINUTE-INDEX-EXTERNAL");
+    let params: Params = serde_json::from_value(json!({"bar_types": [target]})).unwrap();
+
+    let request = RequestBars::new(
+        source,
+        None,
+        None,
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    let e = engine
+        .execute_request(RequestCommand::Bars(request))
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "Cannot aggregate {target} from {source}: the specified source bar chain is disconnected"
+        ),
+    );
+    assert_eq!(
+        engine
+            .bar_aggregation_snapshots(source.instrument_id())
+            .count(),
+        0
     );
 }
 
@@ -3239,7 +3544,7 @@ const LIVE_TRADES_AT_CLOSE: &[(u64, u64, &str)] = &[
 )]
 #[case::live_copy_at_right_open_close(
     ("1-SECOND", RightOpen), TIME_BAR_TRADE_HISTORY, LIVE_TRADES_AT_CLOSE,
-    &[(0, 2_000), (1_500_000_000, 2_000)],
+    &[(1_500_000_000, 2_000), (2_500_000_000, 2_000)],
 )]
 fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_history(
     #[case] aggregation: (&str, BarIntervalType),
@@ -3899,4 +4204,148 @@ fn test_update_subscriptions_request_composite_holds_live_trades_of_plain_subscr
         .collect();
     bar_times.reverse();
     assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE, 6 * MINUTE]);
+}
+
+#[rstest]
+fn test_time_bar_close_order_uses_subscription_source_after_warmup(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[values(false, true)] subscribe_to_ticks: bool,
+) {
+    let _ = stub_msgbus;
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    let venue = instrument_id.venue;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let now = UnixNanos::from(3_500_000_000);
+    let close = UnixNanos::from(4_000_000_000);
+    clock.borrow_mut().set_time(now);
+
+    let config = DataEngineConfig {
+        time_bars_interval_type: RightOpen,
+        ..Default::default()
+    };
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let source = BarType::from("AAPL.XNAS-1-SECOND-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-2-SECOND-LAST-INTERNAL@1-SECOND-EXTERNAL");
+    let standard = composite.standard();
+    let (requested, subscribed) = if subscribe_to_ticks {
+        (composite, standard)
+    } else {
+        (standard, composite)
+    };
+
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [requested.to_string()],
+        "update_subscriptions": true,
+    }));
+    let history_time = UnixNanos::from(3_000_000_000);
+
+    let (request, response) = if subscribe_to_ticks {
+        (
+            RequestCommand::Bars(RequestBars::new(
+                source,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                now,
+                Some(params.clone()),
+            )),
+            DataResponse::Bars(BarsResponse::new(
+                request_id,
+                client_id,
+                source,
+                vec![Bar::new(
+                    source,
+                    Price::from("100.00"),
+                    Price::from("101.00"),
+                    Price::from("99.00"),
+                    Price::from("100.50"),
+                    Quantity::from(2),
+                    history_time,
+                    history_time,
+                )],
+                None,
+                None,
+                now,
+                Some(params),
+            )),
+        )
+    } else {
+        (
+            RequestCommand::Trades(RequestTrades::new(
+                instrument_id,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                now,
+                Some(params.clone()),
+            )),
+            DataResponse::Trades(TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                vec![make_trade(
+                    instrument_id,
+                    "100.50",
+                    2,
+                    "history",
+                    history_time.as_u64(),
+                )],
+                None,
+                None,
+                now,
+                Some(params),
+            )),
+        )
+    };
+
+    engine.execute_request(request).unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            subscribed,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            now,
+            None,
+            None,
+        )))
+        .unwrap();
+    engine.response(response);
+
+    let events = clock.borrow_mut().advance_time(close, true);
+    let [handler]: [_; 1] = clock.borrow().match_handlers(events).try_into().unwrap();
+    assert_eq!(handler.event.ts_event, close);
+    assert_eq!(
+        engine.is_time_bar_close_before_data(&handler, |_| false),
+        subscribe_to_ticks,
+    );
 }

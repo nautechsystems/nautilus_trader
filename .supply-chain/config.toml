@@ -88,6 +88,9 @@ audit-as-crates-io = false
 [policy.nautilus-finfeed]
 audit-as-crates-io = false
 
+[policy.nautilus-gridnews]
+audit-as-crates-io = false
+
 [policy.nautilus-hyperliquid]
 audit-as-crates-io = false
 
@@ -164,6 +167,9 @@ audit-as-crates-io = false
 audit-as-crates-io = false
 
 [policy.pyo3-stub-gen]
+audit-as-crates-io = false
+
+[policy.pyo3-stub-gen-derive]
 audit-as-crates-io = false
 
 [[exemptions.ahash]]
@@ -1162,10 +1168,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.flume]]
 version = "0.12.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.fs_extra]]
-version = "1.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.funty]]

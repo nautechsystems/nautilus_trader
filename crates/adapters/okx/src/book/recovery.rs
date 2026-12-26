@@ -120,7 +120,6 @@ pub(crate) fn spawn_recovery_task(
 ) {
     let shutdown = tasks.cancellation_token();
     let recovery_guard = recovery.cancellation.clone().drop_guard();
-
     spawn_task(tasks, async move {
         let _recovery_guard = recovery_guard;
 

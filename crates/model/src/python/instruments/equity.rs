@@ -128,7 +128,7 @@ impl Equity {
     }
 
     #[getter]
-    #[pyo3(name = "quote_currency")] // TODO: Currency property standardization
+    #[pyo3(name = "quote_currency")]
     fn py_quote_currency(&self) -> Currency {
         self.currency
     }

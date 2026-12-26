@@ -91,6 +91,7 @@ pub(crate) mod optional_decimal_or_empty {
         D: serde::Deserializer<'de>,
     {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
+
         if matches!(raw.get(), "null" | "\"\"") {
             return Ok(None);
         }
@@ -159,6 +160,7 @@ pub(crate) mod decimal_map {
         for (key, value) in values {
             map.serialize_entry(key, &JsonDecimal(*value))?;
         }
+
         map.end()
     }
 }

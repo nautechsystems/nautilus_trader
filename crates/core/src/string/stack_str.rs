@@ -108,6 +108,7 @@ impl StackStr {
     /// - `s` is empty or contains only whitespace.
     /// - `s` contains non-ASCII characters or interior NUL bytes.
     /// - `s` exceeds 36 characters.
+    #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "length is guarded by STACKSTR_CAPACITY check above (max 36, fits u8)"

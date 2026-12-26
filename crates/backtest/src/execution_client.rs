@@ -164,7 +164,7 @@ impl BacktestExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BacktestExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -205,13 +205,13 @@ impl ExecutionClient for BacktestExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Backtest execution client started");
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Backtest execution client stopped");
         Ok(())
     }

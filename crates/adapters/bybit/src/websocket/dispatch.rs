@@ -66,7 +66,7 @@ use crate::{
         enums::{BybitExecType, BybitOrderSide, BybitOrderStatus, BybitProductType},
         parse::{
             bybit_rejection_due_post_only, extract_raw_symbol, get_currency, make_bybit_symbol,
-            parse_millis_timestamp, parse_price_with_precision, parse_quantity_with_precision,
+            parse_instrument_price, parse_millis_timestamp, parse_quantity_with_precision,
         },
     },
     http::{error::is_bybit_ambiguous_order_error_code, models::BybitFeeRate},
@@ -101,13 +101,13 @@ pub enum PendingOperation {
     Amend,
 }
 
-/// Shared state for cross-stream event deduplication between the private
-/// and trade WebSocket dispatch loops.
+/// Correlates WS requests to orders, command IDs, and option amendment owners.
 pub type PendingRequestData = (
     Vec<ClientOrderId>,
     Vec<Option<VenueOrderId>>,
     PendingOperation,
     Vec<Option<UUID4>>,
+    Option<(InstrumentId, Vec<StrategyId>)>,
 );
 
 /// Detects amendments to quantity, price, or trigger price when the order status stays the same.
@@ -1728,11 +1728,7 @@ fn parse_order_filled(
         instrument.size_precision(),
         "execution.execQty",
     )?;
-    let last_px = parse_price_with_precision(
-        &exec.exec_price,
-        instrument.price_precision(),
-        "execution.execPrice",
-    )?;
+    let last_px = parse_instrument_price(&exec.exec_price, instrument, "execution.execPrice")?;
 
     let liquidity_side = if exec.is_maker {
         LiquiditySide::Maker
@@ -1795,7 +1791,7 @@ fn dispatch_order_response(
             .and_then(|rid| state.pending_requests.remove(rid))
             .map(|(_, v)| v);
 
-        if let Some((cids, voids, pending_op, command_ids)) = pending {
+        if let Some((cids, voids, pending_op, command_ids, _)) = pending {
             let batch_errors = resp.extract_batch_errors();
             let data_array = resp.data.as_array();
 
@@ -1841,7 +1837,7 @@ fn dispatch_order_response(
                 emit_rejection_for_op(
                     &pending_op,
                     cid,
-                    &identity,
+                    (identity.strategy_id, identity.instrument_id),
                     stored_void,
                     &error.msg,
                     emitter,
@@ -1863,13 +1859,11 @@ fn dispatch_order_response(
         .map(|(_, v)| v);
 
     let is_batch_response = is_batch_order_op(resp.op.as_str())
-        || pending
-            .as_ref()
-            .is_some_and(|(cids, _, _, _)| cids.len() > 1);
+        || pending.as_ref().is_some_and(|(cids, ..)| cids.len() > 1);
 
     if is_batch_response {
         if is_bybit_ambiguous_order_error_code(resp.ret_code) {
-            let order_count = pending.as_ref().map_or(0, |(cids, _, _, _)| cids.len());
+            let order_count = pending.as_ref().map_or(0, |(cids, ..)| cids.len());
             log::warn!(
                 "Ambiguous batch order response failure for {order_count} orders: op={}, ret_code={}, ret_msg={}; awaiting reconciliation",
                 resp.op,
@@ -1879,7 +1873,7 @@ fn dispatch_order_response(
             return;
         }
 
-        let Some((client_order_ids, venue_order_ids, pending_op, command_ids)) = pending else {
+        let Some((client_order_ids, venue_order_ids, pending_op, command_ids, _)) = pending else {
             log::warn!(
                 "Batch order response error without correlation: op={}, ret_code={}, ret_msg={}, req_id={:?}",
                 resp.op,
@@ -1907,7 +1901,7 @@ fn dispatch_order_response(
             emit_rejection_for_op(
                 &pending_op,
                 client_order_id,
-                &identity,
+                (identity.strategy_id, identity.instrument_id),
                 venue_order_ids.get(index).copied().flatten(),
                 &resp.ret_msg,
                 emitter,
@@ -1932,7 +1926,7 @@ fn dispatch_order_response(
 
     let effective_op = pending
         .as_ref()
-        .map(|(_, _, op, _)| *op)
+        .map(|(_, _, op, ..)| *op)
         .or_else(|| pending_op_from_str(resp.op.as_str()))
         .unwrap_or_else(|| {
             log::warn!("Unknown order operation '{}', defaulting to Place", resp.op);
@@ -1943,12 +1937,12 @@ fn dispatch_order_response(
     let client_order_id = extract_order_link_id_from_data(&resp.data).or_else(|| {
         pending
             .as_ref()
-            .and_then(|(cids, _, _, _)| cids.first().copied())
+            .and_then(|(cids, ..)| cids.first().copied())
     });
 
     let stored_venue_order_id = pending
         .as_ref()
-        .and_then(|(_, voids, _, _)| voids.first().and_then(|v| *v));
+        .and_then(|(_, voids, ..)| voids.first().and_then(|v| *v));
 
     let Some(client_order_id) = client_order_id else {
         log::warn!(
@@ -1979,13 +1973,13 @@ fn dispatch_order_response(
     emit_rejection_for_op(
         &effective_op,
         client_order_id,
-        &identity,
+        (identity.strategy_id, identity.instrument_id),
         venue_order_id,
         &resp.ret_msg,
         emitter,
         state,
         ts_init,
-        pending.as_ref().and_then(|(cids, _, _, command_ids)| {
+        pending.as_ref().and_then(|(cids, _, _, command_ids, _)| {
             cids.iter()
                 .position(|id| *id == client_order_id)
                 .and_then(|index| command_ids.get(index).copied().flatten())
@@ -2000,7 +1994,7 @@ fn dispatch_order_not_sent(
     state: &WsDispatchState,
     ts_init: UnixNanos,
 ) {
-    let Some((_, (client_order_ids, venue_order_ids, operation, command_ids))) =
+    let Some((_, (client_order_ids, venue_order_ids, operation, command_ids, option_amend_owners))) =
         state.pending_requests.remove(request_id)
     else {
         log::warn!("Unsent order command has no request correlation: {request_id}");
@@ -2008,11 +2002,16 @@ fn dispatch_order_not_sent(
     };
 
     for (index, client_order_id) in client_order_ids.into_iter().enumerate() {
-        let Some(identity) = state
-            .order_identities
-            .get(&client_order_id)
-            .map(|entry| entry.clone())
-        else {
+        let option_owner = option_amend_owners
+            .as_ref()
+            .and_then(|(id, strategies)| strategies.get(index).map(|strategy| (*strategy, *id)));
+
+        let Some((strategy_id, instrument_id)) = option_owner.or_else(|| {
+            state
+                .order_identities
+                .get(&client_order_id)
+                .map(|entry| (entry.strategy_id, entry.instrument_id))
+        }) else {
             continue;
         };
 
@@ -2023,7 +2022,7 @@ fn dispatch_order_not_sent(
             PendingOperation::Place => emit_rejection_for_op(
                 &operation,
                 client_order_id,
-                &identity,
+                (strategy_id, instrument_id),
                 venue_order_id,
                 reason,
                 emitter,
@@ -2032,8 +2031,8 @@ fn dispatch_order_not_sent(
                 causation_id,
             ),
             PendingOperation::Amend => emitter.emit_order_modify_denied_event(
-                identity.strategy_id,
-                identity.instrument_id,
+                strategy_id,
+                instrument_id,
                 client_order_id,
                 venue_order_id,
                 reason,
@@ -2041,8 +2040,8 @@ fn dispatch_order_not_sent(
                 causation_id,
             ),
             PendingOperation::Cancel => emitter.emit_order_cancel_denied_event(
-                identity.strategy_id,
-                identity.instrument_id,
+                strategy_id,
+                instrument_id,
                 client_order_id,
                 venue_order_id,
                 reason,
@@ -2058,7 +2057,7 @@ fn dispatch_order_not_sent(
 fn emit_rejection_for_op(
     pending_op: &PendingOperation,
     client_order_id: ClientOrderId,
-    identity: &OrderIdentity,
+    owner: (StrategyId, InstrumentId),
     venue_order_id: Option<VenueOrderId>,
     reason: &str,
     emitter: &ExecutionEventEmitter,
@@ -2066,12 +2065,14 @@ fn emit_rejection_for_op(
     ts_init: UnixNanos,
     causation_id: Option<UUID4>,
 ) {
+    let (strategy_id, instrument_id) = owner;
+
     match pending_op {
         PendingOperation::Place => {
             cleanup_terminal(client_order_id, state);
             emitter.emit_order_rejected_event(
-                identity.strategy_id,
-                identity.instrument_id,
+                strategy_id,
+                instrument_id,
                 client_order_id,
                 reason,
                 ts_init,
@@ -2080,8 +2081,8 @@ fn emit_rejection_for_op(
         }
         PendingOperation::Cancel => {
             emitter.emit_order_cancel_rejected_event(
-                identity.strategy_id,
-                identity.instrument_id,
+                strategy_id,
+                instrument_id,
                 client_order_id,
                 venue_order_id,
                 reason,
@@ -2091,8 +2092,8 @@ fn emit_rejection_for_op(
         }
         PendingOperation::Amend => {
             emitter.emit_order_modify_rejected_event(
-                identity.strategy_id,
-                identity.instrument_id,
+                strategy_id,
+                instrument_id,
                 client_order_id,
                 venue_order_id,
                 reason,
@@ -2127,22 +2128,27 @@ fn parse_order_snapshot(
 ) -> Option<OrderStateSnapshot> {
     let quantity =
         parse_quantity_with_precision(&order.qty, instrument.size_precision(), "order.qty").ok()?;
-    let price = if !order.price.is_empty() && order.price != "0" {
-        parse_price_with_precision(&order.price, instrument.price_precision(), "order.price").ok()
-    } else {
-        None
+
+    let parse_price = |value: &str, field: &str| {
+        if value.is_empty() || value == "0" {
+            return Some(None);
+        }
+
+        match parse_instrument_price(value, instrument, field) {
+            Ok(price) => Some(Some(price)),
+            Err(e) if matches!(instrument, InstrumentAny::CryptoOption(_)) => {
+                log::warn!(
+                    "Discarding Bybit option order snapshot for {}: {e:#}",
+                    instrument.id()
+                );
+                None
+            }
+            Err(_) => Some(None),
+        }
     };
 
-    let trigger_price = if !order.trigger_price.is_empty() && order.trigger_price != "0" {
-        parse_price_with_precision(
-            &order.trigger_price,
-            instrument.price_precision(),
-            "order.triggerPrice",
-        )
-        .ok()
-    } else {
-        None
-    };
+    let price = parse_price(&order.price, "order.price")?;
+    let trigger_price = parse_price(&order.trigger_price, "order.triggerPrice")?;
 
     let ts_venue = parse_millis_timestamp(&order.updated_time, "order.updatedTime").ok();
     Some(OrderStateSnapshot {
@@ -2476,7 +2482,7 @@ mod tests {
         instruments::{Instrument, InstrumentAny},
         orders::{Order, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         reports::FillReport,
-        types::Currency,
+        types::{Currency, fixed::FIXED_PRECISION},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -2492,15 +2498,15 @@ mod tests {
                 parse_inverse_instrument, parse_linear_instrument, parse_option_instrument,
                 parse_order_status_report, parse_spot_instrument,
             },
-            testing::load_test_json,
+            testing::{eth_option_instrument, load_test_json},
         },
         http::models::{
             BybitInstrumentInverseResponse, BybitInstrumentLinearResponse,
             BybitInstrumentOptionResponse, BybitInstrumentSpotResponse, BybitOpenOrdersResponse,
         },
         websocket::messages::{
-            BybitWsAccountExecutionFastMsg, BybitWsAccountOrderMsg, BybitWsMessage,
-            BybitWsOrderResponse,
+            BybitWsAccountExecutionFastMsg, BybitWsAccountExecutionMsg, BybitWsAccountOrderMsg,
+            BybitWsMessage, BybitWsOrderResponse,
         },
     };
 
@@ -4562,6 +4568,65 @@ mod tests {
     }
 
     #[rstest]
+    #[case::below_scalar_tick("0.01", dec!(0.01))]
+    #[case::beyond_order_precision("4.795", dec!(4.795))]
+    fn test_dispatch_option_execution_preserves_price(
+        #[case] price: &str,
+        #[case] expected: Decimal,
+        #[values(false, true)] tracked: bool,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let instrument = eth_option_instrument(clock.get_time_ns());
+        let instruments = build_instruments(std::slice::from_ref(&instrument));
+        let (emitter, mut rx) = create_emitter();
+        let state = WsDispatchState::default();
+        let account_id = test_account_id();
+
+        let json = load_test_json("ws_account_execution.json");
+        let mut message: BybitWsAccountExecutionMsg = serde_json::from_str(&json).unwrap();
+        let execution = &mut message.data[0];
+        execution.symbol = instrument.raw_symbol().inner();
+        execution.category = BybitProductType::Option;
+        execution.exec_price = price.to_string();
+        let client_order_id = ClientOrderId::new(execution.order_link_id);
+
+        if tracked {
+            let identity = OrderIdentity {
+                instrument_id: instrument.id(),
+                ..default_identity()
+            };
+
+            state.order_identities.insert(client_order_id, identity);
+        }
+
+        let message = BybitWsMessage::AccountExecution(message);
+        dispatch_ws_message(&message, account_id, &instruments, clock, &state, &emitter);
+
+        if tracked {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(_))
+            ));
+
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = rx.try_recv().unwrap() else {
+                panic!("expected tracked option fill");
+            };
+
+            assert_eq!(fill.instrument_id, instrument.id());
+            assert_eq!(fill.client_order_id, client_order_id);
+            assert_eq!(fill.last_px.as_decimal(), expected);
+        } else {
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv().unwrap() else {
+                panic!("expected untracked option fill report");
+            };
+
+            assert_eq!(fill.instrument_id, instrument.id());
+            assert_eq!(fill.client_order_id, Some(client_order_id));
+            assert_eq!(fill.last_px.as_decimal(), expected);
+        }
+    }
+
+    #[rstest]
     #[case::untracked("")]
     #[case::tracked("test-order-link-001")]
     fn test_dispatch_funding_execution_emits_no_event(#[case] order_link_id: &str) {
@@ -5305,7 +5370,7 @@ mod tests {
         emit_rejection_for_op(
             &PendingOperation::Place,
             cid,
-            &identity,
+            (identity.strategy_id, identity.instrument_id),
             None,
             "rejected",
             &ctx.emitter,
@@ -5345,7 +5410,13 @@ mod tests {
         ctx.state.order_identities.insert(cid, default_identity());
         ctx.state.pending_requests.insert(
             "req-not-sent".to_string(),
-            (vec![cid], vec![None], PendingOperation::Place, Vec::new()),
+            (
+                vec![cid],
+                vec![None],
+                PendingOperation::Place,
+                Vec::new(),
+                None,
+            ),
         );
         dispatch_order_not_sent(
             "req-not-sent",
@@ -5367,19 +5438,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case::modify(PendingOperation::Amend)]
-    #[case::cancel(PendingOperation::Cancel)]
-    fn test_dispatch_local_refusal_preserves_each_command(#[case] operation: PendingOperation) {
+    #[case::modify(PendingOperation::Amend, false)]
+    #[case::cancel(PendingOperation::Cancel, false)]
+    #[case::claimed_option_modify(PendingOperation::Amend, true)]
+    fn test_dispatch_local_refusal_preserves_each_command(
+        #[case] operation: PendingOperation,
+        #[case] claimed_option: bool,
+    ) {
         let mut ctx = DispatchTestContext::new();
         let first = ClientOrderId::from("O-LOCAL-FIRST");
         let second = ClientOrderId::from("O-LOCAL-SECOND");
         let first_cause = UUID4::new();
         let second_cause = UUID4::new();
         let venue_order_id = VenueOrderId::from("V-LOCAL-FIRST");
-        ctx.state.order_identities.insert(first, default_identity());
-        ctx.state
-            .order_identities
-            .insert(second, default_identity());
+        let mut strategies = [default_identity().strategy_id; 2];
+        let mut instrument_id = default_identity().instrument_id;
+        let option_amend_owners = if claimed_option {
+            instrument_id = eth_option_instrument(0.into()).id();
+
+            strategies = [
+                StrategyId::from("OPTION-001"),
+                StrategyId::from("OPTION-002"),
+            ];
+
+            Some((instrument_id, strategies.to_vec()))
+        } else {
+            ctx.state.order_identities.insert(first, default_identity());
+            ctx.state
+                .order_identities
+                .insert(second, default_identity());
+            None
+        };
+
         ctx.state.pending_requests.insert(
             "req-local".to_string(),
             (
@@ -5387,6 +5477,7 @@ mod tests {
                 vec![Some(venue_order_id), None],
                 operation,
                 vec![Some(first_cause), Some(second_cause)],
+                option_amend_owners,
             ),
         );
         dispatch_order_not_sent(
@@ -5397,10 +5488,13 @@ mod tests {
             UnixNanos::from(17),
         );
 
-        for (client_order_id, cause, venue) in [
+        for ((client_order_id, cause, venue), strategy_id) in [
             (first, first_cause, Some(venue_order_id)),
             (second, second_cause, None),
-        ] {
+        ]
+        .into_iter()
+        .zip(strategies)
+        {
             let ExecutionEvent::Order(event) = ctx.rx.try_recv().unwrap() else {
                 panic!("expected order outcome")
             };
@@ -5419,15 +5513,21 @@ mod tests {
             assert_eq!(reason, "Command was not written");
             assert_eq!(event.client_order_id(), client_order_id);
             assert_eq!(event.venue_order_id(), venue);
-            assert_eq!(event.strategy_id(), default_identity().strategy_id);
-            assert_eq!(event.instrument_id(), default_identity().instrument_id);
+            assert_eq!(event.strategy_id(), strategy_id);
+            assert_eq!(event.instrument_id(), instrument_id);
             assert_eq!(event.ts_event(), UnixNanos::from(17));
         }
 
         assert!(ctx.rx.try_recv().is_err());
         assert!(!ctx.state.pending_requests.contains_key("req-local"));
-        assert!(ctx.state.order_identities.contains_key(&first));
-        assert!(ctx.state.order_identities.contains_key(&second));
+        assert_eq!(
+            ctx.state.order_identities.contains_key(&first),
+            !claimed_option
+        );
+        assert_eq!(
+            ctx.state.order_identities.contains_key(&second),
+            !claimed_option
+        );
     }
 
     #[rstest]
@@ -5445,6 +5545,7 @@ mod tests {
                 vec![Some(venue_order_id)],
                 PendingOperation::Cancel,
                 vec![Some(cause)],
+                None,
             ),
         );
 
@@ -5488,6 +5589,7 @@ mod tests {
                 vec![Some(venue_order_id)],
                 PendingOperation::Amend,
                 vec![Some(cause)],
+                None,
             ),
         );
 
@@ -5524,7 +5626,13 @@ mod tests {
         ctx.state.order_identities.insert(cid, default_identity());
         ctx.state.pending_requests.insert(
             "req-place".to_string(),
-            (vec![cid], vec![None], PendingOperation::Place, Vec::new()),
+            (
+                vec![cid],
+                vec![None],
+                PendingOperation::Place,
+                Vec::new(),
+                None,
+            ),
         );
 
         let response = order_response(
@@ -5569,7 +5677,13 @@ mod tests {
         ctx.state.order_identities.insert(cid, default_identity());
         ctx.state.pending_requests.insert(
             "req-rate-limit".to_string(),
-            (vec![cid], vec![Some(venue_order_id)], operation, Vec::new()),
+            (
+                vec![cid],
+                vec![Some(venue_order_id)],
+                operation,
+                Vec::new(),
+                None,
+            ),
         );
 
         let response = order_response(
@@ -5607,6 +5721,7 @@ mod tests {
                 vec![Some(venue_order_id)],
                 PendingOperation::Amend,
                 Vec::new(),
+                None,
             ),
         );
 
@@ -5648,6 +5763,7 @@ mod tests {
                 ],
                 PendingOperation::Cancel,
                 Vec::new(),
+                None,
             ),
         );
 
@@ -5682,6 +5798,7 @@ mod tests {
                 vec![Some(VenueOrderId::from("venue-batch-single"))],
                 PendingOperation::Cancel,
                 Vec::new(),
+                None,
             ),
         );
 
@@ -5727,6 +5844,7 @@ mod tests {
                 ],
                 operation,
                 Vec::new(),
+                None,
             ),
         );
 
@@ -5775,6 +5893,7 @@ mod tests {
                 ],
                 PendingOperation::Cancel,
                 causes.into_iter().map(Some).collect(),
+                None,
             ),
         );
 
@@ -5826,7 +5945,13 @@ mod tests {
         ctx.state.order_identities.insert(cid, default_identity());
         ctx.state.pending_requests.insert(
             "req-batch-item-rate-limit".to_string(),
-            (vec![cid], vec![Some(venue_order_id)], operation, Vec::new()),
+            (
+                vec![cid],
+                vec![Some(venue_order_id)],
+                operation,
+                Vec::new(),
+                None,
+            ),
         );
 
         let response = order_response(
@@ -6039,6 +6164,85 @@ mod tests {
         assert_eq!(snapshot.price, expected_price);
         assert_eq!(snapshot.trigger_price, expected_trigger);
         assert_eq!(snapshot.quantity, Quantity::from("0.010"));
+    }
+
+    #[rstest]
+    fn test_parse_option_order_snapshot_preserves_price() {
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+        let instrument = eth_option_instrument(ts);
+        let json = load_test_json("ws_account_order_option.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        msg.data[0].price = "4.795".to_string();
+        msg.data[0].qty = "0.5".to_string();
+
+        let snapshot = parse_order_snapshot(&msg.data[0], &instrument).unwrap();
+
+        assert_eq!(snapshot.price.unwrap().as_decimal(), dec!(4.795));
+        assert_eq!(snapshot.quantity.as_decimal(), dec!(0.5));
+    }
+
+    #[rstest]
+    #[case::order_price(false)]
+    #[case::trigger_price(true)]
+    fn test_option_snapshot_with_invalid_price_preserves_tracked_order(#[case] trigger: bool) {
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+        let instrument = eth_option_instrument(ts);
+        let instrument_id = instrument.id();
+
+        let identity = OrderIdentity {
+            instrument_id,
+            ..default_identity()
+        };
+
+        let state = WsDispatchState::default();
+        let (emitter, mut events) = create_emitter();
+        let client_order_id = ClientOrderId::from("tracked-option");
+        let quantity = Quantity::from("0.5");
+        let price = Some(Price::from("4.79"));
+        state.order_snapshots.insert(
+            client_order_id,
+            OrderStateSnapshot {
+                quantity,
+                price,
+                trigger_price: price,
+                ..Default::default()
+            },
+        );
+
+        let json = load_test_json("ws_account_order_option.json");
+        let mut message: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let order = &mut message.data[0];
+        let excess = "0".repeat(usize::from(FIXED_PRECISION) - 2);
+        let invalid_price = format!("4.79{excess}1");
+        order.qty = "0.6".to_string();
+        order.price = "4.79".to_string();
+        order.trigger_price = "4.79".to_string();
+        if trigger {
+            order.trigger_price = invalid_price;
+        } else {
+            order.price = invalid_price;
+        }
+
+        emit_order_updated_if_changed(
+            order,
+            &instrument,
+            client_order_id,
+            &identity,
+            test_account_id(),
+            ts,
+            false,
+            &state,
+            &emitter,
+        );
+
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let snapshot = state.order_snapshots.get(&client_order_id).unwrap();
+        assert_eq!(snapshot.quantity, quantity);
+        assert_eq!(snapshot.price, price);
+        assert_eq!(snapshot.trigger_price, price);
     }
 
     #[rstest]

@@ -26,7 +26,7 @@ use crate::{
     },
     identifiers::InstrumentId,
     orderbook::{BookLevel, OrderBook, analysis::book_check_integrity, ladder::BookPrice},
-    types::{ERROR_PRICE, Price, Quantity, price::PriceRaw},
+    types::{ERROR_PRICE, Price, QUANTITY_UNDEF, Quantity, price::PriceRaw},
 };
 
 /// Returns an owning pointer to the heap-allocated `OrderBook` which the caller must
@@ -274,6 +274,8 @@ pub extern "C" fn orderbook_best_ask_price(book: &mut OrderBook) -> Price {
     })
 }
 
+/// Returns the size of the first order at the best bid price.
+///
 /// # Panics
 ///
 /// Panics if there are no bid orders for best bid size.
@@ -281,11 +283,16 @@ pub extern "C" fn orderbook_best_ask_price(book: &mut OrderBook) -> Price {
 #[cfg_attr(feature = "high-precision", allow(improper_ctypes_definitions))]
 pub extern "C" fn orderbook_best_bid_size(book: &mut OrderBook) -> Quantity {
     abort_on_panic(|| {
-        book.best_bid_size()
+        book.bids(Some(1))
+            .next()
+            .and_then(BookLevel::first)
             .expect("Error: No bid orders for best bid size")
+            .size
     })
 }
 
+/// Returns the size of the first order at the best ask price.
+///
 /// # Panics
 ///
 /// Panics if there are no ask orders for best ask size.
@@ -293,8 +300,11 @@ pub extern "C" fn orderbook_best_bid_size(book: &mut OrderBook) -> Quantity {
 #[cfg_attr(feature = "high-precision", allow(improper_ctypes_definitions))]
 pub extern "C" fn orderbook_best_ask_size(book: &mut OrderBook) -> Quantity {
     abort_on_panic(|| {
-        book.best_ask_size()
+        book.asks(Some(1))
+            .next()
+            .and_then(BookLevel::first)
             .expect("Error: No ask orders for best ask size")
+            .size
     })
 }
 
@@ -375,9 +385,8 @@ pub extern "C" fn orderbook_get_quantity_for_price(
     )
 }
 
-/// # Panics
-///
-/// Panics if `order_side` is `NoOrderSide`.
+/// Returns zero for an absent level and [`QUANTITY_UNDEF`] at precision zero for an
+/// invalid side, unsupported precision, or a total that cannot be represented exactly.
 #[unsafe(no_mangle)]
 #[cfg_attr(feature = "high-precision", allow(improper_ctypes_definitions))]
 pub extern "C" fn orderbook_get_quantity_at_level(
@@ -386,13 +395,13 @@ pub extern "C" fn orderbook_get_quantity_at_level(
     order_side: OrderSideOptional,
     size_precision: u8,
 ) -> Quantity {
-    book.get_quantity_at_level(
-        price,
-        order_side
-            .as_option()
-            .expect("Order side must be Buy or Sell"),
-        size_precision,
-    )
+    order_side
+        .as_option()
+        .and_then(|side| {
+            book.get_quantity_at_level_checked(price, side, size_precision)
+                .ok()
+        })
+        .unwrap_or_else(|| Quantity::from_raw(QUANTITY_UNDEF, 0))
 }
 
 /// Updates the order book with a quote tick.
@@ -424,9 +433,10 @@ pub extern "C" fn orderbook_simulate_fills(book: &OrderBook, order: BookOrderFfi
     book.simulate_fills(&order.into()).into()
 }
 
-/// # Panics
+/// Returns crossed levels with a non-null pointer, even when no levels cross.
 ///
-/// Panics if `order_side` is `NoOrderSide`.
+/// An invalid side, unsupported precision, or inexact total returns a null pointer
+/// with zero length and capacity. Both results can be passed to [`vec_drop_fills`].
 #[unsafe(no_mangle)]
 #[cfg_attr(feature = "high-precision", allow(improper_ctypes_definitions))]
 pub extern "C" fn orderbook_get_all_crossed_levels(
@@ -435,14 +445,20 @@ pub extern "C" fn orderbook_get_all_crossed_levels(
     price: Price,
     size_precision: u8,
 ) -> CVec {
-    book.get_all_crossed_levels(
-        order_side
-            .as_option()
-            .expect("Order side must be Buy or Sell"),
-        price,
-        size_precision,
-    )
-    .into()
+    order_side
+        .as_option()
+        .and_then(|side| {
+            book.get_all_crossed_levels_checked(side, price, size_precision)
+                .ok()
+        })
+        .map_or_else(
+            || CVec {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+            CVec::from,
+        )
 }
 
 #[unsafe(no_mangle)]
@@ -466,10 +482,95 @@ pub extern "C" fn orderbook_pprint_to_cstr(book: &OrderBook, num_levels: usize) 
 }
 
 #[cfg(test)]
-mod cvec_tests {
+mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::{data::BookOrder, types::quantity::QUANTITY_RAW_MAX};
+
+    #[rstest]
+    #[case(Quantity::from("3"))]
+    #[case(Quantity::from_raw(QUANTITY_RAW_MAX, 0))]
+    fn test_best_sizes_return_first_order(#[case] second: Quantity) {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L3_MBO);
+        let first = Quantity::from("2.50");
+
+        for (id, side, price, size) in [
+            (1, OrderSide::Buy, "100", first),
+            (2, OrderSide::Buy, "100", second),
+            (3, OrderSide::Sell, "101", second),
+            (4, OrderSide::Sell, "101", first),
+        ] {
+            book.add(
+                BookOrder::new(side, Price::from(price), size, id),
+                0,
+                id,
+                id.into(),
+            );
+        }
+
+        let bid = orderbook_best_bid_size(&mut book);
+        let ask = orderbook_best_ask_size(&mut book);
+        assert_eq!((bid, bid.precision), (first, first.precision));
+        assert_eq!((ask, ask.precision), (second, second.precision));
+    }
+
+    #[rstest]
+    #[case(OrderSideOptional::NoOrderSide, "1", 0)]
+    #[case(OrderSideOptional::Buy, "1", u8::MAX)]
+    #[case(OrderSideOptional::Buy, "1.5", 0)]
+    #[cfg_attr(
+        feature = "defi",
+        case(OrderSideOptional::Buy, "0.000000000000000001", 17)
+    )]
+    fn test_level_queries_signal_errors(
+        #[case] side: OrderSideOptional,
+        #[case] size: &str,
+        #[case] precision: u8,
+    ) {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L3_MBO);
+        let price = Price::from("101");
+        book.add(
+            BookOrder::new(OrderSide::Sell, price, Quantity::from(size), 1),
+            0,
+            1,
+            1.into(),
+        );
+
+        let qty = orderbook_get_quantity_at_level(&book, price, side, precision);
+        let levels = orderbook_get_all_crossed_levels(&book, side, price, precision);
+        assert_eq!((qty.raw(), qty.precision), (QUANTITY_UNDEF, 0));
+        assert!(levels.ptr.is_null());
+        assert_eq!((levels.len, levels.cap), (0, 0));
+        unsafe { vec_drop_fills(levels) };
+    }
+
+    #[rstest]
+    fn test_level_queries_distinguish_empty_and_exact_results() {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L3_MBO);
+        let side = OrderSideOptional::Buy;
+        let price = Price::from("101");
+        let missing = orderbook_get_quantity_at_level(&book, price, side, 2);
+        let empty = orderbook_get_all_crossed_levels(&book, side, price, 2);
+        assert_eq!((missing.raw(), missing.precision), (0, 2));
+        assert!(!empty.ptr.is_null());
+        assert_eq!((empty.len, empty.cap), (0, 0));
+        unsafe { vec_drop_fills(empty) };
+
+        let size = Quantity::from("1.25");
+        book.add(
+            BookOrder::new(OrderSide::Sell, price, size, 1),
+            0,
+            1,
+            1.into(),
+        );
+        let qty = orderbook_get_quantity_at_level(&book, price, side, 2);
+        let levels = orderbook_get_all_crossed_levels(&book, side, price, 2);
+        let levels = unsafe { levels.into_vec::<(Price, Quantity)>() };
+        assert_eq!((qty.raw(), qty.precision), (size.raw(), 2));
+        assert_eq!(levels, vec![(price, size)]);
+        assert_eq!(levels[0].1.precision, 2);
+    }
 
     #[rstest]
     fn test_empty_fills_drop_returns_without_panic() {

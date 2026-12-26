@@ -535,30 +535,20 @@ impl FileWriter {
     }
 }
 
-/// Clean up old backup files if we exceed the max backup count.
-///
-/// TODO: Minor consider using a more specific version to pop a single file
-/// since normal execution will not create more than 1 excess file
 fn cleanup_backups(rotate_config: &mut FileRotateConfig) {
-    // Remove oldest backup files until we are at or below max_backup_count
-    let excess = rotate_config
-        .backup_files
-        .len()
-        .saturating_sub(rotate_config.max_backup_count as usize);
-    for _ in 0..excess {
-        let Some(path) = rotate_config.backup_files.pop_front() else {
-            break;
-        };
+    if rotate_config.backup_files.len() <= rotate_config.max_backup_count as usize {
+        return;
+    }
 
-        if path.exists()
-            && let Err(e) = std::fs::remove_file(&path)
-        {
-            let _ = writeln!(
-                io::stderr(),
-                "{NAUTILUS_PREFIX} Failed to remove old log file {}: {e}",
-                path.display()
-            );
-        }
+    if let Some(path) = rotate_config.backup_files.pop_front()
+        && path.exists()
+        && let Err(e) = std::fs::remove_file(&path)
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "{NAUTILUS_PREFIX} Failed to remove old log file {}: {e}",
+            path.display()
+        );
     }
 }
 
@@ -1044,14 +1034,19 @@ mod tests {
     }
 
     #[rstest]
-    fn test_rotate_file_removes_previous_file_when_backup_count_zero() {
+    #[case::no_backups(0, false)]
+    #[case::one_backup(1, true)]
+    fn test_rotate_file_retains_configured_backups(
+        #[case] max_backup_count: u32,
+        #[case] retains_previous: bool,
+    ) {
         let temp_dir = tempdir().unwrap();
 
         let config = FileWriterConfig {
             directory: Some(temp_dir.path().to_str().unwrap().to_string()),
             file_name: Some("test".to_string()),
             file_format: None,
-            file_rotate: Some(FileRotateConfig::from((2000, 0))),
+            file_rotate: Some(FileRotateConfig::from((2000, max_backup_count))),
         };
 
         let mut writer = FileWriter::new(
@@ -1064,17 +1059,18 @@ mod tests {
         )
         .unwrap();
 
+        let initial_path = writer.path.clone();
         writer.rotate_file_at(fixed_rotation_time(123));
+
         let first_path = writer.path.clone();
         assert!(first_path.exists());
 
         writer.rotate_file_at(fixed_rotation_time(124));
 
+        assert_ne!(first_path, initial_path);
         assert_ne!(writer.path, first_path);
-        assert!(
-            !first_path.exists(),
-            "previous rotated file should be removed with zero backup count"
-        );
+        assert!(!initial_path.exists());
+        assert_eq!(first_path.exists(), retains_previous);
         assert!(writer.path.exists());
     }
 

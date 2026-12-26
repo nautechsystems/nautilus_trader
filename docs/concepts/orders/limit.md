@@ -66,7 +66,7 @@ order: LimitOrder = self.order_factory.limit(
 )
 ```
 
-See the [`LimitOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.LimitOrder)
+See the [`LimitOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.LimitOrder)
 for further details.
 
 ## Related guides

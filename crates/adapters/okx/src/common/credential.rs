@@ -77,7 +77,6 @@ impl Credential {
         let key = get_or_env_var_opt(api_key, key_var);
         let secret = get_or_env_var_opt(api_secret, secret_var);
         let passphrase = get_or_env_var_opt(api_passphrase, passphrase_var);
-
         match (key, secret, passphrase) {
             (Some(k), Some(s), Some(p)) => Some(Self::new(k, s, p)),
             _ => None,
@@ -120,7 +119,6 @@ impl Credential {
         message.extend_from_slice(timestamp.as_bytes());
         message.extend_from_slice(method.as_bytes());
         message.extend_from_slice(endpoint.as_bytes());
-
         if let Some(b) = body {
             message.extend_from_slice(b);
         }
@@ -234,6 +232,7 @@ mod tests {
             API_SECRET.to_string(),
             API_PASSPHRASE.to_string(),
         );
+
         let dbg_out = format!("{credential:?}");
         assert_eq!(dbg_out.matches(REDACTED).count(), 3);
         assert!(!dbg_out.contains(API_KEY));
@@ -253,6 +252,7 @@ mod tests {
             "secret".to_string(),
             "pass".to_string(),
         );
+
         assert_eq!(credential.api_key_masked(), "*****");
     }
 
@@ -263,6 +263,7 @@ mod tests {
             API_SECRET.to_string(),
             API_PASSPHRASE.to_string(),
         );
+
         assert_eq!(credential.api_key_masked(), "985d...7083");
     }
 

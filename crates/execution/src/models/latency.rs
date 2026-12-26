@@ -18,62 +18,12 @@ use std::{
     rc::Rc,
 };
 
+pub use nautilus_common::latency::LatencyModel;
 use nautilus_common::messages::execution::TradingCommand;
 use nautilus_core::{DurationNanos, UnixNanos};
 
 #[cfg(feature = "python")]
 use crate::python::latency::PythonLatencyModel;
-
-/// Trait for latency models used in backtesting.
-///
-/// Latency models simulate network delays for order operations during backtesting.
-/// Implementations can provide static or dynamic (jittered) latency values.
-pub trait LatencyModel: Debug {
-    /// Returns the latency for order insertion operations.
-    ///
-    /// `ts_now` is the current clock time (simulation time in backtests).
-    /// The command retains its creation timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot produce a valid delay.
-    fn get_insert_latency(
-        &self,
-        command: &TradingCommand,
-        ts_now: UnixNanos,
-    ) -> anyhow::Result<DurationNanos>;
-
-    /// Returns the latency for order update/modify operations.
-    ///
-    /// `ts_now` is the current clock time (simulation time in backtests).
-    /// The command retains its creation timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot produce a valid delay.
-    fn get_update_latency(
-        &self,
-        command: &TradingCommand,
-        ts_now: UnixNanos,
-    ) -> anyhow::Result<DurationNanos>;
-
-    /// Returns the latency for order delete/cancel operations.
-    ///
-    /// `ts_now` is the current clock time (simulation time in backtests).
-    /// The command retains its creation timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot produce a valid delay.
-    fn get_delete_latency(
-        &self,
-        command: &TradingCommand,
-        ts_now: UnixNanos,
-    ) -> anyhow::Result<DurationNanos>;
-
-    /// Returns the base latency component.
-    fn get_base_latency(&self) -> DurationNanos;
-}
 
 /// Shared runtime handle for a latency model.
 #[derive(Clone)]

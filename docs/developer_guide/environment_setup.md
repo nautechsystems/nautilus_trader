@@ -50,6 +50,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 cargo install cargo-binstall --version "$(bash scripts/cargo-tool-version.sh cargo-binstall)" --locked
 make install-tools
+rustup toolchain install nightly --component rustfmt
 
 make sync
 source python/.venv/bin/activate
@@ -97,8 +98,9 @@ make install-debug
 
 ### 2. Install development tools
 
-NautilusTrader pins every development tool so that all contributors and CI run identical versions.
-A single Makefile target installs the full set:
+NautilusTrader pins tool versions so contributors and CI use the same versions. From the
+repository root, install the tools listed below. Nightly toolchains and `cargo-hack` have
+separate installation steps.
 
 ```bash
 make install-tools
@@ -108,7 +110,7 @@ This installs:
 
 - **Shared Cargo CLIs** pinned in `.nautilus-engineering/tools.toml`: `cargo-audit`, `cargo-binstall`,
   `cargo-deny`, `cargo-edit`, `cargo-fuzz`, `cargo-hawk`, `cargo-llvm-cov`, `cargo-machete`,
-  `cargo-nextest`, and `cargo-vet`.
+  `cargo-nextest`, `cargo-vet`, and `rust-code-analysis-cli`.
 - **NautilusTrader Cargo CLIs** pinned in `Cargo.toml` under `[workspace.metadata.tools]`:
   `cargo-codspeed`, `cbindgen`, `flamegraph`, and `lychee`.
 - **NautilusTrader Cargo CLI** pinned in `tools.toml`: `tokei` (line counter).
@@ -124,16 +126,19 @@ To install the pinned nightly with Miri and Clippy, run the following command.
 make install-nightly-tools
 ```
 
-Fuzz targets also require a Rust nightly toolchain at runtime because `cargo-fuzz` uses
-`libfuzzer-sys` and unstable compiler flags:
+`make format` runs `cargo +nightly fmt`. Install the undated nightly toolchain with rustfmt
+even if you already have the pinned nightly. Fuzz targets also need nightly because `cargo-fuzz`
+uses `libfuzzer-sys` and unstable compiler flags.
 
 ```bash
-rustup toolchain install nightly
+rustup toolchain install nightly --component rustfmt
 ```
 
-The docs.rs compatibility check uses the dated nightly pinned in `tools.toml`:
+`make check-features` and `make check-docsrs` require a separate installation of `cargo-hack`.
+The docs.rs check also uses the dated nightly pinned in `tools.toml`.
 
 ```bash
+cargo install cargo-hack --version "$(bash scripts/cargo-tool-version.sh cargo-hack)" --locked
 rustup toolchain install "$(bash scripts/tool-version.sh nightly)" --profile minimal
 ```
 
@@ -653,17 +658,18 @@ environment variables.
 | ------------ | -------------------- | ------------------------------------------------------------- |
 | `--host`     | `POSTGRES_HOST`      | Database host.                                                |
 | `--port`     | `POSTGRES_PORT`      | Database port.                                                |
-| `--username` | `POSTGRES_USERNAME`  | Connecting administrator, normally the `postgres` role.       |
+| `--username` | `POSTGRES_USERNAME`  | Connecting administrator (`nautilus` by default).             |
 | `--password` | `POSTGRES_PASSWORD`  | Administrator password and password for the application role. |
-| `--database` | `POSTGRES_DATABASE`  | Database name and application role created during `init`.     |
+| `--database` | `POSTGRES_DATABASE`  | Existing database and name of the role that `init` creates.   |
 | `--schema`   | `SCHEMA_DIR`         | Directory containing the SQL schema files.                    |
 
-For example:
+For the default Compose service, use these settings. If your administrator role is `postgres`,
+set `POSTGRES_USERNAME=postgres` instead.
 
 ```dotenv
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
-POSTGRES_USERNAME=postgres
+POSTGRES_USERNAME=nautilus
 POSTGRES_PASSWORD=pass
 POSTGRES_DATABASE=nautilus
 ```

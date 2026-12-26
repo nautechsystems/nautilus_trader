@@ -118,7 +118,7 @@ async fn test_instruments_info_gzip_response(#[case] padding_bytes: usize) {
 
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].id.as_str(), "BTC_USDC");
-    assert_eq!(result[1].id.as_str(), "XBTUSD");
+    assert_eq!(result[1].id.as_str(), "BTC-PERPETUAL");
 }
 
 #[rstest]

@@ -15,6 +15,7 @@
 
 //! Engine-wired seam harness for Polymarket live execution tests.
 
+pub(crate) mod data;
 pub(crate) mod polybolt;
 pub(crate) mod proxy;
 

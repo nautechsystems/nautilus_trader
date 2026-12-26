@@ -174,6 +174,7 @@ impl KrakenFuturesRawHttpClient {
         };
 
         let retry_manager = RetryManager::new(retry_config);
+
         let base_url = base_url_override.unwrap_or_else(|| {
             get_kraken_http_base_url(KrakenProductType::Futures, environment).to_string()
         });
@@ -223,6 +224,7 @@ impl KrakenFuturesRawHttpClient {
         };
 
         let retry_manager = RetryManager::new(retry_config);
+
         let base_url = base_url_override.unwrap_or_else(|| {
             get_kraken_http_base_url(KrakenProductType::Futures, environment).to_string()
         });
@@ -385,12 +387,14 @@ impl KrakenFuturesRawHttpClient {
                 let status = response.status.as_u16();
                 if status >= 400 {
                     let body = String::from_utf8_lossy(&response.body).to_string();
+
                     // Don't retry authentication errors
                     if status == 401 || status == 403 {
                         return Err(KrakenHttpError::AuthenticationError(format!(
                             "HTTP error {status}: {body}"
                         )));
                     }
+
                     return Err(KrakenHttpError::NetworkError(format!(
                         "HTTP error {status}: {body}"
                     )));
@@ -447,7 +451,6 @@ impl KrakenFuturesRawHttpClient {
     ) -> anyhow::Result<HttpResponse, KrakenHttpError> {
         let _guard = self.auth_mutex.lock().await;
         let cancellation_token = self.cancellation_token();
-
         if cancellation_token.is_cancelled() {
             return Err(KrakenHttpError::NetworkError(
                 "Request cancelled".to_string(),
@@ -506,6 +509,7 @@ impl KrakenFuturesRawHttpClient {
                     "HTTP error {status}: {body}"
                 )));
             }
+
             return Err(KrakenHttpError::NetworkError(format!(
                 "HTTP error {status}: {body}"
             )));
@@ -534,6 +538,7 @@ impl KrakenFuturesRawHttpClient {
         let post_data = serde_urlencoded::to_string(&params).map_err(|e| {
             KrakenHttpError::RequestNotStarted(format!("Failed to encode params: {e}"))
         })?;
+
         self.send_authenticated_post(endpoint, post_data).await
     }
 
@@ -546,6 +551,7 @@ impl KrakenFuturesRawHttpClient {
         let post_data = serde_urlencoded::to_string(params).map_err(|e| {
             KrakenHttpError::RequestNotStarted(format!("Failed to encode params: {e}"))
         })?;
+
         self.send_authenticated_post(endpoint, post_data).await
     }
 
@@ -656,6 +662,7 @@ impl KrakenFuturesRawHttpClient {
                 )
                 .await
         };
+
         tokio::pin!(request);
 
         tokio::select! {
@@ -732,7 +739,6 @@ impl KrakenFuturesRawHttpClient {
         let mut url = format!("{}{endpoint}", self.base_url.expose());
 
         let mut query_params = Vec::new();
-
         if let Some(from_ts) = from {
             query_params.push(format!("from={from_ts}"));
         }
@@ -763,7 +769,6 @@ impl KrakenFuturesRawHttpClient {
         let mut url = format!("{}{endpoint}", self.base_url.expose());
 
         let mut query_params = Vec::new();
-
         if let Some(since_ts) = since {
             query_params.push(format!("since={since_ts}"));
         }
@@ -819,7 +824,6 @@ impl KrakenFuturesRawHttpClient {
 
         let endpoint = "/api/history/v3/orders";
         let mut query_params = Vec::new();
-
         if let Some(before_ts) = before {
             query_params.push(format!("before={before_ts}"));
         }
@@ -840,7 +844,6 @@ impl KrakenFuturesRawHttpClient {
 
         // Build URL with query params
         let query_string = query_params.join("&");
-
         let url = if query_string.is_empty() {
             format!("{}{endpoint}", self.base_url.expose())
         } else {
@@ -920,7 +923,6 @@ impl KrakenFuturesRawHttpClient {
 
         let endpoint = "/derivatives/api/v3/fills";
         let query_string = last_fill_time.map_or_default(|t| format!("lastFillTime={t}"));
-
         let url = if query_string.is_empty() {
             format!("{}{endpoint}", self.base_url.expose())
         } else {
@@ -1000,7 +1002,6 @@ impl KrakenFuturesRawHttpClient {
         }
 
         let mut params = HashMap::new();
-
         if let Some(id) = order_id {
             params.insert("order_id".to_string(), id);
         }
@@ -1083,6 +1084,7 @@ impl KrakenFuturesRawHttpClient {
         }
 
         let params = KrakenFuturesBatchOrderParams::new(items);
+
         let post_data = params.to_body().map_err(|e| {
             KrakenHttpError::RequestNotStarted(format!("Failed to serialize batch: {e}"))
         })?;
@@ -1121,7 +1123,6 @@ impl KrakenFuturesRawHttpClient {
         }
 
         let mut params = HashMap::new();
-
         if let Some(sym) = symbol {
             params.insert("symbol".to_string(), sym);
         }
@@ -1286,7 +1287,6 @@ impl KrakenFuturesHttpClient {
         max_requests_per_second: u32,
     ) -> anyhow::Result<Self> {
         let demo = environment == KrakenEnvironment::Demo;
-
         if let Some(credential) = KrakenCredential::from_env_futures(demo) {
             let (api_key, api_secret) = credential.into_parts();
             Self::with_credentials(
@@ -1344,6 +1344,7 @@ impl KrakenFuturesHttpClient {
                 m.insert(instrument.symbol().inner(), instrument.clone());
             }
         });
+
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -1370,7 +1371,6 @@ impl KrakenFuturesHttpClient {
                 .values()
                 .filter(|inst| inst.raw_symbol().as_str().eq_ignore_ascii_case(tradeable));
             let instrument = matches.next()?;
-
             matches.next().is_none().then(|| instrument.clone())
         })
     }
@@ -1412,6 +1412,7 @@ impl KrakenFuturesHttpClient {
             .map(|instrument| {
                 let instrument_id =
                     InstrumentId::new(Symbol::new(&instrument.symbol), *KRAKEN_VENUE);
+
                 let action = if instrument.tradeable {
                     MarketStatusAction::Trading
                 } else {
@@ -1545,6 +1546,7 @@ impl KrakenFuturesHttpClient {
         limit: Option<u64>,
     ) -> anyhow::Result<Vec<Bar>, KrakenHttpError> {
         let instrument_id = bar_type.instrument_id();
+
         let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| {
@@ -1590,6 +1592,7 @@ impl KrakenFuturesHttpClient {
                     {
                         continue;
                     }
+
                     bars.push(bar);
                 }
                 Err(e) => {
@@ -1632,6 +1635,7 @@ impl KrakenFuturesHttpClient {
         let bid_limit = depth.map_or(book_data.bids.len(), |d| {
             (d as usize).min(book_data.bids.len())
         });
+
         let ask_limit = depth.map_or(book_data.asks.len(), |d| {
             (d as usize).min(book_data.asks.len())
         });
@@ -1742,7 +1746,6 @@ impl KrakenFuturesHttpClient {
         account_id: AccountId,
     ) -> anyhow::Result<AccountState> {
         let accounts_response = self.inner.get_accounts().await?;
-
         if accounts_response.result != KrakenApiResult::Success {
             let error_msg = accounts_response
                 .error
@@ -1821,8 +1824,10 @@ impl KrakenFuturesHttpClient {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Futures {
                 coverage.truncate(None);
             }
+
             return Ok((Vec::new(), coverage));
         }
+
         let ts_init = self.generate_ts_init();
         let mut all_reports = Vec::new();
 
@@ -1865,6 +1870,7 @@ impl KrakenFuturesHttpClient {
         } else {
             Ok(AHashMap::new())
         };
+
         let mut skipped_open_order_ids = AHashSet::new();
 
         for order in &response.open_orders {
@@ -1891,6 +1897,7 @@ impl KrakenFuturesHttpClient {
                             | KrakenFuturesOrderType::StopLower
                             | KrakenFuturesOrderType::StopLoss
                             | KrakenFuturesOrderType::TakeProfit
+                            | KrakenFuturesOrderType::TrailingStop
                     )
                     && order.status == KrakenFuturesOrderStatus::Untouched
                     && order.reduce_only == Some(true);
@@ -1911,6 +1918,7 @@ impl KrakenFuturesHttpClient {
                             order.order_id
                         );
                     }
+
                     log::warn!(
                         "Skipping futures order {} on {}: the venue lists no unfilled size and no \
                          open position sizes it; the set is incomplete",
@@ -1924,6 +1932,7 @@ impl KrakenFuturesHttpClient {
                     if let Ok(venue_order_id) = VenueOrderId::new_checked(order.order_id.as_str()) {
                         skipped_open_order_ids.insert(venue_order_id);
                     }
+
                     continue;
                 }
 
@@ -1942,6 +1951,7 @@ impl KrakenFuturesHttpClient {
                         order.order_id
                     )
                 })?;
+
                 all_reports.push(report);
             } else {
                 // An in-scope open order the client cannot resolve fails the read, as the spot
@@ -1957,6 +1967,7 @@ impl KrakenFuturesHttpClient {
             // Kraken Futures order events API expects Unix timestamp in milliseconds
             let start_ms = start.map(|dt| dt.as_millisecond());
             let end_ms = end.map(|dt| dt.as_millisecond());
+
             // Typed, so the mass status can tell a refusal from a fault; the message repeats the
             // cause for callers that print only the outermost context.
             let response = self
@@ -2012,6 +2023,7 @@ impl KrakenFuturesHttpClient {
                     .order_id
                     .as_deref()
                     .is_some_and(|order_id| open_order_ids.contains(&VenueOrderId::new(order_id)));
+
                 let on_another_contract = row.order_id.is_some()
                     && instrument_id.as_ref().is_some_and(|target_id| {
                         row.tradeable
@@ -2025,6 +2037,7 @@ impl KrakenFuturesHttpClient {
                 if !row.undocumented && (snapshot_covers || on_another_contract) {
                     continue;
                 }
+
                 skipped_in_scope += 1;
 
                 if row.undocumented {
@@ -2048,7 +2061,6 @@ impl KrakenFuturesHttpClient {
             for event_wrapper in response.order_events {
                 let event = &event_wrapper.order;
                 let venue_order_id = VenueOrderId::new(&event.order_id);
-
                 if open_order_ids.contains(&venue_order_id) {
                     match open_time_in_force.get(&venue_order_id) {
                         Some((newest_ms, _, _)) if *newest_ms >= event_wrapper.event_ms => {}
@@ -2059,6 +2071,7 @@ impl KrakenFuturesHttpClient {
                             );
                         }
                     }
+
                     continue;
                 }
 
@@ -2184,6 +2197,7 @@ impl KrakenFuturesHttpClient {
         }
 
         let mut reports = Vec::with_capacity(response.orders.len());
+
         for details in &response.orders {
             let Some(instrument) = self.get_instrument_by_raw_symbol(&details.order.symbol) else {
                 anyhow::bail!(
@@ -2362,6 +2376,7 @@ impl KrakenFuturesHttpClient {
                         position.symbol
                     )
                 })?;
+
             all_reports.push(report);
         }
 
@@ -2527,23 +2542,32 @@ impl KrakenFuturesHttpClient {
         )?;
 
         let response = self.inner.send_order_params(&params).await?;
+        let succeeded = response.result == KrakenApiResult::Success;
 
-        if response.result != KrakenApiResult::Success {
-            return Err(KrakenSubmitOrderError::Rejected {
-                reason: response
-                    .error
-                    .unwrap_or_else(|| "Unknown error".to_string()),
+        let Some(send_status) = response.send_status else {
+            if succeeded {
+                return Err(KrakenSubmitOrderError::MissingStatus.into());
             }
-            .into());
-        }
 
-        let send_status = response
-            .send_status
-            .ok_or(KrakenSubmitOrderError::MissingStatus)?;
+            return Err(match response.error.filter(|code| !code.is_empty()) {
+                Some(code) if is_futures_submit_error_rejection(&code) => {
+                    KrakenSubmitOrderError::Rejected { reason: code }.into()
+                }
+                Some(code) => KrakenHttpError::ApiError(vec![code]).into(),
+                None => KrakenHttpError::ApiError(vec![
+                    "send request failed without a reason".to_string(),
+                ])
+                .into(),
+            });
+        };
+
+        // An error result does not confirm the order, and a rejected order cannot take a fill, so a
+        // placed status in the one and a refusal beside an execution leave the outcome unknown
+        let refusable = !send_status.has_execution();
 
         match send_status.status.as_str() {
-            "placed" | "filled" => {}
-            "postWouldExecute" => {
+            "placed" | "filled" if succeeded => {}
+            "postWouldExecute" if refusable => {
                 let reason = send_status
                     .order_events
                     .as_ref()
@@ -2555,7 +2579,7 @@ impl KrakenFuturesHttpClient {
                 }
                 .into());
             }
-            status if is_futures_submit_rejection(status) => {
+            status if refusable && is_futures_submit_rejection(status) => {
                 return Err(KrakenSubmitOrderError::Rejected {
                     reason: status.to_string(),
                 }
@@ -2616,6 +2640,7 @@ impl KrakenFuturesHttpClient {
                     report.time_in_force = time_in_force;
                     report.post_only = post_only;
                 }
+
                 return Ok(report);
             }
 
@@ -2628,6 +2653,7 @@ impl KrakenFuturesHttpClient {
                 let event = if let Some(order_data) = &send_event.order {
                     let (time_in_force, post_only) =
                         parse_futures_order_type_time_in_force(order_data.order_type);
+
                     FuturesOrderEvent {
                         order_id: order_data.order_id.clone(),
                         cli_ord_id: order_data.cli_ord_id.clone(),
@@ -2647,6 +2673,7 @@ impl KrakenFuturesHttpClient {
                 } else if let Some(trigger_data) = &send_event.order_trigger {
                     let (time_in_force, post_only) =
                         parse_futures_order_type_time_in_force(trigger_data.order_type);
+
                     FuturesOrderEvent {
                         order_id: trigger_data.uid.clone(),
                         cli_ord_id: trigger_data.client_id.clone(),
@@ -2667,6 +2694,7 @@ impl KrakenFuturesHttpClient {
                     // EXECUTION event - use orderPriorExecution data
                     let (time_in_force, post_only) =
                         parse_futures_order_type_time_in_force(prior_exec.order_type);
+
                     FuturesOrderEvent {
                         order_id: prior_exec.order_id.clone(),
                         cli_ord_id: prior_exec.cli_ord_id.clone(),
@@ -2686,6 +2714,7 @@ impl KrakenFuturesHttpClient {
                 } else {
                     anyhow::bail!("No order, orderTrigger, or orderPriorExecution data in event");
                 };
+
                 return parse_futures_order_event_status_report(
                     &event,
                     Some(send_event.event_type),
@@ -2697,6 +2726,7 @@ impl KrakenFuturesHttpClient {
 
             // Fall back to querying order events
             let events_response = self.inner.get_order_events(None, None, None).await?;
+
             let event_wrapper = events_response
                 .order_events
                 .iter()
@@ -2843,7 +2873,6 @@ impl KrakenFuturesHttpClient {
         }
 
         let response = self.inner.cancel_order(order_id, cli_ord_id).await?;
-
         if response.result != KrakenApiResult::Success {
             let status = &response.cancel_status.status;
             anyhow::bail!("Order cancellation failed: {status}");
@@ -2874,7 +2903,6 @@ impl KrakenFuturesHttpClient {
         for chunk in venue_order_ids.chunks(BATCH_CANCEL_LIMIT) {
             let order_ids: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
             let response = self.inner.cancel_orders_batch(order_ids).await?;
-
             if response.result != KrakenApiResult::Success {
                 let error_msg = response.error.as_deref().unwrap_or("Unknown error");
                 anyhow::bail!("Batch cancel failed: {error_msg}");
@@ -3045,6 +3073,7 @@ impl KrakenFuturesHttpClient {
                             }
                             .into()),
                         };
+
                         results[*idx] = Some(result);
                     }
                 }
@@ -3058,6 +3087,7 @@ impl KrakenFuturesHttpClient {
                             results[*idx] = Some(Err(KrakenBatchOrderError::NotAttempted.into()));
                         }
                     }
+
                     break;
                 }
             }
@@ -3144,6 +3174,7 @@ impl KrakenFuturesHttpClient {
                     for _ in 0..remaining {
                         batch_statuses.push(format!("batch_error: {e}"));
                     }
+
                     break;
                 }
             }
@@ -3179,7 +3210,6 @@ impl KrakenFuturesHttpClient {
         }
 
         let mut builder = KrakenFuturesEditOrderParamsBuilder::default();
-
         if let Some(ref id) = order_id {
             builder.order_id(id.clone());
         }
@@ -3222,8 +3252,38 @@ pub(crate) fn order_identifier(
     }
 }
 
+/// Whether a send status states that the venue did not place the order.
+///
+/// The list holds the placement refusals Kraken lists in its send-order and batch-order
+/// documentation and, for `maxOpenInterestViolation`, in its Maker Protection guide. The
+/// documentation lists `marketIsPostOnly`, `wouldIncreasePriceDislocation` and
+/// `fixedLeverageTooHigh` without a description, but its order errors carry the same three
+/// conditions. `reduceOnlyWouldIncreasePosition` is the one status it does not list.
+///
+/// The statuses that answer an edit or a cancel are left out, and so is `partiallyFilled`, which
+/// the documentation lists without a description.
 pub(crate) fn is_futures_submit_rejection(status: &str) -> bool {
     matches!(
+        status,
+        "invalidSide"
+            | "invalidPrice"
+            | "selfFill"
+            | "tooManySmallOrders"
+            | "tooManyOrders"
+            | "maxPositionViolation"
+            | "maxOpenInterestViolation"
+            | "marketSuspended"
+            | "marketInactive"
+            | "marketIsPostOnly"
+            | "marketIsCancelOnly"
+            | "outsidePriceCollar"
+            | "wouldIncreasePriceDislocation"
+            | "wouldNotReducePosition"
+            | "fixedLeverageTooHigh"
+            | "makerProtectionOrderLimitExceeded"
+            | "wouldProcessAfterSpecifiedTime"
+            | "invalidDomainConfiguration"
+    ) || matches!(
         status.parse::<KrakenSendStatus>(),
         Ok(KrakenSendStatus::InsufficientAvailableFunds
             | KrakenSendStatus::InvalidOrderType
@@ -3237,6 +3297,21 @@ pub(crate) fn is_futures_submit_rejection(status: &str) -> bool {
             | KrakenSendStatus::ClientOrderIdTooLong
             | KrakenSendStatus::ClientOrderIdInvalid)
     )
+}
+
+/// Whether a Kraken Futures error code refuses an order request, so the venue did not place the
+/// order.
+///
+/// Every code that refuses an edit refuses an order too, and so do the codes stating that the
+/// account may not trade derivatives.
+fn is_futures_submit_error_rejection(code: &str) -> bool {
+    is_futures_modify_error_rejection(code)
+        || matches!(
+            code,
+            "accountVerificationIncomplete"
+                | "derivativesTermsNotAccepted"
+                | "investorTypeNotEligible"
+        )
 }
 
 /// Whether an edit status states that the venue did not apply the edit.
@@ -3352,7 +3427,6 @@ fn parse_account_entries(
             }
             KrakenFuturesAccountType::MarginAccount => {
                 let currency = margin_account_currency(account);
-
                 if currency.is_none() {
                     // Labeling the requirement, or attributing the available funds, with a
                     // guessed currency would misstate them.
@@ -3397,9 +3471,9 @@ fn sorted_codes(amounts: &AmountsByCode) -> Vec<Ustr> {
 
 fn emit_balances(amounts: &AmountsByCode) -> Vec<AccountBalance> {
     let mut balances = Vec::with_capacity(amounts.len());
-
     for code in sorted_codes(amounts) {
         let (total, locked) = amounts[&code];
+
         match futures_balance_currency(code.as_str())
             .and_then(|currency| aggregate_balance(total, locked, currency))
         {
@@ -3464,7 +3538,6 @@ fn parse_multi_collateral_balances(account: &FuturesAccount, balances: &mut Amou
     for (currency_code, currency_info) in &account.currencies {
         // The venue keys these by its own spelling and casing, so map to the standard code.
         let code = normalize_asset_key(currency_code.as_str());
-
         if emits_portfolio_value && code == "USD" {
             continue;
         }
@@ -3523,7 +3596,6 @@ fn parse_margin_account_balances(
 
         // The venue keys these by its own spelling and casing, so map to the standard code.
         let code = normalize_asset_key(currency_code.as_str());
-
         let locked = match available {
             Some(af) if wallet_currency == Some(code.as_str()) => amount - af,
             _ => Decimal::ZERO,
@@ -3557,7 +3629,6 @@ fn parse_margin_account_margins(
     if let (Some(mr), Some(code)) = (account.margin_requirements.as_ref(), wallet_currency) {
         let im = mr.im.unwrap_or(Decimal::ZERO);
         let mm = mr.mm.unwrap_or(Decimal::ZERO);
-
         if im > Decimal::ZERO || mm > Decimal::ZERO {
             accumulate_margin(margins, code, im, mm);
         }
@@ -3580,9 +3651,9 @@ fn accumulate_margin(
 
 fn emit_margins(amounts: &AmountsByCode) -> Vec<MarginBalance> {
     let mut margins = Vec::with_capacity(amounts.len());
-
     for code in sorted_codes(amounts) {
         let (initial, maintenance) = amounts[&code];
+
         let margin = futures_balance_currency(code.as_str()).and_then(|currency| {
             let initial = Money::from_decimal(initial, currency)?;
             let maintenance = Money::from_decimal(maintenance, currency)?;
@@ -4101,6 +4172,7 @@ mod tests {
                 .find(|b| b.currency.code.as_str() == code)
                 .unwrap_or_else(|| panic!("{code} balance"))
         };
+
         assert_eq!(by_code("BTC").locked.as_decimal(), dec!(0.2));
         assert_eq!(by_code("XRP").locked.as_decimal(), dec!(0));
         assert_eq!(by_code("XRP").free.as_decimal(), dec!(5));
@@ -4190,6 +4262,7 @@ mod tests {
         let (_, margins) = entries_for(&[("flex", flex)]);
 
         assert_eq!(margins.len(), expected, "{margins:?}");
+
         for margin in &margins {
             assert_eq!(margin.currency.code.as_str(), "USD");
             assert_eq!(
@@ -4270,6 +4343,7 @@ mod tests {
                 tt: None,
             })
         };
+
         let mut first = cash_wallet(&[("xbt", dec!(2))]);
         first.account_type = KrakenFuturesAccountType::MarginAccount;
         first.currency = Some("xbt".to_string());
@@ -4631,11 +4705,13 @@ mod tests {
                         if let Some(token) = header_token {
                             response = response.header(NEXT_CONTINUATION_TOKEN_HEADER, token);
                         }
+
                         response.body(Body::from(history.read().clone())).unwrap()
                     },
                 ),
             )
             .with_state(history);
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -4723,11 +4799,13 @@ mod tests {
 
         let form: Vec<(String, String)> =
             serde_urlencoded::from_str(&serde_urlencoded::to_string(&params).unwrap()).unwrap();
+
         let form_field = |name: &str| {
             form.iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
+
         assert_eq!(form_field("size"), size, "{form:?}");
         assert_eq!(form_field("qtyMode"), expected_qty_mode, "{form:?}");
 
@@ -4749,6 +4827,7 @@ mod tests {
                 r#"{{"uid":"H-CLOSED","tradeable":"PF_XBTUSD","direction":"Buy","quantity":"1","filled":"0","limitPrice":"70000","orderType":"Limit","clientId":"","reduceOnly":false,"timestamp":1680876930250,"lastUpdateTimestamp":{last_update_ms}}}"#
             )
         };
+
         // Newest first, as the venue sorts: the refused edit at T2, the cancel at T1, the
         // placement at T0.
         let page = format!(
@@ -4843,11 +4922,13 @@ mod tests {
                 }
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+
         let client = KrakenFuturesHttpClient::with_credentials(
             "test".to_string(),
             "test".to_string(),
@@ -4899,6 +4980,7 @@ mod tests {
             "OrderEditRejected" => "oldOrder",
             _ => "order",
         };
+
         format!(
             r#"{{"uid":"e-{event_ms}","timestamp":{event_ms},"event":{{"{kind}":{{"{position}":{order}}}}}}}"#
         )
@@ -5016,6 +5098,7 @@ mod tests {
                 )
             })
             .collect();
+
         format!(
             r#"{{"result":"success","openOrders":[{}]}}"#,
             orders.join(",")
@@ -5235,6 +5318,7 @@ mod tests {
             HISTORY_T2,
             r#""quantity":"3","orderType":"Limit""#,
         );
+
         let rows = [
             history_element("OrderPlaced", HISTORY_T2, &order),
             readable_row("OrderPlaced", "H-SIBLING", HISTORY_T1, HISTORY_T1),
@@ -5431,6 +5515,7 @@ mod tests {
         if let Some(order_id) = order_id_snake_case {
             edit_status.insert("order_id".to_string(), order_id);
         }
+
         response.to_string()
     }
 
@@ -5449,15 +5534,15 @@ mod tests {
         let mut response: serde_json::Value =
             serde_json::from_str(&edit_response_with_status(status)).unwrap();
         response["result"] = serde_json::json!("error");
-
         if let Some(code) = code {
             response["error"] = serde_json::json!(code);
         }
+
         response.to_string()
     }
 
-    /// The error response the edit API documents, carrying `code` as its error, or no code.
-    fn edit_error_response(code: Option<&str>) -> String {
+    /// The error response the edit and send APIs document, carrying `code` as its error, or no code.
+    fn venue_error_response(code: Option<&str>) -> String {
         let mut response = serde_json::json!({
             "result": "error",
             "serverTime": "2020-08-27T17:03:33.196Z",
@@ -5466,6 +5551,7 @@ mod tests {
         if let Some(code) = code {
             response["error"] = serde_json::json!(code);
         }
+
         response.to_string()
     }
 
@@ -5484,11 +5570,13 @@ mod tests {
                 async move { ([(header::CONTENT_TYPE, "application/json")], body) }
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+
         let client = KrakenFuturesHttpClient::with_credentials(
             "test".to_string(),
             "test".to_string(),
@@ -5792,7 +5880,7 @@ mod tests {
     #[tokio::test]
     async fn test_modify_order_rejects_an_error_code_refusing_the_edit(#[case] code: &str) {
         let error = modify_order_answered_with(
-            edit_error_response(Some(code)),
+            venue_error_response(Some(code)),
             Some(DOCUMENTED_EDIT_ORDER_ID),
         )
         .await
@@ -5820,7 +5908,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let error =
-            modify_order_answered_with(edit_error_response(code), Some(DOCUMENTED_EDIT_ORDER_ID))
+            modify_order_answered_with(venue_error_response(code), Some(DOCUMENTED_EDIT_ORDER_ID))
                 .await
                 .unwrap_err();
 
@@ -5920,6 +6008,7 @@ mod tests {
             row,
             readable_row("OrderEditRejected", "H-O", found_event_ms, HISTORY_T1),
         ]);
+
         let app = Router::new()
             .route(
                 "/derivatives/api/v3/sendorder",
@@ -5946,11 +6035,13 @@ mod tests {
                     async move { ([(header::CONTENT_TYPE, "application/json")], page) }
                 }),
             );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+
         let client = KrakenFuturesHttpClient::with_credentials(
             "test".to_string(),
             "test".to_string(),
@@ -6048,9 +6139,13 @@ mod tests {
         (response.to_string(), order_id, symbol)
     }
 
-    /// The report of a buy limit submitted on `symbol` to a venue answering the send with `send`
+    /// The outcome of a buy limit submitted on `symbol` to a venue answering the send with `send`
     /// and the open-order read with `open_orders`.
-    async fn submit_report(send: String, open_orders: String, symbol: &str) -> OrderStatusReport {
+    async fn submit_order_answered_with(
+        send: String,
+        open_orders: String,
+        symbol: &str,
+    ) -> anyhow::Result<OrderStatusReport> {
         use axum::{Router, http::header, routing::any};
 
         let app = Router::new()
@@ -6068,11 +6163,13 @@ mod tests {
                     async move { ([(header::CONTENT_TYPE, "application/json")], open_orders) }
                 }),
             );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+
         let client = KrakenFuturesHttpClient::with_credentials(
             "test".to_string(),
             "test".to_string(),
@@ -6104,7 +6201,270 @@ mod tests {
                 false,
             )
             .await
-            .unwrap()
+    }
+
+    /// The error of an order submitted to a venue answering the send with `send`, which lists no
+    /// open order.
+    async fn submit_error(send: String) -> anyhow::Error {
+        submit_order_answered_with(
+            send,
+            r#"{"result":"success","openOrders":[]}"#.to_string(),
+            "PF_XBTUSD",
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// Kraken's documented rejected send response answering `result` with `status`, and with `code`
+    /// as its error.
+    fn send_response_with_status(result: &str, status: &str, code: Option<&str>) -> String {
+        let order_id = "614a5298-0071-450f-83c6-0617ce8c6bc4";
+        let mut response = serde_json::json!({
+            "result": result,
+            "sendStatus": {
+                "order_id": order_id,
+                "status": status,
+                "receivedTime": "2019-09-05T16:32:54.076Z",
+                "orderEvents": [{
+                    "type": "REJECT",
+                    "uid": order_id,
+                    "reason": "IOC_WOULD_NOT_EXECUTE",
+                    "order": {
+                        "orderId": order_id,
+                        "cliOrdId": null,
+                        "type": "lmt",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "quantity": 10000,
+                        "filled": 0,
+                        "limitPrice": 9400,
+                        "reduceOnly": true,
+                        "timestamp": "2019-09-05T16:32:54.076Z",
+                        "lastUpdateTimestamp": "2019-09-05T16:32:54.076Z",
+                    },
+                }],
+            },
+            "serverTime": "2019-09-05T16:32:54.077Z",
+        });
+
+        if let Some(code) = code {
+            response["error"] = serde_json::json!(code);
+        }
+
+        response.to_string()
+    }
+
+    /// A status stating the venue did not place the order rejects it.
+    #[rstest]
+    #[case::invalid_order_type("invalidOrderType")]
+    #[case::invalid_side("invalidSide")]
+    #[case::invalid_size("invalidSize")]
+    #[case::invalid_price("invalidPrice")]
+    #[case::insufficient_available_funds("insufficientAvailableFunds")]
+    #[case::self_fill("selfFill")]
+    #[case::too_many_small_orders("tooManySmallOrders")]
+    #[case::too_many_orders("tooManyOrders")]
+    #[case::max_position_violation("maxPositionViolation")]
+    #[case::max_open_interest_violation("maxOpenInterestViolation")]
+    #[case::market_suspended("marketSuspended")]
+    #[case::market_inactive("marketInactive")]
+    #[case::market_is_post_only("marketIsPostOnly")]
+    #[case::market_is_cancel_only("marketIsCancelOnly")]
+    #[case::outside_price_collar("outsidePriceCollar")]
+    #[case::would_increase_price_dislocation("wouldIncreasePriceDislocation")]
+    #[case::ioc_would_not_execute("iocWouldNotExecute")]
+    #[case::would_cause_liquidation("wouldCauseLiquidation")]
+    #[case::would_not_reduce_position("wouldNotReducePosition")]
+    #[case::reduce_only_would_increase_position("reduceOnlyWouldIncreasePosition")]
+    #[case::fixed_leverage_too_high("fixedLeverageTooHigh")]
+    #[case::maker_protection_order_limit_exceeded("makerProtectionOrderLimitExceeded")]
+    #[case::would_process_after_specified_time("wouldProcessAfterSpecifiedTime")]
+    #[case::invalid_domain_configuration("invalidDomainConfiguration")]
+    #[case::client_order_id_already_exist("clientOrderIdAlreadyExist")]
+    #[case::client_order_id_too_big("clientOrderIdTooBig")]
+    #[case::client_order_id_too_long("clientOrderIdTooLong")]
+    #[case::client_order_id_invalid("clientOrderIdInvalid")]
+    #[tokio::test]
+    async fn test_submit_order_rejects_a_refusal_status(#[case] status: &str) {
+        let error = submit_error(send_response_with_status("success", status, None)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// An error response carrying a status that refuses the order rejects it by that status,
+    /// whatever error code accompanies it.
+    #[rstest]
+    #[case::no_code("invalidPrice", None)]
+    #[case::with_a_refusal_code("invalidPrice", Some("invalidArgument"))]
+    #[case::with_an_unsettled_code("invalidPrice", Some("apiLimitExceeded"))]
+    #[case::cancel_only_both_forms("marketIsCancelOnly", Some("cancelOnly"))]
+    #[tokio::test]
+    async fn test_submit_order_error_response_rejects_a_refusal_status(
+        #[case] status: &str,
+        #[case] code: Option<&str>,
+    ) {
+        let error = submit_error(send_response_with_status("error", status, code)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A refused post-only order is rejected under the marker that flags the rejection as due to
+    /// post-only, whichever result accompanies the status.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_marks_a_post_only_refusal(
+        #[values("success", "error")] result: &str,
+    ) {
+        let error = submit_error(send_response_with_status(result, "postWouldExecute", None)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason })
+                    if reason.starts_with("POST_ONLY_REJECTED: ")
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A status that does not state a refused placement leaves the outcome unknown, and so does an
+    /// error result on a placed or filled order.
+    #[rstest]
+    #[case::partially_filled("success", "partiallyFilled", None)]
+    #[case::not_found("success", "notFound", None)]
+    #[case::edit_status("success", "orderForEditNotFound", None)]
+    #[case::undocumented("success", "processing", None)]
+    #[case::undocumented_with_an_error("error", "processing", Some("invalidArgument"))]
+    #[case::placed_with_an_error("error", "placed", None)]
+    #[case::filled_with_an_error("error", "filled", Some("Server Error"))]
+    #[tokio::test]
+    async fn test_submit_order_leaves_another_status_unknown(
+        #[case] result: &str,
+        #[case] status: &str,
+        #[case] code: Option<&str>,
+    ) {
+        let error = submit_error(send_response_with_status(result, status, code)).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::UnknownStatus { status: unknown }) if unknown == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A refusal status beside an execution leaves the outcome unknown, since a rejected order could
+    /// not take the fill.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_leaves_a_refusal_after_an_execution_unknown(
+        #[values("selfFill", "iocWouldNotExecute", "postWouldExecute")] status: &str,
+        #[values("success", "error")] result: &str,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(DOCUMENTED_SEND_EXECUTED).unwrap();
+        response["result"] = serde_json::json!(result);
+        response["sendStatus"]["status"] = serde_json::json!(status);
+
+        let error = submit_error(response.to_string()).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::UnknownStatus { status: unknown }) if unknown == status
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// The documented error response rejects the order when its code refuses the request or the
+    /// account.
+    #[rstest]
+    #[case::invalid_argument("invalidArgument")]
+    #[case::required_argument_missing("requiredArgumentMissing")]
+    #[case::json_parse_error("Json Parse Error")]
+    #[case::not_found("notFound")]
+    #[case::market_unavailable("marketUnavailable")]
+    #[case::cancel_only("cancelOnly")]
+    #[case::authentication_error("authenticationError")]
+    #[case::nonce_below_threshold("nonceBelowThreshold")]
+    #[case::nonce_duplicate("nonceDuplicate")]
+    #[case::account_inactive("accountInactive")]
+    #[case::account_verification_incomplete("accountVerificationIncomplete")]
+    #[case::derivatives_terms_not_accepted("derivativesTermsNotAccepted")]
+    #[case::investor_type_not_eligible("investorTypeNotEligible")]
+    #[tokio::test]
+    async fn test_submit_order_rejects_an_error_code_refusing_the_order(#[case] code: &str) {
+        let error = submit_error(venue_error_response(Some(code))).await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::Rejected { reason }) if reason == code
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// The documented error response with any other code, or none, leaves the outcome unknown and
+    /// keeps the venue's code.
+    #[rstest]
+    #[case::rate_limited(Some("apiLimitExceeded"), "apiLimitExceeded")]
+    #[case::server_error(Some("Server Error"), "Server Error")]
+    #[case::unavailable(Some("Unavailable"), "Unavailable")]
+    #[case::unknown_error(Some("unknownError"), "unknownError")]
+    #[case::undocumented(Some("undocumentedError"), "undocumentedError")]
+    #[case::empty(Some(""), "send request failed without a reason")]
+    #[case::absent(None, "send request failed without a reason")]
+    #[tokio::test]
+    async fn test_submit_order_keeps_an_unsettled_error_code_as_an_api_error(
+        #[case] code: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let error = submit_error(venue_error_response(code)).await;
+
+        assert!(
+            error.downcast_ref::<KrakenSubmitOrderError>().is_none(),
+            "{error:#}"
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenHttpError>(),
+                Some(KrakenHttpError::ApiError(errors)) if errors == &[expected]
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A success response without a send status establishes nothing, so the outcome stays unknown.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_without_a_send_status_leaves_the_outcome_unknown() {
+        let error = submit_error(
+            r#"{"result":"success","serverTime":"2019-09-05T16:32:54.077Z"}"#.to_string(),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::MissingStatus)
+            ),
+            "{error:#}"
+        );
     }
 
     /// An open-orders response listing `order_id` on `symbol` with the order type `listed_as`.
@@ -6205,12 +6565,16 @@ mod tests {
             None => r#"{"result":"success","openOrders":[]}"#.to_string(),
         };
 
-        let report = submit_report(send, open_orders, &symbol).await;
+        let report = submit_order_answered_with(send, open_orders, &symbol)
+            .await
+            .unwrap();
 
         assert_eq!(report.venue_order_id.as_str(), order_id);
+
         if listed_as.is_some() {
             assert_eq!(report.quantity, Quantity::from("3"));
         }
+
         assert_eq!(report.time_in_force, expected_time_in_force);
         assert_eq!(report.post_only, expected_post_only);
     }
@@ -6472,6 +6836,7 @@ mod tests {
                 )
             })
             .collect();
+
         assert_eq!(values.len(), 3, "{reports:?}");
         assert!(
             values.contains(&("H-OPEN", TimeInForce::Gtc, true)),

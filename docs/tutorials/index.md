@@ -34,15 +34,16 @@ If you are new to NautilusTrader, complete these tutorials in order:
 
 ## Backtesting
 
-| Tutorial                                                                               | Description                                      | Language     | Data requirement        |
-| :------------------------------------------------------------------------------------- | :----------------------------------------------- | :----------- | :---------------------- |
-| [Backtest with FX Bar Data][backtest_fx_bars]                                          | EMA cross on FX bars with rollover simulation.   | Python       | Sample                  |
-| [Backtest with Order Book Depth Data (Binance)][backtest_orderbook_binance]            | Order book imbalance strategy on depth data.     | Python       | Sample or user-provided |
-| [Backtest with Order Book Depth Data (Bybit)][backtest_orderbook_bybit]                | Order book imbalance strategy on depth data.     | Python       | Sample or user-provided |
-| [Backtest with Equity Perpetual Order Book Data (CoinAPI)](backtest_orderbook_coinapi) | Order book imbalance on Lighter's ANT perpetual. | Rust, Python | CoinAPI Flat Files key  |
-| [Backtest with Polymarket Order Book Data (FinFeed)](backtest_orderbook_finfeed)       | Order book imbalance on Bitcoin No shares.       | Rust, Python | FinFeed historical key  |
-| [Replay Kalshi NFL Trades (FinFeed)](backtest_kalshi_nfl_finfeed.md)                   | EMA crossover signals on NFL trades.             | Python       | FinFeed historical key  |
-| [Book Imbalance Backtest (Betfair)](backtest_book_imbalance_betfair)                   | Book imbalance strategy on Betfair L2 data.      | Rust         | Sample or user-provided |
+| Tutorial                                                                                    | Description                                      | Language     | Data requirement          |
+| :------------------------------------------------------------------------------------------ | :----------------------------------------------- | :----------- | :------------------------ |
+| [Backtest with FX Bar Data][backtest_fx_bars]                                               | EMA cross on FX bars with rollover simulation.   | Python       | Sample                    |
+| [Backtest with Order Book Depth Data (Binance)][backtest_orderbook_binance]                 | Order book imbalance strategy on depth data.     | Python       | Sample or user-provided   |
+| [Backtest with Order Book Depth Data (Bybit)][backtest_orderbook_bybit]                     | Order book imbalance strategy on depth data.     | Python       | Sample or user-provided   |
+| [Backtest with Equity Perpetual Order Book Data (CoinAPI)](backtest_orderbook_coinapi)      | Order book imbalance on Lighter's ANT perpetual. | Rust, Python | CoinAPI Flat Files key    |
+| [Backtest with Polymarket Order Book Data (FinFeed)](backtest_orderbook_finfeed)            | Order book imbalance on Bitcoin No shares.       | Rust, Python | FinFeed historical key    |
+| [Replay Kalshi NFL Trades (FinFeed)](backtest_kalshi_nfl_finfeed.md)                        | EMA crossover signals on NFL trades.             | Python       | FinFeed historical key    |
+| [Model Market Impact with Measured Data (Aperiodic)](backtest_measured_impact_aperiodic.md) | Size-dependent fills on the TSLAUSDT perpetual.  | Python       | Aperiodic key (Free plan) |
+| [Book Imbalance Backtest (Betfair)](backtest_book_imbalance_betfair)                        | Book imbalance strategy on Betfair L2 data.      | Rust         | Sample or user-provided   |
 
 ## Data workflows
 
@@ -65,11 +66,12 @@ For task-oriented data recipes, see the [how-to guides](../how_to/):
 
 ## Options
 
-| Tutorial                                                                | Description                                    | Language | Data requirement |
-| :---------------------------------------------------------------------- | :--------------------------------------------- | :------- | :--------------- |
-| [Options Data and Greeks (Bybit)](options_data_bybit)                   | Stream Greeks and option chain snapshots.      | Rust     | Live API         |
-| [Delta-Neutral Options Strategy (Bybit)](delta_neutral_options_bybit)   | Short strangle with perpetual delta hedging.   | Rust     | Live API         |
-| [Delta-Neutral Options Strategy (Derive)](delta_neutral_options_derive) | Derive ETH strangle hedger with premium entry. | Rust     | Live API         |
+| Tutorial                                                                | Description                                     | Language | Data requirement |
+| :---------------------------------------------------------------------- | :---------------------------------------------- | :------- | :--------------- |
+| [Options Data and Greeks (Bybit)](options_data_bybit)                   | Stream Greeks and option chain snapshots.       | Rust     | Live API         |
+| [Delta-Neutral Options Strategy](delta_neutral_options)                 | Select options and test a hedge on four venues. | Rust     | Testnet or demo  |
+| [Delta-Neutral Options Strategy (Bybit)](delta_neutral_options_bybit)   | Price BTC options in implied volatility.        | Rust     | Public testnet   |
+| [Delta-Neutral Options Strategy (Derive)](delta_neutral_options_derive) | Price ETH options in USDC with sparse quotes.   | Rust     | Public testnet   |
 
 [backtest_fx_bars]: https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/backtest_fx_bars.py
 [backtest_orderbook_binance]: https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/backtest_orderbook_binance.py

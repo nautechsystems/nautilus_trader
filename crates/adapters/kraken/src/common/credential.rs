@@ -108,6 +108,7 @@ impl KrakenCredential {
         } else {
             KrakenEnvironment::Live
         };
+
         let (key_var, secret_var) = credential_env_vars(KrakenProductType::Futures, environment);
         let (k, s) = resolve_env_var_pair(None, None, key_var, secret_var)?;
         Some(Self::new(k, s))
@@ -140,6 +141,7 @@ impl KrakenCredential {
         } else {
             KrakenEnvironment::Live
         };
+
         let (key_var, secret_var) = credential_env_vars(KrakenProductType::Futures, environment);
         let (k, s) = resolve_env_var_pair(api_key, api_secret, key_var, secret_var)?;
         Some(Self::new(k, s))

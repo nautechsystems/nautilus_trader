@@ -114,9 +114,26 @@ fn test_process_index_price(
 
     let mut data_engine = data_engine.borrow_mut();
     dispatch_data(&mut data_engine, Data::IndexPrice(index_price), borrowed);
+
+    let bar_type = BarType::from(format!("{}-1-MINUTE-INDEX-EXTERNAL", audusd_sim.id).as_str());
+    let price = Price::from("1.00010");
+
+    let bar = Bar::new(
+        bar_type,
+        price,
+        price,
+        price,
+        price,
+        Quantity::zero(audusd_sim.size_precision()),
+        3.into(),
+        3.into(),
+    );
+
+    dispatch_data(&mut data_engine, Data::Bar(bar), borrowed);
     let cache = &data_engine.cache().borrow();
     let messages = saving_handler.get_messages();
 
+    assert_eq!(cache.bar(&bar_type), Some(&bar));
     assert_eq!(
         cache.index_price(&index_price.instrument_id),
         Some(&index_price)
@@ -125,8 +142,7 @@ fn test_process_index_price(
         cache.index_prices(&index_price.instrument_id),
         Some(vec![index_price])
     );
-    assert_eq!(messages.len(), 1);
-    assert!(messages.contains(&index_price));
+    assert_eq!(messages, vec![index_price]);
 }
 
 #[rstest]

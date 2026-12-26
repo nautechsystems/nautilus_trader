@@ -84,7 +84,8 @@ fn bench_await_keys_ready(c: &mut Criterion) {
                 rt.block_on(async {
                     limiter
                         .await_keys_ready(black_box(Some(keys.as_slice())))
-                        .await;
+                        .await
+                        .unwrap();
                 });
             });
         });
@@ -93,7 +94,7 @@ fn bench_await_keys_ready(c: &mut Criterion) {
     group.bench_function("keys/none", |b| {
         b.iter(|| {
             rt.block_on(async {
-                limiter.await_keys_ready(black_box(None)).await;
+                limiter.await_keys_ready(black_box(None)).await.unwrap();
             });
         });
     });

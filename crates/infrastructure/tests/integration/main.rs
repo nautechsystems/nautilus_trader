@@ -24,6 +24,9 @@ mod test_redis_queries;
 mod defi_currency;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
+mod order_list_restart;
+
+#[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
 mod position_flip;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]

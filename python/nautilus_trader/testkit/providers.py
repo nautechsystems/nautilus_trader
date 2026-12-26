@@ -26,6 +26,8 @@ import re
 import urllib.error
 import urllib.request
 from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from decimal import Decimal
 from http import HTTPStatus
 from pathlib import Path
@@ -480,8 +482,8 @@ class TestDataProvider:
 
         Expects comma-separated rows of `timestamp, bid_price, ask_price, volume` with
         no header and timestamps formatted `%Y%m%d %H%M%S%f` (millisecond precision), as
-        produced by extracting a histdata ASCII tick archive. Timestamps are treated as
-        UTC. Each tick uses a default notional size of 1,000,000.
+        produced by extracting a HistData ASCII tick archive. HistData timestamps use
+        UTC-05:00 year-round. Each tick uses a default notional size of 1,000,000.
 
         """
         import pandas as pd
@@ -495,6 +497,11 @@ class TestDataProvider:
             parse_dates=["timestamp"],
             date_format="%Y%m%d %H%M%S%f",
         )
+
+        if df.empty:
+            return []
+
+        df.index = df.index.tz_localize(timezone(timedelta(hours=-5)))
         df = df.sort_index()
 
         precision = instrument.price_precision

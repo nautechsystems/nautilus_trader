@@ -25,6 +25,9 @@ use crate::{
 };
 
 /// Represents a position state snapshot as a certain instant.
+///
+/// A snapshot created from a [`Position`] holds `Some` for `realized_return` and `duration_ns`,
+/// even when the values are zero. A snapshot read from storage can hold `None` for either field.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
@@ -69,7 +72,7 @@ pub struct PositionSnapshot {
     pub avg_px_open: Decimal,
     /// The average closing price.
     pub avg_px_close: Option<Decimal>,
-    /// The realized return for the position.
+    /// The realized return, if recorded. It starts at zero and can change on a partial or full close.
     pub realized_return: Option<f64>,
     /// The realized PnL for the position (including commissions).
     pub realized_pnl: Option<Money>,
@@ -77,7 +80,9 @@ pub struct PositionSnapshot {
     pub unrealized_pnl: Option<Money>,
     /// The commissions for the position.
     pub commissions: Vec<Money>,
-    /// The open duration for the position (nanoseconds).
+    /// The elapsed time from opening to closing in nanoseconds, if recorded.
+    /// It starts at zero and remains zero for a close at or before the opening timestamp.
+    /// A close at the opening timestamp still records [`Self::ts_closed`].
     pub duration_ns: Option<DurationNanos>,
     /// UNIX timestamp (nanoseconds) when the position opened.
     pub ts_opened: UnixNanos,
@@ -113,11 +118,11 @@ impl PositionSnapshot {
             settlement_currency: position.settlement_currency,
             avg_px_open: position.avg_px_open,
             avg_px_close: position.avg_px_close,
-            realized_return: Some(position.realized_return), // TODO: Standardize
+            realized_return: Some(position.realized_return),
             realized_pnl: position.realized_pnl,
             unrealized_pnl,
-            commissions: position.commissions.values().copied().collect(), // TODO: Optimize
-            duration_ns: Some(position.duration_ns),                       // TODO: Standardize
+            commissions: position.commissions(),
+            duration_ns: Some(position.duration_ns),
             ts_opened: position.ts_opened,
             ts_closed: position.ts_closed,
             ts_init: position.ts_init,
@@ -228,15 +233,57 @@ mod tests {
         assert_eq!(snapshot.settlement_currency, position.settlement_currency);
         assert_eq!(snapshot.avg_px_open, position.avg_px_open);
         assert_eq!(snapshot.avg_px_close, position.avg_px_close);
-        assert_eq!(snapshot.realized_return, Some(position.realized_return));
+        assert_eq!(snapshot.realized_return, Some(0.0));
         assert_eq!(snapshot.realized_pnl, position.realized_pnl);
         assert_eq!(snapshot.unrealized_pnl, unrealized_pnl);
-        assert_eq!(snapshot.duration_ns, Some(position.duration_ns));
+        assert_eq!(snapshot.commissions, vec![Money::from("2.0 USD")]);
+        assert_eq!(snapshot.duration_ns, Some(DurationNanos::new(0)));
         assert_eq!(snapshot.ts_opened, position.ts_opened);
-        assert_eq!(snapshot.ts_closed, position.ts_closed);
+        assert_eq!(snapshot.ts_closed, None);
         assert_eq!(snapshot.ts_init, position.ts_init);
         assert_eq!(snapshot.ts_last, position.ts_last);
         assert_eq!(snapshot.replay_state, None);
+    }
+
+    #[rstest]
+    #[case::partial_reduction("50", "1.2500", 250, 0.25, None)]
+    #[case::close_after_opening("100", "0.7500", 250, -0.25, Some(250))]
+    #[case::close_at_opening("100", "1.0000", 0, 0.0, Some(0))]
+    fn test_position_snapshot_from_after_reduction(
+        #[case] sell_qty: &str,
+        #[case] sell_px: &str,
+        #[case] elapsed_ns: u64,
+        #[case] expected_return: f64,
+        #[case] expected_duration_ns: Option<u64>,
+    ) {
+        let instrument = audusd_sim();
+        let mut opening_fill = create_test_order_filled();
+        opening_fill.last_px = Price::from("1.0000");
+        let ts_event = opening_fill.ts_event + DurationNanos::new(elapsed_ns);
+        let reducing_fill = OrderFilledSpec::builder()
+            .strategy_id(opening_fill.strategy_id)
+            .instrument_id(opening_fill.instrument_id)
+            .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-2"))
+            .venue_order_id(VenueOrderId::from("2"))
+            .trade_id(TradeId::from("T-002"))
+            .order_side(OrderSide::Sell)
+            .last_qty(Quantity::from(sell_qty))
+            .last_px(Price::from(sell_px))
+            .ts_event(ts_event)
+            .ts_init(opening_fill.ts_init)
+            .position_id(opening_fill.position_id.unwrap())
+            .build();
+        let mut position = Position::new(&InstrumentAny::CurrencyPair(instrument), opening_fill);
+        position.try_apply(&reducing_fill).unwrap();
+
+        let snapshot = PositionSnapshot::from(&position, None);
+
+        assert_eq!(snapshot.realized_return, Some(expected_return));
+        assert_eq!(
+            snapshot.duration_ns,
+            Some(DurationNanos::new(expected_duration_ns.unwrap_or_default())),
+        );
+        assert_eq!(snapshot.ts_closed, expected_duration_ns.map(|_| ts_event));
     }
 
     #[rstest]
@@ -263,13 +310,44 @@ mod tests {
     }
 
     #[rstest]
-    fn test_position_snapshot_serialization() {
-        let original = create_test_position_snapshot();
+    #[case::nonzero(Some(0.125), Some(250))]
+    #[case::zero(Some(0.0), Some(0))]
+    #[case::null(None, None)]
+    fn test_position_snapshot_serialization(
+        #[case] realized_return: Option<f64>,
+        #[case] duration_ns: Option<u64>,
+    ) {
+        let mut original = create_test_position_snapshot();
+        original.realized_return = realized_return;
+        original.duration_ns = duration_ns.map(DurationNanos::new);
 
-        // Test JSON serialization
-        let json = serde_json::to_string(&original).unwrap();
-        let deserialized: PositionSnapshot = serde_json::from_str(&json).unwrap();
+        let encoded = serde_json::to_string(&original).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let deserialized: PositionSnapshot = serde_json::from_str(&encoded).unwrap();
 
+        assert_eq!(
+            json.get("realized_return"),
+            Some(&serde_json::json!(realized_return))
+        );
+        assert_eq!(
+            json.get("duration_ns"),
+            Some(&serde_json::json!(duration_ns))
+        );
         assert_eq!(original, deserialized);
+    }
+
+    #[rstest]
+    fn test_position_snapshot_deserializes_missing_return_and_duration() {
+        let mut expected = create_test_position_snapshot();
+        let mut json = serde_json::to_value(&expected).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("realized_return").unwrap();
+        fields.remove("duration_ns").unwrap();
+        expected.realized_return = None;
+        expected.duration_ns = None;
+
+        let snapshot: PositionSnapshot = serde_json::from_value(json).unwrap();
+
+        assert_eq!(snapshot, expected);
     }
 }

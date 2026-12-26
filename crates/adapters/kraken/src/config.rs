@@ -376,6 +376,7 @@ impl KrakenExecutionClientConfig {
         if self.default_leverage.is_some() && self.spot_account_type == AccountType::Cash {
             anyhow::bail!("default_leverage requires spot_account_type=Margin");
         }
+
         Ok(())
     }
 }
@@ -387,6 +388,7 @@ fn validate_product_environment(
     if product_type == KrakenProductType::Spot && environment == KrakenEnvironment::Demo {
         anyhow::bail!("Kraken Spot does not support the demo environment");
     }
+
     Ok(())
 }
 

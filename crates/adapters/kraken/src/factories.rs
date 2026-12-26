@@ -168,12 +168,14 @@ impl ExecutionClientFactory for KrakenExecutionClientFactory {
         kraken_config.validate()?;
 
         let oms_type = OmsType::Netting;
+
         let account_type = match kraken_config.product_type {
             KrakenProductType::Spot => kraken_config.spot_account_type,
             KrakenProductType::Futures => AccountType::Margin,
         };
 
         let client_id = ClientId::from(name);
+
         let core = ExecutionClientCore::new(
             trader_id,
             client_id,
@@ -260,6 +262,7 @@ mod tests {
         setup_test_env();
 
         let factory = KrakenDataClientFactory::new();
+
         let config = KrakenDataClientConfig {
             product_type: KrakenProductType::Spot,
             ..Default::default()
@@ -278,10 +281,12 @@ mod tests {
     #[rstest]
     fn test_kraken_execution_client_factory_creates_spot_client_with_netting_oms() {
         let factory = KrakenExecutionClientFactory::new();
+
         let config = KrakenExecutionClientConfig {
             product_type: KrakenProductType::Spot,
             ..Default::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
 
         let result = factory.create(
@@ -302,10 +307,12 @@ mod tests {
     #[rstest]
     fn test_kraken_execution_client_factory_creates_futures_client_with_netting_oms() {
         let factory = KrakenExecutionClientFactory::new();
+
         let config = KrakenExecutionClientConfig {
             product_type: KrakenProductType::Futures,
             ..Default::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
 
         let result = factory.create(
@@ -326,12 +333,14 @@ mod tests {
     #[rstest]
     fn test_kraken_execution_client_factory_rejects_leverage_on_cash_account() {
         let factory = KrakenExecutionClientFactory::new();
+
         let config = KrakenExecutionClientConfig {
             product_type: KrakenProductType::Spot,
             spot_account_type: AccountType::Cash,
             default_leverage: Some(3),
             ..Default::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
 
         let result = factory.create(
@@ -341,10 +350,12 @@ mod tests {
             cache.into(),
             Rc::new(RefCell::new(VirtualClock::new())),
         );
+
         let err = match result {
             Ok(_) => panic!("expected validation error, factory returned Ok"),
             Err(e) => e.to_string(),
         };
+
         assert!(
             err.contains("default_leverage requires spot_account_type=Margin"),
             "unexpected error: {err}"
@@ -356,6 +367,7 @@ mod tests {
         setup_test_env();
 
         let factory = KrakenDataClientFactory::new();
+
         let config = KrakenDataClientConfig {
             product_type: KrakenProductType::Spot,
             environment: KrakenEnvironment::Demo,
@@ -370,6 +382,7 @@ mod tests {
             Ok(_) => panic!("expected validation error, factory returned Ok"),
             Err(e) => e.to_string(),
         };
+
         assert!(
             err.contains("Kraken Spot does not support the demo environment"),
             "unexpected error: {err}"
@@ -379,12 +392,14 @@ mod tests {
     #[rstest]
     fn test_kraken_execution_client_factory_accepts_leverage_on_margin_account() {
         let factory = KrakenExecutionClientFactory::new();
+
         let config = KrakenExecutionClientConfig {
             product_type: KrakenProductType::Spot,
             spot_account_type: AccountType::Margin,
             default_leverage: Some(3),
             ..Default::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
 
         let result = factory.create(

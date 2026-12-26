@@ -437,10 +437,10 @@ create_full_wheels() {
 
   mkdir -p "$dist"
   for python_tag in cp313 cp314 cp315; do
-    printf '%s-linux-x86\n' "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-manylinux_2_34_x86_64.whl"
-    printf '%s-linux-arm\n' "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-manylinux_2_35_aarch64.whl"
-    printf '%s-macos\n' "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-macosx_11_0_arm64.whl"
-    printf '%s-windows\n' "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-win_amd64.whl"
+    printf '%s-%s-linux-x86\n' "$version" "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-manylinux_2_34_x86_64.whl"
+    printf '%s-%s-linux-arm\n' "$version" "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-manylinux_2_35_aarch64.whl"
+    printf '%s-%s-macos\n' "$version" "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-macosx_11_0_arm64.whl"
+    printf '%s-%s-windows\n' "$version" "$python_tag" > "${dist}/nautilus_trader-${version}-${python_tag}-${python_tag}-win_amd64.whl"
   done
 }
 
@@ -522,17 +522,14 @@ root="${MOCK_R2_ROOT:?}"
 expected_base="s3://${CLOUDFLARE_R2_BUCKET_NAME:?}/${CLOUDFLARE_R2_PREFIX:?}/"
 competing_boundary="${MOCK_R2_COMPETING_BOUNDARY:-index-write}"
 
-if [[ ("$1" == "s3api" &&
-  (("$operation" == "get-object" && "$competing_boundary" == "index-read") ||
-  ("$operation" == "put-object" && "$competing_boundary" == "index-write"))) ||
-  ("$1" == "s3" && "$operation" == "cp" &&
-  "$destination_path" == "${expected_base}index.html" && "$competing_boundary" == "index-write") ]]; then
+run_competitor() {
   if [[ -n "${MOCK_R2_COMPETING_CASE:-}" && ! -f "${MOCK_R2_COMPETING_CASE}/completed" ]]; then
-    MOCK_R2_COMPETING_CASE= run_transaction "$MOCK_R2_COMPETING_CASE" 2.0.0 '' '' stable \
+    MOCK_R2_COMPETING_CASE= run_transaction "$MOCK_R2_COMPETING_CASE" \
+      "${MOCK_R2_COMPETING_VERSION:-2.0.0}" '' '' "${MOCK_R2_COMPETING_MATRIX:-stable}" \
       > "${MOCK_R2_COMPETING_CASE}/output" 2>&1
     touch "${MOCK_R2_COMPETING_CASE}/completed"
   fi
-fi
+}
 
 if [[ "$1" == "s3api" ]]; then
   shift 2
@@ -554,8 +551,44 @@ if [[ "$1" == "s3api" ]]; then
       *) output=$1; shift ;;
     esac
   done
-  [[ "$bucket" == "$CLOUDFLARE_R2_BUCKET_NAME" && "$key" == "${CLOUDFLARE_R2_PREFIX}/index.html" ]] || exit 92
+  [[ "$bucket" == "$CLOUDFLARE_R2_BUCKET_NAME" ]] || exit 92
+  filename="${key#"${CLOUDFLARE_R2_PREFIX}/"}"
+  [[ "$key" == "${CLOUDFLARE_R2_PREFIX}/$filename" ]] || exit 92
+
+  if [[ "$filename" != "index.html" ]]; then
+    [[ "$operation" == "put-object" && "$filename" == nautilus_trader-*.whl ]] || exit 95
+    if [[ "$competing_boundary" == "wheel-upload" ]]; then
+      run_competitor
+    fi
+    printf '%s\n' "$filename" >> "${MOCK_UV_LOG}.wheel-writes"
+    if [[ "$filename" == "${MOCK_R2_FAIL_UPLOAD:-}" ]]; then
+      exit 97
+    fi
+    if [[ "$filename" == "${MOCK_R2_COMPETING_WHEEL:-}" ]]; then
+      if [[ "${MOCK_R2_COMPETING_WHEEL_BYTES:-}" == "matching" ]]; then
+        /bin/cp "$body" "${root}/${filename}"
+      else
+        printf 'competing-wheel\n' > "${root}/${filename}"
+      fi
+    fi
+    [[ "$condition" == "--if-none-match" && "$etag" == '*' ]] || exit 98
+    if [[ -f "${root}/${filename}" ]]; then
+      echo 'An error occurred (PreconditionFailed) when calling the PutObject operation' >&2
+      exit 254
+    fi
+    /bin/cp "$body" "${root}/${filename}"
+    exit 0
+  fi
+
   if [[ "$operation" == "get-object" ]]; then
+    if [[ -f "${MOCK_UV_LOG}.wheel-writes" ]]; then
+      if [[ "$competing_boundary" == "index-read" ]]; then
+        run_competitor
+      fi
+      if [[ -n "${MOCK_R2_MISSING_VERIFIED_WHEEL:-}" ]]; then
+        /bin/rm "${root}/${MOCK_R2_MISSING_VERIFIED_WHEEL}"
+      fi
+    fi
     if [[ -n "${MOCK_R2_INDEX_READ_ERROR:-}" ]]; then
       echo 'An error occurred (AccessDenied) when calling the GetObject operation' >&2
       exit 254
@@ -569,6 +602,9 @@ if [[ "$1" == "s3api" ]]; then
     exit 0
   fi
   [[ "$operation" == "put-object" ]] || exit 95
+  if [[ "$competing_boundary" == "index-write" ]]; then
+    run_competitor
+  fi
 
   printf '%s\n' "$condition" >> "${MOCK_UV_LOG}.index-writes"
   if [[ "${MOCK_R2_INDEX_CONFLICT:-}" == "always" ]] ||
@@ -617,6 +653,10 @@ case "$operation" in
     if [[ "$source_path" == s3://* ]]; then
       /bin/cp "$(local_path "$source_path")" "$destination_path"
     elif [[ "$destination_path" == s3://* ]]; then
+      if [[ "$competing_boundary" == "wheel-upload" && "$destination_path" == *.whl ]] ||
+        [[ "$competing_boundary" == "index-write" && "$destination_path" == "${expected_base}index.html" ]]; then
+        run_competitor
+      fi
       target="$(local_path "$destination_path")"
       if [[ "$destination_path" == */ ]]; then
         target="${target}$(basename "$source_path")"
@@ -767,6 +807,8 @@ test_overlapping_publication() {
   local version
   local output
   local expected_writes
+  local expected
+  local indexed
 
   for matrix in development nightly; do
     for initial_index in existing missing; do
@@ -788,6 +830,21 @@ test_overlapping_publication() {
         mkdir -p "$stable_dir"
         ln -s "${case_dir}/r2" "${stable_dir}/r2"
         create_full_wheels "${stable_dir}/dist" 2.0.0
+        expected="${case_dir}/expected"
+        cp -R "${case_dir}/r2" "$expected"
+        if [[ "$matrix" == "development" ]]; then
+          rm "${expected}/nautilus_trader-2.0.0rc3.dev20260802+400-"*.whl
+        fi
+        cp "${case_dir}/dist/"*.whl "${stable_dir}/dist/"*.whl "$expected"
+        if [[ "$initial_index" == "missing" ]]; then
+          indexed="${case_dir}/indexed"
+          mkdir -p "$indexed"
+          cp "${case_dir}/dist/"*.whl "${stable_dir}/dist/"*.whl "$indexed"
+          write_index "$indexed"
+          cp "${indexed}/index.html" "$expected"
+        else
+          write_index "$expected"
+        fi
 
         (
           export repo_root work_dir
@@ -802,15 +859,8 @@ test_overlapping_publication() {
         assert_file "${stable_dir}/completed"
         assert_line "${stable_dir}/output" "Wheel publication transaction completed"
         assert_line "$output" "Wheel publication transaction completed"
-        cp "${case_dir}/r2/index.html" "${case_dir}/published-index.html"
-        write_index "${case_dir}/r2"
-        cmp -s "${case_dir}/published-index.html" "${case_dir}/r2/index.html" ||
-          fail "Final index must contain exactly the retained wheel links and hashes"
-        while IFS=$'\t' read -r hash _ filename; do
-          assert_file "${case_dir}/r2/${filename}"
-          assert_line "${case_dir}/published-index.html" \
-            "<a href=\"${filename}#sha256=${hash}\">${filename}</a><br>"
-        done < "${stable_dir}/manifest"
+        diff -r "$expected" "${case_dir}/r2" ||
+          fail "Final bucket must contain the expected objects and exact index links"
         [[ "$(wc -l < "${stable_dir}/manifest" | tr -d ' ')" == "12" ]] ||
           fail "Competing stable publication must publish the complete matrix"
         expected_writes=1
@@ -827,6 +877,249 @@ test_overlapping_publication() {
       done
     done
   done
+}
+
+test_stale_development_overlap() {
+  local candidate
+  local date
+  local boundary
+  local case_dir
+  local competing
+  local expected
+  local prior="2.0.0rc3.dev20260802+400"
+  local newer="2.0.0rc3.dev20260803+452"
+
+  for date in 20260803 20260804; do
+    for boundary in wheel-upload index-write; do
+      candidate="2.0.0rc3.dev${date}+451"
+      case_dir="${work_dir}/stale-${date}-${boundary}"
+      competing="${case_dir}/competing"
+      expected="${case_dir}/expected"
+      prepare_transaction "$case_dir" "$candidate"
+      mkdir -p "$competing"
+      ln -s "${case_dir}/r2" "${competing}/r2"
+      create_development_wheels "${competing}/dist" "$newer"
+
+      cp -R "${case_dir}/r2" "$expected"
+      rm "${expected}/nautilus_trader-${prior}-"*.whl
+      cp "${competing}/dist/"*.whl "$expected"
+      write_index "$expected"
+
+      (
+        export repo_root work_dir
+        export -f run_transaction
+        MOCK_R2_COMPETING_CASE="$competing" MOCK_R2_COMPETING_BOUNDARY="$boundary" \
+          MOCK_R2_COMPETING_VERSION="$newer" MOCK_R2_COMPETING_MATRIX=development \
+          run_transaction "$case_dir" "$candidate"
+      ) > "${case_dir}/output" 2>&1 || {
+        cat "${case_dir}/output" >&2
+        fail "Overlapping development publications failed"
+      }
+      assert_file "${competing}/completed"
+      assert_line "${competing}/output" "Wheel publication transaction completed"
+      assert_line "${case_dir}/output" \
+        "More recent development wheels (20260803+452) already exist; skipping ${candidate}"
+      if [[ "$boundary" == "wheel-upload" ]]; then
+        assert_absent "${case_dir}/uv.log.index-writes"
+        cp "${case_dir}/dist/"*.whl "$expected"
+      else
+        assert_line "${case_dir}/output" "Index upload failed, rebuilding from R2 before retrying (1/5)"
+        [[ "$(cat "${case_dir}/uv.log.index-writes")" == "--if-match" ]] ||
+          fail "Superseded publication attempted another conditional write"
+      fi
+      diff -r "$expected" "${case_dir}/r2" || fail "Stale run changed the newer wheel set or its index"
+
+      run_transaction "$case_dir" "$candidate" > "${case_dir}/retry-output" 2>&1
+      assert_line "${case_dir}/retry-output" \
+        "More recent development wheels (20260803+452) already exist; skipping ${candidate}"
+      diff -r "$expected" "${case_dir}/r2" || fail "Stale retry changed the newer wheel set or its index"
+    done
+  done
+}
+
+test_development_retention_after_conflict() {
+  local earlier="2.0.0rc3.dev20260803+451"
+  local later="2.0.0rc3.dev20260803+452"
+  local case_dir="${work_dir}/development-retention-after-conflict"
+  local competitor="${case_dir}/competitor"
+  local expected="${case_dir}/expected"
+  local output="${case_dir}/output"
+
+  prepare_transaction "$case_dir" "$later"
+  mkdir -p "$competitor"
+  ln -s "${case_dir}/r2" "${competitor}/r2"
+  create_development_wheels "${competitor}/dist" "$earlier"
+  cp -R "${case_dir}/r2" "$expected"
+  rm "${expected}/nautilus_trader-2.0.0rc3.dev20260802+400-"*.whl
+  cp "${case_dir}/dist/"*.whl "$expected"
+  write_index "$expected"
+
+  (
+    export repo_root work_dir
+    export -f run_transaction
+    MOCK_R2_COMPETING_CASE="$competitor" MOCK_R2_COMPETING_BOUNDARY=index-write \
+      MOCK_R2_COMPETING_VERSION="$earlier" MOCK_R2_COMPETING_MATRIX=development \
+      run_transaction "$case_dir" "$later"
+  ) > "$output" 2>&1 || {
+    cat "$output" >&2
+    fail "Newer development publication failed after index conflict"
+  }
+  assert_line "${competitor}/output" "Wheel publication transaction completed"
+  assert_line "$output" "Index upload failed, rebuilding from R2 before retrying (1/5)"
+  assert_line "$output" "Wheel publication transaction completed"
+  diff -r "$expected" "${case_dir}/r2" || fail "Retry failed to retire the intervening development build"
+}
+
+test_partial_publication_retry() {
+  local interrupted="2.0.0rc3.dev20260803+452"
+  local eligible="2.0.0rc3.dev20260803+451"
+  local stable="2.0.0"
+  local prior="2.0.0rc3.dev20260802+400"
+  local case_dir="${work_dir}/partial-retry"
+  local stable_dir="${case_dir}/stable"
+  local eligible_dir="${case_dir}/eligible"
+  local expected="${case_dir}/expected"
+  local orphan="nautilus_trader-${interrupted}-cp313-cp313-manylinux_2_34_x86_64.whl"
+  local failed="nautilus_trader-${interrupted}-cp314-cp314-manylinux_2_34_x86_64.whl"
+  local remaining="nautilus_trader-${interrupted}-cp315-cp315-manylinux_2_34_x86_64.whl"
+
+  prepare_transaction "$case_dir" "$interrupted"
+  mkdir -p "$stable_dir" "$eligible_dir"
+  ln -s "${case_dir}/r2" "${stable_dir}/r2"
+  ln -s "${case_dir}/r2" "${eligible_dir}/r2"
+  create_full_wheels "${stable_dir}/dist" "$stable"
+  create_development_wheels "${eligible_dir}/dist" "$eligible"
+  cp -R "${case_dir}/r2" "$expected"
+
+  run_expect_failure "${case_dir}/failure" run_transaction "$case_dir" "$interrupted" '' "$failed"
+  assert_line "${case_dir}/failure" "Error: Failed to upload ${failed} after 5 attempts"
+  cp "${case_dir}/dist/${orphan}" "$expected"
+  diff -r "$expected" "${case_dir}/r2" || fail "Interrupted upload changed more than its first wheel"
+
+  run_expect_success "${stable_dir}/output" run_transaction "$stable_dir" "$stable" '' '' stable
+  cp "${stable_dir}/dist/"*.whl "$expected"
+  rm "${expected}/${orphan}"
+  write_index "$expected"
+  cp "${case_dir}/dist/${orphan}" "$expected"
+  diff -r "$expected" "${case_dir}/r2" || fail "Stable transaction exposed or removed the orphan"
+
+  run_expect_success "${eligible_dir}/output" run_transaction "$eligible_dir" "$eligible"
+  assert_line "${eligible_dir}/output" "Wheel publication transaction completed"
+  rm "${expected}/nautilus_trader-${prior}-"*.whl "${expected}/${orphan}"
+  cp "${eligible_dir}/dist/"*.whl "$expected"
+  write_index "$expected"
+  cp "${case_dir}/dist/${orphan}" "$expected"
+  diff -r "$expected" "${case_dir}/r2" || fail "Partial newer build suppressed or polluted publication"
+
+  rm "${case_dir}/uv.log.wheel-writes"
+  run_expect_success "${case_dir}/retry" run_transaction "$case_dir" "$interrupted"
+  assert_line "${case_dir}/retry" "R2 object already matches: ${orphan}"
+  [[ "$(cat "${case_dir}/uv.log.wheel-writes")" == "${failed}"$'\n'"${remaining}" ]] ||
+    fail "Retry must upload only the missing wheels"
+  rm "${expected}/nautilus_trader-${eligible}-"*.whl
+  cp "${case_dir}/dist/"*.whl "$expected"
+  write_index "$expected"
+  diff -r "$expected" "${case_dir}/r2" || fail "Retry did not publish the complete verified set"
+}
+
+test_competing_wheel_bytes() {
+  local version="2.0.0rc3.dev20260803+451"
+  local wheel="nautilus_trader-${version}-cp313-cp313-manylinux_2_34_x86_64.whl"
+  local mode
+  local case_dir
+  local output
+  local expected
+
+  for mode in matching mismatched; do
+    case_dir="${work_dir}/competing-wheel-${mode}"
+    expected="${case_dir}/expected"
+    output="${case_dir}/output"
+    prepare_transaction "$case_dir" "$version"
+    cp -R "${case_dir}/r2" "$expected"
+
+    if [[ "$mode" == "matching" ]]; then
+      MOCK_R2_COMPETING_WHEEL="$wheel" MOCK_R2_COMPETING_WHEEL_BYTES="$mode" \
+        run_expect_success "$output" run_transaction "$case_dir" "$version"
+      rm "${expected}/nautilus_trader-2.0.0rc3.dev20260802+400-"*.whl
+      cp "${case_dir}/dist/"*.whl "$expected"
+      write_index "$expected"
+    else
+      MOCK_R2_COMPETING_WHEEL="$wheel" MOCK_R2_COMPETING_WHEEL_BYTES="$mode" \
+        run_expect_failure "$output" run_transaction "$case_dir" "$version"
+      printf 'competing-wheel\n' > "${expected}/${wheel}"
+      grep -Fq "Error: Existing R2 object ${wheel} has SHA-256" "$output" ||
+        fail "Competing wheel bytes did not fail verification"
+      assert_absent "${case_dir}/uv.log.index-writes"
+    fi
+
+    diff -r "$expected" "${case_dir}/r2" || fail "Competing wheel changed publication for case ${mode}"
+  done
+}
+
+test_missing_verified_wheel() {
+  local version="2.0.0rc3.dev20260803+451"
+  local case_dir="${work_dir}/missing-verified-wheel"
+  local wheel="nautilus_trader-${version}-cp314-cp314-manylinux_2_34_x86_64.whl"
+  local output="${case_dir}/output"
+
+  prepare_transaction "$case_dir" "$version"
+  cp "${case_dir}/r2/index.html" "${case_dir}/original-index"
+  MOCK_R2_MISSING_VERIFIED_WHEEL="$wheel" \
+    run_expect_failure "$output" run_transaction "$case_dir" "$version"
+  assert_absent "${case_dir}/r2/${wheel}"
+  assert_line "$output" "Error: R2 is missing verified wheel ${wheel}"
+  cmp -s "${case_dir}/original-index" "${case_dir}/r2/index.html" ||
+    fail "Missing verified wheel changed the published index"
+  assert_absent "${case_dir}/uv.log.index-writes"
+}
+
+test_nightly_retention() {
+  local version="2.0.0rc3.dev20260803"
+  local case_dir="${work_dir}/nightly-retention"
+  local expected="${case_dir}/expected"
+  local earliest="2.0.0rc3.dev20260801"
+  local partial="nautilus_trader-2.0.0rc3.dev20260804-cp313-cp313-manylinux_2_34_x86_64.whl"
+  local outdated="nautilus_trader-2.0.0rc3.dev20260731-cp313-cp313-win_amd64.whl"
+  local output="${case_dir}/output"
+
+  prepare_transaction "$case_dir" "$version"
+  rm "${case_dir}/dist/"*.whl
+  create_full_wheels "${case_dir}/dist" "$version"
+  create_full_wheels "${case_dir}/r2" "$earliest"
+  write_index "${case_dir}/r2"
+  cp -R "${case_dir}/r2" "$expected"
+  printf 'interrupted-nightly\n' > "${case_dir}/r2/${partial}"
+  printf 'failed-nightly-deletion\n' > "${case_dir}/r2/${outdated}"
+
+  NIGHTLY_LOOKBACK=2 run_expect_success "$output" run_transaction "$case_dir" "$version" '' '' nightly
+  assert_line "$output" "Wheel publication transaction completed"
+  rm "${expected}/nautilus_trader-${earliest}-"*-manylinux_2_34_x86_64.whl
+  cp "${case_dir}/dist/"*.whl "$expected"
+  write_index "$expected"
+  cp "${case_dir}/r2/${partial}" "$expected"
+  diff -r "$expected" "${case_dir}/r2" || fail "Nightly publication must retain two distinct dates per platform and preserve other channels"
+}
+
+test_nightly_expired_matrix() {
+  local before="2.0.0rc3.dev20260802"
+  local later="2.0.0rc3.dev20260804"
+  local version="2.0.0rc3.dev20260803"
+  local case_dir="${work_dir}/expired-nightly"
+  local expected="${case_dir}/expected"
+  local output="${case_dir}/output"
+
+  mkdir -p "${case_dir}/r2"
+  create_full_wheels "${case_dir}/dist" "$version"
+  printf 'committed-arm\n' > "${case_dir}/r2/nautilus_trader-${before}-cp313-cp313-macosx_11_0_arm64.whl"
+  printf 'committed-x86\n' > "${case_dir}/r2/nautilus_trader-${later}-cp313-cp313-manylinux_2_34_x86_64.whl"
+  write_index "${case_dir}/r2"
+  cp -R "${case_dir}/r2" "$expected"
+  cp "${case_dir}/dist/"*.whl "$expected"
+
+  NIGHTLY_LOOKBACK=1 run_expect_success "$output" run_transaction "$case_dir" "$version" '' '' nightly
+  assert_line "$output" "Nightly retention excludes wheels for ${version}; skipping publication"
+  assert_absent "${case_dir}/uv.log.index-writes"
+  diff -r "$expected" "${case_dir}/r2" || fail "Expired nightly changed its predecessors or was partially indexed"
 }
 
 test_index_write_failures() {
@@ -907,30 +1200,30 @@ test_index_preconditions() {
     fail "Invalid index preconditions changed the existing index"
 }
 
-test_stable_retention_plan() {
+test_stable_retention() {
+  local version="2.0.0"
   local case_dir="${work_dir}/stable-retention"
-  local mock_bin="${work_dir}/r2-bin"
-  local prefix="simple/test-nautilus-trader"
+  local expected="${case_dir}/expected"
+  local output="${case_dir}/output"
 
   mkdir -p "${case_dir}/r2"
+  create_full_wheels "${case_dir}/dist" "$version"
   printf 'older-release\n' > \
     "${case_dir}/r2/nautilus_trader-1.231.0-cp313-cp313-manylinux_2_34_x86_64.whl"
   printf 'development\n' > \
     "${case_dir}/r2/nautilus_trader-2.0.0rc3.dev20260803+451-cp313-cp313-manylinux_2_34_x86_64.whl"
+  printf 'first-nightly\n' > \
+    "${case_dir}/r2/nautilus_trader-2.0.0rc3.dev20260801-cp313-cp313-manylinux_2_34_x86_64.whl"
+  printf 'second-nightly\n' > \
+    "${case_dir}/r2/nautilus_trader-2.0.0rc3.dev20260802-cp313-cp313-manylinux_2_34_x86_64.whl"
+  write_index "${case_dir}/r2"
+  cp -R "${case_dir}/r2" "$expected"
+  cp "${case_dir}/dist/"*.whl "$expected"
+  write_index "$expected"
 
-  PATH="${mock_bin}:$PATH" \
-    MOCK_R2_ROOT="${case_dir}/r2" \
-    CLOUDFLARE_R2_BUCKET_NAME=test-bucket \
-    CLOUDFLARE_R2_PREFIX="$prefix" \
-    CLOUDFLARE_R2_URL=https://r2.invalid \
-    PUBLISH_WHEELS_DELETE_MANIFEST="${case_dir}/delete" \
-    PUBLISH_WHEEL_MATRIX=stable \
-    PUBLISH_WHEEL_VERSION=2.0.0rc3 \
-    bash "${repo_root}/scripts/ci/publish-wheels-r2-remove-old-wheels.sh" plan
-
-  if [[ -s "${case_dir}/delete" ]]; then
-    fail "Stable publication must not delete existing wheels"
-  fi
+  NIGHTLY_LOOKBACK=1 run_expect_success "$output" run_transaction "$case_dir" "$version" '' '' stable
+  diff -r "$expected" "${case_dir}/r2" || fail "Stable publication changed previously published wheels"
+  [[ ! -s "${case_dir}/delete" ]] || fail "Stable publication selected wheels for deletion"
 }
 
 test_orphan_purge_index_order() {
@@ -1022,7 +1315,7 @@ test_publication_transaction() {
   cp "${stale}/r2/index.html" "${stale}/original-index.html"
   run_transaction "$stale" "$version" > "$output" 2>&1
   assert_line "$output" \
-    "More recent development wheels (20260803+452) already exist; skipping upload of ${version}"
+    "More recent development wheels (20260803+452) already exist; skipping ${version}"
   cmp -s "${stale}/original-index.html" "${stale}/r2/index.html" ||
     fail "Stale publication changed the index"
   assert_file "${stale}/r2/${old}"
@@ -1111,10 +1404,17 @@ test_nightly_security_gate
 test_release_security_gate
 test_sha256_portability
 test_artifact_matrix
-test_stable_retention_plan
+test_stable_retention
 test_publication_transaction
 test_public_verification_failures
 test_overlapping_publication
+test_stale_development_overlap
+test_development_retention_after_conflict
+test_partial_publication_retry
+test_competing_wheel_bytes
+test_missing_verified_wheel
+test_nightly_retention
+test_nightly_expired_matrix
 test_index_write_failures
 test_index_preconditions
 test_orphan_purge_index_order
