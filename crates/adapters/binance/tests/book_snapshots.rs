@@ -431,3 +431,45 @@ async fn test_invalid_book_snapshot_is_refused_without_a_completion(
 
     assert_eq!(error.to_string(), expected);
 }
+
+#[cfg(target_pointer_width = "64")]
+#[rstest]
+#[case::usd_m(UsdM)]
+#[case::coin_m(CoinM)]
+#[tokio::test]
+async fn test_oversized_futures_book_snapshot_is_refused_before_a_valid_request(
+    #[case] product: BinanceProductType,
+) {
+    let mut peer = SnapshotPeer::start(product).await;
+    let mut invalid = peer.request();
+    invalid.depth = NonZeroUsize::new(4_294_967_301);
+    let error = peer.client.request_book_snapshot(invalid).unwrap_err();
+
+    let mut valid = peer.request();
+    valid.depth = None;
+    let request_id = valid.request_id;
+    peer.client.request_book_snapshot(valid).unwrap();
+
+    let (uri, send) = recv(&mut peer.requests).await;
+    send.send(snapshot(product)).unwrap();
+
+    let DataEvent::Response(DataResponse::Book(response)) = recv(&mut peer.events).await else {
+        panic!("Expected a book snapshot response");
+    };
+
+    peer.finish().await;
+
+    assert_eq!(
+        error.to_string(),
+        "invalid Binance Futures order-book depth 4294967301; valid values are [5, 10, 20, 50, 100, 500, 1000]"
+    );
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.instrument_id, peer.instrument_id);
+    assert_eq!(response.data.sequence, 456);
+    assert!(
+        uri.query()
+            .unwrap()
+            .split('&')
+            .any(|query| query == "limit=1000")
+    );
+}

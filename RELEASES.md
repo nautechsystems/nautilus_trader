@@ -4,6 +4,8 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
+
 ### Breaking Changes
 
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
@@ -19,6 +21,15 @@ Released on TBD (UTC).
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
+- Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
+- Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
+- Fixed Binance dropping valid bars and open interest records when other rows failed to convert
+- Fixed Binance accepting unsupported custom data requests
+- Fixed Binance accepting oversized limits for historical trades, bars, and open interest
+- Fixed Binance COIN-M recent trades failing to decode when `quoteQty` was absent
+- Fixed Binance historical trades to use the venue trade time for `ts_init`
+- Fixed Binance historical bars becoming available for replay before the candle closed
+- Fixed Binance Futures accepting oversized order book depths for snapshots and delta subscriptions
 - Fixed Coinbase emitting `OrderSubmitted` instead of `OrderDenied` for unsupported time in force
 - Fixed Coinbase order and fill history requests looping on repeated cursors
 - Fixed Coinbase accepting order and fill history pages that require a proof token
@@ -55,6 +66,8 @@ Released on TBD (UTC).
 - Upgraded `uvicorn` package (test) to v0.58.0
 
 ### Documentation Updates
+
+- Documented Binance snapshot weights, historical request limits, and replay timestamps
 
 ### Deprecations
 

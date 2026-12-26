@@ -47,7 +47,7 @@ use nautilus_common::{
         data::{
             CustomDataResponse, DataRequestFailed, DataResponse, RequestBars, RequestBookSnapshot,
             RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestTrades,
+            RequestTrades, SubscriptionError,
             subscribe::{
                 SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
                 SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
@@ -2906,6 +2906,76 @@ async fn test_subscribe_bars_emits_core_and_binance_bars() {
         second_error.to_string(),
         "Binance Futures does not support second-level kline intervals"
     );
+}
+
+#[rstest]
+#[case::invalid(6)]
+#[cfg_attr(target_pointer_width = "64", case::oversized(4_294_967_346))]
+#[tokio::test]
+async fn test_invalid_book_delta_depth_is_refused_before_a_valid_subscription(
+    #[case] depth: usize,
+) {
+    let state = DataTestServerState::default();
+    let addr = start_data_test_server_with_state(state.clone()).await;
+    let (mut client, mut rx) =
+        create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+
+    let subscribe = |depth| {
+        SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*BINANCE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            NonZeroUsize::new(depth),
+            false,
+            None,
+            None,
+        )
+    };
+
+    let error = client
+        .subscribe_book_deltas(subscribe(depth))
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    client.subscribe_book_deltas(subscribe(5)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("Timed out waiting for partial book deltas")
+        .expect("Data channel closed");
+
+    let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+        panic!("Expected partial book deltas");
+    };
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid depth {depth} for Binance Futures order book. Valid values: [5, 10, 20, 50, 100, 500, 1000]"
+        )
+    );
+    assert!(error.instrument_ids_accepted.is_empty());
+    assert!(error.bar_types_accepted.is_empty());
+    assert_eq!(*state.subscriptions.lock(), [vec!["btcusdt@depth5@100ms"]]);
+    assert_eq!(state.depth_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(deltas.instrument_id, instrument_id);
+    assert_eq!(deltas.sequence, 1_027_025);
+    assert_eq!(deltas.deltas.len(), 11);
+    assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]

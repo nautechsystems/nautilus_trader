@@ -2868,11 +2868,14 @@ impl DataClient for BinanceFuturesDataClient {
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
-        let depth = request.depth.map_or(1000, |value| value.get() as u32);
-        anyhow::ensure!(
-            BINANCE_BOOK_DEPTHS.contains(&depth),
-            "invalid Binance Futures order-book depth {depth}; valid values are {BINANCE_BOOK_DEPTHS:?}"
-        );
+        let depth = request.depth.map_or(1000, NonZeroUsize::get);
+
+        let Some(depth) = resolve_book_depth(depth) else {
+            anyhow::bail!(
+                "invalid Binance Futures order-book depth {depth}; valid values are {BINANCE_BOOK_DEPTHS:?}"
+            );
+        };
+
         let http = self.http_client.clone();
         let book_sync = self.book_sync.clone();
         let instrument_id = request.single_instrument_id()?;
@@ -2941,14 +2944,14 @@ impl BinanceFuturesDataClient {
                 "cannot subscribe L1_MBP and L2_MBP for the same Binance Futures instrument"
             );
 
-            let depth = cmd.depth.map_or(1000, |d| d.get() as u32);
+            let depth = cmd.depth.map_or(1000, NonZeroUsize::get);
 
-            if !BINANCE_BOOK_DEPTHS.contains(&depth) {
+            let Some(depth) = resolve_book_depth(depth) else {
                 anyhow::bail!(
                     "Invalid depth {depth} for Binance Futures order book. \
                     Valid values: {BINANCE_BOOK_DEPTHS:?}"
                 );
-            }
+            };
 
             if let Some(existing) = self.book_subscriptions.load().get(&instrument_id) {
                 anyhow::ensure!(
@@ -3137,6 +3140,12 @@ impl BinanceFuturesDataClient {
             );
         }
     }
+}
+
+fn resolve_book_depth(depth: usize) -> Option<u32> {
+    BINANCE_BOOK_DEPTHS
+        .into_iter()
+        .find(|&allowed| allowed as usize == depth)
 }
 
 fn is_partial_book_depth(depth: u32) -> bool {
