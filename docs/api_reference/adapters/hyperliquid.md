@@ -11,3 +11,13 @@ for support levels and validation limits, including experimental HIP-4 outcome m
    :members:
    :member-order: bysource
 ```
+
+## Constants
+
+```{eval-rst}
+.. autodata:: nautilus_trader.adapters.hyperliquid.HYPERLIQUID
+
+.. autodata:: nautilus_trader.adapters.hyperliquid.HYPERLIQUID_CLIENT_ID
+
+.. autodata:: nautilus_trader.adapters.hyperliquid.HYPERLIQUID_VENUE
+```

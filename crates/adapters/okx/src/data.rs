@@ -79,14 +79,15 @@ use crate::{
             resolve_book_depth, resolve_instrument_families, select_book_channel,
         },
         enums::{
-            OKXBookAction, OKXBookChannel, OKXGreeksType, OKXInstrumentStatus, OKXInstrumentType,
-            OKXVipLevel,
+            OKXBookAction, OKXBookChannel, OKXContractType, OKXGreeksType, OKXInstrumentStatus,
+            OKXInstrumentType, OKXVipLevel,
         },
         models::OKXInstrument,
         parse::{
-            decode_messages, extract_inst_family, okx_instrument_type_from_symbol,
-            okx_status_to_market_action, parse_base_quote_from_symbol, parse_instrument_any,
-            parse_instrument_id, parse_millisecond_timestamp, parse_price, parse_quantity,
+            bar_spec_as_okx_channel, decode_messages, extract_inst_family,
+            okx_instrument_type_from_symbol, okx_status_to_market_action,
+            parse_base_quote_from_symbol, parse_instrument_any, parse_instrument_id,
+            parse_millisecond_timestamp, parse_price, parse_quantity,
         },
         task::{spawn_task, terminate_tasks},
     },
@@ -121,7 +122,7 @@ pub struct OKXDataClient {
     http_client: OKXHttpClient,
     ws_public: Option<OKXWebSocketClient>,
     ws_business: Option<OKXWebSocketClient>,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     transports_started: bool,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -253,7 +254,6 @@ impl OKXDataClient {
 
         if let Some(vip_level) = config.vip_level {
             ws_public.set_vip_level(vip_level);
-
             if let Some(ref ws) = ws_business {
                 ws.set_vip_level(vip_level);
             }
@@ -265,7 +265,7 @@ impl OKXDataClient {
             http_client,
             ws_public: Some(ws_public),
             ws_business,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             transports_started: false,
             tasks: TaskGroup::new(),
             data_sender,
@@ -546,6 +546,7 @@ impl OKXDataClient {
                 log::error!("{context}: {e:?}");
             }
         };
+
         self.spawn_task(fut);
     }
 
@@ -565,7 +566,7 @@ impl OKXDataClient {
             self.tasks.begin_shutdown();
         }
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         if let Some(ws) = self.ws_public.as_ref() {
             ws.begin_shutdown();
@@ -579,7 +580,6 @@ impl OKXDataClient {
     fn register_book_health_monitor(&self) -> anyhow::Result<()> {
         let interval_duration = Duration::from_secs(self.config.book_stale_check_interval_secs);
         let threshold = Duration::from_secs(self.config.book_stale_threshold_secs);
-
         if interval_duration.is_zero() || threshold.is_zero() {
             return Ok(());
         }
@@ -609,6 +609,7 @@ impl OKXDataClient {
                 }
             }
         })?;
+
         Ok(())
     }
 
@@ -672,11 +673,14 @@ impl OKXDataClient {
                     log::warn!("Book data without inst_id");
                     return;
                 };
+
                 let instruments_guard = instruments_by_symbol.load();
+
                 let Some(instrument) = instruments_guard.get(&inst_id) else {
                     log::warn!("No cached instrument for book data: {inst_id}");
                     return;
                 };
+
                 let ts_init = clock.get_time_ns();
 
                 if arg.channel == OKXWsChannel::Books5 {
@@ -759,11 +763,14 @@ impl OKXDataClient {
                     log::warn!("RPI book data without inst_id");
                     return;
                 };
+
                 let instruments_guard = instruments_by_symbol.load();
+
                 let Some(instrument) = instruments_guard.get(&inst_id) else {
                     log::warn!("No cached instrument for RPI book data: {inst_id}");
                     return;
                 };
+
                 let ts_init = clock.get_time_ns();
                 let sequences = data
                     .iter()
@@ -840,12 +847,13 @@ impl OKXDataClient {
                         Ok(msgs) => {
                             let subs = option_greeks_subs.load();
                             let instruments_guard = instruments_by_symbol.load();
-
                             for msg in &msgs {
                                 let Some(instrument) = instruments_guard.get(&msg.inst_id) else {
                                     continue;
                                 };
+
                                 let instrument_id = instrument.id();
+
                                 let Some(conventions) = subs.get(&instrument_id) else {
                                     continue;
                                 };
@@ -880,6 +888,7 @@ impl OKXDataClient {
                             log::error!("Failed to deserialize option summary data: {e}");
                         }
                     }
+
                     return;
                 }
 
@@ -894,6 +903,7 @@ impl OKXDataClient {
                 if matches!(channel, OKXWsChannel::IndexTickers) {
                     let ts_init = clock.get_time_ns();
                     let map_guard = index_ticker_map.load();
+
                     let Some(subscribed_symbols) = map_guard.get(&inst_id) else {
                         log::debug!("No subscribed instruments for index ticker: {inst_id}");
                         return;
@@ -915,7 +925,6 @@ impl OKXDataClient {
                     };
 
                     let instruments_guard = instruments_by_symbol.load();
-
                     for sym in &symbols {
                         let Some(instrument) = instruments_guard.get(sym) else {
                             log::warn!("No cached instrument for index ticker symbol: {sym}");
@@ -936,14 +945,17 @@ impl OKXDataClient {
                             Err(e) => log::error!("Failed to parse index price data: {e}"),
                         }
                     }
+
                     return;
                 }
 
                 let instruments_guard = instruments_by_symbol.load();
+
                 let Some(instrument) = instruments_guard.get(&inst_id) else {
                     log::warn!("No cached instrument for {channel:?}: {inst_id}");
                     return;
                 };
+
                 let instrument_id = instrument.id();
                 let price_precision = instrument.price_precision();
                 let size_precision = instrument.size_precision();
@@ -1068,15 +1080,19 @@ impl OKXDataClient {
                 for okx_inst in okx_instruments {
                     let inst_key = okx_inst.inst_id;
                     let cached = instruments_by_symbol.get_cloned(&inst_key);
+
                     let (margin_init, margin_maint) =
                         cached.as_ref().map_or((None, None), |instrument| {
                             extract_fees_from_cached_instrument(instrument)
                         });
+
                     let status_action = okx_status_to_market_action(okx_inst.state);
                     let is_live = matches!(okx_inst.state, OKXInstrumentStatus::Live);
+
                     match parse_instrument_any(&okx_inst, margin_init, margin_maint, ts_init) {
                         Ok(Some(inst_any)) => {
                             let instrument_id = inst_any.id();
+
                             if definition_in_scope(config, &okx_inst, &inst_any) {
                                 apply_instrument_definitions(
                                     std::slice::from_ref(&inst_any),
@@ -1191,7 +1207,6 @@ impl OKXDataClient {
                 funding_cache.clear();
 
                 book_sync.reset_sequences(book_channels, book_channel_scope);
-
                 if !snapshot_timeout.is_zero() {
                     let pending_count = book_sync.seed_pending_snapshots(
                         book_channels,
@@ -1327,6 +1342,7 @@ impl OKXDataClient {
                 .start_generation()
                 .context("failed to start OKX data task generation")?;
         }
+
         self.transports_started = true;
 
         let all_instruments = fetch_configured_instruments(&self.http_client, &self.config).await?;
@@ -1513,7 +1529,6 @@ impl OKXDataClient {
     /// disconnect, failed connect, stop, and dispose.
     fn register_instrument_refresh(&self) -> anyhow::Result<()> {
         let minutes = self.config.update_instruments_interval_mins;
-
         if minutes == 0 {
             log::debug!("Instrument refresh disabled (update_instruments_interval_mins=0)");
             return Ok(());
@@ -1579,6 +1594,7 @@ impl OKXDataClient {
 
             log::debug!("Instrument refresh task cancelled");
         })?;
+
         Ok(())
     }
 
@@ -1621,7 +1637,7 @@ impl OKXDataClient {
         self.option_greeks_subs
             .store(AHashMap::<InstrumentId, AHashSet<OKXGreeksType>>::new());
         self.option_summary_family_subs.lock().clear();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         let mut errors = Vec::new();
         if let Err(e) = task_result {
@@ -2071,6 +2087,7 @@ impl DataClient for OKXDataClient {
 
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
+
         let setup_guard = TaskGroupGuard::new(&[&self.tasks], move || {
             if let Some(ws) = ws_public {
                 ws.begin_shutdown();
@@ -2087,10 +2104,11 @@ impl DataClient for OKXDataClient {
                     "OKX data startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
@@ -2130,7 +2148,7 @@ impl DataClient for OKXDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -2141,7 +2159,6 @@ impl DataClient for OKXDataClient {
         for inst_type in &self.config.instrument_types {
             let ws = self.public_ws()?.clone();
             let inst_type = *inst_type;
-
             self.spawn_ws(
                 async move {
                     ws.subscribe_instruments(inst_type)
@@ -2152,6 +2169,7 @@ impl DataClient for OKXDataClient {
                 "subscribe_instruments",
             );
         }
+
         Ok(())
     }
 
@@ -2330,6 +2348,8 @@ impl DataClient for OKXDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {
@@ -2389,9 +2409,9 @@ impl DataClient for OKXDataClient {
                             // Roll back the refcount so a retry can re-arm the subscribe;
                             // otherwise the family wedges and Greeks stay dark.
                             let mut subs = family_subs.lock();
-
                             if let Some(count) = subs.get_mut(&family) {
                                 *count = count.saturating_sub(1);
+
                                 if *count == 0 {
                                     subs.remove(&family);
                                 }
@@ -2513,7 +2533,8 @@ impl DataClient for OKXDataClient {
             let ws = self.public_ws()?.clone();
             self.spawn_ws(
                 async move {
-                    ws.unsubscribe_trades(instrument_id, false) // TODO: Aggregated trades?
+                    // Match the public trades channel selected on subscribe
+                    ws.unsubscribe_trades(instrument_id, false)
                         .await
                         .context("trades unsubscribe")
                 },
@@ -2556,6 +2577,7 @@ impl DataClient for OKXDataClient {
                 self.index_ticker_map.rcu(|m| {
                     if let Some(set) = m.get_mut(&base_pair) {
                         set.remove(&symbol);
+
                         if set.is_empty() {
                             m.remove(&base_pair);
                         }
@@ -2578,6 +2600,8 @@ impl DataClient for OKXDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {
@@ -2616,9 +2640,9 @@ impl DataClient for OKXDataClient {
 
             let should_unsubscribe = {
                 let mut family_subs = self.option_summary_family_subs.lock();
-
                 if let Some(count) = family_subs.get_mut(&family) {
                     *count = count.saturating_sub(1);
+
                     if *count == 0 {
                         family_subs.remove(&family);
                         true
@@ -2854,7 +2878,6 @@ impl DataClient for OKXDataClient {
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-
             let instrument = match http
                 .fetch_instrument(instrument_id)
                 .await
@@ -2876,34 +2899,33 @@ impl DataClient for OKXDataClient {
                 }
             };
 
-            let inst_id = instrument.id();
-            let symbol = inst_id.symbol.as_str();
-
-            if instrument.is_spread() && !load_spreads {
-                log::error!("Instrument {instrument_id} is a spread but load_spreads is false");
-                return;
-            }
-
-            if !instrument.is_spread() {
-                let inst_type = okx_instrument_type_from_symbol(symbol);
-                if !instrument_types.contains(&inst_type) {
-                    log::error!(
-                        "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
-                    );
-                    return;
-                }
-            }
-
-            if !contract_filter_with_config_types(contract_types.as_ref(), &instrument) {
-                log::error!(
-                    "Instrument {instrument_id} filtered out by contract_types config"
-                );
-                return;
-            }
+            let rejection = instrument_filter_rejection(
+                instrument_id,
+                &instrument,
+                &instrument_types,
+                contract_types.as_ref(),
+                load_spreads,
+            );
 
             let _update_guard = update_lock.lock();
 
             if cancel.is_cancelled() {
+                return;
+            }
+
+            if let Some(reason) = rejection {
+                log::error!("{reason}");
+
+                let event = DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason,
+                    response: None,
+                });
+
+                if let Err(e) = sender.send(event) {
+                    log::error!("Failed to send instrument request failure: {e}");
+                }
+
                 return;
             }
 
@@ -3166,6 +3188,7 @@ impl DataClient for OKXDataClient {
                     None
                 }
             };
+
             let response =
                 DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
                     request_id,
@@ -3183,6 +3206,37 @@ impl DataClient for OKXDataClient {
 
         Ok(())
     }
+}
+
+fn instrument_filter_rejection(
+    instrument_id: InstrumentId,
+    instrument: &InstrumentAny,
+    instrument_types: &[OKXInstrumentType],
+    contract_types: Option<&Vec<OKXContractType>>,
+    load_spreads: bool,
+) -> Option<String> {
+    if instrument.is_spread() {
+        if !load_spreads {
+            return Some(format!(
+                "Instrument {instrument_id} is a spread but load_spreads is false"
+            ));
+        }
+    } else {
+        let inst_type = okx_instrument_type_from_symbol(instrument.id().symbol.as_str());
+        if !instrument_types.contains(&inst_type) {
+            return Some(format!(
+                "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
+            ));
+        }
+    }
+
+    if !contract_filter_with_config_types(contract_types, instrument) {
+        return Some(format!(
+            "Instrument {instrument_id} filtered out by contract_types config"
+        ));
+    }
+
+    None
 }
 
 /// Resolves the set of [`OKXGreeksType`] conventions for an option greeks subscription.
@@ -3473,6 +3527,7 @@ mod tests {
     fn dispatch_parsed_data_emits_instrument_status() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
+
         let status = InstrumentStatus::new(
             InstrumentId::from("USDG-SGD.OKX"),
             MarketStatusAction::Trading,
@@ -3495,6 +3550,7 @@ mod tests {
             DataEvent::Data(Data::InstrumentStatus(received)) => assert_eq!(received, status),
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(instruments_by_symbol.load().is_empty());
     }
 
@@ -3881,9 +3937,11 @@ mod tests {
         let snapshot = rpi_book_message("ws_books_rpi_snapshot.json");
         let update = rpi_book_message("ws_books_rpi_update.json");
         let mut gap = rpi_book_message("ws_books_rpi_update.json");
+
         let OKXWsMessage::RpiBookData { data, .. } = &mut gap else {
             unreachable!()
         };
+
         data[0].prev_seq_id -= 1;
 
         let mut handle = |message| {
@@ -3926,9 +3984,11 @@ mod tests {
         ));
 
         let mut recovered_snapshot = rpi_book_message("ws_books_rpi_snapshot.json");
+
         let OKXWsMessage::RpiBookData { data, .. } = &mut recovered_snapshot else {
             unreachable!()
         };
+
         data[0].seq_id = 2_000;
         handle(rpi_book_message("ws_books_rpi_snapshot.json"));
         assert!(matches!(receiver.try_recv(), Ok(DataEvent::Data(_))));
@@ -4004,9 +4064,11 @@ mod tests {
 
     fn rpi_book_message(filename: &str) -> OKXWsMessage {
         let frame: OKXWsFrame = serde_json::from_str(&load_test_json(filename)).unwrap();
+
         let OKXWsFrame::RpiBookData { arg, action, data } = frame else {
             panic!("expected RPI book data");
         };
+
         OKXWsMessage::RpiBookData { arg, action, data }
     }
 
@@ -4159,6 +4221,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
 
         let symbol = Ustr::from("BTC-USDT-SWAP");
@@ -4290,6 +4353,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(
             receiver.try_recv().is_err(),
             "unchanged definition must not be republished"
@@ -4350,6 +4414,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
 
         let cached = instruments_by_symbol
@@ -4388,6 +4453,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(
             receiver.try_recv().is_err(),
             "invalid definition must not publish an instrument event"
@@ -4479,6 +4545,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(
             receiver.try_recv().is_err(),
             "a definition excluded by the contract type filter must not publish"
@@ -4507,6 +4574,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::Instrument(...)), was {other:?}"),
         }
+
         assert!(matches!(
             receiver.try_recv(),
             Ok(DataEvent::Data(Data::InstrumentStatus(_)))
@@ -4547,6 +4615,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(
             receiver.try_recv().is_err(),
             "a definition outside the configured families must not publish"
@@ -4569,6 +4638,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::Instrument(...)), was {other:?}"),
         }
+
         assert!(matches!(
             receiver.try_recv(),
             Ok(DataEvent::Data(Data::InstrumentStatus(_)))
@@ -4648,6 +4718,7 @@ mod tests {
             rpi_min_px_band: None,
             trade_quote_ccy_list: Vec::new(),
         };
+
         let instrument = crate::common::parse::parse_event_contract_instrument(
             &okx_inst,
             None,
@@ -4676,6 +4747,7 @@ mod tests {
             ))),
             ..RefreshServerState::default()
         };
+
         let addr = start_refresh_server(state).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::builder()
@@ -4722,6 +4794,7 @@ mod tests {
             }
             other => panic!("Expected DataEvent::Data(Data::InstrumentStatus(...)), was {other:?}"),
         }
+
         assert!(
             receiver.try_recv().is_err(),
             "a definition identical to the REST fetch must not be republished"
@@ -4834,6 +4907,7 @@ mod tests {
                                         == Some(family.as_str())
                                 });
                             }
+
                             (axum::http::StatusCode::OK, Json(payload))
                         }
                     }),
@@ -4975,6 +5049,7 @@ mod tests {
         while let Ok(DataEvent::Data(Data::Instrument(instrument))) = receiver.try_recv() {
             events.push(*instrument);
         }
+
         events
     }
 
@@ -5030,6 +5105,7 @@ mod tests {
             let mut payload = state.instruments_payload.lock().await;
             payload["data"][0]["tickSz"] = json!("0.5");
         }
+
         let summary = reconcile_instruments(
             &http,
             &config,
@@ -5059,6 +5135,7 @@ mod tests {
                 .expect("data array")
                 .push(new_instrument);
         }
+
         let summary = reconcile_instruments(
             &http,
             &config,
@@ -5085,6 +5162,7 @@ mod tests {
                 .expect("data array")
                 .remove(0);
         }
+
         let summary = reconcile_instruments(
             &http,
             &config,
@@ -5118,6 +5196,7 @@ mod tests {
             fail_instruments: true,
             ..spot_refresh_state()
         };
+
         let addr = start_refresh_server(state).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
@@ -5153,6 +5232,7 @@ mod tests {
             ))),
             ..RefreshServerState::default()
         };
+
         let addr = start_refresh_server(state.clone()).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::builder()
@@ -5211,6 +5291,7 @@ mod tests {
             ))),
             ..RefreshServerState::default()
         };
+
         let addr = start_refresh_server(state).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::builder()
@@ -5257,6 +5338,7 @@ mod tests {
             ))),
             ..RefreshServerState::default()
         };
+
         let addr = start_refresh_server(state.clone()).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::builder().load_spreads(true).build();
@@ -5359,10 +5441,12 @@ mod tests {
         #[case] published: bool,
     ) {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = RefreshServerState {
             gate_instruments: Some(gate.clone()),
             ..spot_refresh_state()
         };
+
         let addr = start_refresh_server(state.clone()).await;
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
@@ -5408,6 +5492,7 @@ mod tests {
         };
 
         let deadline = Instant::now() + Duration::from_secs(5);
+
         while state.instrument_queries.lock().await.len() < 2 {
             assert!(Instant::now() < deadline, "refresh fetch not in flight");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5420,6 +5505,7 @@ mod tests {
         let v2 = parse_instrument_any(&v2, None, None, get_atomic_clock_realtime().get_time_ns())
             .expect("parse")
             .expect("instrument");
+
         {
             let _guard = update_lock.lock();
             apply_instrument_definitions(
@@ -5613,6 +5699,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_instrument_request_rejects_definition_and_metadata() {
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(test_payload(
+                "http_get_instruments_spot_usdc.json",
+            ))),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let requested = InstrumentId::from("ETH-USDC.OKX");
+        let unrelated = InstrumentId::from("BTC-USDC.OKX");
+        let request_id = UUID4::new();
+
+        client
+            .request_instrument(RequestInstrument::new(
+                requested,
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("instrument request timed out");
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected instrument request failure, was {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert!(failure.response.is_none());
+        assert!(
+            failure.reason.contains(&format!(
+                "expected instrument {requested}, received {unrelated}"
+            )),
+            "{}",
+            failure.reason
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        for symbol in [requested.symbol.inner(), unrelated.symbol.inner()] {
+            assert!(client.instruments_by_symbol.get_cloned(&symbol).is_none());
+            assert!(client.http_client.get_instrument(&symbol).is_none());
+            assert_eq!(client.http_client.inst_id_code(&symbol), None);
+            assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        }
+
+        let error = client
+            .http_client
+            .request_instrument(requested)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<OKXInstrumentDefinitionError>()
+                .is_some()
+        );
+        assert!(
+            client
+                .http_client
+                .get_instrument(&unrelated.symbol.inner())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn late_http_lookup_returns_the_newer_definition() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
 
@@ -5698,13 +5869,16 @@ mod tests {
     #[tokio::test]
     async fn reset_prevents_in_flight_request_from_publishing() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = RefreshServerState {
             gate_instruments: Some(Arc::clone(&gate)),
             ..spot_refresh_state()
         };
+
         let addr = start_refresh_server(state.clone()).await;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -5714,7 +5888,9 @@ mod tests {
             retry_delay_max_ms: 1,
             ..OKXDataClientConfig::default()
         };
+
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
+
         let request = RequestInstruments::new(
             None,
             None,
@@ -5829,6 +6005,7 @@ mod tests {
         let addr = start_refresh_server(state).await;
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -5843,8 +6020,8 @@ mod tests {
             update_instruments_interval_mins: 60,
             ..OKXDataClientConfig::default()
         };
-        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
+        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
         for cycle in 1..=2 {
             client.connect().await.expect("connect");
             assert_eq!(
@@ -5871,6 +6048,7 @@ mod tests {
         let addr = start_refresh_server(state).await;
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -5885,6 +6063,7 @@ mod tests {
             update_instruments_interval_mins: 60,
             ..OKXDataClientConfig::default()
         };
+
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
         client.connect().await.expect("initial connect");
@@ -5902,6 +6081,7 @@ mod tests {
         let addr = start_refresh_server(state.clone()).await;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -5916,6 +6096,7 @@ mod tests {
             update_instruments_interval_mins: 60,
             ..OKXDataClientConfig::default()
         };
+
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
         client.connect().await.expect("first connect");
@@ -5937,6 +6118,7 @@ mod tests {
             let mut payload = state.instruments_payload.lock().await;
             payload["data"][0]["tickSz"] = json!("0.5");
         }
+
         client.connect().await.expect("third connect");
         let events = instrument_events(&mut receiver);
         assert_eq!(
@@ -5954,6 +6136,7 @@ mod tests {
         let addr = start_refresh_server(state).await;
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -5968,6 +6151,7 @@ mod tests {
             update_instruments_interval_mins: 60,
             ..OKXDataClientConfig::default()
         };
+
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
         client.connect().await.expect("connect");
@@ -5986,6 +6170,7 @@ mod tests {
         let addr = start_refresh_server(spot_refresh_state()).await;
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
+
         let config = OKXDataClientConfig {
             instrument_types: vec![OKXInstrumentType::Spot],
             base_url_http: Some(format!("http://{addr}")),
@@ -6000,6 +6185,7 @@ mod tests {
             update_instruments_interval_mins: 0,
             ..OKXDataClientConfig::default()
         };
+
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
         client.connect().await.expect("connect");

@@ -77,7 +77,7 @@ use crate::{
         parse::{extract_raw_symbol, parse_decimal},
     },
     config::DydxDataClientConfig,
-    http::client::DydxHttpClient,
+    http::client::{DydxHttpClient, bar_type_to_resolution},
     websocket::{
         client::{DYDX_WS_TOPIC_DELIMITER, DydxWebSocketClient, candle_ids_from_topics},
         enums::{DydxWsChannel, DydxWsOutputMessage},
@@ -102,7 +102,7 @@ pub struct DydxDataClient {
     config: DydxDataClientConfig,
     http_client: DydxHttpClient,
     ws_client: DydxWebSocketClient,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
     shutdown_errors: Vec<String>,
@@ -157,7 +157,7 @@ impl DydxDataClient {
             config,
             http_client,
             ws_client,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             session_tasks,
             command_tasks,
             shutdown_errors: Vec::new(),
@@ -196,7 +196,7 @@ impl DydxDataClient {
     /// Returns `true` when the client is connected.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn spawn_ws<F>(&self, fut: F, context: &'static str)
@@ -365,7 +365,7 @@ impl DydxDataClient {
         self.command_tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
         let shutdown_result = self.finish_shutdown().await;
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         shutdown_result
     }
 
@@ -429,7 +429,7 @@ impl DataClient for DydxDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -444,7 +444,7 @@ impl DataClient for DydxDataClient {
 
         self.ws_client.begin_shutdown();
         self.last_quotes.clear();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -532,7 +532,7 @@ impl DataClient for DydxDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
         setup_guard.disarm();
         log::info!("Connected");
 
@@ -546,14 +546,14 @@ impl DataClient for DydxDataClient {
 
         self.last_quotes.clear();
         self.last_instrument_statuses.clear();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         log::info!("Disconnected dYdX data client");
 
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1158,6 +1158,7 @@ impl DataClient for DydxDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        bar_type_to_resolution(&bar_type)?;
 
         let http_client = self.http_client.clone();
         let sender = self.data_sender.clone();
@@ -2541,6 +2542,47 @@ pub(crate) mod tests {
             serde_json::to_value(&book_deltas).unwrap(),
             serde_json::to_value(&expected_deltas).unwrap(),
         );
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles_before_dispatch(#[case] price_type: &str) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let http = DydxHttpClient::new(None, 10, None, DydxNetwork::Testnet, None).unwrap();
+        let ws = DydxWebSocketClient::new_public("ws://127.0.0.1:1".to_string(), None, None);
+        let client_id = ClientId::from("DYDX");
+        let client =
+            DydxDataClient::new(client_id, DydxDataClientConfig::default(), http, ws).unwrap();
+        let bar_type =
+            BarType::from(format!("BTC-USD-PERP.DYDX-1-MINUTE-{price_type}-EXTERNAL").as_str());
+
+        let request = RequestBars::new(
+            bar_type,
+            None,
+            None,
+            None,
+            Some(client_id),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let error = client.request_bars(request).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "dYdX only supports LAST price type, was {:?}",
+                bar_type.spec().price_type
+            )
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[rstest]

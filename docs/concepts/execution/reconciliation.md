@@ -137,7 +137,8 @@ Without the `node` feature, use the same `ExecutionManager` for startup and subs
 Direct engine calls and the default message bus handlers bypass the manager's startup records.
 This can count a fill twice when a cancellation arrives.
 
-- At startup, call `reconcile_execution_mass_status`.
+- At startup, call `try_reconcile_execution_mass_status` and stop startup if it returns an error.
+  `reconcile_execution_mass_status` logs an origin conflict and returns an empty result.
 - Pass streamed reports to `reconcile_execution_report`.
 - Pass order events, including those from polling, to `process_order_event`.
 
@@ -168,12 +169,17 @@ The built-in cache backends attempt to enqueue a resolved origin for persistence
 Enqueue failures are logged without blocking transport. These writes are asynchronous, so enqueue order
 does not guarantee that the origin is durable before the order reaches the client.
 
-At startup, each client's mass status is checked against the cached origins. An order the client reports is
-expected to be bound to that same client.
+At startup, the node compares each client's order and fill reports with cached origins. It looks up
+cached orders by the client order ID and venue order ID in each report.
+The node validates origins before applying reconciliation filters or skipping pending-cancel reports
+for other accounts. A venue order ID collision across accounts can stop startup.
 
 - **Missing origin**: logs an aggregated warning and stays compatible with existing cache data.
-- **Conflicting origin**: logs an aggregated deprecation warning and reconciles for compatibility.
-  A future release rejects the conflict as a startup error.
+- **Conflicting origin**: stops node startup before applying the client's mass status. The error gives
+  the conflict count, the reporting client ID, and sample client order IDs with their cached client IDs.
+
+Check cached order ownership and execution client configuration before you restart. If you renamed
+an execution client, restore the cached client ID shown after `->` in the error.
 
 See the origin rows in [Startup scenarios](reconciliation_startup.md#startup-scenarios).
 
@@ -397,7 +403,7 @@ report is still the quantity target.
 :::
 
 For all live trading options, see the `LiveExecutionEngineConfig`
-[API reference](/docs/python-api-latest/config.html#nautilus_trader.live.LiveExecutionEngineConfig).
+[API reference](/docs/python-api-latest/config.html#nautilus_trader.config.LiveExecutionEngineConfig).
 
 ### Order ownership and tags
 
@@ -426,9 +432,10 @@ fills still follow the [bounded history safety](reconciliation_startup.md#bounde
 Adapters parse reconciliation reports using the instrument, so each instrument a report references must
 already be loaded. Adapters do not fetch missing instruments from the venue during reconciliation.
 
-Instrument scope comes from the adapter's provider config rather than the engine.
-`InstrumentProviderConfig.load_ids` decides which instruments the adapter holds, while
-`reconciliation_instrument_ids` filters reports only after the adapter has produced them.
+`InstrumentProviderConfig.load_ids` controls which instruments the adapter loads.
+The execution manager filters reports by `reconciliation_instrument_ids`. At startup, the node
+also passes the list to execution clients. [Lighter](../../integrations/lighter.md#startup-position-checks)
+applies it during report collection.
 
 Reports for instruments outside an explicit `load_ids` scope are expected and dropped at debug level. Thus, a
 node scoped to one instrument stays quiet about the rest of the venue. An in-scope instrument that does not

@@ -97,6 +97,7 @@ pub(crate) fn parse_l3_snapshot(
     if total_orders == 0 {
         clear.flags |= RecordFlag::F_LAST as u8;
     }
+
     deltas.push(clear);
 
     let bid_iter = snap.bids.iter().map(|o| (o, OrderSide::Buy));
@@ -116,8 +117,10 @@ pub(crate) fn parse_l3_snapshot(
             OrderSide::Sell => a.limit_price.value.cmp(&b.limit_price.value),
             OrderSide::Buy => b.limit_price.value.cmp(&a.limit_price.value),
         };
+
         price_order.then(a.timestamp.cmp(&b.timestamp))
     });
+
     let last_idx = all_orders.len().saturating_sub(1);
 
     for (idx, (order, side)) in all_orders.into_iter().enumerate() {
@@ -146,6 +149,7 @@ pub(crate) fn parse_l3_snapshot(
             ts_event,
             ts_init,
         );
+
         *sequence += 1;
 
         open_orders.insert(
@@ -202,7 +206,6 @@ pub(crate) fn parse_l3_update(
     let bid_events = update.bids.iter().map(|e| (e, OrderSide::Buy));
     let ask_events = update.asks.iter().map(|e| (e, OrderSide::Sell));
     let all_events: Vec<(&KrakenL3OrderEvent, OrderSide)> = bid_events.chain(ask_events).collect();
-
     if all_events.is_empty() {
         return Ok((None, ts_event));
     }
@@ -218,13 +221,16 @@ pub(crate) fn parse_l3_update(
                     .with_context(|| {
                         format!("Failed to construct Price with precision {price_precision}")
                     })?;
+
                 let size = Quantity::from_decimal_dp(event.order_qty.value, size_precision)
                     .with_context(|| {
                         format!("Failed to construct Quantity with precision {size_precision}")
                     })?;
+
                 let timestamp = datetime_to_nanos(event.timestamp, "event.timestamp")?;
 
                 let book_order = BookOrder::new(side, price, size, order_id);
+
                 let delta = OrderBookDelta::new(
                     instrument_id,
                     BookAction::Add,
@@ -265,6 +271,7 @@ pub(crate) fn parse_l3_update(
                                     "Failed to construct new Price with precision {price_precision}"
                                 )
                             })?;
+
                     let new_size = Quantity::from_decimal_dp(event.order_qty.value, size_precision)
                         .with_context(|| {
                             format!(
@@ -282,6 +289,7 @@ pub(crate) fn parse_l3_update(
                         && event.order_qty.value < cached.size
                     {
                         let book_order = BookOrder::new(cached.side, new_price, new_size, order_id);
+
                         let delta = OrderBookDelta::new(
                             instrument_id,
                             BookAction::Update,
@@ -300,6 +308,7 @@ pub(crate) fn parse_l3_update(
                         batch.push(delta);
                     } else {
                         let timestamp = datetime_to_nanos(event.timestamp, "event.timestamp")?;
+
                         let cached_price = Price::from_decimal_dp(cached.price, price_precision)
                             .with_context(|| {
                                 format!(
@@ -307,6 +316,7 @@ pub(crate) fn parse_l3_update(
                                          {price_precision}"
                                 )
                             })?;
+
                         let old_size = Quantity::from_decimal_dp(cached.size, size_precision)
                             .with_context(|| {
                                 format!(
@@ -314,6 +324,7 @@ pub(crate) fn parse_l3_update(
                                          {size_precision}"
                                 )
                             })?;
+
                         let del_order =
                             BookOrder::new(cached.side, cached_price, old_size, order_id);
                         let del_delta = OrderBookDelta::new_checked(
@@ -329,6 +340,7 @@ pub(crate) fn parse_l3_update(
                         batch.push(del_delta);
 
                         let add_order = BookOrder::new(cached.side, new_price, new_size, order_id);
+
                         let add_delta = OrderBookDelta::new(
                             instrument_id,
                             BookAction::Add,
@@ -367,10 +379,12 @@ pub(crate) fn parse_l3_update(
                         .with_context(|| {
                             format!("Failed to construct Price with precision {price_precision}")
                         })?;
+
                     let size = Quantity::from_decimal_dp(cached.size, size_precision)
                         .with_context(|| {
                             format!("Failed to construct Quantity with precision {size_precision}")
                         })?;
+
                     let book_order = BookOrder::new(cached.side, price, size, order_id);
                     let delta = OrderBookDelta::new_checked(
                         instrument_id,
@@ -444,6 +458,7 @@ impl L3DeltaBatch {
                 *latest_index += 1;
             }
         }
+
         self.latest
             .insert(delta.order.order_id, (index, delta.action));
         self.deltas.insert(index, delta);
@@ -492,6 +507,7 @@ fn emit_queued_add(
         .latest
         .get(&order_id)
         .map_or(0, |(latest_index, _)| latest_index + 1);
+
     let first_add = suffix
         .iter()
         .map(|(other_id, _)| match batch.latest.get(other_id) {
@@ -518,6 +534,7 @@ fn emit_queued_add(
             size_precision,
         )?);
     }
+
     batch.push(add);
     for &(other_id, other) in &suffix {
         batch.push(cached_order_delta(
@@ -604,6 +621,7 @@ fn append_depth_prune_deltas(
     } else {
         ask_levels
     };
+
     let bid_keep = if bid_levels.len() > depth_usize {
         retained_price_levels(open_orders, OrderSide::Buy, depth)
     } else {
@@ -627,9 +645,11 @@ fn append_depth_prune_deltas(
         let price = Price::from_decimal_dp(cached.price, price_precision).with_context(|| {
             format!("Failed to construct Price with precision {price_precision}")
         })?;
+
         let size = Quantity::from_decimal_dp(cached.size, size_precision).with_context(|| {
             format!("Failed to construct Quantity with precision {size_precision}")
         })?;
+
         let book_order = BookOrder::new(cached.side, price, size, order_id);
         let delta = OrderBookDelta::new_checked(
             instrument_id,
@@ -1213,6 +1233,7 @@ mod tests {
     impl L3Replay {
         fn new(instrument: InstrumentAny, depth: u32) -> Self {
             let book = OrderBook::new(instrument.id(), BookType::L3_MBO);
+
             Self {
                 instrument,
                 hasher: BookOrderIdHasher::new(),
@@ -1259,9 +1280,11 @@ mod tests {
 
         fn apply(&mut self, deltas: &OrderBookDeltas) {
             let first = deltas.deltas[0].sequence;
+
             for (i, delta) in deltas.deltas.iter().enumerate() {
                 assert_eq!(delta.sequence, first + i as u64, "sequence out of order");
             }
+
             self.book.apply_deltas(deltas).unwrap();
             self.assert_book_matches_cache();
         }
@@ -1325,6 +1348,7 @@ mod tests {
         let add = load_update("ws_l3_update_add_queued_by_timestamp.json");
         let deltas = replay.update(&add);
         assert_eq!(compute_checksum(&replay.open_orders), add.checksum);
+
         let resting = [
             "OFWTEM-GONLD-WJ2ASM",
             "OX3WTW-VLOVV-QVB5YX",
@@ -1332,6 +1356,7 @@ mod tests {
             "O7SRKK-PNOE2-U6FSXT",
             "OQDO2V-BFC5V-TZ3Y44",
         ];
+
         let new = "OJZ4KN-PWGS4-45HCTC";
         assert_eq!(deltas.deltas.len(), 11); // 5 deletes, the add, 5 re-adds
         let level = replay

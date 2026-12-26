@@ -129,7 +129,7 @@ The table below outlines the mappings between Nautilus venues and corresponding 
 | `BITFINEX`         | `bitfinex`, `bitfinex-derivatives`                                                                           |
 | `BITFLYER`         | `bitflyer`                                                                                                   |
 | `BITGET`           | `bitget`, `bitget-futures`                                                                                   |
-| `BITMEX`           | `bitmex` (*historical data only*)                                                                            |
+| `BITMEX`           | [`bitmex`](https://docs.tardis.dev/historical-data-details/bitmex) (*historical data only*)                  |
 | `BITNOMIAL`        | `bitnomial`                                                                                                  |
 | `BITSTAMP`         | `bitstamp`                                                                                                   |
 | `BLOCKCHAIN_COM`   | `blockchain-com`                                                                                             |
@@ -167,9 +167,6 @@ The table below outlines the mappings between Nautilus venues and corresponding 
 Some exchange IDs represent delisted venues retained for historical data. Consult the official
 [historical data details](https://docs.tardis.dev/historical-data-details) for availability and
 delisting status.
-
-Tardis Node [18.2.3](https://github.com/tardis-dev/tardis-node/releases/tag/18.2.3) removes BitMEX
-real-time streaming. Historical BitMEX replay, channels, and normalization remain supported.
 
 ## Environment variables
 
@@ -293,16 +290,16 @@ An example configuration file is available at `crates/adapters/tardis/bin/exampl
   "output_path": null,
   "options": [
     {
-      "exchange": "bitmex",
+      "exchange": "deribit",
       "symbols": [
-        "xbtusd",
-        "ethusd"
+        "btc-perpetual",
+        "eth-perpetual"
       ],
       "data_types": [
         "trade"
       ],
-      "from": "2019-10-01",
-      "to": "2019-10-02"
+      "from": "2020-04-01",
+      "to": "2020-04-02"
     }
   ]
 }
@@ -753,10 +750,10 @@ from nautilus_trader.adapters.tardis import TardisHttpClient
 async def run():
     http_client = TardisHttpClient()
 
-    instrument = await http_client.instruments("bitmex", symbol="xbtusd")
+    instrument = await http_client.instruments("deribit", symbol="BTC-PERPETUAL")
     print(f"Received: {instrument}")
 
-    instruments = await http_client.instruments("bitmex")
+    instruments = await http_client.instruments("deribit")
     print(f"Received: {len(instruments)} instruments")
 
 
@@ -782,15 +779,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Tardis instrument definitions
     let info = client
-        .instruments_info(TardisExchange::Bitmex, Some("XBTUSD"), None)
+        .instruments_info(TardisExchange::Deribit, Some("BTC-PERPETUAL"), None)
         .await?;
     println!("Received: {info:?}");
 
     // Nautilus instrument definitions
     let instruments = client
         .instruments(
-            TardisExchange::Bitmex,
-            Some("XBTUSD"),
+            TardisExchange::Deribit,
+            Some("BTC-PERPETUAL"),
             None,
             None,
             None,
@@ -831,9 +828,8 @@ One list must be non-empty. If both are set, `options` selects historical replay
 options determine the upstream exchanges, symbols, and data types. Nautilus subscription commands
 do not add or remove data from the Tardis Machine WebSocket.
 
-When `options` is empty, a BitMEX entry in `stream_options` fails before any network request.
-Use historical `options` for BitMEX replay. An unsupported-exchange close from Tardis Machine
-terminates the live stream without reconnecting.
+If Tardis Machine closes the stream because an exchange does not support real-time streaming,
+the data client stops reconnecting.
 
 The data client adds `derivative_ticker` to every configured request so it can publish funding
 rates, mark prices, and index prices when their values change. It also supports the other outputs in

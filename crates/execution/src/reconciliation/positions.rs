@@ -97,35 +97,39 @@ fn process_mass_status_for_reconciliation_inner(
 
     let position_reports = mass_status.position_reports();
 
-    let venue_position = match position_reports.get(&instrument_id).and_then(|r| r.first()) {
-        Some(report) if report.avg_px_open.is_some() => position_report_to_snapshot(report),
-        _ => {
-            // Preserve real history when the report cannot price synthetic recovery
-            return Ok(extract_instrument_reports(mass_status, instrument_id));
-        }
+    let venue_position = position_reports
+        .get(&instrument_id)
+        .and_then(|reports| reports.first())
+        .and_then(position_report_to_snapshot);
+    let (mut reports, mut snapshots) =
+        extract_instrument_reports(mass_status, instrument_id, venue_position.is_some());
+
+    // Preserve real history when the report cannot price synthetic recovery
+    let Some(venue_position) = venue_position else {
+        return Ok(reports);
     };
 
-    let extracted =
-        extract_fills_for_instrument(mass_status, instrument_id, divides_notional_by_price);
-    let fill_snapshots = extracted.snapshots;
-    let mut order_map = extracted.orders;
-    let mut fill_map = extracted.fills;
-    let mut order_only_ids = IndexSet::new();
-    let mut order_only_fill_keys = IndexSet::new();
-    let mut lifecycle_replacements = IndexMap::new();
+    if snapshots.is_empty() {
+        return Ok(reports);
+    }
 
-    if fill_snapshots.is_empty() {
-        return Ok(ReconciliationResult {
-            orders: order_map,
-            fills: fill_map,
-            order_only_ids,
-            order_only_fill_keys,
-            lifecycle_replacements,
+    if divides_notional_by_price {
+        // Startup queues reported orders first and then orphan fills, retaining ties by queue order
+        snapshots.sort_by_key(|fill| {
+            (
+                fill.ts_event,
+                reports
+                    .orders
+                    .get_index_of(&fill.venue_order_id)
+                    .unwrap_or(usize::MAX),
+            )
         });
+    } else {
+        snapshots.sort_by_key(|fill| fill.ts_event);
     }
 
     let mut result = adjust_fills_for_partial_window(
-        &fill_snapshots,
+        &snapshots,
         &venue_position,
         tol,
         divides_notional_by_price,
@@ -160,54 +164,36 @@ fn process_mass_status_for_reconciliation_inner(
         FillAdjustmentResult::AddSyntheticOpening { synthetic_fill, .. }
             if generate_synthetic_reports =>
         {
-            let venue_order_id = create_synthetic_venue_order_id(&synthetic_fill, instrument_id);
+            let (order, fill) = create_synthetic_reports(&synthetic_fill, account_id, instrument)?;
+            let venue_order_id = order.venue_order_id;
 
-            let order = create_synthetic_order_report(
-                &synthetic_fill,
-                account_id,
-                instrument_id,
-                instrument,
-                venue_order_id,
-            )?;
-            let fill = create_synthetic_fill_report(
-                &synthetic_fill,
-                account_id,
-                instrument_id,
-                instrument,
-                venue_order_id,
-            )?;
-
-            order_map.insert(venue_order_id, order);
-            fill_map.entry(venue_order_id).or_default().insert(0, fill);
+            reports.orders.insert(venue_order_id, order);
+            reports
+                .fills
+                .entry(venue_order_id)
+                .or_default()
+                .insert(0, fill);
         }
 
         FillAdjustmentResult::ReplaceCurrentLifecycle { synthetic_fill }
             if generate_synthetic_reports =>
         {
-            let venue_order_id = create_synthetic_venue_order_id(&synthetic_fill, instrument_id);
-
-            let order = create_synthetic_order_report(
-                &synthetic_fill,
-                account_id,
-                instrument_id,
-                instrument,
-                venue_order_id,
-            )?;
-            let fill = create_synthetic_fill_report(
-                &synthetic_fill,
-                account_id,
-                instrument_id,
-                instrument,
-                venue_order_id,
-            )?;
+            let (order, fill) = create_synthetic_reports(&synthetic_fill, account_id, instrument)?;
+            let venue_order_id = order.venue_order_id;
 
             // Preserve reported orders for replay deduplication, their prior fills
             // must not add exposure on top of the synthetic fill.
-            order_only_ids.extend(order_map.keys().copied());
-            fill_map.retain(|id, _| order_only_ids.contains(id));
-            lifecycle_replacements.insert(instrument_id, venue_order_id);
-            order_map.insert(venue_order_id, order);
-            fill_map.insert(venue_order_id, vec![fill]);
+            reports
+                .order_only_ids
+                .extend(reports.orders.keys().copied());
+            reports
+                .fills
+                .retain(|id, _| reports.order_only_ids.contains(id));
+            reports
+                .lifecycle_replacements
+                .insert(instrument_id, venue_order_id);
+            reports.orders.insert(venue_order_id, order);
+            reports.fills.insert(venue_order_id, vec![fill]);
         }
 
         FillAdjustmentResult::FilterToCurrentLifecycle {
@@ -216,14 +202,15 @@ fn process_mass_status_for_reconciliation_inner(
         } => {
             // Drop orders filled entirely before the current lifecycle. A spanning order keeps
             // its earlier fills as order-only: they settle its filled quantity, not the position
-            fill_map.retain(|_, fills| {
+            reports.fills.retain(|_, fills| {
                 if !fills
                     .iter()
                     .any(|f| f.ts_event.as_u64() > last_zero_crossing_ts)
                 {
                     return false;
                 }
-                order_only_fill_keys.extend(
+
+                reports.order_only_fill_keys.extend(
                     fills
                         .iter()
                         .filter(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
@@ -233,8 +220,8 @@ fn process_mass_status_for_reconciliation_inner(
             });
 
             // Keep only orders that have fills or are still working
-            order_map.retain(|id, order| {
-                fill_map.contains_key(id)
+            reports.orders.retain(|id, order| {
+                reports.fills.contains_key(id)
                     || !matches!(
                         order.order_status,
                         OrderStatus::Denied
@@ -250,13 +237,7 @@ fn process_mass_status_for_reconciliation_inner(
         | FillAdjustmentResult::ReplaceCurrentLifecycle { .. } => {}
     }
 
-    Ok(ReconciliationResult {
-        orders: order_map,
-        fills: fill_map,
-        order_only_ids,
-        order_only_fill_keys,
-        lifecycle_replacements,
-    })
+    Ok(reports)
 }
 
 /// Adjust fills for partial reconciliation window to handle incomplete position lifecycles.
@@ -280,28 +261,14 @@ pub(super) fn adjust_fills_for_partial_window(
         return FillAdjustmentResult::NoAdjustment;
     }
 
-    let zero_crossings = detect_zero_crossings(fills);
-
-    // Focus on the current lifecycle after the last zero-crossing
-    if let Some(&last_zero_crossing_ts) = zero_crossings.last() {
-        // Find the last zero-crossing that lands on FLAT (qty==0)
-        // This separates lifecycles; flips within a lifecycle don't count
-        let mut last_flat_crossing = None;
-        let mut running_qty = Decimal::ZERO;
-        for (index, fill) in fills.iter().enumerate() {
-            let prev_qty = running_qty;
-            running_qty += Decimal::from(fill.direction()) * fill.qty;
-            if prev_qty != Decimal::ZERO && running_qty == Decimal::ZERO {
-                last_flat_crossing = Some(index);
-            }
-        }
-
-        let lifecycle_boundary_ts =
-            last_flat_crossing.map_or(last_zero_crossing_ts, |index| fills[index].ts_event);
+    // Prefer the last flat close. Only use the last flip if the position never went flat
+    let boundary = detect_zero_crossings(fills).max_by_key(|(_, qty)| qty.is_zero());
+    if let Some((index, qty)) = boundary {
+        let lifecycle_boundary_ts = fills[index].ts_event;
 
         // A timestamp cutoff would drop a reopening fill tied with a flat close
         if divides_notional_by_price
-            && let Some(index) = last_flat_crossing
+            && qty.is_zero()
             && fills
                 .get(index + 1)
                 .is_some_and(|fill| fill.ts_event == lifecycle_boundary_ts)
@@ -684,61 +651,41 @@ pub fn bound_inverse_reconciliation_price(
     (px > Decimal::ZERO && min_px.is_none_or(|min| px >= min)).then_some(px)
 }
 
-/// Create a synthetic `OrderStatusReport` from a `FillSnapshot`.
-///
-/// Populates `avg_px` from the fill's price so downstream reconciliation paths
-/// (e.g. [`crate::reconciliation::orders::create_inferred_fill`]) can resolve a
-/// fill price without falling back to the "no `avg_px`, report price, or order price" warning.
-///
-/// # Errors
-///
-/// Returns an error if the fill quantity cannot be converted to f64.
-pub(super) fn create_synthetic_order_report(
+pub(super) fn create_synthetic_reports(
     fill: &FillSnapshot,
     account_id: AccountId,
-    instrument_id: InstrumentId,
     instrument: &InstrumentAny,
-    venue_order_id: VenueOrderId,
-) -> anyhow::Result<OrderStatusReport> {
-    let order_qty = Quantity::from_decimal_dp(fill.qty, instrument.size_precision())?;
+) -> anyhow::Result<(OrderStatusReport, FillReport)> {
+    let instrument_id = instrument.id();
+    let venue_order_id = create_synthetic_venue_order_id(fill, instrument_id);
+    let qty = Quantity::from_decimal_dp(fill.qty, instrument.size_precision())?;
+    let ts_event = UnixNanos::from(fill.ts_event);
 
-    let mut report = OrderStatusReport::new(
+    let mut order = OrderStatusReport::new(
         account_id,
         instrument_id,
-        None, // client_order_id
+        None,
         venue_order_id,
         fill.side.into(),
         OrderType::Market,
         TimeInForce::Gtc,
         OrderStatus::Filled,
-        order_qty,
-        order_qty, // filled_qty = order_qty (fully filled)
-        UnixNanos::from(fill.ts_event),
-        UnixNanos::from(fill.ts_event),
-        UnixNanos::from(fill.ts_event),
-        None, // report_id
+        qty,
+        qty,
+        ts_event,
+        ts_event,
+        ts_event,
+        None,
     );
-    report.avg_px = Some(cap_price_at_instrument_max(fill.px, instrument));
-    Ok(report)
-}
 
-/// Create a synthetic `FillReport` from a `FillSnapshot`.
-///
-/// # Errors
-///
-/// Returns an error if the fill quantity or price cannot be converted.
-pub(super) fn create_synthetic_fill_report(
-    fill: &FillSnapshot,
-    account_id: AccountId,
-    instrument_id: InstrumentId,
-    instrument: &InstrumentAny,
-    venue_order_id: VenueOrderId,
-) -> anyhow::Result<FillReport> {
+    // Inferred fills need the average when the synthetic market order has no limit price
+    let avg_px = cap_price_at_instrument_max(fill.px, instrument);
+    order.avg_px = Some(avg_px);
     let trade_id = create_synthetic_trade_id(fill);
-    let qty = Quantity::from_decimal_dp(fill.qty, instrument.size_precision())?;
-    let px = reconciliation_price(cap_price_at_instrument_max(fill.px, instrument), instrument)?;
+    let px = reconciliation_price(avg_px, instrument)?;
+    let commission = Money::zero(instrument.quote_currency());
 
-    Ok(FillReport::new(
+    let fill_report = FillReport::new(
         account_id,
         instrument_id,
         venue_order_id,
@@ -746,25 +693,26 @@ pub(super) fn create_synthetic_fill_report(
         fill.side,
         qty,
         px,
-        Money::zero(instrument.quote_currency()),
+        commission,
         LiquiditySide::NoLiquiditySide,
-        None, // client_order_id
-        None, // venue_position_id
-        fill.ts_event.into(),
-        fill.ts_event.into(),
-        None, // report_id
-    ))
+        None,
+        None,
+        ts_event,
+        ts_event,
+        None,
+    );
+
+    Ok((order, fill_report))
 }
 
-/// Convert a position status report to a venue position snapshot.
-fn position_report_to_snapshot(report: &PositionStatusReport) -> VenuePositionSnapshot {
-    VenuePositionSnapshot {
+fn position_report_to_snapshot(report: &PositionStatusReport) -> Option<VenuePositionSnapshot> {
+    Some(VenuePositionSnapshot {
         side: report.position_side,
         qty: report.quantity.into(),
-        avg_px: report.avg_px_open.unwrap_or(Decimal::ZERO),
+        avg_px: report.avg_px_open?,
         avg_px_reconciliation: report.avg_px_open_reconciliation,
         avg_px_precision: report.avg_px_open_precision,
-    }
+    })
 }
 
 /// Map a position side to the order side that would open it.
@@ -782,135 +730,91 @@ fn position_to_order_side(side: PositionSide) -> OrderSide {
     }
 }
 
-/// Extract orders and fills for a specific instrument from mass status.
 fn extract_instrument_reports(
     mass_status: &ExecutionMassStatus,
     instrument_id: InstrumentId,
-) -> ReconciliationResult {
-    let mut orders = IndexMap::new();
-    let mut fills = IndexMap::new();
+    build_snapshots: bool,
+) -> (ReconciliationResult, Vec<FillSnapshot>) {
+    let orders = mass_status.order_reports();
 
-    for (id, order) in mass_status.order_reports() {
-        if order.instrument_id == instrument_id {
-            orders.insert(id, order);
+    let recovers_pending_cancel_fills = build_snapshots
+        && orders.values().any(|order| {
+            order.instrument_id == instrument_id
+                && order.account_id == mass_status.account_id
+                && order.order_status == OrderStatus::PendingCancel
+        });
+
+    let fills = extract_instrument_fills(mass_status, instrument_id, recovers_pending_cancel_fills);
+
+    let mut snapshots = Vec::new();
+
+    if build_snapshots {
+        for (&venue_order_id, fill_reports) in &fills {
+            let side = orders
+                .get(&venue_order_id)
+                .and_then(|order| order.order_side);
+
+            for fill in fill_reports {
+                let snapshot = FillSnapshot::new(
+                    venue_order_id,
+                    side.unwrap_or(fill.order_side),
+                    fill.last_qty.into(),
+                    fill.last_px.into(),
+                    fill.ts_event.as_u64(),
+                );
+
+                snapshots.push(snapshot);
+            }
         }
     }
 
-    for (id, fill_list) in mass_status.fill_reports() {
-        let filtered: Vec<_> = fill_list
-            .iter()
-            .filter(|f| {
-                if f.instrument_id != instrument_id {
-                    return false;
-                }
+    let orders = orders
+        .into_iter()
+        .filter(|(_, order)| order.instrument_id == instrument_id)
+        .collect();
 
-                if f.last_qty.is_zero() {
-                    log::warn!("Skipping zero-quantity fill report: {f}");
-                    return false;
-                }
-
-                true
-            })
-            .cloned()
-            .collect();
-
-        if !filtered.is_empty() {
-            fills.insert(id, filtered);
-        }
-    }
-
-    ReconciliationResult {
+    let reports = ReconciliationResult {
         orders,
         fills,
         order_only_ids: IndexSet::new(),
         order_only_fill_keys: IndexSet::new(),
         lifecycle_replacements: IndexMap::new(),
-    }
+    };
+
+    (reports, snapshots)
 }
 
-/// Extracted fills and reports for an instrument.
-struct ExtractedFills {
-    snapshots: Vec<FillSnapshot>,
-    orders: IndexMap<VenueOrderId, OrderStatusReport>,
-    fills: IndexMap<VenueOrderId, Vec<FillReport>>,
-}
-
-/// Extract fills for an instrument and convert to snapshots.
-fn extract_fills_for_instrument(
+fn extract_instrument_fills(
     mass_status: &ExecutionMassStatus,
     instrument_id: InstrumentId,
-    divides_notional_by_price: bool,
-) -> ExtractedFills {
-    let mut snapshots = Vec::new();
-    let mut order_map = IndexMap::new();
-    let mut fill_map = IndexMap::new();
+    recovers_pending_cancel_fills: bool,
+) -> IndexMap<VenueOrderId, Vec<FillReport>> {
+    let mut fills = IndexMap::new();
 
-    // Seed order_map
-    for (id, order) in mass_status.order_reports() {
-        if order.instrument_id == instrument_id {
-            order_map.insert(id, order);
-        }
-    }
-
-    let recovers_pending_cancel_fills = order_map.values().any(|order| {
-        order.account_id == mass_status.account_id
-            && order.order_status == OrderStatus::PendingCancel
-    });
-
-    // Extract fills
-    for (venue_order_id, fill_reports) in mass_status.fill_reports() {
-        for fill in fill_reports {
-            if fill.instrument_id == instrument_id {
-                if recovers_pending_cancel_fills && fill.account_id != mass_status.account_id {
-                    continue;
-                }
-
-                if fill.last_qty.is_zero() {
-                    log::warn!("Skipping zero-quantity fill report: {fill}");
-                    continue;
-                }
-
-                let side = mass_status
-                    .order_reports()
-                    .get(&venue_order_id)
-                    .and_then(|order| order.order_side)
-                    .unwrap_or(fill.order_side);
-
-                snapshots.push(FillSnapshot::new(
-                    venue_order_id,
-                    side,
-                    fill.last_qty.into(),
-                    fill.last_px.into(),
-                    fill.ts_event.as_u64(),
-                ));
-
-                fill_map
-                    .entry(venue_order_id)
-                    .or_insert_with(Vec::new)
-                    .push(fill);
+    for (id, mut reports) in mass_status.fill_reports() {
+        reports.retain(|fill| {
+            if fill.instrument_id != instrument_id {
+                return false;
             }
+
+            if recovers_pending_cancel_fills && fill.account_id != mass_status.account_id {
+                return false;
+            }
+
+            if fill.last_qty.is_zero() {
+                log::warn!("Skipping zero-quantity fill report: {fill}");
+                return false;
+            }
+
+            true
+        });
+
+        if !reports.is_empty() {
+            fills.insert(id, reports);
         }
     }
 
-    if divides_notional_by_price {
-        // Startup queues reported orders first and then orphan fills, retaining ties by queue order
-        snapshots.sort_by_key(|fill| {
-            (
-                fill.ts_event,
-                order_map
-                    .get_index_of(&fill.venue_order_id)
-                    .unwrap_or(usize::MAX),
-            )
-        });
-    } else {
-        snapshots.sort_by_key(|fill| fill.ts_event);
-    }
-
-    ExtractedFills {
-        snapshots,
-        orders: order_map,
-        fills: fill_map,
-    }
+    fills
 }
 
 /// Simulate position from chronologically ordered fills using netting logic.
@@ -972,36 +876,21 @@ pub(super) fn simulate_position<'a>(
     (qty, value)
 }
 
-/// Detect zero-crossing timestamps in a sequence of fills.
-///
-/// A zero-crossing occurs when position quantity crosses through zero (FLAT).
-/// This includes both landing exactly on zero and flipping from long to short or vice versa.
-///
-/// # Returns
-///
-/// Returns a list of timestamps where position crosses through zero.
-#[must_use]
-pub(super) fn detect_zero_crossings(fills: &[FillSnapshot]) -> Vec<u64> {
-    let mut running_qty = Decimal::ZERO;
-    let mut zero_crossings = Vec::new();
+pub(super) fn detect_zero_crossings(
+    fills: &[FillSnapshot],
+) -> impl Iterator<Item = (usize, Decimal)> {
+    let mut qty = Decimal::ZERO;
+    fills.iter().enumerate().filter_map(move |(index, fill)| {
+        let prev_qty = qty;
+        qty += Decimal::from(fill.direction()) * fill.qty;
 
-    for fill in fills {
-        let prev_qty = running_qty;
-        running_qty += Decimal::from(fill.direction()) * fill.qty;
-
-        // Detect when position crosses zero
-        if prev_qty != Decimal::ZERO {
-            if running_qty == Decimal::ZERO {
-                // Landed exactly on zero
-                zero_crossings.push(fill.ts_event);
-            } else if (prev_qty > Decimal::ZERO) != (running_qty > Decimal::ZERO) {
-                // Sign changed - crossed through zero (flip)
-                zero_crossings.push(fill.ts_event);
-            }
+        if prev_qty.is_zero() {
+            return None;
         }
-    }
 
-    zero_crossings
+        let crossed = qty.is_zero() || (prev_qty > Decimal::ZERO) != (qty > Decimal::ZERO);
+        crossed.then_some((index, qty))
+    })
 }
 
 /// Check if simulated position matches venue position within tolerance.

@@ -101,7 +101,7 @@ pub struct HyperliquidDataClient {
     config: HyperliquidDataClientConfig,
     http_client: HyperliquidHttpClient,
     ws_client: HyperliquidWebSocketClient,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -175,8 +175,9 @@ impl HyperliquidDataClient {
             config.transport_backend,
             proxy_url,
             config.book_feed,
-        );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
+        )
+        .with_connect_timeout(config.ws_timeout_secs)
+        .with_socket_control(SocketControl::new(
             client_id,
             Some(*HYPERLIQUID_VENUE),
             DATA_STREAMS_ENDPOINT,
@@ -213,7 +214,7 @@ impl HyperliquidDataClient {
             config,
             http_client,
             ws_client,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
             session_tasks,
             pending_tasks,
@@ -417,7 +418,7 @@ impl HyperliquidDataClient {
         }
         self.clear_stream_health();
         self.clear_book_sync();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             anyhow::bail!(std::mem::take(&mut self.shutdown_errors).join("; "));
@@ -838,6 +839,20 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
+                                    book_sync.retain(|instrument_id| {
+                                        !ws_client.is_skipped_expired_book(instrument_id)
+                                    });
+                                    stream_health.lock().retain(|channel, instrument_id| {
+                                        match channel {
+                                            MarketDataChannel::Deltas
+                                            | MarketDataChannel::Depth => {
+                                                !ws_client.is_skipped_expired_book(&instrument_id)
+                                            }
+                                            MarketDataChannel::Quote => {
+                                                !ws_client.is_skipped_expired_quote(&instrument_id)
+                                            }
+                                        }
+                                    });
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
                                         &ws_client,
@@ -896,7 +911,7 @@ impl DataClient for HyperliquidDataClient {
         self.cancellation_token.cancel();
         self.abort_session_tasks();
         self.abort_pending_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -908,7 +923,7 @@ impl DataClient for HyperliquidDataClient {
         self.cancellation_token.cancel();
         self.abort_session_tasks();
         self.abort_pending_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         self.instruments.store(AHashMap::new());
         self.coin_to_instrument_id.store(AHashMap::new());
         self.instrument_status.lock().clear();
@@ -921,7 +936,7 @@ impl DataClient for HyperliquidDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Acquire)
+        self.session_established.load(Ordering::Acquire)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1006,7 +1021,7 @@ impl DataClient for HyperliquidDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);
 
@@ -1351,6 +1366,8 @@ impl DataClient for HyperliquidDataClient {
 
     fn subscribe_bars(&mut self, subscription: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&subscription.bar_types, |bar_type| {
+            bar_type_to_interval(&bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
             if !self.instruments.contains_key(&instrument_id) {
                 anyhow::bail!(InstrumentLookupError::not_found(instrument_id));
@@ -2269,6 +2286,11 @@ impl MarketDataStreamHealthMonitor {
 
     fn clear(&mut self) {
         self.streams.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(MarketDataChannel, InstrumentId) -> bool) {
+        self.streams
+            .retain(|(channel, instrument_id), _| keep(*channel, *instrument_id));
     }
 
     fn record_receive(
@@ -3876,7 +3898,7 @@ mod tests {
     async fn test_instrument_refresh_connected_client_keeps_one_task() {
         let mut client = data_client_with_refresh_interval(1);
         client.spawn_instrument_refresh().unwrap();
-        client.is_connected.store(true, Ordering::Release);
+        client.session_established.store(true, Ordering::Release);
 
         client.connect().await.unwrap();
         client.connect().await.unwrap();

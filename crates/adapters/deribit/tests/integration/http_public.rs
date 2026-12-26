@@ -79,7 +79,6 @@ async fn start_test_server(state: TestServerState) -> SocketAddr {
         .await
         .expect("Failed to bind test server");
     let addr = listener.local_addr().expect("Failed to get local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -468,15 +467,22 @@ fn create_router(state: TestServerState) -> Router {
         .with_state(state)
 }
 
-async fn start_raw_response_server(status: StatusCode, body: &'static str) -> SocketAddr {
+async fn start_raw_response_server(status: StatusCode, body: impl Into<String>) -> SocketAddr {
+    let body = body.into();
     let app = Router::new()
-        .route("/api/v2", post(move || async move { (status, body) }))
+        .route(
+            "/api/v2",
+            post(move || {
+                let body = body.clone();
+                async move { (status, body) }
+            }),
+        )
         .route("/health", get(|| async { "OK" }));
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("Failed to bind test server");
     let addr = listener.local_addr().expect("Failed to get local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -484,6 +490,21 @@ async fn start_raw_response_server(status: StatusCode, body: &'static str) -> So
     });
 
     addr
+}
+
+async fn client_with_instrument_response(response: Value) -> DeribitHttpClient {
+    let addr = start_raw_response_server(StatusCode::OK, response.to_string()).await;
+    wait_for_server(addr).await;
+    DeribitHttpClient::new(
+        Some(format!("http://{addr}/api/v2")),
+        DeribitEnvironment::Testnet,
+        5,
+        0,
+        1000,
+        10_000,
+        None,
+    )
+    .unwrap()
 }
 
 async fn get_instrument_from_raw_response(
@@ -651,9 +672,11 @@ async fn test_get_instrument_success() {
         None,
     )
     .unwrap();
+
     let params = GetInstrumentParams {
         instrument_name: "BTC-PERPETUAL".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -680,6 +703,23 @@ async fn test_get_instrument_success() {
 }
 
 #[tokio::test]
+async fn test_request_instrument_rejects_unknown_instrument_type() {
+    let mut response = load_test_data("http_get_instrument.json");
+    response["result"]["instrument_type"] = json!("quanto");
+    let client = client_with_instrument_response(response).await;
+
+    let error = client
+        .request_instrument(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Unsupported Deribit instrument_type \"quanto\""
+    );
+}
+
+#[tokio::test]
 async fn test_get_instrument_invalid_params() {
     let state = TestServerState::default();
     let addr = start_test_server(state.clone()).await;
@@ -700,11 +740,11 @@ async fn test_get_instrument_invalid_params() {
     let params = GetInstrumentParams {
         instrument_name: "INVALID".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::ValidationError(msg) => {
             assert!(msg.contains("Invalid params"));
@@ -735,11 +775,11 @@ async fn test_get_instrument_not_found() {
     let params = GetInstrumentParams {
         instrument_name: "NONEXISTENT-INSTRUMENT".to_string(),
     };
+
     let result = client.get_instrument(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -806,6 +846,29 @@ async fn test_get_instruments_success() {
             .get("public/get_instruments")
             .expect("Request count should be tracked"),
         1
+    );
+}
+
+#[tokio::test]
+async fn test_request_instruments_skips_unknown_instrument_type() {
+    let mut response = load_test_data("http_get_instruments.json");
+    let rows = response["result"].as_array_mut().unwrap();
+    rows.truncate(2);
+    rows[0]["instrument_type"] = json!("quanto");
+    let client = client_with_instrument_response(response).await;
+
+    let instruments = client
+        .request_instruments(DeribitCurrency::BTC, Some(DeribitProductType::Future))
+        .await
+        .unwrap();
+    let mapped: Vec<_> = instruments
+        .iter()
+        .map(|instrument| (instrument.id(), instrument.is_inverse()))
+        .collect();
+
+    assert_eq!(
+        mapped,
+        vec![(InstrumentId::from("BTC-27DEC24.DERIBIT"), true)]
     );
 }
 
@@ -1022,6 +1085,7 @@ async fn test_get_last_trades_success() {
         Some(10),          // count
         Some("asc".to_string()),
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -1102,11 +1166,11 @@ async fn test_get_last_trades_invalid_params() {
         None,
         None,
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::ValidationError(msg) => {
             assert!(msg.contains("Invalid params"));
@@ -1141,11 +1205,11 @@ async fn test_get_last_trades_instrument_not_found() {
         None,
         None,
     );
+
     let result = client.get_last_trades_by_instrument_and_time(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -1183,6 +1247,7 @@ async fn test_get_tradingview_chart_data_success() {
         1_766_483_700_000, // end_timestamp
         "1".to_string(),   // resolution (1 minute)
     );
+
     let result = client.get_tradingview_chart_data(params).await;
 
     assert!(result.is_ok(), "Request should succeed");
@@ -1269,11 +1334,11 @@ async fn test_get_tradingview_chart_data_instrument_not_found() {
         1_766_483_700_000,
         "1".to_string(),
     );
+
     let result = client.get_tradingview_chart_data(params).await;
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,
@@ -1380,7 +1445,6 @@ async fn test_get_order_book_instrument_not_found() {
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-
     match err {
         DeribitHttpError::DeribitError {
             error_code,

@@ -106,9 +106,12 @@ pub(super) fn parse_currency_or_usd_default(
     }
 }
 
-/// Parses a CFI (Classification of Financial Instruments) code to extract asset and instrument classes.
+/// Derives asset and instrument classes from the first three characters of a CFI
+/// (Classification of Financial Instruments) code.
 ///
-/// Returns `(None, None)` if `value` has fewer than 3 characters.
+/// Category `D` maps to debt and `E` maps to equity. A first attribute of `I` overrides the
+/// asset class to index. Group `I` maps to futures. Unmapped classes are `None`.
+/// Returns `(None, None)` if `value` has fewer than three characters.
 #[must_use]
 pub fn parse_cfi_iso10926(value: &str) -> (Option<AssetClass>, Option<InstrumentClass>) {
     let chars: Vec<char> = value.chars().collect();
@@ -116,13 +119,9 @@ pub fn parse_cfi_iso10926(value: &str) -> (Option<AssetClass>, Option<Instrument
         return (None, None);
     }
 
-    // TODO: A proper CFI parser would be useful: https://en.wikipedia.org/wiki/ISO_10962
     let cfi_category = chars[0];
     let cfi_group = chars[1];
     let cfi_attribute1 = chars[2];
-    // let cfi_attribute2 = value[3];
-    // let cfi_attribute3 = value[4];
-    // let cfi_attribute4 = value[5];
 
     let mut asset_class = match cfi_category {
         'D' => Some(AssetClass::Debt),

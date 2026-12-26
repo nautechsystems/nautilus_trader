@@ -219,7 +219,7 @@ impl DataClient for FinFeedDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.publication.lock().connected
+        self.publication.lock().session_established
     }
 
     fn is_disconnected(&self) -> bool {
@@ -243,7 +243,7 @@ impl DataClient for FinFeedDataClient {
         let http = Arc::clone(&self.http);
         let publication = Arc::clone(&self.publication);
         let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
-            publication.lock().connected = false;
+            publication.lock().session_established = false;
             http.cancel();
         });
 
@@ -303,7 +303,7 @@ impl DataClient for FinFeedDataClient {
             }
 
             self.provider = Arc::new(tokio::sync::Mutex::new(provider));
-            state.connected = true;
+            state.session_established = true;
             state.polling.restore();
         }
 
@@ -782,7 +782,7 @@ impl FinFeedDataClient {
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let state = self.publication.lock();
-        anyhow::ensure!(state.connected, "FinFeed client is disconnected");
+        anyhow::ensure!(state.session_established, "FinFeed client is disconnected");
         let cancellation = self.command_tasks.cancellation_token();
 
         self.command_tasks.spawn(async move {
@@ -802,7 +802,7 @@ impl FinFeedDataClient {
 
     fn begin_shutdown(&self) {
         let mut state = self.publication.lock();
-        state.connected = false;
+        state.session_established = false;
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.http.cancel();
@@ -862,14 +862,14 @@ impl Drop for FinFeedDataClient {
 
 #[derive(Debug, Default)]
 struct Publication {
-    connected: bool,
+    session_established: bool,
     instruments: HashMap<InstrumentId, BinaryOption>,
     polling: poll::Polling,
 }
 
 impl Publication {
     fn loaded(&self, id: InstrumentId) -> anyhow::Result<&BinaryOption> {
-        anyhow::ensure!(self.connected, "FinFeed client is disconnected");
+        anyhow::ensure!(self.session_established, "FinFeed client is disconnected");
         self.instruments
             .get(&id)
             .with_context(|| format!("{id} is not a loaded FinFeed instrument"))
@@ -915,7 +915,10 @@ fn publish(
     instruments: Vec<BinaryOption>,
 ) -> anyhow::Result<()> {
     let mut state = state.lock();
-    anyhow::ensure!(state.connected, "FinFeed request generation is closed");
+    anyhow::ensure!(
+        state.session_established,
+        "FinFeed request generation is closed"
+    );
 
     for instrument in &instruments {
         let instrument = InstrumentAny::from(instrument.clone());
@@ -1328,7 +1331,7 @@ mod tests {
         let instrument = parse_instrument(&source, UnixNanos::from(0)).unwrap();
         {
             let mut state = client.publication.lock();
-            state.connected = true;
+            state.session_established = true;
 
             for id in ["first_NO.FINFEED_POLYMARKET", "last_NO.FINFEED_POLYMARKET"] {
                 let mut instrument = instrument.clone();
@@ -1357,7 +1360,7 @@ mod tests {
             FinFeedDataClient::new(ClientId::from("FINFEED"), config, sender.into()).unwrap();
         let state = Arc::clone(&client.publication);
         let sender = client.sender.clone();
-        state.lock().connected = true;
+        state.lock().session_established = true;
         let response = DataResponse::Instruments(InstrumentsResponse::new(
             UUID4::new(),
             ClientId::from("FINFEED"),
@@ -1374,7 +1377,7 @@ mod tests {
             DataEvent::Response(_)
         ));
         drop(client);
-        assert!(!state.lock().connected);
+        assert!(!state.lock().session_established);
         let error = publish(&state, &sender, response, Vec::new()).unwrap_err();
         assert_eq!(error.to_string(), "FinFeed request generation is closed");
         assert!(receiver.try_recv().is_err());

@@ -103,6 +103,7 @@ pub(crate) fn process_l3_message<S: L3Sink>(
     match msg {
         KrakenL3WsMessage::Snapshot(snap) => {
             let instruments = instruments.load();
+
             let Some(instrument) = lookup_instrument_in_snapshot(&instruments, &snap.symbol) else {
                 log::warn!("L3 snapshot: no instrument for symbol={}", snap.symbol);
                 return None;
@@ -117,6 +118,7 @@ pub(crate) fn process_l3_message<S: L3Sink>(
                     awaiting_snapshot: false,
                     open_orders: AHashMap::new(),
                 });
+
             state.depth = subscription_depth(depths, &snap.symbol);
             state.open_orders.clear();
 
@@ -157,6 +159,7 @@ pub(crate) fn process_l3_message<S: L3Sink>(
                             });
                         }
                     }
+
                     state.awaiting_snapshot = false;
                     sink.emit_deltas(deltas);
                 }
@@ -176,6 +179,7 @@ pub(crate) fn process_l3_message<S: L3Sink>(
         }
         KrakenL3WsMessage::Update(update) => {
             let instruments = instruments.load();
+
             let Some(instrument) = lookup_instrument_in_snapshot(&instruments, &update.symbol)
             else {
                 log::warn!("L3 update: no instrument for symbol={}", update.symbol);
@@ -191,6 +195,7 @@ pub(crate) fn process_l3_message<S: L3Sink>(
                     awaiting_snapshot: true,
                     open_orders: AHashMap::new(),
                 });
+
             state.depth = subscription_depth(depths, &update.symbol);
 
             if state.awaiting_snapshot {
@@ -331,6 +336,7 @@ mod tests {
         let mut sink = CollectingSink {
             emitted: Vec::new(),
         };
+
         let mut states = AHashMap::new();
         let hasher = BookOrderIdHasher::new();
         let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -433,6 +439,7 @@ mod tests {
         let mut sink = CollectingSink {
             emitted: Vec::new(),
         };
+
         let mut states = AHashMap::new();
         states.insert(
             "BTC/USD".to_string(),
@@ -444,6 +451,7 @@ mod tests {
                 open_orders: AHashMap::new(),
             },
         );
+
         let hasher = BookOrderIdHasher::new();
         let ts_init = get_atomic_clock_realtime().get_time_ns();
 

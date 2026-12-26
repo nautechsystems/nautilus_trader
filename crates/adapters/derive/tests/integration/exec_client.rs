@@ -18065,6 +18065,7 @@ async fn test_startup_refuses_unproved_replacement_before_private_connection(
                 UnixNanos::from(2),
                 false,
                 Some(old_id),
+                None,
             )))
             .unwrap();
     }
@@ -19956,6 +19957,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                 UnixNanos::from(2),
                 false,
                 Some(old_id),
+                None,
             )))
             .unwrap();
         *rest_state.open_orders_response.lock().await =

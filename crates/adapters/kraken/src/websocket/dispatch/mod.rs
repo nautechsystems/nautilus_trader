@@ -65,12 +65,20 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
 
-use crate::{common::enums::KrakenOrderType, websocket::spot_v2::messages::KrakenWsExecutionData};
+use crate::{
+    common::{enums::KrakenOrderType, parse::truncate_cl_ord_id},
+    websocket::spot_v2::messages::KrakenWsExecutionData,
+};
 
 const DEDUP_CAPACITY: usize = 10_000;
 
-/// Terminal spot frames whose symbol is unknown, keyed by venue `order_id`.
-type UnlinkedCloses = FifoCacheMap<String, Box<KrakenWsExecutionData>, DEDUP_CAPACITY>;
+#[derive(Debug)]
+enum DeferredSpotExecution {
+    Close(Box<KrakenWsExecutionData>),
+    Ambiguous(VecDeque<KrakenWsExecutionData>),
+}
+
+type DeferredSpotExecutions = FifoCacheMap<String, DeferredSpotExecution, DEDUP_CAPACITY>;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
@@ -175,6 +183,7 @@ impl StartupRead {
         if self.fills.len() >= DEDUP_CAPACITY {
             self.fills.pop_front();
         }
+
         self.fills.push_back(fill);
     }
 }
@@ -206,6 +215,24 @@ impl StartupReadState {
     }
 }
 
+/// Ownership of an order observed on the Spot executions stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotOrderOwner {
+    /// An order submitted by this client.
+    Local(ClientOrderId),
+    /// An order managed by another client.
+    External,
+}
+
+impl SpotOrderOwner {
+    fn client_order_id(self) -> Option<ClientOrderId> {
+        match self {
+            Self::Local(id) => Some(id),
+            Self::External => None,
+        }
+    }
+}
+
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
@@ -218,11 +245,15 @@ impl StartupReadState {
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
-    /// Client order IDs for which an `OrderAccepted` event has been emitted,
-    /// including restored orders the cache holds as accepted.
+    /// Client order IDs of tracked orders for which an `OrderAccepted` event
+    /// has been emitted, including restored orders the cache holds as accepted.
+    ///
+    /// Not bounded, since an accepted order's amendments dispatch as updates
+    /// only while it is marked. `cleanup_terminal` removes the order's entry.
     pub emitted_accepted: DashSet<ClientOrderId>,
-    /// Client order IDs for which an `OrderTriggered` event has been emitted,
-    /// including restored orders the cache holds as triggered.
+    /// Client order IDs of tracked orders for which an `OrderTriggered` event
+    /// has been emitted, including restored orders the cache holds as
+    /// triggered. Held as long as `emitted_accepted`.
     emitted_triggered: DashSet<ClientOrderId>,
     /// Client order IDs that have reached the filled terminal state.
     pub filled_orders: DashSet<ClientOrderId>,
@@ -262,19 +293,25 @@ pub struct WsDispatchState {
     /// which loses the typed `OrderAccepted` event - the symptom behind
     /// issue #4051.
     ///
-    /// Populated whenever a frame resolves a `cl_ord_id`, and for a restored
-    /// order whose venue order id the cache holds (first writer wins, keyed
-    /// by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
-    /// venue order keeps the client order ID it is bound to. Mirrors the
-    /// `venue_client_map` used by the futures dispatch path.
+    /// Populated when a Spot frame's `cl_ord_id` names a pending submission,
+    /// by the REST reply to a submission, and for a restored order whose venue
+    /// order id the cache holds (keyed by venue `order_id`). Consulted before a
+    /// frame's `cl_ord_id`, so a venue order keeps the client order ID it is
+    /// bound to. Mirrors the `venue_client_map` used by the futures dispatch
+    /// path.
     ///
-    /// Eviction policy matches `order_symbol_cache`: cleared on terminal
-    /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
-    pub order_client_id_cache: DashMap<String, ClientOrderId>,
-    /// Venue order ID of each active order the Spot client restored with one, keyed by client
-    /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
-    /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
-    restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
+    /// Moved to the record of closed orders when the stream reports the order
+    /// closed or the startup read reports a restored order closed. Not bounded,
+    /// since an open order's frames that omit `cl_ord_id` resolve only through
+    /// it. An external order has an entry with no local client order ID.
+    pub order_client_id_cache: DashMap<String, SpotOrderOwner>,
+    /// Client order IDs of the orders this client submitted or restored whose venue order ID is not
+    /// yet known, the only orders a Spot frame's `cl_ord_id` can name. Removed when a venue order is
+    /// bound to the ID or the order reaches a terminal state, and otherwise kept, since a submission
+    /// whose outcome is unknown can still be acknowledged.
+    pending_submissions: DashSet<ClientOrderId>,
+    /// Venue IDs of the latest `DEDUP_CAPACITY` closed Spot orders, including external orders.
+    closed_orders: Mutex<FifoCacheMap<String, SpotOrderOwner, DEDUP_CAPACITY>>,
     /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
     /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
@@ -316,13 +353,13 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
-    /// Terminal spot frames whose symbol dispatch could not resolve, kept for the REST reply that
-    /// links their order.
+    /// Spot close frames without a symbol and executions of orders with ambiguous echoes, kept
+    /// until an acknowledgment binds the venue order ID.
     ///
     /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order
     /// and dispatches the order's close, so such a frame either resolves through the link or is
     /// kept for it.
-    unlinked_closes: Mutex<UnlinkedCloses>,
+    deferred_spot_executions: Mutex<DeferredSpotExecutions>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
     /// reconciliation, ends it. The node holds the stream's events back while it reconciles, so a
@@ -369,7 +406,8 @@ impl Default for WsDispatchState {
             filled_orders: DashSet::default(),
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
-            restored_venue_order_ids: DashMap::new(),
+            pending_submissions: DashSet::default(),
+            closed_orders: Mutex::new(FifoCacheMap::new()),
             restored_orders: DashSet::default(),
             sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
@@ -377,7 +415,7 @@ impl Default for WsDispatchState {
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
-            unlinked_closes: Mutex::new(FifoCacheMap::new()),
+            deferred_spot_executions: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
             venue_order_types: DashMap::new(),
@@ -393,24 +431,26 @@ impl WsDispatchState {
         Self::default()
     }
 
-    /// Registers an order identity. Called by the execution client at order
-    /// submission time, before any WebSocket events for the order can arrive.
+    /// Registers an order identity and its pending submission. Called by the
+    /// execution client at order submission time, before any WebSocket events
+    /// for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.delta_snapshots.remove(&client_order_id);
+        self.record_pending_submission(client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
     /// Restores the dispatch context of an active cached order, so its stream
     /// updates dispatch as a tracked order: its identity, accepted and triggered
     /// state, filled quantity and prices, and the client order ID and symbol of
-    /// its venue order ID, which a sparse frame omits. The startup read forgets
-    /// a restored order the venue reports closed (`align_restored_orders`).
+    /// its venue order ID, which a sparse frame omits, or without one a pending
+    /// submission. The startup read forgets a restored order the venue reports
+    /// closed (`align_restored_orders`).
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
     pub(crate) fn restore_order(&self, order: &OrderAny) {
         let client_order_id = order.client_order_id();
-
         if self.filled_orders.contains(&client_order_id) {
             return;
         }
@@ -427,15 +467,17 @@ impl WsDispatchState {
         if order.is_triggered() == Some(true) {
             self.insert_triggered(client_order_id);
         }
+
         self.record_filled_qty(client_order_id, order.filled_qty());
         self.record_sent_prices(client_order_id, order.price(), order.trigger_price());
-
         if let Some(venue_order_id) = order.venue_order_id() {
             self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
             self.cache_order_symbol(
                 venue_order_id.as_str(),
                 order.instrument_id().symbol.as_str(),
             );
+        } else {
+            self.record_pending_submission(client_order_id);
         }
 
         entry.insert(OrderIdentity {
@@ -445,6 +487,11 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
+
+        self.mark_restored_order(client_order_id);
+    }
+
+    pub(crate) fn mark_restored_order(&self, client_order_id: ClientOrderId) {
         self.evict_if_full(&self.restored_orders);
         self.restored_orders.insert(client_order_id);
     }
@@ -468,10 +515,53 @@ impl WsDispatchState {
             else {
                 continue;
             };
+
             self.cleanup_terminal(&cid);
             self.forget_order_symbol(report.venue_order_id.as_str());
-            self.forget_order_client_id(report.venue_order_id.as_str());
+            self.record_closed_order(report.venue_order_id.as_str());
         }
+    }
+
+    pub(crate) fn retire_spot_order_owners(
+        &self,
+        closed_orders: impl Iterator<Item = (VenueOrderId, ClientOrderId)>,
+    ) {
+        let _executions = self.deferred_spot_executions.lock();
+
+        for (venue_order_id, client_order_id) in closed_orders {
+            let venue_id = venue_order_id.as_str();
+            if self.lookup_order_client_id(venue_id) == Some(client_order_id)
+                && !self.is_pending_submission(&client_order_id)
+            {
+                self.cleanup_terminal(&client_order_id);
+            }
+
+            self.record_closed_order(venue_id);
+        }
+    }
+
+    pub(crate) fn replace_spot_order(
+        &self,
+        client_order_id: ClientOrderId,
+        register: impl FnOnce(),
+    ) {
+        let _executions = self.deferred_spot_executions.lock();
+        let previous_venues: Vec<_> = self
+            .order_client_id_cache
+            .iter()
+            .filter(|entry| *entry.value() == SpotOrderOwner::Local(client_order_id))
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        if !previous_venues.is_empty() {
+            self.cleanup_terminal(&client_order_id);
+
+            for order_id in previous_venues {
+                self.record_closed_order(&order_id);
+            }
+        }
+
+        register();
     }
 
     /// Returns a clone of the identity for the given client order id, if any.
@@ -490,14 +580,12 @@ impl WsDispatchState {
     /// which allowed concurrent emitters to both observe `false` from
     /// `contains` and then both insert + emit duplicate `OrderAccepted` events.
     pub fn insert_accepted(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_accepted);
         self.emitted_accepted.insert(cid)
     }
 
     /// Atomically marks an `OrderTriggered` event as emitted for this order, returning whether it
     /// was newly marked.
     pub(crate) fn insert_triggered(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_triggered);
         self.emitted_triggered.insert(cid)
     }
 
@@ -512,16 +600,74 @@ impl WsDispatchState {
         self.filled_orders.insert(cid);
     }
 
-    pub(crate) fn cache_submitted_order(
+    /// Records a submission, or a restored order, whose venue order ID is not known.
+    pub(crate) fn record_pending_submission(&self, client_order_id: ClientOrderId) {
+        self.pending_submissions.insert(client_order_id);
+    }
+
+    pub(crate) fn has_pending_submissions(&self) -> bool {
+        !self.pending_submissions.is_empty()
+    }
+
+    /// Returns whether a frame's `cl_ord_id` can name the order, since its venue order ID is not
+    /// known.
+    pub(crate) fn is_pending_submission(&self, client_order_id: &ClientOrderId) -> bool {
+        self.pending_submissions.contains(client_order_id)
+    }
+
+    pub(crate) fn pending_submissions_for_echo<'a>(
+        &'a self,
+        echo: &'a str,
+    ) -> impl Iterator<Item = ClientOrderId> + 'a {
+        self.pending_submissions
+            .iter()
+            .map(|id| *id)
+            .filter(move |id| truncate_cl_ord_id(id) == echo)
+    }
+
+    pub(crate) fn is_current_submit_ack(
         &self,
-        venue_order_id: VenueOrderId,
+        order_id: &str,
         client_order_id: ClientOrderId,
-    ) {
-        // Hold the identity through publication so terminal dispatch cannot remove it and
-        // evict the venue ID before the REST task inserts the binding
-        if let Some(_identity) = self.order_identities.get(&client_order_id) {
-            self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
+    ) -> bool {
+        let pending = self.is_pending_submission(&client_order_id);
+        if let Some(SpotOrderOwner::Local(owner)) = self.lookup_open_order(order_id) {
+            return !pending && owner == client_order_id;
         }
+
+        if !pending {
+            return false;
+        }
+
+        match self.lookup_closed_order(order_id) {
+            None => true,
+            Some(SpotOrderOwner::External) => self
+                .deferred_spot_executions
+                .lock()
+                .get(&order_id.to_string())
+                .is_some(),
+            Some(SpotOrderOwner::Local(_)) => false,
+        }
+    }
+
+    /// Binds a pending submission if its venue order has no recorded close.
+    pub(crate) fn bind_pending_submission(
+        &self,
+        order_id: &str,
+        client_order_id: ClientOrderId,
+    ) -> bool {
+        if self.lookup_closed_order(order_id).is_some()
+            || matches!(
+                self.lookup_open_order(order_id),
+                Some(SpotOrderOwner::Local(_))
+            )
+            || self.pending_submissions.remove(&client_order_id).is_none()
+        {
+            return false;
+        }
+
+        self.cache_order_client_id(order_id, client_order_id);
+        true
     }
 
     /// Caches the symbol for a venue `order_id` if not already present.
@@ -535,6 +681,7 @@ impl WsDispatchState {
         if self.order_symbol_cache.contains_key(order_id) {
             return;
         }
+
         self.evict_map_if_full(&self.order_symbol_cache);
         self.order_symbol_cache
             .entry(order_id.to_string())
@@ -555,55 +702,60 @@ impl WsDispatchState {
         self.order_symbol_cache.remove(order_id);
     }
 
-    /// Caches the resolved `ClientOrderId` for a venue `order_id` if not
-    /// already present.
-    ///
-    /// Atomic via [`DashMap::entry`] so concurrent callers cannot overwrite an
-    /// existing cached value - first writer wins. The cheap `contains_key`
-    /// fast path skips the key allocation when the entry already exists.
+    /// Binds a venue order to a local client order ID, retaining any existing local binding.
     pub fn cache_order_client_id(&self, order_id: &str, client_order_id: ClientOrderId) {
-        if self.order_client_id_cache.contains_key(order_id) {
-            return;
+        let mut owner = self
+            .order_client_id_cache
+            .entry(order_id.to_string())
+            .or_insert(SpotOrderOwner::External);
+
+        if *owner == SpotOrderOwner::External {
+            *owner = SpotOrderOwner::Local(client_order_id);
         }
-        self.evict_map_if_full(&self.order_client_id_cache);
+    }
+
+    pub(crate) fn cache_external_order(&self, order_id: &str) {
         self.order_client_id_cache
             .entry(order_id.to_string())
-            .or_insert(client_order_id);
+            .or_insert(SpotOrderOwner::External);
     }
 
-    /// Returns the `ClientOrderId` previously cached for a venue `order_id`,
-    /// if any.
+    /// Returns the local client order ID bound to a venue order, if any.
     #[must_use]
     pub fn lookup_order_client_id(&self, order_id: &str) -> Option<ClientOrderId> {
-        self.order_client_id_cache.get(order_id).map(|r| *r)
+        self.lookup_open_order(order_id)
+            .and_then(SpotOrderOwner::client_order_id)
     }
 
-    /// Removes any cached `ClientOrderId` for a venue `order_id`. Called when
-    /// the order reaches a terminal state on the executions stream.
-    pub fn forget_order_client_id(&self, order_id: &str) {
-        self.order_client_id_cache.remove(order_id);
+    pub(crate) fn lookup_open_order(&self, order_id: &str) -> Option<SpotOrderOwner> {
+        self.order_client_id_cache.get(order_id).map(|entry| *entry)
     }
 
-    /// Records the venue order ID of an active order the Spot client restores.
-    pub(crate) fn record_restored_venue_order_id(
-        &self,
-        client_order_id: ClientOrderId,
-        venue_order_id: VenueOrderId,
-    ) {
-        self.evict_map_if_full(&self.restored_venue_order_ids);
-        self.restored_venue_order_ids
-            .insert(client_order_id, venue_order_id);
+    /// Moves a venue order from active dispatch into the close history.
+    pub(crate) fn record_closed_order(&self, order_id: &str) {
+        // Publish the close before removing the active entry. The startup read can run concurrently
+        // with stream dispatch.
+        if let Some(owner) = self.lookup_open_order(order_id) {
+            self.closed_orders
+                .lock()
+                .insert(order_id.to_string(), owner);
+            self.order_client_id_cache.remove(order_id);
+        }
     }
 
-    /// Returns whether `cid` names a restored order whose venue order ID is not `order_id`.
-    pub(crate) fn is_restored_at_other_venue_order(
-        &self,
-        cid: &ClientOrderId,
-        order_id: &str,
-    ) -> bool {
-        self.restored_venue_order_ids
-            .get(cid)
-            .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
+    pub(crate) fn lookup_closed_order(&self, order_id: &str) -> Option<SpotOrderOwner> {
+        self.closed_orders
+            .lock()
+            .get(&order_id.to_string())
+            .copied()
+    }
+
+    pub(crate) fn forget_external_close(&self, order_id: &str) {
+        let mut closed_orders = self.closed_orders.lock();
+        let order_id = order_id.to_string();
+        if closed_orders.get(&order_id) == Some(&SpotOrderOwner::External) {
+            closed_orders.remove(&order_id);
+        }
     }
 
     /// Records the Kraken order type of a venue `order_id` if not already present.
@@ -651,7 +803,6 @@ impl WsDispatchState {
     /// most recently seen trade IDs.
     pub fn check_and_insert_trade(&self, trade_id: TradeId) -> bool {
         let mut set = self.emitted_trades.lock();
-
         if set.contains(&trade_id) {
             return true;
         }
@@ -693,6 +844,7 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
         self.sent_prices.remove(client_order_id);
+        self.pending_submissions.remove(client_order_id);
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
@@ -804,9 +956,11 @@ impl WsDispatchState {
         wallet_cutoffs: AHashMap<InstrumentId, UnixNanos>,
     ) -> Vec<StartupReadFill> {
         let mut startup = self.startup_read.lock();
+
         let Some(read) = startup.read.take() else {
             return Vec::new();
         };
+
         startup.wallet_cutoffs = wallet_cutoffs;
         read.fills.into()
     }
@@ -942,6 +1096,7 @@ pub(crate) fn ensure_accepted_emitted(
     if !state.insert_accepted(client_order_id) {
         return;
     }
+
     let accepted = OrderAccepted::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -954,6 +1109,7 @@ pub(crate) fn ensure_accepted_emitted(
         ts_init,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
@@ -1065,24 +1221,41 @@ mod tests {
         );
     }
 
+    /// How a submission stands when a venue order would bind to it.
+    #[derive(Clone, Copy, Debug)]
+    enum Submission {
+        Pending,
+        /// Rejected or otherwise closed before its venue order ID was known.
+        Terminal,
+        /// Bound to another venue order already.
+        Bound,
+    }
+
+    /// A venue order binds only to a pending submission, and binding ends the submission.
     #[rstest]
-    #[case::still_tracked(false, Some(ClientOrderId::new("spot-submitted")))]
-    #[case::terminal(true, None)]
-    fn test_cache_submitted_order_only_while_tracked(
-        #[case] terminal: bool,
+    #[case::pending(Submission::Pending, Some(ClientOrderId::new("spot-submitted")))]
+    #[case::terminal(Submission::Terminal, None)]
+    #[case::bound(Submission::Bound, None)]
+    fn test_bind_pending_submission_only_while_pending(
+        #[case] submission: Submission,
         #[case] expected: Option<ClientOrderId>,
     ) {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("spot-submitted");
         let vid = VenueOrderId::new("S-SUBMIT");
         state.register_identity(cid, make_identity());
-        if terminal {
-            state.cleanup_terminal(&cid);
+
+        match submission {
+            Submission::Pending => {}
+            Submission::Terminal => state.cleanup_terminal(&cid),
+            Submission::Bound => assert!(state.bind_pending_submission("S-OTHER", cid)),
         }
 
-        state.cache_submitted_order(vid, cid);
+        let bound = state.bind_pending_submission(vid.as_str(), cid);
 
+        assert_eq!(bound, expected.is_some());
         assert_eq!(state.lookup_order_client_id(vid.as_str()), expected);
+        assert!(!state.is_pending_submission(&cid));
     }
 
     #[rstest]
@@ -1104,6 +1277,7 @@ mod tests {
         for i in 0..DEDUP_CAPACITY {
             state.cache_order_symbol(format!("v-order-{i}").as_str(), "BTC/USD");
         }
+
         // At capacity; the next insert triggers a `clear()` before insertion.
         state.cache_order_symbol("v-order-overflow", "BTC/USD");
 
@@ -1134,10 +1308,12 @@ mod tests {
         // the capacity threshold. Overshooting by one entry must evict only
         // the oldest (`trade-0`), leaving every other ID still deduped.
         let state = WsDispatchState::new();
+
         for i in 0..DEDUP_CAPACITY {
             let trade = TradeId::new(format!("trade-{i}").as_str());
             assert!(!state.check_and_insert_trade(trade));
         }
+
         // At capacity; the next insert evicts `trade-0`.
         let overflow = TradeId::new(format!("trade-{DEDUP_CAPACITY}").as_str());
         assert!(!state.check_and_insert_trade(overflow));
@@ -1164,6 +1340,42 @@ mod tests {
             set.contains(&overflow),
             "the overflow entry was inserted after eviction",
         );
+    }
+
+    /// Beyond capacity the record of closed orders evicts the earliest close, and a venue order
+    /// with no link records nothing, so a repeated close neither adds nor refreshes its entry.
+    #[rstest]
+    fn test_closed_orders_keep_the_latest_closes() {
+        let state = WsDispatchState::new();
+        let close = |order_id: &str, cid: &str| {
+            state.cache_order_client_id(order_id, ClientOrderId::new(cid));
+            state.record_closed_order(order_id);
+        };
+
+        close("V-0", "O-0");
+
+        for i in 1..DEDUP_CAPACITY {
+            close(&format!("V-{i}"), &format!("O-{i}"));
+        }
+
+        state.record_closed_order("V-0");
+        let before = state.lookup_closed_order("V-0");
+        close("V-LATEST", "O-LATEST");
+
+        assert_eq!(
+            before,
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-0")))
+        );
+        assert_eq!(state.lookup_closed_order("V-0"), None);
+        assert_eq!(
+            state.lookup_closed_order("V-1"),
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-1")))
+        );
+        assert_eq!(
+            state.lookup_closed_order("V-LATEST"),
+            Some(SpotOrderOwner::Local(ClientOrderId::new("O-LATEST")))
+        );
+        assert!(state.order_client_id_cache.is_empty());
     }
 
     /// Beyond capacity the shape cache evicts only its oldest entry, not every shape it holds.
@@ -1193,6 +1405,7 @@ mod tests {
     #[rstest]
     fn test_startup_read_keeps_the_latest_fills_within_capacity() {
         let state = WsDispatchState::new();
+
         let fill = FillReport::new(
             AccountId::from("KRAKEN-001"),
             InstrumentId::from("BTC/USDT.KRAKEN"),
@@ -1209,11 +1422,11 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         state.begin_startup_read();
 
         state.with_startup_read(|startup| {
             let read = startup.open_read().unwrap();
-
             for i in 0..=DEDUP_CAPACITY {
                 read.record(StartupReadFill {
                     report: FillReport {
@@ -1314,6 +1527,7 @@ mod tests {
                 .build();
             order.apply(fill).unwrap();
         }
+
         order
     }
 
@@ -1351,6 +1565,11 @@ mod tests {
             accepted.then_some(cid),
         );
         assert_eq!(
+            state.is_pending_submission(&cid),
+            !accepted,
+            "an order restored without a venue order ID is a pending submission",
+        );
+        assert_eq!(
             state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID),
             accepted.then(|| order.instrument_id().symbol.to_string()),
         );
@@ -1383,6 +1602,7 @@ mod tests {
                 quantity: order.quantity(),
             },
         );
+
         state.update_identity_quantity(&cid, Quantity::from("0.5"));
         state.record_filled_qty(cid, Quantity::from("0.2"));
 
@@ -1412,29 +1632,6 @@ mod tests {
             state
                 .lookup_order_client_id(RESTORED_VENUE_ORDER_ID)
                 .is_none()
-        );
-    }
-
-    /// Only a venue order other than the one a restored order holds is told apart from it.
-    #[rstest]
-    #[case::own_venue_order(RESTORED_VENUE_ORDER_ID, true, false)]
-    #[case::other_venue_order("ONEWVO-BBBBB-BBBBBB", true, true)]
-    #[case::not_restored("ONEWVO-BBBBB-BBBBBB", false, false)]
-    fn test_is_restored_at_other_venue_order(
-        #[case] order_id: &str,
-        #[case] restored: bool,
-        #[case] expected: bool,
-    ) {
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("O-20260515-120000-001-001-1");
-
-        if restored {
-            state.record_restored_venue_order_id(cid, VenueOrderId::from(RESTORED_VENUE_ORDER_ID));
-        }
-
-        assert_eq!(
-            state.is_restored_at_other_venue_order(&cid, order_id),
-            expected
         );
     }
 
@@ -1475,7 +1672,6 @@ mod tests {
         let state = WsDispatchState::new();
         let order = cached_order(true, None);
         let cid = order.client_order_id();
-
         if restored {
             state.restore_order(&order);
         } else {
@@ -1489,6 +1685,7 @@ mod tests {
                     quantity: order.quantity(),
                 },
             );
+
             state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
         }
 
@@ -1557,6 +1754,7 @@ mod tests {
                     quantity: order.quantity(),
                 },
             );
+
             state.insert_accepted(cid);
             state.record_filled_qty(cid, order.filled_qty());
             state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
@@ -1572,11 +1770,12 @@ mod tests {
             state.forget_restored_orders();
             state.restore_order(&order);
         }
-        let mut reports = Vec::new();
 
+        let mut reports = Vec::new();
         if open_row_first {
             reports.push(venue_report(OrderStatus::Accepted, "1.0"));
         }
+
         reports.push(venue_report(status, "1.0"));
 
         state.align_restored_orders(&reports);

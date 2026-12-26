@@ -289,6 +289,8 @@ self.subscribe_option_chain(
     strike_range,
     snapshot_interval_ms,
     Some(client_id),
+    OptionChainLegSource::Quotes,
+    None, // ATM reference
     None, // params
 )?;
 ```
@@ -313,7 +315,10 @@ fn on_option_chain(&mut self, slice: &OptionChainSlice) -> anyhow::Result<()> {
     );
 
     for strike in slice.strikes() {
-        let call_info = slice.get_call(&strike).map(|d| {
+        let format_leg = |d: &OptionStrikeData| {
+            let quote = d.quote.as_ref().map_or("-".to_string(), |q| {
+                format!("bid={} ask={}", q.bid_price, q.ask_price)
+            });
             let greeks_str = d.greeks.as_ref().map_or("-".to_string(), |g| {
                 format!(
                     "d={:.3} g={:.5} v={:.2} iv={:.1}%",
@@ -321,19 +326,10 @@ fn on_option_chain(&mut self, slice: &OptionChainSlice) -> anyhow::Result<()> {
                     g.mark_iv.unwrap_or(0.0) * 100.0,
                 )
             });
-            format!("bid={} ask={} [{}]", d.quote.bid_price, d.quote.ask_price, greeks_str)
-        });
-
-        let put_info = slice.get_put(&strike).map(|d| {
-            let greeks_str = d.greeks.as_ref().map_or("-".to_string(), |g| {
-                format!(
-                    "d={:.3} g={:.5} v={:.2} iv={:.1}%",
-                    g.delta, g.gamma, g.vega,
-                    g.mark_iv.unwrap_or(0.0) * 100.0,
-                )
-            });
-            format!("bid={} ask={} [{}]", d.quote.bid_price, d.quote.ask_price, greeks_str)
-        });
+            format!("{quote} [{greeks_str}]")
+        };
+        let call_info = slice.get_call(&strike).map(format_leg);
+        let put_info = slice.get_put(&strike).map(format_leg);
 
         log::info!(
             "  K={} | CALL: {} | PUT: {}",
@@ -360,8 +356,8 @@ The `OptionChainSlice` fields and methods:
 | `get_call(k)`    | `Option<&OptionStrikeData>` | Call quote and Greeks at strike `k`. |
 | `get_put(k)`     | `Option<&OptionStrikeData>` | Put quote and Greeks at strike `k`.  |
 
-Each `OptionStrikeData` contains a `quote: QuoteTick` (bid/ask) and an
-optional `greeks: Option<OptionGreeks>`.
+`OptionStrikeData` stores optional `quote`, `trade`, and `greeks` observations.
+This subscription uses quote observations.
 
 ## Node setup
 

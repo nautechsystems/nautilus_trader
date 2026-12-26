@@ -59,6 +59,7 @@ where
             value_to_pyobject(py, &value)
         })
         .collect();
+
     Ok(PyList::new(py, py_items?)?.into_py_any_unwrap(py))
 }
 
@@ -254,7 +255,6 @@ impl OKXHttpClient {
         position_mode: OKXPositionMode,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .set_position_mode(position_mode)
@@ -288,7 +288,6 @@ impl OKXHttpClient {
         feature: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .activate_feature(&feature)
@@ -330,7 +329,6 @@ impl OKXHttpClient {
         instrument_family: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (instruments, inst_id_codes) = client
                 .request_instruments(instrument_type, instrument_family)
@@ -377,7 +375,6 @@ impl OKXHttpClient {
         state: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instruments = client
                 .request_spread_instruments(GetSpreadsParams {
@@ -416,7 +413,6 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instrument = client
                 .request_instrument(instrument_id)
@@ -440,7 +436,6 @@ impl OKXHttpClient {
         series_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let series = client
                 .request_event_contract_series(GetEventContractSeriesParams { series_id })
@@ -470,7 +465,6 @@ impl OKXHttpClient {
         after: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let events = client
                 .request_event_contract_events(GetEventContractEventsParams {
@@ -508,7 +502,6 @@ impl OKXHttpClient {
         after: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let markets = client
                 .request_event_contract_markets(GetEventContractMarketsParams {
@@ -544,7 +537,6 @@ impl OKXHttpClient {
         account_type: AccountType,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_state = client
                 .request_account_state(account_id, account_type)
@@ -574,7 +566,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = client
                 .request_trades(instrument_id, start, end, limit)
@@ -650,7 +641,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bars = client
                 .request_bars(bar_type, start, end, limit)
@@ -682,7 +672,6 @@ impl OKXHttpClient {
         depth: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let deltas = client
                 .request_orderbook_snapshot(instrument_id, depth)
@@ -709,7 +698,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let rates = client
                 .request_funding_rates(instrument_id, start, end, limit)
@@ -739,7 +727,6 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mark_price = client
                 .request_mark_price(instrument_id)
@@ -762,7 +749,6 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let price_limit = client
                 .request_price_limit(instrument_id)
@@ -788,7 +774,6 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let index_price = client
                 .request_index_price(instrument_id)
@@ -824,7 +809,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_order_status_reports(
@@ -870,7 +854,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_algo_order_status_reports(
@@ -910,7 +893,6 @@ impl OKXHttpClient {
         client_order_id: ClientOrderId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let report = client
                 .request_algo_order_status_report(account_id, instrument_id, client_order_id)
@@ -947,7 +929,6 @@ impl OKXHttpClient {
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = client
                 .request_fill_reports(
@@ -1009,7 +990,6 @@ impl OKXHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let reports = client
                 .request_position_status_reports(account_id, instrument_type, instrument_id)
@@ -1116,7 +1096,6 @@ impl OKXHttpClient {
 
             Python::attach(|py| {
                 let dict = PyDict::new(py);
-
                 if let Some(ord_id) = resp.ord_id {
                     dict.set_item("ord_id", ord_id.as_str())?;
                 }
@@ -1142,11 +1121,16 @@ impl OKXHttpClient {
         })
     }
 
-    /// Places an algo order via HTTP.
+    /// Places an algo order via HTTP in a single attempt.
+    ///
+    /// OKX can accept the order despite a missing or invalid response or an unknown-outcome
+    /// code such as `50004` or `51149`. If the request includes `algo_cl_ord_id`,
+    /// `Self.request_algo_order_status_report` can look up the order before a retry.
+    /// An inconclusive lookup leaves the outcome unknown.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if the request does not yield a valid success acknowledgment.
     ///
     /// # References
     ///
@@ -1239,6 +1223,7 @@ impl OKXHttpClient {
                 if let Some(req_id) = resp.req_id {
                     dict.set_item("req_id", req_id)?;
                 }
+
                 Ok(dict.into_py_any_unwrap(py))
             })
         })
@@ -1261,7 +1246,6 @@ impl OKXHttpClient {
         algo_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let resp = client
                 .cancel_algo_order_with_domain_types(instrument_id, algo_id)
@@ -1278,6 +1262,7 @@ impl OKXHttpClient {
                 if let Some(s_msg) = resp.s_msg {
                     dict.set_item("s_msg", s_msg)?;
                 }
+
                 Ok(dict.into_py_any_unwrap(py))
             })
         })
@@ -1298,7 +1283,6 @@ impl OKXHttpClient {
         venue_order_id: Option<VenueOrderId>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let resp = client
                 .cancel_order(instrument_id, client_order_id, venue_order_id)
@@ -1308,7 +1292,6 @@ impl OKXHttpClient {
             Python::attach(|py| {
                 let dict = PyDict::new(py);
                 dict.set_item("ord_id", resp.ord_id)?;
-
                 if let Some(cl_ord_id) = resp.cl_ord_id {
                     dict.set_item("cl_ord_id", cl_ord_id)?;
                 }
@@ -1330,11 +1313,24 @@ impl OKXHttpClient {
         })
     }
 
-    /// Cancels all open orders for an instrument via HTTP.
+    /// Submits HTTP cancellation requests for pending regular or spread orders on an instrument.
+    ///
+    /// Routes spread instruments to `Self.cancel_all_spread_orders`. For other
+    /// instruments, looks up the cached instrument and reads its pending regular orders
+    /// in one paginated pass before sending sequential batches of up to 20.
+    /// After each full group of 300 orders, waits two seconds from the last acknowledgment
+    /// before sending the next batch.
+    ///
+    /// Returns per-order responses in batch response order, including rejected items
+    /// from partially successful batches. Check each `s_code` for its request outcome
+    /// and query order state to confirm cancellation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if instrument validation or a request fails.
+    ///
+    /// Stops at the first request error and discards accumulated responses. Any batch
+    /// already attempted, including the batch that returned the error, may have reached OKX.
     #[pyo3(name = "cancel_all_orders")]
     fn py_cancel_all_orders<'py>(
         &self,
@@ -1342,7 +1338,6 @@ impl OKXHttpClient {
         instrument_id: InstrumentId,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let responses = client
                 .cancel_all_orders(instrument_id)
@@ -1355,7 +1350,6 @@ impl OKXHttpClient {
                     .map(|resp| {
                         let dict = PyDict::new(py);
                         dict.set_item("ord_id", resp.ord_id)?;
-
                         if let Some(cl_ord_id) = resp.cl_ord_id {
                             dict.set_item("cl_ord_id", cl_ord_id)?;
                         }
@@ -1375,6 +1369,7 @@ impl OKXHttpClient {
                         Ok(dict)
                     })
                     .collect();
+
                 Ok(PyList::new(py, results?)?.into_py_any_unwrap(py))
             })
         })
@@ -1426,7 +1421,6 @@ impl OKXHttpClient {
         new_sl_trigger_px_type: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let resp = client
                 .amend_algo_order_with_domain_types(
@@ -1458,6 +1452,7 @@ impl OKXHttpClient {
                 if let Some(s_msg) = resp.s_msg {
                     dict.set_item("s_msg", s_msg)?;
                 }
+
                 Ok(dict.into_py_any_unwrap(py))
             })
         })
@@ -1512,9 +1507,11 @@ impl OKXHttpClient {
                         if let Some(s_msg) = resp.s_msg {
                             dict.set_item("s_msg", s_msg)?;
                         }
+
                         Ok(dict)
                     })
                     .collect::<PyResult<Vec<_>>>()?;
+
                 Ok(PyList::new(py, results)?.into_any().unbind())
             })
         })
@@ -1549,7 +1546,6 @@ impl OKXHttpClient {
             Python::attach(|py| {
                 let dict = PyDict::new(py);
                 dict.set_item("algo_id", resp.algo_id)?;
-
                 if let Some(s_code) = resp.s_code {
                     dict.set_item("s_code", s_code)?;
                 }
@@ -1557,6 +1553,7 @@ impl OKXHttpClient {
                 if let Some(s_msg) = resp.s_msg {
                     dict.set_item("s_msg", s_msg)?;
                 }
+
                 Ok(dict.into_py_any_unwrap(py))
             })
         })
@@ -1572,10 +1569,8 @@ impl OKXHttpClient {
     #[pyo3(name = "get_server_time")]
     fn py_get_server_time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let timestamp = client.get_server_time().await.map_err(to_pyvalue_err)?;
-
             Python::attach(|py| timestamp.into_py_any(py))
         })
     }
@@ -1583,7 +1578,6 @@ impl OKXHttpClient {
     #[pyo3(name = "get_balance")]
     fn py_get_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let accounts = client.inner.get_balance().await.map_err(to_pyvalue_err)?;
 

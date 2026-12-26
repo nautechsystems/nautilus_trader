@@ -534,6 +534,7 @@ async fn test_mass_status_entry_price_aggregates_each_side(
     ];
 
     ctx.add_instrument(instrument);
+
     for position in &positions {
         ctx.cache
             .borrow_mut()
@@ -976,6 +977,7 @@ async fn test_mass_status_entry_price_combines_side_report_metadata(
     });
 
     ctx.add_instrument(instrument);
+
     for position in &positions {
         ctx.cache
             .borrow_mut()

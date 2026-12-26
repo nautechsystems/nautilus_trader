@@ -37,12 +37,12 @@ For the full step-by-step trace, see
 
 ### Basic example
 
-Within a strategy, access the shared `Cache` through `self.cache`:
+Within a strategy, access the shared `Cache` through `self.cache`. Index 0 holds the latest cached bar.
+During [warmup replay](actors.md#live-bars-during-bar-requests), the cache can already contain newer
+bars. Use the `bar` argument for the event that triggered `on_bar`.
 
 ```python
 def on_bar(self, bar: Bar) -> None:
-
-    # Read recent bars; index 0 is the same bar after a successful cache write
     last_bar = self.cache.bar(self.bar_type, index=0)
     previous_bar = self.cache.bar(self.bar_type, index=1)
     third_last_bar = self.cache.bar(self.bar_type, index=2)
@@ -118,6 +118,7 @@ let config = CacheConfig {
     bar_capacity: 10_000,
     persist_account_events: true,
     save_market_data: false,
+    market_data_types: None,
 };
 ```
 
@@ -137,6 +138,34 @@ connection settings. Python passes a concrete backend config or registered nativ
 
 Custom backend factories must be integrated into NautilusTrader's native extension and use unique
 Python class names. Python does not expose a factory registration API for separately installed packages.
+
+#### Market data persistence
+
+Set `save_market_data=True` to enable market data writes. Use `NautilusDataType` values in
+`market_data_types` to select the types the cache writes to its backing. An omitted filter enables all
+write paths, and an empty filter selects none. In-memory histories follow their usual capacity limits.
+
+This configuration persists bars to PostgreSQL and keeps quote and trade ticks in memory.
+
+```python
+from nautilus_trader.config import CacheConfig
+from nautilus_trader.model import NautilusDataType
+
+cache_config = CacheConfig(
+    save_market_data=True,
+    market_data_types=[NautilusDataType.Bar],
+)
+```
+
+The cache recognizes these selectors. The backend still needs to support the corresponding write.
+
+- `NautilusDataType.QuoteTick`, `NautilusDataType.TradeTick`, and `NautilusDataType.Bar`.
+- `NautilusDataType.FundingRateUpdate` for bulk funding-rate additions.
+- `NautilusDataType.Custom("GreeksData")` and `NautilusDataType.Custom("YieldCurve")`.
+
+The filter ignores other selectors. Generic custom data histories stay in memory. Instrument definitions
+and closes persist whenever a backing is configured. The full order-book write path runs only when you
+omit the filter.
 
 #### Persistence failure policy
 
@@ -168,7 +197,8 @@ the best-effort persistence policy, so their persistence failures are logged wit
 #### Recovery
 
 - Startup restores supported, successfully persisted general data, currencies, instruments,
-  instrument closes, synthetics, accounts, orders, and positions. Postgres also restores Greeks and yield curves.
+  instrument closes, synthetics, accounts, orders, and positions. Postgres also restores previously
+  stored Greeks and yield curves regardless of the write filter.
 - `Cache::add` rejects keys starting with `position_oms:`. The prefix is reserved for position OMS metadata.
 - Loading replaces Greeks and yield curves already in memory; Redis loads empty maps.
 - Instrument closes persist whenever a backing is configured, regardless of `save_market_data`:
@@ -203,13 +233,14 @@ Deletions and heartbeats follow the [persistence failure policy](#persistence-fa
 
 #### Postgres
 
-- With `save_market_data = true`, Postgres queues `GreeksData` per instrument and `YieldCurve` per name.
+- When selected for persistence, Postgres queues `GreeksData` per instrument and `YieldCurve` per name.
   Later writes replace earlier values, regardless of timestamp.
 - Cache validation rejects invalid yield curves. Postgres rejects non-finite Greeks for persistence;
   the cache logs the error and retains the Greeks in memory. Queueing failures also follow the
   [persistence failure policy](#persistence-failure-policy); the adapter logs later database write failures.
-- Order-book and funding-rate persistence are unsupported. With `save_market_data = true`, order-book
-  and bulk funding-rate additions log an `ERROR` and update memory only.
+- Postgres rejects order-book writes when `save_market_data = true` and the filter is omitted.
+  It also rejects bulk funding-rate writes when enabled. Each attempt logs an `ERROR` and updates
+  memory only.
 - Orders, positions, their database snapshots, position OMS metadata, and accounts belong to a
   trader. Two traders can reuse client order IDs and hold the same position ID with different OMS types.
 - User entries added with `Cache::add` belong to the trader. Old shared user entries remain in
@@ -269,11 +300,12 @@ cascades to its betting metadata, orders, positions, order and position events, 
 #### Redis
 
 - Does not persist quotes, trades, bars, order books, funding rates, Greeks, or yield curves.
-- With `save_market_data = true`, each unsupported persistence attempt logs an `ERROR` and updates memory
-  only. For funding rates, only bulk additions attempt persistence; single additions stay in memory.
+- Each unsupported persistence attempt logs an `ERROR` and updates memory only. For funding rates,
+  only bulk additions attempt persistence; single additions stay in memory.
 - Direct `load_greeks` and `load_yield_curves` calls return errors; `load_all` returns empty maps for them.
-- Disable `save_market_data` with Redis to avoid unsupported writes. Postgres supports quotes, trades,
-  bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
+- Disable `save_market_data` or use an empty `market_data_types` to avoid unsupported writes with Redis.
+  Postgres supports quotes, trades, bars, Greeks, and yield curves. Neither built-in backing persists
+  order books or funding rates.
 
 Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
 The writer skips events that match the last stored ID, and stores each event in one transaction with
@@ -514,10 +546,14 @@ from nautilus_trader.model import PriceType
 # Get the current price by type. Returns Price or None
 price = self.cache.price(
     instrument_id=instrument_id,
-    # Options: BID, ASK, MID, LAST, MARK
+    # Options: BID, ASK, MID, LAST, MARK, INDEX
     price_type=PriceType.MID,
 )
 ```
+
+`PriceType.INDEX` reads the most recently added `IndexPriceUpdate` and returns `None` when no update
+exists. Use `self.cache.bar(bar_type.standard())` to look up the bar for the desired interval,
+then read its `close` if the bar exists. `INDEX` bars publish as bars and have separate cache entries.
 
 #### Bar types
 
@@ -527,7 +563,7 @@ from nautilus_trader.model import AggregationSource, PriceType
 # Get all available bar types for an instrument. Returns list[BarType]
 bar_types = self.cache.bar_types(
     instrument_id=instrument_id,
-    # Options: BID, ASK, MID, LAST, MARK
+    # Options: BID, ASK, MID, LAST, MARK, INDEX
     price_type=PriceType.LAST,
     aggregation_source=AggregationSource.EXTERNAL,
 )
@@ -536,16 +572,17 @@ bar_types = self.cache.bar_types(
 #### Simple example
 
 ```python
-from nautilus_trader.model import Bar, BarType
+from nautilus_trader.model import Bar, BarType, InstrumentId
 from nautilus_trader.trading import Strategy
 
 
 class MarketDataStrategy(Strategy):
     def on_start(self) -> None:
-
-        # Subscribe to 1-minute bars
+        self.instrument_id = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
         self.bar_type = BarType.from_str(f"{self.instrument_id}-1-MINUTE-LAST-EXTERNAL")
         self.subscribe_bars(self.bar_type)
+        self.subscribe_quotes(self.instrument_id)
+        self.subscribe_trades(self.instrument_id)
 
     def on_bar(self, bar: Bar) -> None:
         bars = (self.cache.bars(self.bar_type) or [])[:3]

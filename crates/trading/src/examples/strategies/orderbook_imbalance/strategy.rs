@@ -36,7 +36,7 @@ use crate::{
 /// Takes the thinner best quote when the current book exceeds the configured imbalance.
 ///
 /// Each instance trades one instrument. A managed subscription maintains the cached book.
-/// Best sizes follow the book API: L2 uses a price level; L3 uses the first order at that price.
+/// At the best bid and ask, it compares level sizes for L2 MBP and first-order sizes for L3 MBO.
 /// Stop releases the subscription and closes this strategy's positions. Dry-run mode reports
 /// eligible signals and sends no order commands, including during shutdown.
 pub struct OrderBookImbalance {
@@ -128,16 +128,22 @@ impl DataActor for OrderBookImbalance {
                 return Ok(());
             };
 
-            let (Some(bid_price), Some(ask_price), Some(bid), Some(ask)) = (
-                book.best_bid_price(),
-                book.best_ask_price(),
-                book.best_bid_size(),
-                book.best_ask_size(),
-            ) else {
+            let (Some(bid_level), Some(ask_level)) =
+                (book.bids(Some(1)).next(), book.asks(Some(1)).next())
+            else {
                 return Ok(());
             };
 
-            (bid_price, ask_price, bid.as_decimal(), ask.as_decimal())
+            let (Some(bid), Some(ask)) = (bid_level.first(), ask_level.first()) else {
+                return Ok(());
+            };
+
+            (
+                bid_level.price.value,
+                ask_level.price.value,
+                bid.size.as_decimal(),
+                ask.size.as_decimal(),
+            )
         };
 
         if bid_price >= ask_price || bid <= Decimal::ZERO || ask <= Decimal::ZERO {

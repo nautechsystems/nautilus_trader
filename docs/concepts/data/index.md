@@ -150,13 +150,20 @@ classify each trade. They cannot be aggregated from `QuoteTick` data alone.
 
 ### Types of aggregation
 
-NautilusTrader supports three aggregation inputs:
+Standard internal bars aggregate granular price inputs:
 
-| Input         | Result                                    | Price type             | Syntax requirement  |
-| ------------- | ----------------------------------------- | ---------------------- | ------------------- |
-| `TradeTick`   | Trade-to-bar aggregation.                 | `LAST`                 | No `@` source.      |
-| `QuoteTick`   | Quote-to-bar aggregation.                 | `BID`, `ASK`, or `MID` | No `@` source.      |
-| Smaller `Bar` | Bar-to-bar aggregation into a larger bar. | Target bar price type. | Source follows `@`. |
+| Price type | Input              | Volume per update                 |
+| ---------- | ------------------ | --------------------------------- |
+| `BID`      | `QuoteTick`        | Bid size                          |
+| `ASK`      | `QuoteTick`        | Ask size                          |
+| `MID`      | `QuoteTick`        | Midpoint of the bid and ask sizes |
+| `LAST`     | `TradeTick`        | Trade size                        |
+| `MARK`     | `MarkPriceUpdate`  | Zero                              |
+| `INDEX`    | `IndexPriceUpdate` | Zero                              |
+
+Composite bars aggregate source bars from finer to coarser intervals. The source can be a standard
+bar or the output of another composite aggregation. A composite uses its source's price type and
+aggregates the source OHLC and volume.
 
 ### Bar types
 
@@ -166,9 +173,12 @@ NautilusTrader supports three aggregation inputs:
 - **Bar specification** (`BarSpecification`):
   - `step`: The interval or frequency.
   - `aggregation`: The aggregation method.
-  - `price_type`: The price basis, such as bid, ask, mid, or last.
+  - `price_type`: The price basis, such as `LAST`, `MID`, `MARK`, or `INDEX`.
 - **Aggregation source** (`AggregationSource`): Whether NautilusTrader or an external venue or data
   provider aggregated the bar.
+
+`PriceType::Index` has discriminant `6` and appears as `PriceType.INDEX` in Python. A reader must
+support this variant to decode `INDEX` values and bar types.
 
 The Rust/PyO3 `BarSpecification` validates fixed-subunit time aggregations so bars align cleanly
 with their parent clock or calendar unit:
@@ -187,7 +197,7 @@ nanosecond interval, so an oversized `DAY`, `WEEK`, or `YEAR` step is rejected.
 
 Bar types can also be classified as either *standard* or *composite*:
 
-- **Standard**: Generated from granular market data, such as quote ticks or trade ticks.
+- **Standard**: A single bar specification. Internal standard bars use granular market data.
 - **Composite**: Derived from a finer-grained bar type, such as 5-minute bars aggregated from
   1-minute bars.
 
@@ -242,9 +252,19 @@ The `BarType` string format encodes both the target bar type and, optionally, th
 
 The part after `@` applies only to bar-to-bar aggregation:
 
-- **Without `@`**: Aggregate from `TradeTick` objects for `LAST`, or `QuoteTick` objects for
-  `BID`, `ASK`, or `MID`.
+- **Without `@`**: Aggregate from granular market data when the source is `INTERNAL`.
 - **With `@`**: Aggregate from existing `Bar` objects of the specified source type.
+
+Use time aggregation for internal `MARK` and `INDEX` bars.
+
+- **Live and replay** use the price update's `ts_init` for interval assignment.
+- **Historical aggregation and warmup** require source bars. Pass the standard source to `request_bars()`
+  and list the composite target string in `params["bar_types"]`. Read the generated target bars
+  from the cache. To warm the live aggregation, set `params["update_subscriptions"]` to `True` and
+  issue the request before starting the live subscription.
+- **Continuous futures** requests and subscriptions require external source bars for each contract.
+
+External subscriptions and requests depend on the data provider's supported prices.
 
 #### Trade-to-bar example
 
@@ -289,7 +309,7 @@ def on_start(self) -> None:
     bar_type = BarType.from_str("6EH4.XCME-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL")
     start = self.clock.utc_now() - timedelta(days=30)
 
-    self.request_bars(bar_type, start=start)
+    self.request_bars(bar_type.composite(), start=start, params={"bar_types": [str(bar_type)]})
 
     # Deliver live updates to on_bar
     self.subscribe_bars(bar_type)
@@ -396,8 +416,11 @@ from milliseconds through years:
 | `time_bars_skip_first_non_full_bar` | `bool`                      | `False`     | Skip emitting a bar when aggregation starts mid-interval, avoiding partial bars on startup.                                                                  |
 | `time_bars_build_with_no_updates`   | `bool`                      | `True`      | When `True`, bars are emitted even if no market updates arrived during the interval.                                                                         |
 | `time_bars_origin_offset`           | `dict[BarAggregation, int]` | `{}`        | Maps aggregation types to nanosecond offsets that shift bar alignment.                                                                                       |
-| `time_bars_build_delay`             | `int`                       | `0`         | Delay in microseconds before building a bar. Useful in backtests to ensure data at bar boundary timestamps is processed before the timer fires.              |
+| `time_bars_build_delay`             | `int`                       | `0`         | Shifts the scheduled bar boundaries by this many microseconds.                                                                                               |
 | `time_bars_time_zone`               | `str` or `None`             | `None`      | IANA time zone for daily and longer calendar boundaries, with UTC as the default.                                                                            |
+
+The timestamp option applies to both interval types. The bar's `ts_init` is the scheduled close.
+Both timestamps include any configured build delay.
 
 For example, an offset of `34_200_000_000_000` nanoseconds for `BarAggregation.DAY` aligns daily
 bar boundaries to 09:30 UTC.
@@ -425,6 +448,42 @@ config = DataEngineConfig(
 )
 ```
 
+#### Boundary ticks and callback order
+
+- **Historical requests** use each tick's `ts_init` to assign it to an interval. At the scheduled
+  close, `LEFT_OPEN` includes the tick before closing the bar. `RIGHT_OPEN` closes the bar
+  before applying the tick to the next interval.
+- **Backtests** deliver `RIGHT_OPEN` time bar callbacks before replaying or caching rows at the
+  scheduled close when the active aggregator builds from ticks. A composite qualifies if its
+  active source chain starts with ticks and uses internal time bars throughout. If replay supplies
+  stored bars of a type in that chain at the scheduled close, its timer runs after the rows.
+  Other timers at that timestamp, including strategy timers, also run after the rows. Keep all
+  rows with the same `ts_init` in the same streaming batch.
+- **Live subscriptions** assign ticks by `ts_init`. A tick from a later interval can close a
+  due bar before the timer is dispatched. Actors and strategies can receive that tick's callback
+  and see it in the cache before the bar callback. After a bar closes, ticks from that interval
+  still reach subscribers but are excluded from aggregation. This includes a tick stamped at
+  the close for `LEFT_OPEN`. For `RIGHT_OPEN`, a tick stamped at the close belongs to the next bar.
+
+With a positive build delay, a tick at the nominal close can still belong to the closing bar.
+On startup, the first partial bar can include ticks before its scheduled open.
+
+#### Migrating right-open bars
+
+Earlier versions labeled internally aggregated `RIGHT_OPEN` bars at the open regardless of the
+timestamp option. Catalog reads return both timestamps as stored. External bars use the venue or
+adapter's timestamp convention.
+
+- **Keep open labels** by setting `time_bars_timestamp_on_close=False` for new aggregation.
+- **Adopt close labels** by keeping the default `time_bars_timestamp_on_close=True` and updating
+  strategies that use `ts_event` as the interval open.
+
+Use one convention for timestamp joins and warm-up deduplication. If you need close labels on
+confirmed legacy internal bars, you can copy the stored close (`ts_init`) to `ts_event` in a
+migrated copy. To rebuild the bars, use the original input type (ticks or source bars),
+matching settings, and the same aggregation path. Rebuilding can change OHLCV if the earlier
+run assigned boundary ticks differently.
+
 #### Time-zone overrides
 
 For internally aggregated bars, override the engine's configured zone through request or
@@ -438,6 +497,22 @@ An explicit `"UTC"` overrides a non-UTC configuration. Subscriptions sharing a l
 use the same zone. Historical requests with `"update_subscriptions": True` also share that
 instance, so a different zone is rejected. Independent request aggregators can use another zone.
 
+#### Origin offset overrides
+
+For internally aggregated time bars, pass `origin_offset` in subscription or request parameters
+to override the engine's configured offset for every time bar type in the command. The value is
+a signed 64-bit integer in nanoseconds and can be negative. For example, pass
+`params={"origin_offset": 120_000_000_000}` to align five-minute bars to closes two
+minutes past the usual boundaries. For historical aggregation requests, include the parameter
+alongside `"bar_types"`.
+
+An explicit zero removes a configured offset. When no offset is configured, omitting the
+parameter and passing zero are equivalent. Subscriptions and historical requests with
+`"update_subscriptions": True` that share an aggregator must resolve to the same exact offset.
+An offset of one full bar interval conflicts with zero. Independent historical request
+aggregators can use different offsets. The cache keeps one series per bar type, so bars built with
+different offsets for the same type interleave there.
+
 #### Calendar boundaries
 
 Origin offsets apply to nominal local boundaries before DST resolution:
@@ -445,6 +520,8 @@ Origin offsets apply to nominal local boundaries before DST resolution:
 - **DST gaps**: A boundary in a gap shifts forward by the gap.
 - **Repeated boundaries**: A repeated boundary uses its first occurrence.
 - **Month-end clamping**: Only the affected boundary is clamped. Later months keep the nominal origin.
+- **Negative month offsets**: The offset counts back from the start of each month. An offset of
+  -2 days opens the March bar on February 27, or February 28 in a leap year.
 
 Build delay adds elapsed microseconds after each resolved boundary. Bar timestamps stay UTC UNIX nanoseconds,
 and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
@@ -453,9 +530,8 @@ holidays, or early closes.
 #### Host clock interruptions
 
 **Keep the host clock synchronized** and avoid suspending it during live trading.
-Internally aggregated time bars close on timer dispatch using updates processed so far. A clock
-step or host resume can shift closes until the process restarts. Timestamps can stay on the
-scheduled grid. Overdue calendar bars can carry off-grid timestamps.
+A clock step or host resume can shift internal time bar closes until the process restarts.
+Timestamps can stay on the scheduled grid. Overdue calendar bars can carry off-grid timestamps.
 
 1. **Pause trading.** Shut down the [live node](../live.md#live-node-lifecycle) gracefully. Verify
    clock synchronization.
@@ -578,7 +654,7 @@ writing them to a catalog. The conversion path depends on the source:
 ### Data loaders
 
 Data loaders are specific to a source format: Binance order book CSV data differs from
-[Databento Binary Encoding (DBN)](https://databento.com/docs/knowledge-base/new-users/dbn-encoding/getting-started-with-dbn).
+[Databento Binary Encoding (DBN)](https://databento.com/docs/conventions/databento-binary-encoding).
 
 `load_binance_order_book_deltas(...)` reads Binance depth CSV files into a normalized
 DataFrame. Convert those rows into `OrderBookDelta` objects with the instrument's price and size

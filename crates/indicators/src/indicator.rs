@@ -52,7 +52,8 @@ pub trait Indicator {
     ///
     /// # Errors
     ///
-    /// Returns an error if the configured price type cannot be extracted from the quote.
+    /// Returns an error if the configured price type cannot be extracted from the quote
+    /// or its precision exceeds the indicator's float precision limit.
     fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
         anyhow::bail!("`handle_quote_tick` {IMPL_ERR} `{}`", self.name());
     }
@@ -85,5 +86,59 @@ impl Debug for dyn MovingAverage + Send {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         // Implement custom formatting for the Indicator trait object
         write!(f, "MovingAverage()")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::types::fixed::{
+        FIXED_PRECISION, MAX_FLOAT_PRECISION, check_fixed_precision,
+    };
+    use rstest::rstest;
+
+    use super::Indicator;
+    use crate::{momentum::aroon::AroonOscillator, stubs::*};
+
+    #[rstest]
+    #[case(indicator_ama_10())]
+    #[case(indicator_dema_10())]
+    #[case(indicator_ema_10())]
+    #[case(indicator_hma_10())]
+    #[case(indicator_rma_10())]
+    #[case(indicator_sma_10())]
+    #[case(indicator_vidya_10())]
+    #[case(indicator_wma_10())]
+    #[case(indicator_zscore_10())]
+    #[case(AroonOscillator::new(10))]
+    #[case(bb_10())]
+    #[case(macd_10())]
+    #[case(rsi_10())]
+    #[case(efficiency_ratio_10())]
+    #[case(spread_analyzer_10())]
+    fn test_quote_price_precision(
+        #[case] mut indicator: impl Indicator,
+        #[values(17, 18)] precision: u8,
+    ) {
+        let precision = if check_fixed_precision(precision).is_ok() {
+            precision
+        } else {
+            FIXED_PRECISION
+        };
+
+        let width = usize::from(precision);
+        let quote = stub_quote(&format!("1.{:0width$}", 1), &format!("3.{:0width$}", 3));
+        let result = indicator.handle_quote(&quote);
+
+        if precision > MAX_FLOAT_PRECISION {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("Fixed-point precision {precision} exceeds maximum float precision 16")
+            );
+            assert!(!indicator.has_inputs());
+            assert!(!indicator.initialized());
+        } else {
+            result.unwrap();
+            assert!(indicator.has_inputs());
+        }
     }
 }

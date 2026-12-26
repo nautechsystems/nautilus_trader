@@ -13,11 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Binance Portfolio Margin (PAPI) REST transport.
+//! Binance Portfolio Margin (PAPI) transport.
 //!
 //! Portfolio Margin trades USD-M, COIN-M, and cross-Margin products through one shared-margin
-//! account on the PAPI service. This module provides the signed REST request boundary for that
-//! service: routing, HMAC signing, request weights, quota admission, retries, and typed venue
-//! errors.
+//! account on the PAPI service. The transport provides signed REST requests and a private
+//! WebSocket stream. Callers supply a consumer to reconcile account and execution state at
+//! startup and after a socket replacement.
 
 pub mod http;
+pub mod websocket;
+
+mod serialization;

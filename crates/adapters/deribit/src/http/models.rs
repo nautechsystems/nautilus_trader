@@ -688,6 +688,13 @@ impl DeribitExpirationsResponse {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct DeribitFundingRateHistoryEntry {
+    pub timestamp: i64,
+    #[serde(deserialize_with = "decimal::deserialize_json")]
+    pub interest_1h: Decimal,
+}
+
 /// Response from `public/get_tradingview_chart_data` endpoint.
 ///
 /// Contains OHLCV data in array format where each array element corresponds
@@ -1270,6 +1277,17 @@ mod tests {
             error.to_string(),
             r#"invalid type: string "-1", expected raw value"#
         );
+    }
+
+    #[rstest]
+    fn test_funding_history_rejects_unrepresentable_rate() {
+        let rate = "1e-29".parse::<serde_json::Number>().unwrap();
+        let json = serde_json::json!({ "timestamp": 1_797_429_600_000_u64, "interest_1h": rate });
+
+        let error =
+            serde_json::from_str::<DeribitFundingRateHistoryEntry>(&json.to_string()).unwrap_err();
+
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
     }
 
     #[rstest]

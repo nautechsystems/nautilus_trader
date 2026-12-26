@@ -120,8 +120,7 @@ pub struct DataTesterConfig {
     /// Whether to request order book snapshots.
     #[builder(default = false)]
     pub request_book_snapshot: bool,
-    // TODO: Support request_book_deltas when Rust data engine has RequestBookDeltas
-    /// Whether to request historical order book deltas (not yet implemented).
+    /// Whether to request historical order book deltas on start.
     #[builder(default = false)]
     pub request_book_deltas: bool,
     /// Whether to request historical funding rates.
@@ -148,12 +147,14 @@ pub struct DataTesterConfig {
     /// Stats logging interval in seconds (0 to disable).
     #[builder(default = 5)]
     pub stats_interval_secs: u64,
-    /// Start time for historical quotes, trades, bars, and funding rates.
-    /// Defaults to one hour before the end time, or seven days for funding rates.
+    /// Start time for historical book deltas, quotes, trades, bars, and funding rates.
+    /// The default lookback is one hour, or seven days for funding rates, from the configured end
+    /// or current time.
     pub request_start: Option<Timestamp>,
-    /// End time for historical quotes, trades, bars, and funding rates; `None` uses now.
+    /// End time for historical book deltas, quotes, trades, bars, and funding rates.
+    /// `None` leaves the request end unset.
     pub request_end: Option<Timestamp>,
-    /// Record limit per historical quote, trade, bar, or funding rate request.
+    /// Requested record limit for historical book deltas, quotes, trades, bars, and funding rates.
     pub request_limit: Option<NonZeroUsize>,
 }
 

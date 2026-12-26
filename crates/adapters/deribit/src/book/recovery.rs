@@ -27,7 +27,7 @@ use nautilus_live::book::recovery::BookRecovery as Recovery;
 use super::sync::BookKey;
 use crate::websocket::{
     error::{DeribitWsError, should_retry_deribit_ws_error},
-    handler::HandlerCommand,
+    handler::{CommandSender, HandlerCommand},
 };
 
 pub(crate) type BookRecovery = Recovery<DeribitWsError>;
@@ -46,7 +46,7 @@ fn should_retry_book_recovery_error(error: &DeribitWsError) -> bool {
 pub(crate) fn recover(
     key: BookKey,
     recovery: Arc<BookRecovery>,
-    cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    cmd_tx: CommandSender,
     snapshot_timeout: Duration,
 ) -> BookWork {
     Box::pin(async move {

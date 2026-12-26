@@ -1,36 +1,29 @@
 {
-  "id": "XBTUSD",
-  "datasetId": "XBTUSD",
-  "exchange": "bitmex",
+  "id": "BTC-PERPETUAL",
+  "exchange": "deribit",
   "baseCurrency": "BTC",
   "quoteCurrency": "USD",
-  "settlementCurrency": "BTC",
   "type": "perpetual",
   "active": true,
-  "availableSince": "2019-03-30T00:00:00.000Z",
-  "priceIncrement": 0.1,
-  "amountIncrement": 100,
-  "minTradeAmount": 100,
-  "makerFee": 0.0005,
-  "takerFee": 0.0005,
+  "listing": "2018-08-14T10:24:47Z",
+  "availableSince": "2019-03-30T00:00:00Z",
+  "priceIncrement": 0.5,
+  "amountIncrement": 10.0,
+  "minTradeAmount": 10.0,
+  "makerFee": 0.00015,
+  "takerFee": 0.00035,
   "inverse": true,
-  "contractType": "inverse_perpetual",
-  "contractMultiplier": 1,
-  "underlyingIndex": ".BXBT",
+  "contractMultiplier": 1.0,
+  "settlementCurrency": "BTC",
   "changes": [
     {
-      "until": "2021-06-08T04:30:00.000Z",
-      "amountIncrement": 1,
-      "minTradeAmount": 1
-    },
-    {
-      "until": "2024-07-31T04:00:00.000Z",
-      "priceIncrement": 0.5
-    },
-    {
-      "until": "2024-10-22T00:00:00.000Z",
-      "makerFee": 0.0002,
-      "takerFee": 0.00075
+      "until": "2019-06-07T12:00:00Z",
+      "priceIncrement": 0.25
     }
-  ]
+  ],
+  "datasetId": "BTC-PERPETUAL",
+  "contractType": "inverse_perpetual",
+  "underlyingIndex": "btc_usd",
+  "underlyingType": "native",
+  "_source": "https://api.tardis.dev/v1/instruments/deribit/BTC-PERPETUAL"
 }

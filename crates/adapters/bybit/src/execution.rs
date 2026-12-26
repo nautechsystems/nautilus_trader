@@ -14,6 +14,10 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Live execution client implementation for the Bybit adapter.
+//!
+//! At finalization, the adapter drops out-of-window working reports that conflict with the cached
+//! order. Queued private events can still change the cache before live reconciliation applies a
+//! retained report.
 
 use std::{
     future::Future,
@@ -51,6 +55,7 @@ use nautilus_core::{
 };
 use nautilus_execution::reconciliation::{
     inferred_reconciliation_trade_ids, is_inferred_reconciliation_trade_id_format,
+    should_reconciliation_update,
 };
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControl,
@@ -81,6 +86,7 @@ use crate::{
             BybitOrderSmpType, BybitOrderType, BybitPositionIdx, BybitPositionMode,
             BybitProductType, BybitTpSlMode, resolve_trigger_type,
         },
+        instruments::cash_order_price,
         parse::{
             BybitTpSlParams, bybit_rejection_due_post_only, extract_raw_symbol, get_price_str,
             make_hedge_venue_position_id, map_time_in_force, nanos_to_millis,
@@ -99,10 +105,13 @@ use crate::{
     http::{
         client::BybitHttpClient,
         error::{
-            BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError,
-            is_bybit_ambiguous_order_error_code,
+            BybitCancelOrderError, BybitDemoTerminalHistoryUnavailable, BybitHttpError,
+            BybitModifyOrderError, BybitSubmitOrderError, is_bybit_ambiguous_order_error_code,
         },
-        reconciliation::{ReconciliationOrderIdentity, ReportRead, instrument_in_scope},
+        reconciliation::{
+            ReconciliationOrderIdentity, ReportRead, TERMINAL_ORDER_HISTORY_RETENTION,
+            instrument_in_scope,
+        },
     },
     repay::repay_blackout_delay,
     websocket::{
@@ -163,10 +172,12 @@ impl BybitExecutionClient {
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
 
-        let http_client = BybitHttpClient::with_credentials(
-            api_key.clone(),
-            api_secret.clone(),
+        let http_client = BybitHttpClient::new_with_env(
+            Some(api_key.clone()),
+            Some(api_secret.clone()),
             Some(config.http_base_url()),
+            config.environment == BybitEnvironment::Demo,
+            config.environment == BybitEnvironment::Testnet,
             config.http_timeout_secs,
             config.max_retries,
             config.retry_delay_initial_ms,
@@ -743,7 +754,7 @@ impl BybitExecutionClient {
             );
         }
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if self.shutdown_errors.is_empty() {
             Ok(())
@@ -789,36 +800,17 @@ impl BybitExecutionClient {
         })
     }
 
+    fn report_product_types(&self, instrument_id: Option<InstrumentId>) -> Vec<BybitProductType> {
+        instrument_id.map_or_else(
+            || self.product_types(),
+            |id| vec![self.get_product_type_for_instrument(id)],
+        )
+    }
+
     const fn provides_bulk_position_coverage_for_product_type(
         product_type: BybitProductType,
     ) -> bool {
         !matches!(product_type, BybitProductType::Spot)
-    }
-
-    async fn generate_bulk_position_status_reports(
-        &self,
-        product_types: Vec<BybitProductType>,
-    ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        let mut reports = Vec::new();
-
-        for product_type in product_types {
-            if !Self::provides_bulk_position_coverage_for_product_type(product_type) {
-                continue;
-            }
-
-            let mut fetched = self
-                .http_client
-                .request_position_status_reports_scoped(
-                    self.core.account_id,
-                    product_type,
-                    None,
-                    self.config.load_ids.as_deref(),
-                )
-                .await?;
-            reports.append(&mut fetched);
-        }
-
-        Ok(reports)
     }
 
     fn resolve_position_idx(
@@ -1006,6 +998,26 @@ impl BybitExecutionClient {
         }
     }
 
+    fn validate_submit_params(
+        &self,
+        order: &OrderAny,
+        product_type: BybitProductType,
+        tp_sl: &BybitTpSlParams,
+    ) -> Result<(), OrderDeniedReason> {
+        Self::validate_bbo_params(order, product_type, tp_sl).map_err(|e| {
+            OrderDeniedReason::ValidationFailed {
+                detail: e.to_string(),
+            }
+        })?;
+
+        let price = cash_order_price(order.price(), tp_sl.order_iv.as_deref());
+        self.http_client
+            .validate_order_price(product_type, order.instrument_id(), price)
+            .map_err(|e| OrderDeniedReason::ValidationFailed {
+                detail: format!("{e:#}"),
+            })
+    }
+
     fn validate_bbo_params(
         order: &OrderAny,
         product_type: BybitProductType,
@@ -1146,7 +1158,8 @@ fn submit_rejection_reason(error: &anyhow::Error) -> Option<&str> {
     for cause in error.chain() {
         if let Some(submit_error) = cause.downcast_ref::<BybitSubmitOrderError>() {
             return match submit_error {
-                BybitSubmitOrderError::Rejected { reason } => Some(reason.as_str()),
+                BybitSubmitOrderError::NotSent { reason }
+                | BybitSubmitOrderError::Rejected { reason } => Some(reason.as_str()),
                 BybitSubmitOrderError::MissingOrderId
                 | BybitSubmitOrderError::PostSubmitLookup { .. } => None,
             };
@@ -1200,7 +1213,7 @@ impl BybitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BybitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1246,7 +1259,9 @@ impl ExecutionClient for BybitExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -1344,7 +1359,7 @@ impl ExecutionClient for BybitExecutionClient {
         }
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -1501,10 +1516,10 @@ impl ExecutionClient for BybitExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
 
-        let was_active = self.core.is_started() || self.core.is_connected();
+        let was_active = self.core.is_started() || self.core.session_established();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         self.abort_session_tasks();
         self.abort_pending_tasks();
@@ -1548,13 +1563,22 @@ impl ExecutionClient for BybitExecutionClient {
 
         let load_ids = self.config.load_ids.clone();
         let command = cmd.clone();
+        let clock = self.clock;
+
+        let cached_submission = command.client_order_id.and_then(|id| {
+            core.cache()
+                .order(&id)
+                .filter(|order| Some(order.instrument_id()) == command.instrument_id)
+                .map(|order| order.ts_submitted())
+        });
+
         Some(ExecutionReportTask::new(
             async move {
                 let Some((instrument_id, product_type)) = instrument else {
                     anyhow::bail!("generate_order_status_report requires instrument_id: {command}");
                 };
 
-                let reports = http_client
+                let mut read = http_client
                     .request_order_status_reports_scoped(
                         account_id,
                         product_type,
@@ -1567,10 +1591,9 @@ impl ExecutionClient for BybitExecutionClient {
                         (None, None),
                         false,
                     )
-                    .await?
-                    .into_reports()?;
+                    .await?;
 
-                let report = reports.into_iter().find(|report| {
+                let matched = read.reports.iter().position(|report| {
                     command
                         .client_order_id
                         .is_none_or(|id| report.client_order_id == Some(id))
@@ -1578,6 +1601,21 @@ impl ExecutionClient for BybitExecutionClient {
                             .venue_order_id
                             .is_none_or(|id| report.venue_order_id.as_str() == id.as_str())
                 });
+
+                let report = if let Some(index) = matched {
+                    Some(read.reports.swap_remove(index))
+                } else {
+                    read.into_reports()?;
+                    anyhow::ensure!(
+                        cached_submission.is_none_or(|submitted| submitted.is_some_and(|ts| {
+                            ts > clock
+                                .get_time_ns()
+                                .saturating_sub(TERMINAL_ORDER_HISTORY_RETENTION)
+                        })),
+                        "Bybit terminal order history cannot establish absence outside its 24-hour retention"
+                    );
+                    None
+                };
 
                 let recovered = match &report {
                     Some(report) => {
@@ -1635,6 +1673,13 @@ impl ExecutionClient for BybitExecutionClient {
 
         let load_ids = self.config.load_ids.clone();
         let command = cmd.clone();
+        let (start, end) = (cmd.start, cmd.end);
+
+        let within_window = move |report: &OrderStatusReport| {
+            start.is_none_or(|start| report.ts_last >= start)
+                && end.is_none_or(|end| report.ts_last <= end)
+        };
+
         Some(ExecutionReportTask::new(
             async move {
                 let mut reports = collect_order_status_reports(
@@ -1646,15 +1691,9 @@ impl ExecutionClient for BybitExecutionClient {
                     false,
                 )
                 .await?
-                .into_reports()?;
+                .reports;
 
-                if let Some(start) = command.start {
-                    reports.retain(|report| report.ts_last >= start);
-                }
-
-                if let Some(end) = command.end {
-                    reports.retain(|report| report.ts_last <= end);
-                }
+                reports.retain(|report| !report.order_status.is_closed() || within_window(report));
 
                 let mut collected = Vec::with_capacity(reports.len());
                 for report in reports {
@@ -1673,7 +1712,13 @@ impl ExecutionClient for BybitExecutionClient {
             },
             move |collected| {
                 let mut reports = Vec::with_capacity(collected.len());
+
                 for (report, recovered) in collected {
+                    if !within_window(&report) {
+                        reports.extend(older_working_report(&core, &state, report));
+                        continue;
+                    }
+
                     if !dispatch_quote_market_rest_report(
                         &report,
                         recovered,
@@ -1697,6 +1742,58 @@ impl ExecutionClient for BybitExecutionClient {
 
                 Ok(reports)
             },
+        ))
+    }
+
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        let http_client = self.http_client.clone();
+        let account_id = self.core.account_id;
+        let product_types = self.report_product_types(cmd.instrument_id);
+        let load_ids = self.config.load_ids.clone();
+        let command = cmd.clone();
+
+        Some(ExecutionReportTask::new(
+            async move {
+                collect_fill_reports(
+                    &http_client,
+                    account_id,
+                    product_types,
+                    &command,
+                    load_ids.as_deref(),
+                    false,
+                )
+                .await?
+                .into_reports()
+            },
+            Ok,
+        ))
+    }
+
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        let http_client = self.http_client.clone();
+        let account_id = self.core.account_id;
+        let instrument_id = cmd.instrument_id;
+        let product_types = self.report_product_types(instrument_id);
+        let load_ids = self.config.load_ids.clone();
+
+        Some(ExecutionReportTask::new(
+            async move {
+                collect_position_status_reports(
+                    &http_client,
+                    account_id,
+                    product_types,
+                    instrument_id,
+                    load_ids.as_deref(),
+                )
+                .await
+            },
+            Ok,
         ))
     }
 
@@ -1729,10 +1826,7 @@ impl ExecutionClient for BybitExecutionClient {
         collect_fill_reports(
             &self.http_client,
             self.core.account_id,
-            cmd.instrument_id.map_or_else(
-                || self.product_types(),
-                |id| vec![self.get_product_type_for_instrument(id)],
-            ),
+            self.report_product_types(cmd.instrument_id),
             &cmd,
             self.config.load_ids.as_deref(),
             false,
@@ -1745,20 +1839,14 @@ impl ExecutionClient for BybitExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        if let Some(instrument_id) = cmd.instrument_id {
-            let product_type = self.get_product_type_for_instrument(instrument_id);
-            self.http_client
-                .request_position_status_reports_scoped(
-                    self.core.account_id,
-                    product_type,
-                    Some(instrument_id),
-                    self.config.load_ids.as_deref(),
-                )
-                .await
-        } else {
-            self.generate_bulk_position_status_reports(self.product_types())
-                .await
-        }
+        collect_position_status_reports(
+            &self.http_client,
+            self.core.account_id,
+            self.report_product_types(cmd.instrument_id),
+            cmd.instrument_id,
+            self.config.load_ids.as_deref(),
+        )
+        .await
     }
 
     async fn generate_mass_status(
@@ -1801,8 +1889,14 @@ impl ExecutionClient for BybitExecutionClient {
                 );
             }
 
-            self.generate_bulk_position_status_reports(product_types)
-                .await
+            collect_position_status_reports(
+                &self.http_client,
+                self.core.account_id,
+                product_types,
+                None,
+                self.config.load_ids.as_deref(),
+            )
+            .await
         };
 
         let option_history_scoped = self
@@ -1836,8 +1930,6 @@ impl ExecutionClient for BybitExecutionClient {
             ),
             position_reports_fut,
         )?;
-        // Leave room for request latency in the venue's 24-hour terminal-order retention
-        let within_history = lookback_mins.is_none_or(|mins| mins < 24 * 60);
         let option_history_covered = option_history_scoped.unwrap_or(true);
 
         let orders_linked = start
@@ -1852,18 +1944,6 @@ impl ExecutionClient for BybitExecutionClient {
             })
             .transpose()?
             .unwrap_or(true);
-
-        let complete = within_history
-            && option_history_covered
-            && orders_linked
-            && !order_read.historical_incomplete
-            && !fill_read.historical_incomplete;
-
-        if !within_history {
-            log::warn!(
-                "Reconciliation lookback reaches Bybit's 24-hour terminal-order retention, history is incomplete"
-            );
-        }
 
         if !option_history_covered {
             log::warn!("Bulk option fill history defaults to BTC, history is incomplete");
@@ -1927,11 +2007,45 @@ impl ExecutionClient for BybitExecutionClient {
             None,
         );
 
+        // Without a lookback, bound a partial order-history read at its earliest historical
+        // report so the manager applies fills without a position snapshot to order state only
+        let history_start = start.or_else(|| {
+            order_read.historical_incomplete.then(|| {
+                order_reports
+                    .iter()
+                    .filter(|report| report.order_status.is_closed())
+                    .map(|report| report.ts_last)
+                    .chain(fill_reports.iter().map(|fill| fill.ts_event))
+                    .min()
+                    .unwrap_or(ts_now)
+            })
+        });
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
-        if start.is_some() {
-            mass_status.set_report_window(start, complete);
+
+        let within_history = start.is_none_or(|start| {
+            self.clock
+                .get_time_ns()
+                .saturating_sub(TERMINAL_ORDER_HISTORY_RETENTION)
+                < start
+        });
+
+        if !within_history {
+            log::warn!(
+                "Reconciliation lookback reaches Bybit's 24-hour terminal-order retention, history is incomplete"
+            );
+        }
+
+        let complete = within_history
+            && option_history_covered
+            && orders_linked
+            && !order_read.historical_incomplete
+            && !fill_read.historical_incomplete;
+
+        if history_start.is_some() {
+            mass_status.set_report_window(history_start, complete);
         }
 
         Ok(Some(mass_status))
@@ -1964,10 +2078,7 @@ impl ExecutionClient for BybitExecutionClient {
             }
         };
 
-        if let Err(e) = Self::validate_bbo_params(&order, product_type, &tp_sl) {
-            let denied = OrderDeniedReason::ValidationFailed {
-                detail: e.to_string(),
-            };
+        if let Err(denied) = self.validate_submit_params(&order, product_type, &tp_sl) {
             self.emitter.emit_order_denied(&order, &denied.to_string());
             return Ok(());
         }
@@ -2115,10 +2226,17 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![None],
                     PendingOperation::Place,
                     Vec::new(),
+                    None,
                 ),
             );
 
-            if let Err(e) = ws_trade.place_order_with_id(params, req_id.clone()).await {
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
+
+            if let Err(e) = ws_trade
+                .place_order_with_id(params, req_id.clone(), option_price_instrument)
+                .await
+            {
                 dispatch_state.pending_requests.remove(&req_id);
                 dispatch_state.cleanup_rejected_order(client_order_id);
                 let reason = e.to_string();
@@ -2218,14 +2336,12 @@ impl ExecutionClient for BybitExecutionClient {
                     break;
                 }
 
-                if let Err(e) = Self::validate_bbo_params(&order, product_type, &tp_sl) {
-                    denial = Some((
-                        *cid,
-                        OrderDeniedReason::ValidationFailed {
-                            detail: e.to_string(),
-                        },
-                        list_denied,
-                    ));
+                let validation =
+                    validate_option_batch_instrument(instrument_id, order.instrument_id())
+                        .and_then(|()| self.validate_submit_params(&order, product_type, &tp_sl));
+
+                if let Err(reason) = validation {
+                    denial = Some((*cid, reason, list_denied));
                     break;
                 }
 
@@ -2422,16 +2538,23 @@ impl ExecutionClient for BybitExecutionClient {
 
         self.spawn_task("submit_order_list", async move {
             let mut req_ids = Vec::new();
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
+
             if let Err(e) = ws_trade
-                .batch_place_orders_tracked(order_params, |req_id, range| {
-                    let ids = client_order_ids[range].to_vec();
-                    let venue_ids = vec![None; ids.len()];
-                    req_ids.push(req_id.to_owned());
-                    dispatch_state.pending_requests.insert(
-                        req_id.to_owned(),
-                        (ids, venue_ids, PendingOperation::Place, Vec::new()),
-                    );
-                })
+                .batch_place_orders_tracked(
+                    order_params,
+                    option_price_instrument,
+                    |req_id, range| {
+                        let ids = client_order_ids[range].to_vec();
+                        let venue_ids = vec![None; ids.len()];
+                        req_ids.push(req_id.to_owned());
+                        dispatch_state.pending_requests.insert(
+                            req_id.to_owned(),
+                            (ids, venue_ids, PendingOperation::Place, Vec::new(), None),
+                        );
+                    },
+                )
                 .await
             {
                 for req_id in req_ids {
@@ -2473,17 +2596,22 @@ impl ExecutionClient for BybitExecutionClient {
             .and_then(|p| p.get("order_iv"))
             .is_some();
 
-        if self.config.environment == BybitEnvironment::Demo && has_order_iv {
-            log::warn!(
-                "Modify command failed local validation for {client_order_id}: {}",
-                "Option params (order_iv) are not supported in demo mode",
-            );
+        let validation = if self.config.environment == BybitEnvironment::Demo && has_order_iv {
+            Err("Option params (order_iv) are not supported in demo mode".to_string())
+        } else {
+            self.http_client
+                .validate_order_price(product_type, instrument_id, cmd.price)
+                .map_err(|e| format!("{e:#}"))
+        };
+
+        if let Err(reason) = validation {
+            log::warn!("Modify command failed local validation for {client_order_id}: {reason}");
             emitter.emit_order_modify_denied_event(
                 strategy_id,
                 instrument_id,
                 client_order_id,
                 venue_order_id,
-                "Option params (order_iv) are not supported in demo mode",
+                &reason,
                 clock.get_time_ns(),
                 Some(cmd.command_id),
             );
@@ -2577,6 +2705,9 @@ impl ExecutionClient for BybitExecutionClient {
 
         self.spawn_task("modify_order", async move {
             let req_id = UUID4::new().to_string();
+            let option_price_instrument = (product_type == BybitProductType::Option
+                && cmd.price.is_some())
+            .then_some(instrument_id);
             dispatch_state.pending_requests.insert(
                 req_id.clone(),
                 (
@@ -2584,10 +2715,14 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![venue_order_id],
                     PendingOperation::Amend,
                     vec![Some(cmd.command_id)],
+                    option_price_instrument.map(|id| (id, vec![strategy_id])),
                 ),
             );
 
-            if let Err(e) = ws_trade.amend_order_with_id(params, req_id.clone()).await {
+            if let Err(e) = ws_trade
+                .amend_order_with_id(params, req_id.clone(), option_price_instrument)
+                .await
+            {
                 dispatch_state.pending_requests.remove(&req_id);
                 emitter.emit_order_modify_denied_event(
                     strategy_id,
@@ -2632,7 +2767,16 @@ impl ExecutionClient for BybitExecutionClient {
         let mut command_ids = Vec::with_capacity(cmd.modifies.len());
 
         for modify in &cmd.modifies {
-            match Self::build_ws_amend_params(modify, product_type, raw_symbol) {
+            let params = validate_option_batch_instrument(instrument_id, modify.instrument_id)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    self.http_client
+                        .validate_order_price(product_type, instrument_id, modify.price)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .and_then(|()| Self::build_ws_amend_params(modify, product_type, raw_symbol));
+
+            match params {
                 Ok(params) => {
                     amend_params.push(params);
                     strategy_ids.push(modify.strategy_id);
@@ -2647,7 +2791,7 @@ impl ExecutionClient for BybitExecutionClient {
                     );
                     emitter.emit_order_modify_denied_event(
                         modify.strategy_id,
-                        instrument_id,
+                        modify.instrument_id,
                         modify.client_order_id,
                         modify.venue_order_id,
                         &reason,
@@ -2668,31 +2812,35 @@ impl ExecutionClient for BybitExecutionClient {
         self.spawn_task("batch_modify_orders", async move {
             let req_ids = BybitWebSocketClient::batch_request_ids(product_type, amend_params.len());
             let chunk_limit = batch_send_limit(product_type);
+            let option_price_instrument =
+                (product_type == BybitProductType::Option).then_some(instrument_id);
 
-            for (req_id, ((chunk_cids, chunk_voids), chunk_commands)) in req_ids.iter().zip(
-                client_order_ids
-                    .chunks(chunk_limit)
-                    .map(|chunk| chunk.to_vec())
-                    .zip(
-                        venue_order_ids
-                            .chunks(chunk_limit)
-                            .map(|chunk| chunk.to_vec()),
-                    )
-                    .zip(command_ids.chunks(chunk_limit)),
-            ) {
+            for (index, req_id) in req_ids.iter().enumerate() {
+                let start = index * chunk_limit;
+                let end = (start + chunk_limit).min(amend_params.len());
+                let range = start..end;
+                let option_amend_owners = option_price_instrument
+                    .filter(|_| {
+                        amend_params[range.clone()]
+                            .iter()
+                            .any(|entry| entry.price.is_some())
+                    })
+                    .map(|id| (id, strategy_ids[range.clone()].to_vec()));
+
                 dispatch_state.pending_requests.insert(
                     req_id.clone(),
                     (
-                        chunk_cids,
-                        chunk_voids,
+                        client_order_ids[range.clone()].to_vec(),
+                        venue_order_ids[range.clone()].to_vec(),
                         PendingOperation::Amend,
-                        chunk_commands.iter().copied().map(Some).collect(),
+                        command_ids[range].iter().copied().map(Some).collect(),
+                        option_amend_owners,
                     ),
                 );
             }
 
             if let Err(e) = ws_trade
-                .batch_amend_orders_with_ids(amend_params, req_ids.clone())
+                .batch_amend_orders_with_ids(amend_params, req_ids.clone(), option_price_instrument)
                 .await
             {
                 for req_id in req_ids {
@@ -2815,6 +2963,7 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![venue_order_id],
                     PendingOperation::Cancel,
                     vec![Some(cmd.command_id)],
+                    None,
                 ),
             );
 
@@ -2906,37 +3055,28 @@ impl ExecutionClient for BybitExecutionClient {
 
         self.spawn_task("cancel_all_orders", async move {
             let confirmation = async {
-                let reports = http_client
-                    .cancel_all_orders(account_id, product_type, instrument_id)
-                    .await
-                    .with_context(|| {
-                        format!("failed to cancel Bybit orders for {instrument_id}")
-                    })?;
-
-                for report in reports {
-                    if !report.order_status.is_closed() {
-                        continue;
-                    }
-
-                    if let Some(index) =
-                        orders
-                            .iter()
-                            .position(|(client_order_id, venue_order_id, _)| {
+                http_client
+                    .cancel_all_orders_with_history(account_id, product_type, instrument_id, |report| {
+                        if report.order_status.is_closed()
+                            && let Some(index) = orders.iter().position(|(client_order_id, venue_order_id, _)| {
                                 venue_order_id.map_or(
                                     report.client_order_id == Some(*client_order_id),
                                     |id| id == report.venue_order_id,
                                 )
                             })
-                    {
-                        let (client_order_id, _, strategy_id) = orders.swap_remove(index);
-                        emit_cancel_confirmation(&emitter, strategy_id, client_order_id, &report);
-                    }
-                }
+                        {
+                            let (client_order_id, _, strategy_id) = orders.swap_remove(index);
+                            emit_cancel_confirmation(&emitter, strategy_id, client_order_id, report);
+                        }
+                    })
+                    .await
+                    .with_context(|| format!("failed to cancel Bybit orders for {instrument_id}"))?;
 
                 while !orders.is_empty() {
                     for index in (0..orders.len()).rev() {
                         let (client_order_id, venue_order_id, strategy_id) = orders[index];
-                        if let Some(report) = http_client
+
+                        match http_client
                             .query_order(
                                 account_id,
                                 product_type,
@@ -2944,16 +3084,17 @@ impl ExecutionClient for BybitExecutionClient {
                                 Some(client_order_id),
                                 venue_order_id,
                             )
-                            .await?
-                            && report.order_status.is_closed()
+                            .await
                         {
-                            orders.swap_remove(index);
-                            emit_cancel_confirmation(
-                                &emitter,
-                                strategy_id,
-                                client_order_id,
-                                &report,
-                            );
+                            Ok(Some(report)) if report.order_status.is_closed() => {
+                                orders.swap_remove(index);
+                                emit_cancel_confirmation(&emitter, strategy_id, client_order_id, &report);
+                            }
+                            Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => {
+                                orders.swap_remove(index);
+                                log::warn!("Failed to confirm Bybit cancel-all for {client_order_id}: {e:#}");
+                            }
+                            _ => {}
                         }
                     }
 
@@ -3034,6 +3175,7 @@ impl ExecutionClient for BybitExecutionClient {
                         chunk_voids,
                         PendingOperation::Cancel,
                         chunk_commands.iter().copied().map(Some).collect(),
+                        None,
                     ),
                 );
             }
@@ -3103,6 +3245,25 @@ fn validate_order(
     if product_type == BybitProductType::Option && is_conditional {
         return Err(OrderDeniedReason::UnsupportedOrderType {
             order_type: order.order_type(),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_option_batch_instrument(
+    instrument_id: InstrumentId,
+    leg_instrument_id: InstrumentId,
+) -> Result<(), OrderDeniedReason> {
+    if instrument_id != leg_instrument_id
+        && [instrument_id, leg_instrument_id].into_iter().any(|id| {
+            BybitProductType::from_suffix(id.symbol.as_str()) == Some(BybitProductType::Option)
+        })
+    {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: format!(
+                "Bybit option batch instrument {leg_instrument_id} must match {instrument_id}"
+            ),
         });
     }
 
@@ -3521,7 +3682,7 @@ async fn collect_order_status_reports(
     for product_type in product_types {
         let retain_duplicate_identities =
             retain_option_duplicates && product_type == BybitProductType::Option;
-        let mut fetched = http_client
+        let fetched = http_client
             .request_order_status_reports_scoped(
                 account_id,
                 product_type,
@@ -3535,9 +3696,7 @@ async fn collect_order_status_reports(
                 retain_duplicate_identities,
             )
             .await?;
-        read.historical_incomplete |= fetched.historical_incomplete;
-        read.reports.append(&mut fetched.reports);
-        read.order_identities.append(&mut fetched.order_identities);
+        read.append(fetched);
     }
 
     Ok(read)
@@ -3558,7 +3717,7 @@ async fn collect_fill_reports(
             .venue_order_id
             .filter(|_| product_type == BybitProductType::Option);
 
-        let mut fetched = http_client
+        let fetched = http_client
             .request_fill_reports_scoped(
                 account_id,
                 product_type,
@@ -3571,9 +3730,7 @@ async fn collect_fill_reports(
                 allow_incomplete_history,
             )
             .await?;
-        read.historical_incomplete |= fetched.historical_incomplete;
-        read.reports.append(&mut fetched.reports);
-        read.order_identities.append(&mut fetched.order_identities);
+        read.append(fetched);
     }
 
     if let Some(venue_order_id) = command.venue_order_id {
@@ -3582,6 +3739,37 @@ async fn collect_fill_reports(
     }
 
     Ok(read)
+}
+
+async fn collect_position_status_reports(
+    http_client: &BybitHttpClient,
+    account_id: AccountId,
+    product_types: Vec<BybitProductType>,
+    instrument_id: Option<InstrumentId>,
+    load_ids: Option<&[InstrumentId]>,
+) -> anyhow::Result<Vec<PositionStatusReport>> {
+    let mut reports = Vec::new();
+
+    for product_type in product_types {
+        if instrument_id.is_none()
+            && !BybitExecutionClient::provides_bulk_position_coverage_for_product_type(product_type)
+        {
+            continue;
+        }
+
+        reports.extend(
+            http_client
+                .request_position_status_reports_scoped(
+                    account_id,
+                    product_type,
+                    instrument_id,
+                    load_ids,
+                )
+                .await?,
+        );
+    }
+
+    Ok(reports)
 }
 
 async fn collect_quote_market_executions(
@@ -3801,6 +3989,38 @@ fn ensure_quote_history_is_native(order: &OrderAny) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn older_working_report(
+    core: &ExecutionClientCore,
+    state: &WsDispatchState,
+    report: OrderStatusReport,
+) -> Option<OrderStatusReport> {
+    if state.tracks_quote_market_order(&report) {
+        return None;
+    }
+
+    let order = core
+        .cache()
+        .cached_order_for_runtime_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+        )
+        .ok()?;
+
+    order
+        .is_none_or(|order| {
+            order.account_id() == Some(report.account_id)
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.is_open()
+                && order.status() == report.order_status
+                && order.quantity() == report.quantity
+                && order.filled_qty() == report.filled_qty
+                && !should_reconciliation_update(&order, &report)
+        })
+        .then_some(report)
+}
+
 fn cache_reconciliation_order_identity(
     account_id: AccountId,
     core: Option<&ExecutionClientCore>,
@@ -3954,7 +4174,7 @@ mod tests {
         cell::RefCell,
         rc::Rc,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
         thread,
@@ -3964,25 +4184,33 @@ mod tests {
     use axum::{
         Json, Router,
         extract::Query,
-        routing::{get, post},
+        http::Uri,
+        routing::{MethodRouter, get, post},
     };
     use nautilus_common::{
         cache::Cache,
         clients::ExecutionClient,
+        clock::VirtualClock,
         messages::{
             ExecutionEvent,
             execution::{
                 BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
-                ExecutionReport, ModifyOrder, SubmitOrder, SubmitOrderList,
+                ExecutionReport, GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder,
+                SubmitOrderList,
             },
         },
         testing::{wait_until, wait_until_async},
     };
     use nautilus_core::{Params, UUID4};
-    use nautilus_live::ExecutionClientCore;
+    use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_live::{
+        ExecutionClientCore,
+        manager::{ExecutionManager, ExecutionManagerConfig},
+    };
     use nautilus_model::{
-        enums::{AccountType, OrderSide, OrderStatus, TimeInForce},
-        events::{OrderEventAny, OrderUpdated},
+        accounts::MarginAccount,
+        enums::{AccountType, OrderSide, OrderStatus, PositionSide, TimeInForce},
+        events::{AccountState, OrderEventAny, OrderUpdated},
         fees::MakerTakerFeeRates,
         identifiers::{
             ClientOrderId, OrderListId, PositionId, StrategyId, TradeId, TraderId, VenueOrderId,
@@ -3999,8 +4227,8 @@ mod tests {
         common::{
             consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             enums::{BybitMarketUnit, BybitOrderStatus, BybitTimeInForce},
-            parse::{parse_linear_instrument, parse_spot_instrument},
-            testing::load_test_json,
+            parse::{parse_linear_instrument, parse_option_instrument, parse_spot_instrument},
+            testing::{eth_option_definition, load_test_json},
         },
         http::models::{BybitInstrumentLinearResponse, BybitInstrumentSpotResponse},
         websocket::messages::{BybitWsAccountExecutionMsg, BybitWsAccountOrderMsg, BybitWsMessage},
@@ -4014,6 +4242,18 @@ mod tests {
     }
 
     fn test_execution_client() -> (BybitExecutionClient, Rc<RefCell<Cache>>) {
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            ..Default::default()
+        };
+
+        test_execution_client_with_config(config)
+    }
+
+    fn test_execution_client_with_config(
+        config: BybitExecutionClientConfig,
+    ) -> (BybitExecutionClient, Rc<RefCell<Cache>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
@@ -4025,11 +4265,6 @@ mod tests {
             None,
             cache.clone(),
         );
-        let config = BybitExecutionClientConfig {
-            api_key: Some("test_key".into()),
-            api_secret: Some("test_secret".into()),
-            ..Default::default()
-        };
 
         (BybitExecutionClient::new(core, config).unwrap(), cache)
     }
@@ -4100,6 +4335,170 @@ mod tests {
         assert_eq!(fill.last_px, Price::from("0.005159"));
         assert_eq!(fill.last_px.precision, 6);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_execution_option_price_steps_reject_stale_definitions() {
+        let (mut client, _) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let previous = eth_option_definition();
+        let mut changed = previous.clone();
+        let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+        steps[0].max = "4".to_string();
+        steps[1].min = "4".to_string();
+        let price = Some(Price::from("4.79"));
+
+        let ts = UnixNanos::new(1);
+        let initial = parse_option_instrument(&previous, ts, ts).unwrap();
+        let instrument_id = initial.id();
+        client.on_instrument(initial);
+        client
+            .http_client
+            .validate_order_price(BybitProductType::Option, instrument_id, price)
+            .unwrap();
+
+        for (time, definition) in [(2, &changed), (4, &changed), (3, &previous)] {
+            let ts = UnixNanos::new(time);
+            let instrument = parse_option_instrument(definition, ts, ts).unwrap();
+            client.on_instrument(instrument);
+        }
+
+        let error = client
+            .http_client
+            .validate_order_price(BybitProductType::Option, instrument_id, price)
+            .unwrap_err();
+        let definition = client
+            .http_client
+            .get_instrument(&instrument_id.symbol.inner())
+            .unwrap();
+
+        assert_eq!(definition.ts_init(), UnixNanos::new(4));
+        assert_eq!(definition.price_precision(), 2);
+        assert_eq!(
+            error.to_string(),
+            "Bybit option price 4.79 must be a multiple of tick size 0.1"
+        );
+    }
+
+    #[rstest]
+    fn test_option_order_list_rejects_mixed_symbols_with_iv() {
+        let (mut client, cache) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let trader_id = client.core.trader_id;
+        let strategy_id = StrategyId::from("OPTION-001");
+        let eth = InstrumentId::from("ETH-24SEP27-7000-C-USDT-OPTION.BYBIT");
+        let btc = InstrumentId::from("BTC-25DEC26-47500-P-USDT-OPTION.BYBIT");
+        let eth_order = ClientOrderId::from("eth-iv");
+        let btc_order = ClientOrderId::from("btc-iv");
+        let mut inits = Vec::new();
+
+        for (instrument_id, order_id) in [(eth, eth_order), (btc, btc_order)] {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(order_id)
+                .quantity(Quantity::from("0.5"))
+                .price(Price::from("5.01"))
+                .build();
+            inits.push(order.init_event().clone());
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+                .unwrap();
+        }
+
+        let ts = UnixNanos::default();
+        let order_list_id = OrderListId::from("option-iv-list");
+
+        let list = OrderList::new(
+            order_list_id,
+            eth,
+            strategy_id,
+            vec![eth_order, btc_order],
+            ts,
+        );
+
+        let params = Params::new([("order_iv".to_string(), serde_json::json!("0.5"))].into());
+
+        let command = SubmitOrderList::new(
+            trader_id,
+            Some(*BYBIT_CLIENT_ID),
+            strategy_id,
+            list,
+            inits,
+            None,
+            None,
+            Some(params),
+            UUID4::new(),
+            ts,
+            None,
+        );
+
+        client.submit_order_list(command).unwrap();
+
+        let denied = [eth_order, btc_order].map(|order_id| {
+            let ExecutionEvent::Order(OrderEventAny::Denied(event)) = events.try_recv().unwrap()
+            else {
+                panic!("expected local denial for {order_id}");
+            };
+
+            assert_eq!(event.client_order_id, order_id);
+            event.reason
+        });
+
+        assert_eq!(
+            denied[0].as_str(),
+            OrderDeniedReason::OrderListDenied { order_list_id }.to_string()
+        );
+        assert!(denied[1].contains("Bybit option batch instrument BTC-25DEC26-47500-P-USDT-OPTION.BYBIT must match ETH-24SEP27-7000-C-USDT-OPTION.BYBIT"));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[rstest]
+    fn test_option_price_amend_requires_cached_instrument() {
+        let (mut client, _) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Option];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let instrument_id = InstrumentId::from("ETH-24SEP27-7000-C-USDT-OPTION.BYBIT");
+        let order_id = ClientOrderId::from("unloaded-option-amend");
+        let command_id = UUID4::new();
+
+        let command = ModifyOrder::new(
+            client.core.trader_id,
+            Some(*BYBIT_CLIENT_ID),
+            StrategyId::from("OPTION-001"),
+            instrument_id,
+            order_id,
+            None,
+            None,
+            Some(Price::from("4.79")),
+            None,
+            command_id,
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        client.modify_order(command).unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) = events.try_recv().unwrap()
+        else {
+            panic!("expected a local denial when the option definition is missing");
+        };
+
+        assert_eq!(event.client_order_id, order_id);
+        assert_eq!(event.instrument_id, instrument_id);
+        assert_eq!(event.causation_id, Some(command_id));
+        let expected =
+            format!("load the Bybit option instrument {instrument_id} before sending a price");
+        assert_eq!(event.reason.as_str(), expected);
     }
 
     async fn wait_for_spawned_tasks(client: &BybitExecutionClient) {
@@ -5941,6 +6340,7 @@ mod tests {
                 vec![Some(report.venue_order_id)],
                 operation,
                 Vec::new(),
+                None,
             ),
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6291,6 +6691,340 @@ mod tests {
     }
 
     #[rstest]
+    #[case::recent_absence(false, Some(23), None, None)]
+    #[case::expired_absence(
+        false,
+        Some(24),
+        None,
+        Some(
+            "Bybit terminal order history cannot establish absence outside its 24-hour retention"
+        )
+    )]
+    #[case::unknown_age(
+        false,
+        None,
+        None,
+        Some(
+            "Bybit terminal order history cannot establish absence outside its 24-hour retention"
+        )
+    )]
+    #[case::failed_history(
+        false,
+        Some(23),
+        Some("failed"),
+        Some("Bybit error 10001: terminal history unavailable")
+    )]
+    #[case::malformed_history(
+        false,
+        Some(23),
+        Some("malformed"),
+        Some(
+            "Failed to parse order.qty='not-a-number' as Decimal: Invalid decimal: unknown character"
+        )
+    )]
+    #[case::matched_during_failure(true, Some(23), Some("failed"), None)]
+    #[tokio::test]
+    async fn test_single_report_requires_complete_history_for_absence(
+        #[case] found: bool,
+        #[case] age_hours: Option<u64>,
+        #[case] history_failure: Option<&str>,
+        #[case] error: Option<&str>,
+    ) {
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let mut malformed = realtime.clone();
+        malformed["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        malformed["result"]["list"][0]["orderStatus"] = serde_json::json!("Cancelled");
+        malformed["result"]["list"][0]["qty"] = serde_json::json!("not-a-number");
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(usize::from(found));
+        let mut empty = realtime.clone();
+        empty["result"]["list"] = serde_json::json!([]);
+
+        let terminal = match history_failure {
+            Some("failed") => {
+                serde_json::json!({"retCode": 10001, "retMsg": "terminal history unavailable", "result": {}})
+            }
+            Some("malformed") => malformed,
+            None => empty.clone(),
+            failure => panic!("Unexpected history failure {failure:?}"),
+        };
+
+        let history = get(move |Query(params): Query<AHashMap<String, String>>| {
+            let response = if params.contains_key("orderStatus") {
+                terminal.clone()
+            } else {
+                empty.clone()
+            };
+
+            std::future::ready(Json(response))
+        });
+
+        let (mut client, cache, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Mainnet,
+        )
+        .await;
+        let now = UnixNanos::from(1_801_234_560_000 * NANOSECONDS_IN_MILLISECOND);
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let client_order_id = ClientOrderId::from("client-open-1");
+        let venue_order_id = VenueOrderId::from("open-order-1");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.01"))
+            .price(Price::from("3930.41"))
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*BYBIT_CLIENT_ID), false)
+            .unwrap();
+
+        if let Some(age_hours) = age_hours {
+            let mut submitted = TestOrderEventStubs::submitted(&order, client.core.account_id);
+            if let OrderEventAny::Submitted(event) = &mut submitted {
+                event.ts_event = now.saturating_sub(DurationNanos::from_hours(age_hours));
+            }
+
+            cache.borrow_mut().update_order(&submitted).unwrap();
+        }
+
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            now,
+            Some(instrument_id),
+            Some(client_order_id),
+            Some(venue_order_id),
+            None,
+            None,
+        );
+
+        let result = client.generate_order_status_report(&command).await;
+
+        if let Some(error) = error {
+            assert_eq!(result.unwrap_err().to_string(), error);
+        } else {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .map(|report| (report.venue_order_id, report.order_status)),
+                found.then_some((venue_order_id, OrderStatus::Accepted)),
+            );
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::missing(None, 4)]
+    #[case::realtime(Some(OrderStatus::Accepted), 2)]
+    #[case::ordinary_history(Some(OrderStatus::Filled), 3)]
+    #[tokio::test]
+    async fn test_demo_targeted_order_history(
+        #[case] expected_status: Option<OrderStatus>,
+        #[case] expected_history_queries: usize,
+    ) {
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let mut history: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+
+        if expected_status == Some(OrderStatus::Filled) {
+            let mut order = realtime["result"]["list"][0].clone();
+            order["orderStatus"] = serde_json::json!("Filled");
+            order["cumExecQty"] = order["qty"].clone();
+            order["avgPrice"] = order["price"].clone();
+            history["result"]["list"] = serde_json::json!([order]);
+        }
+
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(usize::from(expected_status == Some(OrderStatus::Accepted)));
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let history = history.clone();
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(params.remove("orderStatus"));
+                Json(history)
+            }
+        });
+
+        let (client, _, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Demo,
+        )
+        .await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let client_order_id = ClientOrderId::from("client-open-1");
+        let venue_order_id = VenueOrderId::from("open-order-1");
+
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(instrument_id),
+            Some(client_order_id),
+            Some(venue_order_id),
+            None,
+            None,
+        );
+
+        let result = client.generate_order_status_report(&command).await;
+        let query = client
+            .http_client
+            .query_order(
+                client.core.account_id,
+                BybitProductType::Linear,
+                instrument_id,
+                Some(client_order_id),
+                Some(venue_order_id),
+            )
+            .await;
+
+        for report in [result, query] {
+            if let Some(status) = expected_status {
+                let report = report.unwrap().unwrap();
+                assert_eq!(report.client_order_id, Some(client_order_id));
+                assert_eq!(report.venue_order_id, venue_order_id);
+                assert_eq!(report.instrument_id, instrument_id);
+                assert_eq!(report.order_status, status);
+            } else {
+                assert_eq!(
+                    report.unwrap_err().to_string(),
+                    "Bybit Demo terminal order history is unavailable",
+                );
+            }
+        }
+
+        assert_eq!(*queries.lock().await, vec![None; expected_history_queries]);
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::demo(BybitEnvironment::Demo, false)]
+    #[case::mainnet(BybitEnvironment::Mainnet, true)]
+    #[case::testnet(BybitEnvironment::Testnet, true)]
+    #[tokio::test]
+    async fn test_mass_status_order_history_by_environment(
+        #[case] environment: BybitEnvironment,
+        #[case] terminal_history: bool,
+    ) {
+        let now_ms = 1_801_234_560_000;
+        let now = UnixNanos::from(now_ms * NANOSECONDS_IN_MILLISECOND);
+        let lookback_mins = 5;
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let mut ordinary_order = realtime["result"]["list"][0].clone();
+        ordinary_order["orderId"] = serde_json::json!("ordinary");
+        ordinary_order["orderLinkId"] = serde_json::json!("client-ordinary");
+        ordinary_order["orderStatus"] = serde_json::json!("Filled");
+        ordinary_order["cumExecQty"] = ordinary_order["qty"].clone();
+        ordinary_order["avgPrice"] = ordinary_order["price"].clone();
+        ordinary_order["updatedTime"] = serde_json::json!(now_ms.to_string());
+        let mut terminal_order = ordinary_order.clone();
+        terminal_order["orderId"] = serde_json::json!("terminal");
+        terminal_order["orderLinkId"] = serde_json::json!("client-terminal");
+        terminal_order["orderStatus"] = serde_json::json!("Cancelled");
+        terminal_order["cumExecQty"] = serde_json::json!("0");
+        terminal_order["avgPrice"] = serde_json::json!("");
+
+        let empty: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+        let mut ordinary = empty.clone();
+        ordinary["result"]["list"] = serde_json::json!([ordinary_order]);
+        let mut terminal = empty.clone();
+        terminal["result"]["list"] = serde_json::json!([terminal_order]);
+        let order_statuses = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&order_statuses);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let status = params.remove("orderStatus");
+            let response = if status.is_some() {
+                terminal.clone()
+            } else {
+                ordinary.clone()
+            };
+
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(status);
+                Json(response)
+            }
+        });
+
+        let fills = empty.clone();
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                get(move || std::future::ready(Json(fills.clone()))),
+            )
+            .route(
+                "/v5/position/list",
+                get(move || std::future::ready(Json(empty.clone()))),
+            );
+        let (mut client, _, server) =
+            order_report_client_with_history(realtime, router, history, environment).await;
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
+
+        let mass = client
+            .generate_mass_status(Some(lookback_mins))
+            .await
+            .unwrap()
+            .unwrap();
+        let reports = mass.order_reports();
+        let statuses = order_statuses.lock().await;
+        let statuses: Vec<_> = statuses.iter().map(Option::as_deref).collect();
+
+        let expected_statuses = if terminal_history {
+            let terminal = Some("Cancelled,Rejected,Deactivated");
+            [None, None, terminal, terminal].repeat(2)
+        } else {
+            vec![None; 4]
+        };
+
+        assert_eq!(statuses, expected_statuses);
+        assert_eq!(
+            mass.lookback_start(),
+            Some(now - DurationNanos::from_mins(lookback_mins))
+        );
+        assert_eq!(mass.reports_complete(), terminal_history);
+        assert_eq!(reports.len(), 2 + usize::from(terminal_history));
+        assert_eq!(
+            reports[&VenueOrderId::from("open-order-1")].order_status,
+            OrderStatus::Accepted
+        );
+        assert_eq!(
+            reports[&VenueOrderId::from("ordinary")].order_status,
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            reports
+                .get(&VenueOrderId::from("terminal"))
+                .map(|report| report.order_status),
+            terminal_history.then_some(OrderStatus::Canceled),
+        );
+        server.abort();
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_single_report_missing_instrument_returns_error() {
         let orders = serde_json::from_str(&crate::common::testing::load_test_json(
@@ -6538,6 +7272,459 @@ mod tests {
     }
 
     #[rstest]
+    #[case::empty(5, 0, false, false, true)]
+    #[case::below_cap(5, 9_999, false, false, true)]
+    #[case::at_cap(5, 10_000, false, false, false)]
+    #[case::failed_page(5, 51, true, false, false)]
+    #[case::retention_boundary(1_440, 51, false, false, false)]
+    #[case::ages_past_retention(1_439, 51, false, true, false)]
+    #[tokio::test]
+    async fn test_bounded_mass_status_terminal_history(
+        #[case] lookback_mins: u64,
+        #[case] terminal_count: usize,
+        #[case] fail_second_page: bool,
+        #[case] age_in_flight: bool,
+        #[case] complete: bool,
+    ) {
+        let now_ms = 1_801_234_560_000;
+        let now = UnixNanos::from(now_ms * NANOSECONDS_IN_MILLISECOND);
+        let cutoff = now.saturating_sub(DurationNanos::from_mins(lookback_mins));
+        let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, now)));
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+
+        let mut realtime: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        let active = realtime["result"]["list"][0].clone();
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(usize::from(terminal_count > 0));
+        realtime["result"]["nextPageCursor"] = serde_json::json!("");
+
+        let mut ordinary = active.clone();
+        ordinary["orderStatus"] = serde_json::json!("Filled");
+        ordinary["cumExecQty"] = ordinary["qty"].clone();
+        ordinary["avgPrice"] = ordinary["price"].clone();
+        ordinary["orderId"] = serde_json::json!("ordinary");
+        ordinary["orderLinkId"] = serde_json::json!("client-ordinary");
+        ordinary["updatedTime"] =
+            serde_json::json!((cutoff.as_u64() / NANOSECONDS_IN_MILLISECOND).to_string());
+        let empty = serde_json::json!({
+            "retCode": 0, "retMsg": "OK", "result": {"list": [], "nextPageCursor": ""},
+            "retExtInfo": {}, "time": now_ms
+        });
+        let empty_history = empty.clone();
+        let empty_fills = empty.clone();
+        let mut ordinary_history = empty.clone();
+        let ordinary_rows = (terminal_count > 0)
+            .then_some(ordinary)
+            .into_iter()
+            .collect::<Vec<_>>();
+        ordinary_history["result"]["list"] = serde_json::json!(ordinary_rows);
+
+        let router = Router::new()
+            .route(
+                "/v5/order/realtime",
+                get(move || std::future::ready(Json(realtime.clone()))),
+            )
+            .route(
+                "/v5/order/history",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let active = active.clone();
+                    let ordinary_history = ordinary_history.clone();
+                    let mut response = empty_history.clone();
+                    let recorded = Arc::clone(&recorded);
+
+                    async move {
+                        assert_eq!(params.get("startTime"), None);
+                        assert_eq!(params.get("endTime"), None);
+
+                        if params.get("settleCoin").map(String::as_str) != Some("USDT")
+                            || params.contains_key("orderFilter")
+                        {
+                            return Json(response);
+                        }
+
+                        let Some(status) = params.get("orderStatus") else {
+                            return Json(ordinary_history);
+                        };
+
+                        assert_eq!(status, "Cancelled,Rejected,Deactivated");
+                        assert_eq!(params.get("limit").map(String::as_str), Some("50"));
+                        let offset = params.get("cursor").map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+                        recorded.lock().await.push(offset);
+
+                        if offset == 50 && age_in_flight {
+                            clock.set_time(now + DurationNanos::from_mins(1));
+                        }
+
+                        if offset == 50 && fail_second_page {
+                            return Json(serde_json::json!({"retCode": 10001, "retMsg": "terminal page failed", "result": {}}));
+                        }
+
+                        let end = (offset + 50).min(terminal_count);
+
+                        let rows: Vec<_> = (offset..end).map(|index| {
+                            let mut row = active.clone();
+                            row["orderId"] = serde_json::json!(format!("terminal-{index}"));
+                            row["orderLinkId"] = serde_json::json!(format!("client-terminal-{index}"));
+                            row["orderStatus"] = serde_json::json!(["Cancelled", "Rejected", "Deactivated"][index % 3]);
+                            row["updatedTime"] = serde_json::json!(now_ms.to_string());
+                            row
+                        }).collect();
+
+                        response["result"]["list"] = serde_json::json!(rows);
+                        if end < terminal_count {
+                            response["result"]["nextPageCursor"] = serde_json::json!(end.to_string());
+                        }
+
+                        Json(response)
+                    }
+                }),
+            )
+            .route("/v5/execution/list", get(move || std::future::ready(Json(empty_fills.clone()))))
+            .route("/v5/position/list", get(move || std::future::ready(Json(empty.clone()))));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut client, _) = test_execution_client();
+        client.clock = clock;
+        client.http_client = BybitHttpClient::with_credentials(
+            "test_key".to_string(),
+            "test_secret".to_string(),
+            Some(format!("http://{addr}")),
+            2,
+            0,
+            10,
+            10,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let mut instrument = crypto_perpetual_ethusdt();
+        instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        client.http_client.cache_instrument(instrument.into());
+
+        let mass = client
+            .generate_mass_status(Some(lookback_mins))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let returned_count = if fail_second_page { 50 } else { terminal_count };
+        let reports = mass.order_reports();
+        assert_eq!(mass.lookback_start(), Some(cutoff));
+        assert_eq!(mass.reports_complete(), complete);
+        assert_eq!(
+            reports.len(),
+            returned_count + 2 * usize::from(terminal_count > 0)
+        );
+
+        assert_eq!(
+            reports
+                .get(&VenueOrderId::from("open-order-1"))
+                .map(|report| report.order_status),
+            (terminal_count > 0).then_some(OrderStatus::Accepted),
+        );
+        assert_eq!(
+            reports
+                .get(&VenueOrderId::from("ordinary"))
+                .map(|report| report.order_status),
+            (terminal_count > 0).then_some(OrderStatus::Filled),
+        );
+
+        for index in 0..returned_count {
+            let id = VenueOrderId::from(format!("terminal-{index}"));
+            let expected = [
+                OrderStatus::Canceled,
+                OrderStatus::Rejected,
+                OrderStatus::Canceled,
+            ][index % 3];
+            assert_eq!(reports[&id].order_status, expected);
+        }
+
+        let expected_offsets = (0..terminal_count.max(1)).step_by(50).collect::<Vec<_>>();
+        assert_eq!(*queries.lock().await, expected_offsets);
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::complete(None)]
+    #[case::failed_history(Some("failed"))]
+    #[case::capped_history(Some("capped"))]
+    #[case::malformed_history(Some("malformed"))]
+    #[tokio::test]
+    async fn test_unbounded_mass_status_incomplete_history_keeps_spot_fills_order_only(
+        #[case] history_failure: Option<&str>,
+        #[values(true, false)] fill_reported: bool,
+    ) {
+        let now_ms: u64 = 1_801_234_560_000;
+        let updated_ms = now_ms - 7_200_000;
+        let exec_ms = updated_ms - 500;
+        let empty = serde_json::json!({
+            "retCode": 0, "retMsg": "OK", "result": {"list": [], "nextPageCursor": ""},
+            "retExtInfo": {}, "time": now_ms
+        });
+
+        let realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let mut filled = realtime["result"]["list"][0].clone();
+        filled["orderId"] = serde_json::json!("spot-filled");
+        filled["orderLinkId"] = serde_json::json!("client-spot-filled");
+        filled["orderStatus"] = serde_json::json!("Filled");
+        filled["leavesQty"] = serde_json::json!("0");
+        filled["cumExecQty"] = filled["qty"].clone();
+        filled["avgPrice"] = filled["price"].clone();
+        filled["updatedTime"] = serde_json::json!(updated_ms.to_string());
+        let mut canceled = realtime["result"]["list"][0].clone();
+        canceled["orderId"] = serde_json::json!("spot-canceled");
+        canceled["orderLinkId"] = serde_json::json!("client-spot-canceled");
+        canceled["orderStatus"] = serde_json::json!("Cancelled");
+        canceled["updatedTime"] = serde_json::json!((now_ms - 3_600_000).to_string());
+
+        let mut ordinary = empty.clone();
+        ordinary["result"]["list"] = serde_json::json!([filled]);
+
+        let terminal = match history_failure {
+            Some("failed") => serde_json::json!({
+                "retCode": 10001, "retMsg": "terminal history unavailable", "result": {}
+            }),
+            Some("capped") => {
+                let mut page = empty.clone();
+                page["result"]["list"] = serde_json::json!(vec![canceled; 10_000]);
+                page
+            }
+            Some("malformed") => {
+                canceled["qty"] = serde_json::json!("not-a-number");
+                let mut page = empty.clone();
+                page["result"]["list"] = serde_json::json!([canceled]);
+                page
+            }
+            None => empty.clone(),
+            failure => panic!("Unexpected history failure {failure:?}"),
+        };
+
+        let mut executions = empty.clone();
+
+        if fill_reported {
+            let fixture: serde_json::Value =
+                serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
+            let mut execution = fixture["result"]["list"][0].clone();
+            execution["symbol"] = serde_json::json!("ETHUSDT");
+            execution["orderId"] = serde_json::json!("spot-filled");
+            execution["orderLinkId"] = serde_json::json!("client-spot-filled");
+            execution["orderPrice"] = serde_json::json!("3930.41");
+            execution["orderQty"] = serde_json::json!("0.010");
+            execution["execPrice"] = serde_json::json!("3930.41");
+            execution["execQty"] = serde_json::json!("0.010");
+            execution["execTime"] = serde_json::json!(exec_ms.to_string());
+            executions["result"]["list"] = serde_json::json!([execution]);
+        }
+
+        let mut active = empty.clone();
+        active["result"]["list"] = serde_json::json!([realtime["result"]["list"][0]]);
+
+        let router = Router::new()
+            .route(
+                "/v5/order/realtime",
+                get(move || std::future::ready(Json(active.clone()))),
+            )
+            .route(
+                "/v5/order/history",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    assert_eq!(params.get("category").map(String::as_str), Some("spot"));
+
+                    let response = if params.contains_key("orderFilter") {
+                        empty.clone()
+                    } else if params.contains_key("orderStatus") {
+                        terminal.clone()
+                    } else {
+                        ordinary.clone()
+                    };
+
+                    std::future::ready(Json(response))
+                }),
+            )
+            .route(
+                "/v5/execution/list",
+                get(move || std::future::ready(Json(executions.clone()))),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (mut client, cache) = test_execution_client();
+        client.config.product_types = vec![BybitProductType::Spot];
+        client.http_client = BybitHttpClient::with_credentials(
+            "test_key".to_string(),
+            "test_secret".to_string(),
+            Some(format!("http://{addr}")),
+            2,
+            0,
+            10,
+            10,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let spot: BybitInstrumentSpotResponse =
+            serde_json::from_str(&load_test_json("http_get_instruments_spot.json")).unwrap();
+        let instrument = parse_spot_instrument(
+            &spot.result.list[1],
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let instrument_id = instrument.id();
+        client.http_client.cache_instrument(instrument.clone());
+
+        let account = AccountState::new(
+            client.core.account_id,
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                Money::from("10000.0 USDT"),
+                Money::from("0 USDT"),
+                Money::from("10000.0 USDT"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(MarginAccount::new(account, true)))
+            .unwrap();
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        engine.register_client(Box::new(client)).unwrap();
+        let mass = engine
+            .get_client(&BYBIT_CLIENT_ID)
+            .unwrap()
+            .generate_mass_status(None)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        manager.reconcile_execution_mass_status(&mass, &RefCell::new(engine));
+        server.abort();
+
+        let complete = history_failure.is_none();
+        let cache = cache.borrow();
+
+        let mut orders = cache
+            .orders(None, None, None, None, None)
+            .iter()
+            .map(|order| {
+                (
+                    order.client_order_id(),
+                    order.venue_order_id(),
+                    order.status(),
+                    order.filled_qty(),
+                    order.avg_px(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        orders.sort_by_key(|order| order.0);
+        let mut expected_orders = vec![
+            (
+                ClientOrderId::from("client-open-1"),
+                Some(VenueOrderId::from("open-order-1")),
+                OrderStatus::Accepted,
+                Quantity::from("0.00000"),
+                None,
+            ),
+            (
+                ClientOrderId::from("client-spot-filled"),
+                Some(VenueOrderId::from("spot-filled")),
+                OrderStatus::Filled,
+                Quantity::from("0.01000"),
+                Some(dec!(3930.41)),
+            ),
+        ];
+
+        if history_failure == Some("capped") {
+            expected_orders.insert(
+                1,
+                (
+                    ClientOrderId::from("client-spot-canceled"),
+                    Some(VenueOrderId::from("spot-canceled")),
+                    OrderStatus::Canceled,
+                    Quantity::from("0.00000"),
+                    None,
+                ),
+            );
+        }
+
+        let trade_ids = cache
+            .order(&ClientOrderId::from("client-spot-filled"))
+            .unwrap()
+            .trade_ids()
+            .into_iter()
+            .copied()
+            .collect::<Vec<_>>();
+
+        let positions = cache
+            .positions(None, None, None, None, None)
+            .iter()
+            .map(|position| {
+                (
+                    position.instrument_id,
+                    position.side,
+                    position.quantity,
+                    position.avg_px_open,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let expected_positions = if complete {
+            vec![(
+                instrument_id,
+                PositionSide::Long,
+                Quantity::from("0.01000"),
+                dec!(3930.41),
+            )]
+        } else {
+            vec![]
+        };
+
+        let cutoff_ms = if fill_reported { exec_ms } else { updated_ms };
+
+        let expected_window = if complete {
+            (None, true)
+        } else {
+            (
+                Some(UnixNanos::from(cutoff_ms * NANOSECONDS_IN_MILLISECOND)),
+                false,
+            )
+        };
+
+        assert_eq!(positions, expected_positions);
+        assert_eq!(orders, expected_orders);
+        assert_eq!(trade_ids.len(), 1);
+        assert_eq!(
+            trade_ids[0] == TradeId::from("e0cbe81d-0f18-5866-9415-cf319b5dab3b"),
+            fill_reported
+        );
+        assert_eq!(
+            (mass.lookback_start(), mass.reports_complete()),
+            expected_window
+        );
+    }
+
+    #[rstest]
     #[case::in_scope(None, "BTCUSDT", false)]
     #[case::excluded(Some("ETHUSDT-LINEAR.BYBIT"), "BTCUSDT", true)]
     #[case::unknown_identity(Some("ETHUSDT-LINEAR.BYBIT"), "", false)]
@@ -6577,27 +7764,36 @@ mod tests {
             None,
         )
         .unwrap();
+        client.config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
         client.config.load_ids = scope.map(|id| vec![InstrumentId::from(id)]);
+        client.http_client.set_use_spot_position_reports(true);
 
-        let result = client
-            .generate_bulk_position_status_reports(vec![BybitProductType::Linear])
-            .await;
+        let command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let inline = client.generate_position_status_reports(&command).await;
+        let task = client
+            .generate_position_status_reports_task(&command)
+            .unwrap();
+
+        tokio::spawn(task.collection).await.unwrap();
+        let owned = (task.finish)();
 
         if succeeds {
-            assert_eq!(result.unwrap(), vec![]);
+            assert_eq!(inline.unwrap(), vec![]);
+            assert_eq!(owned.unwrap(), vec![]);
         } else {
-            let error = result.unwrap_err();
-            assert!(
-                error.to_string().contains(if symbol.is_empty() {
-                    "Position symbol is empty"
-                } else {
-                    "not found in cache"
-                }),
-                "{error}"
-            );
+            let message = if symbol.is_empty() {
+                "Position symbol is empty, category=Linear, symbol=None, settle_coin=Some(\"USDT\")"
+            } else {
+                "Instrument BTCUSDT-LINEAR not found in cache, ensure instruments loaded first"
+            };
+
+            assert_eq!(inline.unwrap_err().to_string(), message);
+            assert_eq!(owned.unwrap_err().to_string(), message);
         }
 
-        client.http_client.set_use_spot_position_reports(true);
         let error = client
             .http_client
             .request_position_status_reports(
@@ -7764,30 +8960,261 @@ mod tests {
         server.abort();
     }
 
-    #[rstest]
-    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
-    #[case::after_first(Some(1_761_355_905_607), None, vec!["open-order-2"])]
-    #[case::before_second(None, Some(1_761_355_905_608), vec!["open-order-1"])]
-    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606), vec!["open-order-1"])]
     #[tokio::test]
-    async fn test_bulk_report_task_preserves_window_and_fused_parity(
+    async fn test_bulk_report_keeps_orders_at_terminal_history_cap() {
+        let mut realtime: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        realtime["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let mut terminal = realtime["result"]["list"][0].clone();
+        terminal["orderId"] = serde_json::json!("terminal-order");
+        terminal["orderLinkId"] = serde_json::json!("client-terminal-order");
+        terminal["orderStatus"] = serde_json::json!("Cancelled");
+        let mut empty = realtime.clone();
+        empty["result"]["list"] = serde_json::json!([]);
+
+        let history = get(move |Query(params): Query<AHashMap<String, String>>| {
+            let mut page = empty.clone();
+
+            if params.get("settleCoin").is_some_and(|coin| coin == "USDT")
+                && !params.contains_key("orderFilter")
+                && let Some(status) = params.get("orderStatus")
+            {
+                assert_eq!(status, "Cancelled,Rejected,Deactivated");
+                assert_eq!(params.get("limit").map(String::as_str), Some("50"));
+                let offset = params
+                    .get("cursor")
+                    .map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+                let next = offset + 50;
+                page["result"]["list"] = serde_json::json!(vec![terminal.clone(); 50]);
+                page["result"]["nextPageCursor"] = serde_json::json!(if next == 10_000 {
+                    String::new()
+                } else {
+                    next.to_string()
+                });
+            }
+
+            std::future::ready(Json(page))
+        });
+
+        let (client, _, server) = order_report_client_with_history(
+            realtime,
+            Router::new(),
+            history,
+            BybitEnvironment::Mainnet,
+        )
+        .await;
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .open_only(false)
+            .build()
+            .unwrap();
+
+        let reports = client
+            .generate_order_status_reports(&command)
+            .await
+            .unwrap();
+        let error = client
+            .http_client
+            .request_order_status_reports(
+                client.core.account_id,
+                BybitProductType::Linear,
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let mut results = reports
+            .into_iter()
+            .map(|report| (report.venue_order_id, report.order_status))
+            .collect::<Vec<_>>();
+        results.sort_by_key(|(id, _)| *id);
+
+        assert_eq!(
+            results,
+            [
+                (VenueOrderId::from("open-order-1"), OrderStatus::Accepted),
+                (VenueOrderId::from("terminal-order"), OrderStatus::Canceled),
+            ]
+        );
+        assert_eq!(
+            error.to_string(),
+            "Bybit terminal order history reached the 10000-order cap"
+        );
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::unbounded(None, None)]
+    #[case::after_first(Some(1_761_355_905_607), None)]
+    #[case::before_second(None, Some(1_761_355_905_608))]
+    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606))]
+    #[tokio::test]
+    async fn test_bulk_report_keeps_working_orders_outside_window(
         #[case] start_ms: Option<u64>,
         #[case] end_ms: Option<u64>,
-        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
     ) {
         let orders = serde_json::from_str(&crate::common::testing::load_test_json(
             "http_get_orders_realtime.json",
         ))
         .unwrap();
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            end_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            vec!["open-order-1", "open-order-2"],
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[case::matching("3930.41", "0.002", true)]
+    #[case::price_changed("4000.00", "0.002", false)]
+    #[case::filled_qty_differs("3930.41", "0.001", false)]
+    #[tokio::test]
+    async fn test_bulk_report_checks_old_order_against_cache_at_finalization(
+        #[case] cached_price: Price,
+        #[case] cached_filled_qty: Quantity,
+        #[case] retains_report: bool,
+        #[values(false, true)] has_client_order_id: bool,
+    ) {
+        let mut orders: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        orders["result"]["list"].as_array_mut().unwrap().truncate(1);
+        orders["result"]["list"][0]["orderStatus"] = serde_json::json!("PartiallyFilled");
+        orders["result"]["list"][0]["cumExecQty"] = serde_json::json!("0.002");
+        if !has_client_order_id {
+            orders["result"]["list"][0]["orderLinkId"] = serde_json::json!("");
+        }
+
+        let (client, cache, server) = order_report_client(orders).await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let client_order_id = ClientOrderId::from("client-open-1");
+        let venue_order_id = VenueOrderId::from("open-order-1");
+        let cutoff = UnixNanos::from(1_761_355_905_606 * NANOSECONDS_IN_MILLISECOND + 1);
+
+        let command = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            cutoff,
+            true,
+            Some(instrument_id),
+            Some(cutoff),
+            None,
+            None,
+            None,
+        );
+
+        let task = client.generate_order_status_reports_task(&command).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(client_order_id)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.010"))
+            .price(cached_price)
+            .build();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, venue_order_id);
+        order.apply(accepted).unwrap();
+        let mut instrument = crypto_perpetual_ethusdt();
+        instrument.id = instrument_id;
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument.into(),
+            None,
+            None,
+            Some(Price::from("3930.41")),
+            Some(cached_filled_qty),
+            None,
+            None,
+            None,
+            Some(client.core.account_id),
+        );
+        order.apply(fill).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        let reports = (task.finish)().unwrap();
+
+        let reported_ids: Vec<_> = reports.iter().map(|report| report.venue_order_id).collect();
+
+        let expected_ids = if retains_report {
+            vec![venue_order_id]
+        } else {
+            vec![]
+        };
+
+        assert_eq!(reported_ids, expected_ids);
+        assert!(
+            !client
+                .dispatch_state
+                .order_snapshots
+                .contains_key(&client_order_id)
+        );
+        server.abort();
+    }
+
+    const CANCELED_MS: u64 = 1_761_355_905_610;
+    const CANCELED_NS: u64 = CANCELED_MS * NANOSECONDS_IN_MILLISECOND;
+
+    #[rstest]
+    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
+    #[case::inside(Some(CANCELED_NS - 1), Some(CANCELED_NS + 1), vec!["open-order-1", "open-order-2"])]
+    #[case::inclusive(Some(CANCELED_NS), Some(CANCELED_NS), vec!["open-order-1", "open-order-2"])]
+    #[case::after_cancel(Some(CANCELED_NS + 1), None, vec!["open-order-1"])]
+    #[case::before_cancel(None, Some(CANCELED_NS - 1), vec!["open-order-1"])]
+    #[tokio::test]
+    async fn test_bulk_report_window_filters_only_closed_orders(
+        #[case] start: Option<u64>,
+        #[case] end: Option<u64>,
+        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
+    ) {
+        let mut orders: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        let canceled = &mut orders["result"]["list"][1];
+        canceled["orderStatus"] = serde_json::json!("Cancelled");
+        canceled["updatedTime"] = serde_json::json!(CANCELED_MS.to_string());
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start.map(UnixNanos::from),
+            end.map(UnixNanos::from),
+            expected,
+        )
+        .await;
+    }
+
+    async fn assert_bulk_report_ids(
+        orders: serde_json::Value,
+        open_only: bool,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        expected: Vec<&str>,
+    ) {
         let (client, _, server) = order_report_client(orders).await;
 
         let command = GenerateOrderStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
-            false,
+            open_only,
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
-            start_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
-            end_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
+            start,
+            end,
             None,
             None,
         );
@@ -7825,32 +9252,71 @@ mod tests {
         Rc<RefCell<Cache>>,
         tokio::task::JoinHandle<()>,
     ) {
+        order_report_client_with_routes(response, Router::new()).await
+    }
+
+    async fn order_report_client_with_routes(
+        response: serde_json::Value,
+        router: Router,
+    ) -> (
+        BybitExecutionClient,
+        Rc<RefCell<Cache>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let history = response.clone();
-        let router = Router::new()
+        order_report_client_with_history(
+            response,
+            router,
+            get(move || std::future::ready(Json(history.clone()))),
+            BybitEnvironment::Mainnet,
+        )
+        .await
+    }
+
+    async fn order_report_client_with_history(
+        response: serde_json::Value,
+        router: Router,
+        history: MethodRouter,
+        environment: BybitEnvironment,
+    ) -> (
+        BybitExecutionClient,
+        Rc<RefCell<Cache>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let router = router
             .route(
                 "/v5/order/realtime",
                 get(move || std::future::ready(Json(response.clone()))),
             )
-            .route(
-                "/v5/order/history",
-                get(move || std::future::ready(Json(history.clone()))),
-            );
+            .route("/v5/order/history", history);
+        execution_client_with_order_routes(router, environment).await
+    }
+
+    async fn execution_client_with_order_routes(
+        router: Router,
+        environment: BybitEnvironment,
+    ) -> (
+        BybitExecutionClient,
+        Rc<RefCell<Cache>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (mut client, cache) = test_execution_client();
-        client.http_client = BybitHttpClient::with_credentials(
-            "test_key".to_string(),
-            "test_secret".to_string(),
-            Some(format!("http://{addr}")),
-            1,
-            0,
-            10,
-            10,
-            5_000,
-            None,
-        )
-        .unwrap();
+
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            environment,
+            base_url_http: Some(format!("http://{addr}")),
+            http_timeout_secs: 1,
+            max_retries: 0,
+            retry_delay_initial_ms: 10,
+            retry_delay_max_ms: 10,
+            ..Default::default()
+        };
+
+        let (client, cache) = test_execution_client_with_config(config);
         let mut instrument = crypto_perpetual_ethusdt();
         instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
         client.http_client.cache_instrument(instrument.into());
@@ -8097,6 +9563,105 @@ mod tests {
             assert!(client.dispatch_state.venue_order_ids.is_empty());
         }
 
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::working_at_cutoff("mass_working", 0, true)]
+    #[case::working_before_cutoff("mass_working", 1, false)]
+    #[case::filled_before_cutoff("bulk", 1, false)]
+    #[tokio::test]
+    async fn test_bulk_report_quote_market_side_effects_respect_window(
+        #[case] route: &str,
+        #[case] cutoff_offset: u64,
+        #[case] emits_accepted: bool,
+    ) {
+        let cid = ClientOrderId::from("O-SPOT-QUOTE");
+        let venue_order_id = VenueOrderId::from("V-SPOT-QUOTE");
+        let (orders, executions) = quote_order_recovery_responses(
+            route,
+            cid,
+            venue_order_id,
+            Quantity::from("0.00346"),
+            false,
+        );
+        let execution_requests = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::clone(&execution_requests);
+        let router = Router::new().route(
+            "/v5/execution/list",
+            get(move || {
+                request_count.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Json(executions.clone()))
+            }),
+        );
+
+        let (mut client, _, server) = order_report_client_with_routes(orders, router).await;
+        let now = UnixNanos::default();
+        let instruments: BybitInstrumentSpotResponse =
+            serde_json::from_str(&load_test_json("http_get_instruments_spot.json")).unwrap();
+        let instrument = parse_spot_instrument(&instruments.result.list[1], now, now).unwrap();
+        let instrument_id = instrument.id();
+        client.http_client.cache_instrument(instrument);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(cid)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("6"))
+            .quote_quantity(true)
+            .side(OrderSide::Buy)
+            .build();
+        client
+            .dispatch_state
+            .track_quote_market_order(&order, BybitProductType::Spot);
+        client.dispatch_state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                instrument_id,
+                strategy_id: order.strategy_id(),
+                order_side: order.order_side(),
+                order_type: order.order_type(),
+                venue_position_id: None,
+            },
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let cutoff =
+            UnixNanos::from(1_761_355_905_606 * NANOSECONDS_IN_MILLISECOND + cutoff_offset);
+
+        let command = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            now,
+            true,
+            Some(instrument_id),
+            Some(cutoff),
+            None,
+            None,
+            None,
+        );
+
+        let reports = client
+            .generate_order_status_reports(&command)
+            .await
+            .unwrap();
+
+        assert!(reports.is_empty());
+        assert_eq!(execution_requests.load(Ordering::Relaxed), 0);
+
+        if emits_accepted {
+            let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected quote-market order acceptance");
+            };
+
+            assert_eq!(accepted.client_order_id, cid);
+            assert_eq!(accepted.venue_order_id, venue_order_id);
+            assert_eq!(accepted.account_id, client.core.account_id);
+        }
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         server.abort();
     }
 
@@ -8838,17 +10403,13 @@ mod tests {
         assert!(!client.dispatch_state.order_identities.contains_key(&cid));
     }
 
-    async fn fill_report_client(
-        response: serde_json::Value,
+    async fn granular_report_client(
+        router: Router,
     ) -> (
         BybitExecutionClient,
         Rc<RefCell<Cache>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let router = Router::new().route(
-            "/v5/execution/list",
-            get(move || std::future::ready(Json(response.clone()))),
-        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -8857,7 +10418,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            10,
             0,
             10,
             10,
@@ -8869,6 +10430,24 @@ mod tests {
         instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
         client.http_client.cache_instrument(instrument.into());
         (client, cache, server)
+    }
+
+    fn gated_report_response(
+        response: serde_json::Value,
+        requests: tokio::sync::mpsc::UnboundedSender<Uri>,
+        release: Arc<tokio::sync::Semaphore>,
+    ) -> MethodRouter {
+        get(move |uri: Uri| {
+            let response = response.clone();
+            let requests = requests.clone();
+            let release = Arc::clone(&release);
+
+            async move {
+                requests.send(uri).unwrap();
+                release.acquire().await.unwrap().forget();
+                Json(response)
+            }
+        })
     }
 
     async fn mass_status_client(
@@ -8975,7 +10554,7 @@ mod tests {
         (client, cache, server)
     }
 
-    fn assert_websocket_fill_after_rest(
+    fn assert_websocket_fill_delivery(
         client: &BybitExecutionClient,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         client_order_id: ClientOrderId,
@@ -9106,7 +10685,7 @@ mod tests {
                 .order_identities
                 .contains_key(&client_order_id)
         );
-        assert_websocket_fill_after_rest(
+        assert_websocket_fill_delivery(
             &client,
             &mut rx,
             client_order_id,
@@ -9116,15 +10695,346 @@ mod tests {
         server.abort();
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_generate_fill_reports_does_not_suppress_websocket_fill() {
+    async fn test_option_fill_report_task_preserves_order_filter_and_pagination_error() {
+        let symbol = "BTC-26JUN26-100000-C";
+        let instrument_id = InstrumentId::from("BTC-26JUN26-100000-C-OPTION.BYBIT");
+        let order_id = VenueOrderId::from("option-order");
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
+        response["result"]["category"] = serde_json::json!("option");
+        response["result"]["nextPageCursor"] = serde_json::json!("page-2");
+        response["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        response["result"]["list"][0]["symbol"] = serde_json::json!(symbol);
+        response["result"]["list"][0]["orderId"] = serde_json::json!(order_id.as_str());
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/v5/execution/list",
+            gated_report_response(response, requests, Arc::new(tokio::sync::Semaphore::new(4))),
+        );
+        let (client, _, server) = granular_report_client(router).await;
+        let command = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .venue_order_id(Some(order_id))
+            .build()
+            .unwrap();
+
+        let inline = client
+            .generate_fill_reports(command.clone())
+            .await
+            .unwrap_err();
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        let owned = (task.finish)().unwrap_err();
+
+        let expected = r#"/v5/execution/list pagination cursor did not advance from "page-2""#;
+        assert_eq!(inline.to_string(), expected);
+        assert_eq!(owned.to_string(), expected);
+
+        for cursor in [None, Some("page-2"), None, Some("page-2")] {
+            let request = observed.try_recv().unwrap();
+            let query: AHashMap<String, String> =
+                serde_urlencoded::from_str(request.query().unwrap()).unwrap();
+            assert_eq!(query.get("category").map(String::as_str), Some("option"));
+            assert_eq!(query.get("symbol").map(String::as_str), Some(symbol));
+            assert_eq!(
+                query.get("orderId").map(String::as_str),
+                Some(order_id.as_str())
+            );
+            assert_eq!(query.get("cursor").map(String::as_str), cursor);
+        }
+
+        assert!(observed.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_granular_report_tasks_see_instrument_update_during_reads() {
+        let mut fills: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
+        fills["result"]["nextPageCursor"] = serde_json::json!("");
+        fills["result"]["list"][1]["execPrice"] = serde_json::json!("3000.1234");
+        fills["result"]["list"][1]["execQty"] = serde_json::json!("0.51234");
+        let mut positions: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_positions.json")).unwrap();
+        let mut position = positions["result"]["list"][1].take();
+        position["size"] = serde_json::json!("5.01234");
+        positions["result"]["list"] = serde_json::json!([position]);
+        positions["result"]["nextPageCursor"] = serde_json::json!("");
+
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                gated_report_response(fills, requests.clone(), Arc::clone(&release)),
+            )
+            .route(
+                "/v5/position/list",
+                gated_report_response(positions, requests, Arc::clone(&release)),
+            );
+        let (mut client, _, server) = granular_report_client(router).await;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let order_id = VenueOrderId::from("7b954230-6a41-3ba8-bc20-26d20ab44b83");
+        let ts_event = UnixNanos::from(1_672_282_822_529_000_000);
+        let fill_command = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .venue_order_id(Some(order_id))
+            .start(Some(ts_event))
+            .end(Some(ts_event))
+            .build()
+            .unwrap();
+        let position_command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .build()
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+        let core_thread = thread::current().id();
+
+        let fill_worker = tokio::spawn(async move {
+            fill.collection.await;
+            thread::current().id()
+        });
+
+        let position_worker = tokio::spawn(async move {
+            position.collection.await;
+            thread::current().id()
+        });
+
+        let mut in_flight = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                observed.recv().await.unwrap(),
+                observed.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+
+        let mut update = crypto_perpetual_ethusdt();
+        update.id = instrument_id;
+        update.price_precision = 4;
+        update.price_increment = Price::from("0.0001");
+        update.size_precision = 5;
+        update.size_increment = Quantity::from("0.00001");
+        client.on_instrument(update.into());
+        release.add_permits(2);
+        assert_ne!(fill_worker.await.unwrap(), core_thread);
+        assert_ne!(position_worker.await.unwrap(), core_thread);
+        let in_flight_fills = (fill.finish)().unwrap();
+        let in_flight_positions = (position.finish)().unwrap();
+
+        release.add_permits(4);
+        let inline_fills = client
+            .generate_fill_reports(fill_command.clone())
+            .await
+            .unwrap();
+        let inline_positions = client
+            .generate_position_status_reports(&position_command)
+            .await
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+
+        tokio::spawn(fill.collection).await.unwrap();
+
+        tokio::spawn(position.collection).await.unwrap();
+
+        in_flight.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        assert_eq!(
+            in_flight.each_ref().map(Uri::path),
+            ["/v5/execution/list", "/v5/position/list"]
+        );
+        let fill_query: AHashMap<String, String> =
+            serde_urlencoded::from_str(in_flight[0].query().unwrap()).unwrap();
+        let position_query: AHashMap<String, String> =
+            serde_urlencoded::from_str(in_flight[1].query().unwrap()).unwrap();
+
+        let expected_fill_query = [
+            ("category", "linear"),
+            ("symbol", "ETHUSDT"),
+            ("startTime", "1672282822529"),
+            ("endTime", "1672282822529"),
+            ("limit", "100"),
+        ];
+
+        let expected_position_query = [
+            ("category", "linear"),
+            ("symbol", "ETHUSDT"),
+            ("limit", "200"),
+        ];
+
+        assert_eq!(
+            fill_query,
+            expected_fill_query
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        );
+        assert_eq!(
+            position_query,
+            expected_position_query
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        );
+        assert_eq!(inline_fills.len(), 1);
+        assert_eq!(inline_positions.len(), 1);
+
+        for mut reports in [in_flight_fills, (fill.finish)().unwrap()] {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].last_px.as_decimal(), dec!(3000.1234));
+            assert_eq!(reports[0].last_px.precision, 4);
+            assert_eq!(reports[0].last_qty.as_decimal(), dec!(0.51234));
+            assert_eq!(reports[0].last_qty.precision, 5);
+            reports[0].report_id = inline_fills[0].report_id;
+            reports[0].ts_init = inline_fills[0].ts_init;
+            assert_eq!(reports, inline_fills);
+        }
+
+        for mut reports in [in_flight_positions, (position.finish)().unwrap()] {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].quantity.as_decimal(), dec!(5.01234));
+            assert_eq!(reports[0].quantity.precision, 5);
+            reports[0].report_id = inline_positions[0].report_id;
+            reports[0].ts_init = inline_positions[0].ts_init;
+            assert_eq!(reports, inline_positions);
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::aborted(false)]
+    #[case::stopped(true)]
+    #[tokio::test]
+    async fn test_granular_report_tasks_stop_with_pending_http_reads(#[case] stop: bool) {
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route(
+                "/v5/execution/list",
+                gated_report_response(
+                    serde_json::Value::Null,
+                    requests.clone(),
+                    Arc::clone(&release),
+                ),
+            )
+            .route(
+                "/v5/position/list",
+                gated_report_response(serde_json::Value::Null, requests, Arc::clone(&release)),
+            );
+        let (mut client, _, server) = granular_report_client(router).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let fill_command = GenerateFillReportsBuilder::default()
+            .instrument_id(Some(instrument_id))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let position_command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(instrument_id))
+            .build()
+            .unwrap();
+        let fill = client.generate_fill_reports_task(&fill_command).unwrap();
+        let position = client
+            .generate_position_status_reports_task(&position_command)
+            .unwrap();
+
+        let fill_worker = tokio::spawn(fill.collection);
+
+        let position_worker = tokio::spawn(position.collection);
+
+        let mut in_flight = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                observed.recv().await.unwrap(),
+                observed.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+
+        if stop {
+            client.stop().unwrap();
+        } else {
+            fill_worker.abort();
+            position_worker.abort();
+        }
+
+        let (fill_result, position_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(fill_worker, position_worker)
+        })
+        .await
+        .unwrap();
+
+        release.add_permits(2);
+
+        in_flight.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        assert_eq!(
+            in_flight.each_ref().map(Uri::path),
+            ["/v5/execution/list", "/v5/position/list"]
+        );
+
+        if stop {
+            fill_result.unwrap();
+            position_result.unwrap();
+
+            for error in [
+                (fill.finish)().unwrap_err(),
+                (position.finish)().unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error.downcast_ref::<BybitHttpError>(),
+                    Some(BybitHttpError::Canceled(_))
+                ));
+            }
+        } else {
+            assert!(fill_result.unwrap_err().is_cancelled());
+            assert!(position_result.unwrap_err().is_cancelled());
+            drop(fill.finish);
+            drop(position.finish);
+        }
+
+        assert!(observed.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::concurrent_accepted(true, true)]
+    #[case::concurrent_discarded(true, false)]
+    #[case::after_acceptance(false, true)]
+    #[case::after_discard(false, false)]
+    #[tokio::test]
+    async fn test_generate_fill_reports_does_not_suppress_websocket_fill(
+        #[case] concurrent: bool,
+        #[case] accepted: bool,
+    ) {
         let mut response: serde_json::Value = serde_json::from_str(
             &crate::common::testing::load_test_json("http_get_executions.json"),
         )
         .unwrap();
         response["result"]["nextPageCursor"] = serde_json::json!("");
-        let (mut client, _cache, server) = fill_report_client(response).await;
+        response["result"]["list"][0]["symbol"] = serde_json::json!("ETHUSDT");
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(1));
+        let router = Router::new().route(
+            "/v5/execution/list",
+            gated_report_response(response, requests, Arc::clone(&release)),
+        );
+        let (mut client, _cache, server) = granular_report_client(router).await;
         Arc::get_mut(&mut client.dispatch_state)
             .unwrap()
             .fast_execution = true;
@@ -9162,22 +11072,55 @@ mod tests {
         client.emitter.set_sender(tx);
 
         let reports = client.generate_fill_reports(command.clone()).await.unwrap();
+        let inline_request = observed.try_recv().unwrap();
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        let worker = tokio::spawn(task.collection);
+        let owned_request = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(reports.len(), 1);
-        assert!(client.generate_fill_reports_task(&command).is_none());
+        assert_eq!(owned_request, inline_request);
         assert!(
             client
                 .dispatch_state
                 .order_identities
                 .contains_key(&client_order_id)
         );
-        assert_websocket_fill_after_rest(
-            &client,
-            &mut rx,
-            client_order_id,
-            instrument_id,
-            venue_order_id,
-        );
+
+        let assert_delivery = |events: &mut _| {
+            assert_websocket_fill_delivery(
+                &client,
+                events,
+                client_order_id,
+                instrument_id,
+                venue_order_id,
+            );
+        };
+
+        if concurrent {
+            assert_delivery(&mut rx);
+        }
+
+        release.add_permits(1);
+        worker.await.unwrap();
+
+        if accepted {
+            let mut owned = (task.finish)().unwrap();
+            assert_eq!(owned.len(), 1);
+            owned[0].report_id = reports[0].report_id;
+            owned[0].ts_init = reports[0].ts_init;
+            assert_eq!(owned, reports);
+        } else {
+            drop(task.finish);
+        }
+
+        if !concurrent {
+            assert_delivery(&mut rx);
+        }
+
+        assert!(rx.try_recv().is_err());
         server.abort();
     }
 
@@ -9344,15 +11287,23 @@ mod tests {
     }
 
     #[rstest]
-    fn test_submit_rejection_reason_matches_confirmed_rejection() {
-        let err = anyhow::Error::from(BybitSubmitOrderError::Rejected {
-            reason: "EC_PostOnlyWillTakeLiquidity".to_string(),
-        });
+    #[case::venue(
+        BybitSubmitOrderError::Rejected { reason: "EC_PostOnlyWillTakeLiquidity".to_string() },
+        "EC_PostOnlyWillTakeLiquidity"
+    )]
+    #[case::local_option_grid(
+        BybitSubmitOrderError::NotSent {
+            reason: "Bybit option price 4.79 must be a multiple of tick size 0.1".to_string()
+        },
+        "Bybit option price 4.79 must be a multiple of tick size 0.1"
+    )]
+    fn test_submit_rejection_reason_matches_definitive_failure(
+        #[case] error: BybitSubmitOrderError,
+        #[case] expected: &str,
+    ) {
+        let err = anyhow::Error::from(error);
 
-        assert_eq!(
-            submit_rejection_reason(&err),
-            Some("EC_PostOnlyWillTakeLiquidity"),
-        );
+        assert_eq!(submit_rejection_reason(&err), Some(expected));
     }
 
     #[rstest]
@@ -9530,12 +11481,91 @@ mod tests {
     }
 
     #[rstest]
-    #[case::working("New", "0")]
-    #[case::filled("Filled", "0.010")]
+    #[case::reports(false)]
+    #[case::ordinary_history_error(true)]
+    #[tokio::test]
+    async fn test_demo_http_cancel_all_snapshot(#[case] history_fails: bool) {
+        let empty: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_history_empty.json")).unwrap();
+        let realtime = empty.clone();
+        let mut history: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        history["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        history["result"]["list"][0]["orderStatus"] = serde_json::json!("PartiallyFilledCanceled");
+        history["result"]["list"][0]["cumExecQty"] = serde_json::json!("0.003");
+        history["result"]["list"][0]["avgPrice"] = serde_json::json!("3930.41");
+
+        let history = if history_fails {
+            serde_json::json!({"retCode": 10001, "retMsg": "ordinary history unavailable", "result": {}})
+        } else {
+            history
+        };
+
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+
+        let history = get(move |Query(mut params): Query<AHashMap<String, String>>| {
+            let history = history.clone();
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(params.remove("orderStatus"));
+                Json(history)
+            }
+        });
+
+        let router = Router::new().route(
+            "/v5/order/cancel-all",
+            post(move || std::future::ready(Json(empty.clone()))),
+        );
+        let (client, _, server) =
+            order_report_client_with_history(realtime, router, history, BybitEnvironment::Demo)
+                .await;
+        let account_id = client.core.account_id;
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let result = client
+            .http_client
+            .cancel_all_orders(account_id, BybitProductType::Linear, instrument_id)
+            .await;
+
+        assert_eq!(*queries.lock().await, vec![None]);
+
+        if history_fails {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Bybit error 10001: ordinary history unavailable",
+            );
+        } else {
+            let reports = result.unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].account_id, account_id);
+            assert_eq!(reports[0].instrument_id, instrument_id);
+            assert_eq!(
+                reports[0].client_order_id,
+                Some(ClientOrderId::from("client-open-1"))
+            );
+            assert_eq!(
+                reports[0].venue_order_id,
+                VenueOrderId::from("open-order-1")
+            );
+            assert_eq!(reports[0].order_status, OrderStatus::Canceled);
+            assert_eq!(reports[0].filled_qty, Quantity::from("0.003"));
+        }
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::working("New", "0", false)]
+    #[case::filled("Filled", "0.010", false)]
+    #[case::terminal_history_unavailable("New", "0", true)]
     #[tokio::test]
     async fn test_cancel_all_orders_leaves_unconfirmed_cancellation_open(
         #[case] status: &str,
         #[case] filled_qty: &str,
+        #[case] terminal_history_fails: bool,
     ) {
         let json = crate::common::testing::load_test_json("http_get_orders_realtime.json");
         let mut orders: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -9547,6 +11577,8 @@ mod tests {
         let history = empty.clone();
         let queried = Arc::new(AtomicBool::new(false));
         let query_observed = Arc::clone(&queried);
+        let terminal_queried = Arc::new(AtomicBool::new(false));
+        let terminal_query_observed = Arc::clone(&terminal_queried);
 
         let router = Router::new()
             .route(
@@ -9555,7 +11587,26 @@ mod tests {
             )
             .route(
                 "/v5/order/history",
-                get(move || std::future::ready(Json(history.clone()))),
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let terminal = params.contains_key("orderStatus");
+                    if terminal {
+                        assert_eq!(
+                            params.get("orderStatus").map(String::as_str),
+                            Some("Cancelled,Rejected,Deactivated")
+                        );
+                        terminal_query_observed.store(true, Ordering::Relaxed);
+                    }
+
+                    let response = if terminal_history_fails && terminal {
+                        serde_json::json!({
+                            "retCode": 10001, "retMsg": "terminal history unavailable", "result": {}
+                        })
+                    } else {
+                        history.clone()
+                    };
+
+                    std::future::ready(Json(response))
+                }),
             )
             .route(
                 "/v5/order/realtime",
@@ -9628,6 +11679,7 @@ mod tests {
         .await;
 
         assert!(queried.load(Ordering::Relaxed));
+        assert!(terminal_queried.load(Ordering::Relaxed));
         assert_eq!(
             cache
                 .borrow()
@@ -9638,6 +11690,209 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_all_emits_history_confirmation_before_next_read_finishes() {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        response["result"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        response["result"]["list"][0]["orderStatus"] = serde_json::json!("Cancelled");
+        let orders = response["result"]["list"].as_array().unwrap().clone();
+        let ordinary_started = Arc::new(tokio::sync::Notify::new());
+        let ordinary_observed = Arc::clone(&ordinary_started);
+        let release_ordinary = Arc::new(tokio::sync::Notify::new());
+        let ordinary_gate = Arc::clone(&release_ordinary);
+
+        let router = Router::new()
+            .route("/v5/order/cancel-all", post(cancel_all_acceptance))
+            .route(
+                "/v5/order/history",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let mut response = response.clone();
+                    let ordinary_observed = Arc::clone(&ordinary_observed);
+                    let ordinary_gate = Arc::clone(&ordinary_gate);
+
+                    async move {
+                        if !params.contains_key("orderStatus") {
+                            ordinary_observed.notify_one();
+                            ordinary_gate.notified().await;
+                            response["result"]["list"] = serde_json::json!([]);
+                        }
+
+                        Json(response)
+                    }
+                }),
+            );
+
+        let (client, mut events, server) = cancel_all_confirmation_events(router, &orders).await;
+
+        tokio::time::timeout(Duration::from_secs(3), ordinary_started.notified())
+            .await
+            .unwrap();
+        let event = events
+            .try_recv()
+            .expect("expected cancellation before the next history response");
+        release_ordinary.notify_one();
+        wait_for_spawned_tasks(&client).await;
+
+        let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = event else {
+            panic!("expected OrderCanceled, was {event:?}");
+        };
+
+        assert_eq!(
+            canceled.client_order_id,
+            ClientOrderId::from("client-open-1")
+        );
+        assert_eq!(
+            canceled.venue_order_id,
+            Some(VenueOrderId::from("open-order-1"))
+        );
+        assert_eq!(canceled.strategy_id, StrategyId::from("S-001"));
+        assert!(events.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_all_checks_other_orders_after_lookup_failure() {
+        let response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let orders = response["result"]["list"].as_array().unwrap().clone();
+        let mut empty = response.clone();
+        empty["result"]["list"] = serde_json::json!([]);
+        let history = empty.clone();
+        let attempted = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let attempted_record = Arc::clone(&attempted);
+
+        let router = Router::new()
+            .route("/v5/order/cancel-all", post(cancel_all_acceptance))
+            .route(
+                "/v5/order/history",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let page = if params.contains_key("orderStatus") {
+                        serde_json::json!({"retCode": 10001, "retMsg": "terminal history unavailable", "result": {}})
+                    } else {
+                        history.clone()
+                    };
+
+                    std::future::ready(Json(page))
+                }),
+            )
+            .route(
+                "/v5/order/realtime",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let response = response.clone();
+                    let mut page = empty.clone();
+                    let attempted = Arc::clone(&attempted_record);
+
+                    async move {
+                        let id = &params["orderId"];
+                        let mut attempted = attempted.lock().await;
+                        if attempted.first().is_some_and(|first| first != id) {
+                            let mut order = response["result"]["list"]
+                                .as_array().unwrap().iter().find(|row| row["orderId"] == id.as_str())
+                                .unwrap().clone();
+                            order["orderStatus"] = serde_json::json!("Cancelled");
+                            page["result"]["list"] = serde_json::json!([order]);
+                        }
+
+                        attempted.push(id.clone());
+                        Json(page)
+                    }
+                }),
+            );
+
+        let (client, mut events, server) = cancel_all_confirmation_events(router, &orders).await;
+        wait_for_spawned_tasks(&client).await;
+
+        let attempted = attempted.lock().await;
+        let first = &attempted[0];
+        let second = orders
+            .iter()
+            .position(|row| row["orderId"] != first.as_str())
+            .unwrap();
+        let expected = &orders[second];
+        let expected_venue_id = expected["orderId"].as_str().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = events.try_recv().unwrap()
+        else {
+            panic!("expected an OrderCanceled event");
+        };
+
+        assert_eq!(
+            *attempted,
+            [first.as_str(), first.as_str(), expected_venue_id]
+        );
+        assert_eq!(
+            canceled.client_order_id,
+            ClientOrderId::from(expected["orderLinkId"].as_str().unwrap())
+        );
+        assert_eq!(
+            canceled.venue_order_id,
+            Some(VenueOrderId::from(expected_venue_id))
+        );
+        assert_eq!(
+            canceled.strategy_id,
+            StrategyId::from(format!("S-00{}", second + 1))
+        );
+        assert!(events.try_recv().is_err());
+        server.abort();
+    }
+
+    async fn cancel_all_confirmation_events(
+        router: Router,
+        orders: &[serde_json::Value],
+    ) -> (
+        BybitExecutionClient,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (mut client, cache, server) =
+            execution_client_with_order_routes(router, BybitEnvironment::Mainnet).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+
+        for (index, row) in orders.iter().enumerate() {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument_id)
+                .client_order_id(ClientOrderId::from(row["orderLinkId"].as_str().unwrap()))
+                .strategy_id(StrategyId::from(format!("S-00{}", index + 1)))
+                .side([OrderSide::Buy, OrderSide::Sell][index])
+                .quantity(Quantity::from("0.01"))
+                .price(Price::from(row["price"].as_str().unwrap()))
+                .build();
+            let venue_order_id = VenueOrderId::from(row["orderId"].as_str().unwrap());
+            let accepted =
+                TestOrderEventStubs::accepted(&order, client.core.account_id, venue_order_id);
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+                .unwrap();
+            cache.borrow_mut().update_order(&accepted).unwrap();
+        }
+
+        let command = CancelAllOrders::new(
+            TraderId::from("TESTER-001"),
+            Some(*BYBIT_CLIENT_ID),
+            StrategyId::from("S-001"),
+            instrument_id,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        client.cancel_all_orders(command).unwrap();
+        (client, rx, server)
+    }
+
+    async fn cancel_all_acceptance() -> Json<serde_json::Value> {
+        Json(serde_json::json!({"retCode": 0, "retMsg": "OK", "result": {"list": []}}))
     }
 
     #[rstest]

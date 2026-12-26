@@ -34,7 +34,10 @@ use anyhow::Context;
 use nautilus_core::UUID4;
 use nautilus_okx::{
     common::{
-        consts::{OKX_NAUTILUS_BROKER_ID, OKX_SUCCESS_CODE, validate_okx_client_order_id},
+        consts::{
+            OKX_HTTP_CANCEL_BATCH_SIZE, OKX_NAUTILUS_BROKER_ID, OKX_SUCCESS_CODE,
+            validate_okx_client_order_id,
+        },
         enums::{
             OKXAlgoOrderType, OKXEnvironment, OKXInstrumentType, OKXMarginMode, OKXOrderType,
             OKXPositionSide, OKXSide, OKXTradeMode,
@@ -61,7 +64,6 @@ const ALGO_ORDER_TYPES: &[OKXAlgoOrderType] = &[
     OKXAlgoOrderType::Iceberg,
     OKXAlgoOrderType::Twap,
 ];
-const REGULAR_CANCEL_BATCH_SIZE: usize = 20;
 const ALGO_CANCEL_BATCH_SIZE: usize = 10;
 
 #[derive(Debug)]
@@ -88,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         OKXEnvironment::Live
     };
+
     log::warn!("OKX flatten starting against {environment:?}");
 
     let client = OKXHttpClient::with_credentials(
@@ -113,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     log::info!("Closing {} OKX swap/futures position(s)", open.len());
+
     for position in &open {
         close_position(&client, position).await?;
     }
@@ -168,7 +172,7 @@ async fn cancel_regular_orders(
         pending.len()
     );
 
-    for chunk in pending.chunks(REGULAR_CANCEL_BATCH_SIZE) {
+    for chunk in pending.chunks(OKX_HTTP_CANCEL_BATCH_SIZE) {
         let requests = chunk.iter().map(cancel_order_request).collect();
         client.cancel_orders(requests).await?;
     }
@@ -235,6 +239,7 @@ async fn fetch_pending_orders(
             limit: Some(100),
             ..Default::default()
         };
+
         let page = client.get_orders_pending(params).await?;
         if page.is_empty() {
             break;
@@ -255,6 +260,7 @@ async fn fetch_pending_orders(
         if after.as_deref() == Some(next_after.as_str()) {
             anyhow::bail!("{instrument_type:?}: orders-pending cursor did not advance");
         }
+
         after = Some(next_after);
     }
 
@@ -266,7 +272,6 @@ async fn fetch_pending_algo_orders(
     instrument_type: OKXInstrumentType,
 ) -> anyhow::Result<Vec<OKXOrderAlgo>> {
     let mut orders = Vec::new();
-
     for order_type in ALGO_ORDER_TYPES {
         orders
             .extend(fetch_pending_algo_orders_by_type(client, instrument_type, *order_type).await?);
@@ -291,6 +296,7 @@ async fn fetch_pending_algo_orders_by_type(
             limit: Some(100),
             ..Default::default()
         };
+
         let page = client.get_order_algo_pending(params).await?;
         if page.is_empty() {
             break;
@@ -313,6 +319,7 @@ async fn fetch_pending_algo_orders_by_type(
                 "{instrument_type:?} {order_type:?}: orders-algo-pending cursor did not advance"
             );
         }
+
         after = Some(next_after);
     }
 
@@ -327,6 +334,7 @@ async fn fetch_open_positions(client: &OKXHttpClient) -> anyhow::Result<Vec<Open
             inst_type: Some(*instrument_type),
             ..Default::default()
         };
+
         let positions = client.get_positions(params).await?;
         for position in positions {
             if let Some(open_position) = parse_open_position(position)? {
@@ -367,6 +375,7 @@ async fn close_position(client: &OKXHttpClient, open: &OpenPosition) -> anyhow::
     let position = &open.position;
     let td_mode = trade_mode_from_margin_mode(position.mgn_mode)?;
     let cl_ord_id = new_flatten_client_order_id()?;
+
     let pos_side = Some(match position.pos_side {
         OKXPositionSide::None => OKXPositionSide::Net,
         side => side,
@@ -439,6 +448,7 @@ async fn verify_flat(client: &OKXHttpClient) -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>()
         .join(", ");
+
     anyhow::bail!("Residual OKX swap/futures position(s) after flatten: {details}");
 }
 

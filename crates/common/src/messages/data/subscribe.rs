@@ -20,7 +20,10 @@ use nautilus_core::{
     correctness::{CorrectnessError, CorrectnessResult, check_positive_u64},
 };
 use nautilus_model::{
-    data::{BarType, DataType, option_chain::StrikeRange},
+    data::{
+        BarType, DataType,
+        option_chain::{OptionChainLegSource, OptionChainReference, StrikeRange},
+    },
     enums::{BookType, GreeksConvention},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Venue},
 };
@@ -1323,6 +1326,10 @@ pub struct SubscribeOptionChain {
     #[serde(default)]
     pub correlation_id: Option<UUID4>,
     pub params: Option<Params>,
+    #[serde(default)]
+    pub leg_source: OptionChainLegSource,
+    #[serde(default)]
+    pub atm_reference: Option<OptionChainReference>,
 }
 
 impl SubscribeOptionChain {
@@ -1375,6 +1382,8 @@ impl SubscribeOptionChain {
             venue,
             correlation_id: None,
             params,
+            leg_source: OptionChainLegSource::default(),
+            atm_reference: None,
         };
 
         command.greeks_convention()?;
@@ -1446,10 +1455,11 @@ impl SubscribeOptionChain {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::types::Price;
+    use nautilus_model::{enums::PriceType, types::Price};
     use rstest::rstest;
 
     use super::*;
+    use crate::messages::data::SubscribeCommand;
 
     #[rstest]
     #[case(None)]
@@ -1484,6 +1494,66 @@ mod tests {
         assert_eq!(command.venue, Some(Venue::from("DERIBIT")));
         assert_eq!(command.correlation_id, None);
         assert_eq!(command.params, None);
+        assert_eq!(command.leg_source, OptionChainLegSource::Quotes);
+        assert_eq!(command.atm_reference, None);
+
+        let mut wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(
+            wire.as_object_mut().unwrap().remove("leg_source"),
+            Some(serde_json::json!("QUOTES"))
+        );
+        assert_eq!(
+            wire.as_object_mut().unwrap().remove("atm_reference"),
+            Some(serde_json::Value::Null)
+        );
+        let legacy: SubscribeOptionChain = serde_json::from_value(wire).unwrap();
+        assert_eq!(legacy.leg_source, OptionChainLegSource::Quotes);
+        assert_eq!(legacy.atm_reference, None);
+    }
+
+    #[rstest]
+    #[case::price(OptionChainReference::Price {
+        instrument_id: InstrumentId::from("BTC-INDEX.DERIBIT"),
+        price_type: PriceType::Index,
+    })]
+    #[case::bar(OptionChainReference::Bar {
+        bar_type: "BTC-INDEX.DERIBIT-1-MINUTE-INDEX-EXTERNAL".parse::<BarType>().unwrap(),
+    })]
+    fn test_option_chain_populated_sources_round_trip(#[case] reference: OptionChainReference) {
+        let series_id = OptionSeriesId::new_derived(
+            Venue::from("DERIBIT"),
+            "BTC".into(),
+            "USD".into(),
+            UnixNanos::from(37),
+        );
+        let mut command = SubscribeOptionChain::new(
+            series_id,
+            StrikeRange::Fixed(vec![Price::from("50000.00")]),
+            Some(250),
+            UUID4::new(),
+            UnixNanos::from(19),
+            Some(ClientId::from("SOURCE")),
+            Some(Venue::from("DERIBIT")),
+            None,
+        )
+        .unwrap();
+        command.leg_source = OptionChainLegSource::QuotesAndTrades;
+        command.atm_reference = Some(reference);
+        let command = SubscribeCommand::OptionChain(command);
+        let json = serde_json::to_vec(&command).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&command).unwrap();
+
+        for decoded in [
+            serde_json::from_slice::<SubscribeCommand>(&json).unwrap(),
+            rmp_serde::from_slice::<SubscribeCommand>(&msgpack).unwrap(),
+        ] {
+            let SubscribeCommand::OptionChain(decoded) = decoded else {
+                panic!("expected an option-chain subscription");
+            };
+
+            assert_eq!(decoded.leg_source, OptionChainLegSource::QuotesAndTrades);
+            assert_eq!(decoded.atm_reference, Some(reference));
+        }
     }
 
     #[rstest]

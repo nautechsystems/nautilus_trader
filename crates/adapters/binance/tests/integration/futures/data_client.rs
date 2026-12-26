@@ -77,6 +77,7 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
+use ustr::Ustr;
 
 use crate::{
     common::{
@@ -849,6 +850,16 @@ async fn handle_coinm_klines(
     futures_klines_response(&state, &raw_query, "/dapi/v1/klines")
 }
 
+async fn exchange_info_response(state: DataTestServerState, fixture: &str) -> Response {
+    if let Some(requests) = state.exchange_info_requests {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        requests.send(tx).unwrap();
+        return rx.await.unwrap();
+    }
+
+    json_response(&load_fixture(fixture))
+}
+
 fn create_data_test_router(state: DataTestServerState) -> Router {
     Router::new()
         .route("/fapi/v1/ping", get(|| async { json_response(&json!({})) }))
@@ -856,18 +867,14 @@ fn create_data_test_router(state: DataTestServerState) -> Router {
         .route(
             "/fapi/v1/exchangeInfo",
             get(|State(state): State<DataTestServerState>| async move {
-                if let Some(requests) = state.exchange_info_requests {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    requests.send(tx).unwrap();
-                    return rx.await.unwrap();
-                }
-
-                json_response(&load_fixture("exchange_info_usdm.json"))
+                exchange_info_response(state, "exchange_info_usdm.json").await
             }),
         )
         .route(
             "/dapi/v1/exchangeInfo",
-            get(|| async { json_response(&load_fixture("exchange_info_delivery_coinm.json")) }),
+            get(|State(state): State<DataTestServerState>| async move {
+                exchange_info_response(state, "exchange_info_delivery_coinm.json").await
+            }),
         )
         .route("/fapi/v1/depth", get(handle_depth))
         .route("/dapi/v1/depth", get(handle_depth))
@@ -5647,34 +5654,51 @@ async fn test_subscribe_instrument_status_replays_scheduled_delisting() {
 }
 
 #[rstest]
-#[case::single(false)]
-#[case::bulk(true)]
+#[case::usd_single(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", false, false, false)]
+#[case::coin_single(
+    BinanceProductType::CoinM,
+    "BTCUSD_260925.BINANCE",
+    false,
+    false,
+    false
+)]
+#[case::usd_bulk(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", true, false, false)]
+#[case::usd_start_bounded(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", false, true, false)]
+#[case::coin_end_bounded(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", false, false, true)]
 #[tokio::test]
-async fn test_instrument_request_publication(#[case] bulk: bool) {
+async fn test_instrument_request_publication(
+    #[case] product_type: BinanceProductType,
+    #[case] requested: &str,
+    #[case] bulk: bool,
+    #[case] has_start: bool,
+    #[case] has_end: bool,
+) {
     let addr = start_data_test_server().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     set_data_event_sender(tx);
 
-    let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let id = InstrumentId::from(requested);
 
     let config = BinanceDataClientConfig {
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
-        product_type: BinanceProductType::UsdM,
+        product_type,
         instrument_status_poll_secs: 0,
         update_instruments_interval_mins: 0,
         instrument_provider: BinanceInstrumentProviderConfig {
             load_all: false,
-            load_ids: Some(vec![id.to_string()]),
+            load_ids: bulk.then(|| vec![id.to_string()]),
             ..Default::default()
         },
         ..Default::default()
     };
 
-    let client =
-        BinanceFuturesDataClient::new(*BINANCE_CLIENT_ID, config, BinanceProductType::UsdM)
-            .unwrap();
+    let mut client =
+        BinanceFuturesDataClient::new(*BINANCE_CLIENT_ID, config, product_type).unwrap();
     let request_id = UUID4::new();
+    let start = has_start.then(|| "2263-01-01T00:00:00Z".parse().unwrap());
+    let end = has_end.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
+    let bounded = start.is_some() || end.is_some();
 
     if bulk {
         client
@@ -5692,8 +5716,8 @@ async fn test_instrument_request_publication(#[case] bulk: bool) {
         client
             .request_instrument(RequestInstrument::new(
                 id,
-                None,
-                None,
+                start,
+                end,
                 Some(*BINANCE_CLIENT_ID),
                 request_id,
                 UnixNanos::default(),
@@ -5702,12 +5726,18 @@ async fn test_instrument_request_publication(#[case] bulk: bool) {
             .unwrap();
     }
 
-    let Some(DataEvent::Data(Data::Instrument(published))) =
-        tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-    else {
-        panic!("expected instrument update before the response");
+    let published = if bounded {
+        None
+    } else {
+        let Some(DataEvent::Data(Data::Instrument(published))) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected instrument update before the response");
+        };
+
+        Some(published)
     };
 
     let returned = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -5716,6 +5746,16 @@ async fn test_instrument_request_publication(#[case] bulk: bool) {
 
     let (correlation_id, returned) = match returned {
         Some(DataEvent::Response(DataResponse::Instrument(response))) if !bulk => {
+            assert_eq!(response.instrument_id, id);
+            assert_eq!(response.client_id, *BINANCE_CLIENT_ID);
+            assert_eq!(
+                response.start,
+                has_start.then(|| UnixNanos::from(9_246_182_400_000_000_000_u64))
+            );
+            assert_eq!(
+                response.end,
+                has_end.then(|| UnixNanos::from(1_735_689_600_000_000_000_u64))
+            );
             (response.correlation_id, response.data)
         }
         Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => (
@@ -5731,10 +5771,439 @@ async fn test_instrument_request_publication(#[case] bulk: bool) {
 
     assert_eq!(correlation_id, request_id);
     assert_eq!(returned.id(), id);
-    assert_eq!(published.id(), id);
-    assert_eq!(published.ts_init(), returned.ts_init());
-    assert_eq!(published.price_increment(), returned.price_increment());
-    assert_eq!(published.size_increment(), returned.size_increment());
+
+    let (price_precision, size_increment) = if product_type == BinanceProductType::UsdM {
+        (2, dec!(0.001))
+    } else {
+        (1, dec!(1))
+    };
+
+    assert_eq!(returned.price_precision(), price_precision);
+    assert_eq!(returned.price_increment().as_decimal(), dec!(0.1));
+    assert_eq!(returned.size_increment().as_decimal(), size_increment);
+    assert_eq!(
+        returned.min_quantity().unwrap().as_decimal(),
+        size_increment
+    );
+
+    client.disconnect().await.unwrap();
+    let instruments = client.instruments.load();
+    let raw_symbol = returned.raw_symbol();
+    let raw_cache = client.http_client.instruments_cache();
+    let reconciled = client.http_client.instrument_reconciliation(&id);
+    let ws = client.ws_client.get_instrument(raw_symbol.as_str());
+    let ws_public = client.ws_public_client.get_instrument(raw_symbol.as_str());
+
+    if let Some(published) = published {
+        assert_eq!(raw_cache.get(&raw_symbol.inner()).unwrap().id(), id);
+
+        for cached in [
+            &published,
+            instruments.get(&id).unwrap(),
+            reconciled.as_ref().unwrap(),
+            ws.as_ref().unwrap(),
+            ws_public.as_ref().unwrap(),
+        ] {
+            assert!(cached.same_definition(&returned));
+            assert_eq!(cached.ts_init(), returned.ts_init());
+        }
+    } else {
+        assert!(raw_cache.get(&raw_symbol.inner()).is_none());
+        assert!(instruments.get(&id).is_none());
+        assert!(reconciled.is_none());
+        assert!(ws.is_none());
+        assert!(ws_public.is_none());
+    }
+
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[rstest]
+#[case::wrong_contract(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "exchange_info_usdm.json", "/symbols/0/contractType", json!("CURRENT_QUARTER"), "contract type does not match")]
+#[case::zero_step_size(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "exchange_info_usdm.json", "/symbols/0/filters/1/stepSize", json!("0"), "size_increment")]
+#[case::negative_contract_size(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", "exchange_info_delivery_coinm.json", "/symbols/0/contractSize", json!(-1), "COIN-M contractSize")]
+#[case::malformed_notional(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "exchange_info_usdm.json", "/symbols/0/filters/2/notional", json!("invalid"), "Invalid Futures MIN_NOTIONAL")]
+#[case::unrepresentable_notional(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "exchange_info_usdm.json", "/symbols/0/filters/2/notional", json!("1e100"), "Invalid Futures MIN_NOTIONAL")]
+#[case::out_of_range_notional(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "exchange_info_usdm.json", "/symbols/0/filters/2/notional", json!("17014118346047"), "Invalid Futures MIN_NOTIONAL")]
+#[tokio::test]
+async fn test_instrument_request_rejects_malformed_definition(
+    #[case] product_type: BinanceProductType,
+    #[case] requested: &str,
+    #[case] fixture: &str,
+    #[case] path: &str,
+    #[case] value: serde_json::Value,
+    #[case] expected_reason: &str,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let instrument_id = InstrumentId::from(requested);
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            instrument_id,
+            None,
+            None,
+            Some(*BINANCE_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut info = load_fixture(fixture);
+    *info.pointer_mut(path).unwrap() = value;
+    request.send(json_response(&info)).unwrap();
+
+    let Some(DataEvent::RequestFailed(failure)) =
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected malformed definition to fail the request");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(
+        failure.reason.contains(expected_reason),
+        "{}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+    client.disconnect().await.unwrap();
+    assert!(client.http_client.instruments_cache().is_empty());
+    assert!(
+        client
+            .http_client
+            .instrument_reconciliation(&instrument_id)
+            .is_none()
+    );
+    assert!(client.instruments.load().is_empty());
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn test_instrument_request_refreshes_cached_definition() {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let product_type = BinanceProductType::UsdM;
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let raw_symbol = Ustr::from("BTCUSDT");
+    let mut info = load_fixture("exchange_info_usdm.json");
+
+    for (tick_size, precision) in [("0.10", 2), ("0.125", 3)] {
+        let request_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                instrument_id,
+                None,
+                None,
+                Some(*BINANCE_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        let exchange_info = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        info["symbols"][0]["pricePrecision"] = json!(precision);
+        info["symbols"][0]["filters"][0]["tickSize"] = json!(tick_size);
+        exchange_info.send(json_response(&info)).unwrap();
+
+        let Some(DataEvent::Data(Data::Instrument(published))) =
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected updated instrument publication");
+        };
+
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) =
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected updated instrument response");
+        };
+
+        let raw_cache = client.http_client.instruments_cache();
+        let data_cache = client.instruments.load();
+        let reconciled = client
+            .http_client
+            .instrument_reconciliation(&instrument_id)
+            .unwrap();
+        let ws = client
+            .ws_client
+            .get_instrument(raw_symbol.as_str())
+            .unwrap();
+        let ws_public = client
+            .ws_public_client
+            .get_instrument(raw_symbol.as_str())
+            .unwrap();
+
+        assert_eq!(published.id(), instrument_id);
+        assert_eq!(published.price_precision(), precision);
+        assert_eq!(published.price_increment().to_string(), tick_size);
+        assert_eq!(response.instrument_id, instrument_id);
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(
+            raw_cache.get(&raw_symbol).unwrap().precisions().unwrap(),
+            (precision, 3)
+        );
+
+        for cached in [
+            &response.data,
+            data_cache.get(&instrument_id).unwrap(),
+            &reconciled,
+            &ws,
+            &ws_public,
+        ] {
+            assert!(cached.same_definition(&published));
+            assert_eq!(cached.ts_init(), published.ts_init());
+        }
+    }
+
+    client.disconnect().await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[rstest]
+#[case::success(false)]
+#[case::cancelled(true)]
+#[tokio::test]
+async fn test_instrument_request_preserves_cached_definitions(#[case] cancelled: bool) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let product_type = BinanceProductType::UsdM;
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request = |id, request_id| {
+        RequestInstrument::new(
+            id,
+            None,
+            None,
+            Some(*BINANCE_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        )
+    };
+
+    let delivery_id = InstrumentId::from("BTCUSDT_260925.BINANCE");
+    let delivery_request_id = UUID4::new();
+    client
+        .request_instrument(request(delivery_id, delivery_request_id))
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut info = load_fixture("exchange_info_usdm.json");
+    first.send(json_response(&info)).unwrap();
+
+    let Some(DataEvent::Data(Data::Instrument(delivery))) =
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected delivery instrument publication");
+    };
+
+    let Some(DataEvent::Response(DataResponse::Instrument(delivery_response))) =
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected delivery instrument response");
+    };
+
+    assert_eq!(delivery.id(), delivery_id);
+    assert_eq!(delivery_response.correlation_id, delivery_request_id);
+
+    let perpetual_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let perpetual_request_id = UUID4::new();
+    client
+        .request_instrument(request(perpetual_id, perpetual_request_id))
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    info["symbols"].as_array_mut().unwrap().truncate(1);
+
+    if cancelled {
+        client.reset().unwrap();
+    }
+
+    let _ = second.send(json_response(&info));
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+
+    if cancelled {
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected cancelled perpetual request to fail");
+        };
+
+        assert_eq!(failure.request_id, perpetual_request_id);
+        assert_eq!(failure.reason, "Binance instrument request cancelled");
+        assert!(failure.response.is_none());
+    } else {
+        let Some(DataEvent::Data(Data::Instrument(perpetual))) = event else {
+            panic!("expected perpetual instrument publication");
+        };
+
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) =
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected perpetual instrument response");
+        };
+
+        assert_eq!(perpetual.id(), perpetual_id);
+        assert_eq!(response.correlation_id, perpetual_request_id);
+        assert!(response.data.same_definition(&perpetual));
+    }
+
+    client.disconnect().await.unwrap();
+    let raw_cache = client.http_client.instruments_cache();
+    let raw_symbol = delivery.raw_symbol();
+    let raw_delivery = raw_cache.get(&raw_symbol.inner()).unwrap();
+    assert_eq!(raw_delivery.id(), delivery_id);
+    assert_eq!(raw_delivery.precisions().unwrap(), (1, 3));
+    let data_cache = client.instruments.load();
+    let reconciled = client
+        .http_client
+        .instrument_reconciliation(&delivery_id)
+        .unwrap();
+    let ws = client
+        .ws_client
+        .get_instrument(raw_symbol.as_str())
+        .unwrap();
+    let ws_public = client
+        .ws_public_client
+        .get_instrument(raw_symbol.as_str())
+        .unwrap();
+
+    for cached in [
+        data_cache.get(&delivery_id).unwrap(),
+        &reconciled,
+        &ws,
+        &ws_public,
+    ] {
+        assert!(cached.same_definition(&delivery));
+        assert_eq!(cached.ts_init(), delivery.ts_init());
+    }
+
+    assert_eq!(
+        client
+            .http_client
+            .instrument_reconciliation(&perpetual_id)
+            .is_some(),
+        !cancelled
+    );
+    assert_eq!(data_cache.get(&perpetual_id).is_some(), !cancelled);
+    assert_eq!(raw_cache.contains_key(&Ustr::from("BTCUSDT")), !cancelled);
+    assert_eq!(
+        client.ws_client.get_instrument("BTCUSDT").is_some(),
+        !cancelled
+    );
+    assert_eq!(
+        client.ws_public_client.get_instrument("BTCUSDT").is_some(),
+        !cancelled
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]

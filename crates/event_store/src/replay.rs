@@ -702,8 +702,7 @@ impl CacheReplayContext<'_> {
         changed: &PositionChanged,
     ) -> Option<bool> {
         let matches_change = |prior: &Position, fill: &OrderFilled| {
-            let mut expected =
-                PositionChanged::create(prior, fill, changed.event_id, changed.ts_init);
+            let mut expected = expected_position_change(prior, fill, changed);
             expected.position_id = position.id;
             expected == *changed
         };
@@ -2476,10 +2475,22 @@ fn position_change_is_cached(position: &Position, changed: &PositionChanged) -> 
     position.ts_last == changed.ts_event
         && replayed_fill
             .or_else(|| position.events.last())
-            .is_some_and(|fill| {
-                PositionChanged::create(position, fill, changed.event_id, changed.ts_init)
-                    == *changed
-            })
+            .is_some_and(|fill| expected_position_change(position, fill, changed) == *changed)
+}
+
+fn expected_position_change(
+    position: &Position,
+    fill: &OrderFilled,
+    changed: &PositionChanged,
+) -> PositionChanged {
+    let mut expected = PositionChanged::create(position, fill, changed.event_id, changed.ts_init);
+
+    // Legacy producers stored zero unrealized PnL in the quote currency
+    if changed.unrealized_pnl == Money::zero(position.quote_currency) {
+        expected.unrealized_pnl = changed.unrealized_pnl;
+    }
+
+    expected
 }
 
 fn apply_position_closed(
@@ -2694,7 +2705,7 @@ mod tests {
         },
         instruments::{
             CryptoOption, Instrument, InstrumentAny,
-            stubs::{audusd_sim, binary_option, crypto_option_btc_deribit},
+            stubs::{audusd_sim, binary_option, btcusd_bybit, crypto_option_btc_deribit},
         },
         orders::{Order, OrderList},
         types::{Currency, Money, Price, Quantity},
@@ -3436,6 +3447,11 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            "mark_order_algorithm_handoff",
+            CacheMutationRecoveryClass::MissingLiveRecovery,
+            &[],
+        ),
+        cache_mutation(
             "mark_orders_dispatched",
             CacheMutationRecoveryClass::MissingLiveRecovery,
             &[],
@@ -4007,11 +4023,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::opened(None)]
-    #[case::changed(Some(false))]
-    #[case::restated(Some(true))]
+    #[case::opened(None, false)]
+    #[case::changed(Some(false), false)]
+    #[case::changed_legacy_unrealized_pnl(Some(false), true)]
+    #[case::restated(Some(true), false)]
     fn replay_accepts_cached_position_event_with_unreadable_covered_row(
         #[case] restatement: Option<bool>,
+        #[case] legacy_unrealized_pnl: bool,
     ) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let position_id = PositionId::from("P-ORDINARY-ANCHOR");
@@ -4033,10 +4051,17 @@ mod tests {
                 fill.last_px = Price::from("1.11000");
             } else {
                 fill.trade_id = TradeId::from("T-ORDINARY-INCREASE");
+                fill.last_px = Price::from("1.01000");
             }
 
             position.try_apply(&fill).unwrap();
-            let event = PositionChanged::create(&position, &fill, UUID4::new(), UnixNanos::from(6));
+            let mut event =
+                PositionChanged::create(&position, &fill, UUID4::new(), UnixNanos::from(6));
+
+            if legacy_unrealized_pnl {
+                event.unrealized_pnl = Money::zero(position.quote_currency);
+            }
+
             (fill, PositionEvent::PositionChanged(event))
         } else {
             let event =
@@ -4085,6 +4110,45 @@ mod tests {
         assert_eq!(
             rmp_serde::to_vec_named(&replayed).unwrap(),
             rmp_serde::to_vec_named(&position).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::current(None, "2 BTC")]
+    #[case::legacy_quote_currency_zero(Some("0 USD"), "0 USD")]
+    #[case::settlement_currency_zero(Some("0 BTC"), "2 BTC")]
+    fn expected_position_change_keeps_only_legacy_zero_unrealized_pnl(
+        #[case] stored_unrealized_pnl: Option<&str>,
+        #[case] expected_unrealized_pnl: &str,
+    ) {
+        let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-INVERSE"))
+            .last_px(Price::from("10000.0"))
+            .build();
+        let mut position = Position::new(&instrument, opening.clone());
+
+        let fill = OrderFilled {
+            trade_id: TradeId::from("T-INCREASE"),
+            event_id: UUID4::new(),
+            last_px: Price::from("12500.0"),
+            ..opening
+        };
+
+        position.try_apply(&fill).unwrap();
+        let mut changed =
+            PositionChanged::create(&position, &fill, UUID4::new(), UnixNanos::from(1));
+
+        if let Some(stored_unrealized_pnl) = stored_unrealized_pnl {
+            changed.unrealized_pnl = Money::from(stored_unrealized_pnl);
+        }
+
+        let expected = expected_position_change(&position, &fill, &changed);
+
+        assert_eq!(
+            expected.unrealized_pnl,
+            Money::from(expected_unrealized_pnl)
         );
     }
 
@@ -5268,6 +5332,7 @@ mod tests {
 
         let mut reversal = fill("REVERSAL", OrderSide::Sell, 2, 4);
         reversal.trade_id = historical_close.trade_id;
+        reversal.last_px = Price::from("1.01000");
         let mut order_events = filled_order_events(&reversal);
         let order_qty = if fresh_trade {
             Quantity::from(4)
@@ -5308,8 +5373,9 @@ mod tests {
         } else if legacy_changed {
             // Older engines published the closing fragment's notification even though
             // the position ignored that fragment and remained open.
-            let changed =
+            let mut changed =
                 PositionChanged::create(&original, &closing, UUID4::new(), closing.ts_init);
+            changed.unrealized_pnl = Money::zero(original.quote_currency);
             entries.push(append_position_event(
                 5,
                 &PositionEvent::PositionChanged(changed),

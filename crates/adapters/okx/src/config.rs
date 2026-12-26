@@ -498,6 +498,7 @@ fn validate_instrument_selections(
 
     if let Some(values) = instrument_families {
         check_unique_values("instrument_families", values)?;
+
         if values.iter().any(|value| value.trim().is_empty()) {
             return Err(ConfigError::invalid_value(
                 "instrument_families",

@@ -73,7 +73,7 @@ use nautilus_persistence::{
     common::paths::{create_local_directory, environment_directory},
     config::{DataCatalogConfig, StreamingConfig},
     writer::{
-        factory::{WriterConnectConfig, create_writer, replace_existing_writer_data},
+        factory::{WriterConnectConfig, create_writer, replace_existing_writer_data_for_backend},
         feather::WriterClock,
         filter::WriterRecordFilter,
         subscription::StreamingSinkSubscription,
@@ -81,6 +81,7 @@ use nautilus_persistence::{
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
+use nautilus_trading::strategy::MarketExitStopErrors;
 use ustr::Ustr;
 
 use crate::{
@@ -90,6 +91,14 @@ use crate::{
     event_store::{EventStoreFactory, KernelEventStore, RegisteredComponents},
     trader::Trader,
 };
+
+/// Keeps immediate and deferred stop errors together until shutdown finishes.
+#[must_use]
+#[derive(Debug)]
+pub struct TraderShutdown {
+    initial: anyhow::Result<()>,
+    exits: MarketExitStopErrors,
+}
 
 /// Core Nautilus system kernel.
 ///
@@ -128,6 +137,7 @@ pub struct NautilusKernel {
     /// The UNIX timestamp (nanoseconds) when the kernel was last shutdown.
     pub ts_shutdown: Option<UnixNanos>,
     shutdown_requested: Rc<Cell<bool>>,
+    shutdown_reason: Rc<RefCell<Option<String>>>,
     event_store: Option<Box<dyn KernelEventStore>>,
     event_store_replay: bool,
     state_save_armed: bool,
@@ -204,8 +214,14 @@ impl NautilusKernel {
         config.validate()?;
 
         let writer_path = config.writer_path.trim_end_matches('/');
+        let separator = if writer_path.ends_with(std::path::is_separator) {
+            ""
+        } else {
+            "/"
+        };
+
         let uri = format!(
-            "{writer_path}/{}/{instance_id}",
+            "{writer_path}{separator}{}/{instance_id}",
             environment_directory(environment)
         );
         let catalog = config
@@ -221,6 +237,7 @@ impl NautilusKernel {
         connect.promote_on_close = config.promote_on_close;
         connect.delete_feather_after_promotion = config.delete_feather_after_promotion;
         connect.use_ts_event_for_ts_init = config.use_ts_event_for_ts_init;
+        let backend = config.writer_backend();
 
         if config.replace_existing {
             // Writer creation follows replacement, so open the catalog first to fail before the
@@ -236,12 +253,12 @@ impl NautilusKernel {
                 )?;
             }
 
-            replace_existing_writer_data(&connect)?;
+            replace_existing_writer_data_for_backend(&backend, &connect)?;
         }
 
         let (writer_clock, bridge) = WriterClock::from_shared_clock(clock);
         let sink = create_writer(
-            &config.writer_backend(),
+            &backend,
             &connect,
             writer_clock,
             &default_writer_factories(),
@@ -467,7 +484,12 @@ impl NautilusKernel {
         OrderEmulator::register_msgbus_handlers(&order_emulator.emulator());
 
         let shutdown_requested = Rc::new(Cell::new(false));
-        Self::register_shutdown_handler(config.trader_id(), shutdown_requested.clone());
+        let shutdown_reason = Rc::new(RefCell::new(None));
+        Self::register_shutdown_handler(
+            config.trader_id(),
+            shutdown_requested.clone(),
+            shutdown_reason.clone(),
+        );
 
         let trader = Rc::new(RefCell::new(Trader::new(
             config.trader_id(),
@@ -507,6 +529,7 @@ impl NautilusKernel {
             ts_started: None,
             ts_shutdown: None,
             shutdown_requested,
+            shutdown_reason,
             event_store_replay: false,
             state_save_armed: false,
             #[cfg(feature = "streaming")]
@@ -514,7 +537,11 @@ impl NautilusKernel {
         })
     }
 
-    fn register_shutdown_handler(trader_id: TraderId, shutdown_requested: Rc<Cell<bool>>) {
+    fn register_shutdown_handler(
+        trader_id: TraderId,
+        shutdown_requested: Rc<Cell<bool>>,
+        shutdown_reason: Rc<RefCell<Option<String>>>,
+    ) {
         let handler = ShareableMessageHandler::from_typed(move |cmd: &ShutdownSystem| {
             if cmd.trader_id != trader_id {
                 log::warn!("Received {cmd} not for this trader {trader_id}, ignoring");
@@ -527,6 +554,7 @@ impl NautilusKernel {
             }
 
             log::info!("Received {cmd}, requesting shutdown");
+            shutdown_reason.replace(cmd.reason.clone());
             shutdown_requested.set(true);
         });
         let topic = MessagingSwitchboard::shutdown_system_topic();
@@ -660,12 +688,19 @@ impl NautilusKernel {
         self.shutdown_requested.get()
     }
 
-    /// Clears the shutdown flag.
+    /// Returns the reason supplied by the first accepted shutdown command for this run.
+    #[must_use]
+    pub fn shutdown_reason(&self) -> Option<String> {
+        self.shutdown_reason.borrow().clone()
+    }
+
+    /// Clears the shutdown flag and reason.
     ///
     /// Call this before starting a fresh run so a prior `ShutdownSystem`
     /// command does not abort it.
     pub fn reset_shutdown_flag(&self) {
         self.shutdown_requested.set(false);
+        self.shutdown_reason.replace(None);
     }
 
     /// Returns a shared handle to the shutdown flag for async runtimes
@@ -908,7 +943,9 @@ impl NautilusKernel {
 
     /// Starts graceful trader shutdown and returns the outcome of the initial stop.
     ///
-    /// The caller must process residual events before stopping the engines.
+    /// Process residual events before calling [`Self::finalize_stop`]. Failures during
+    /// that interval are logged. To collect them, use [`Self::begin_trader_shutdown`]
+    /// and [`Self::finish_trader_shutdown`] instead.
     ///
     /// # Errors
     ///
@@ -926,6 +963,50 @@ impl NautilusKernel {
             .borrow_mut()
             .stop()
             .inspect_err(|e| log::error!("Error stopping trader: {e}"))
+    }
+
+    /// Starts strategy shutdown. Pass the returned scope to [`Self::finish_trader_shutdown`]
+    /// after processing pending market exits on this thread.
+    pub fn begin_trader_shutdown(&mut self) -> TraderShutdown {
+        disarm_shutdown_on_error();
+        let exits = MarketExitStopErrors::enter();
+
+        let initial = if self.trader.borrow().is_running() {
+            Trader::begin_shutdown(&self.trader)
+        } else {
+            Ok(())
+        };
+
+        TraderShutdown { initial, exits }
+    }
+
+    /// Ends pending exits and stops remaining execution algorithms and actors.
+    ///
+    /// Set `deadline_elapsed` when the grace period expired. An earlier abort still stops
+    /// pending strategies without reporting a timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an immediate or deferred stop fails, a market exit misses the
+    /// deadline, or an execution algorithm reports unfinished work.
+    pub fn finish_trader_shutdown(
+        &mut self,
+        shutdown: TraderShutdown,
+        deadline_elapsed: bool,
+    ) -> anyhow::Result<()> {
+        let finish = if matches!(
+            self.trader.borrow().state(),
+            ComponentState::Stopping | ComponentState::Stopped
+        ) {
+            Trader::finish_shutdown(&self.trader, deadline_elapsed)
+        } else {
+            Ok(())
+        };
+
+        shutdown.exits.finish(match (shutdown.initial, finish) {
+            (Err(start), Err(finish)) => Err(anyhow::anyhow!("{start:#}; {finish:#}")),
+            (start, finish) => start.and(finish),
+        })
     }
 
     /// Stops a partially started trader without deferring managed strategy shutdown.
@@ -957,8 +1038,9 @@ impl NautilusKernel {
     ///
     /// # Errors
     ///
-    /// Returns an error if collecting component state fails, the backing reports a DeFi currency
-    /// integrity error, or flushing the streaming writer fails.
+    /// Returns an error if a managed stop misses the deadline, a component fails to stop,
+    /// state collection fails, the backing reports a DeFi currency integrity error, or the
+    /// streaming writer fails to flush.
     #[allow(unknown_lints)]
     #[expect(
         clippy::unused_async,
@@ -967,6 +1049,12 @@ impl NautilusKernel {
     )]
     pub async fn finalize_stop(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
+
+        let stop_result = if self.trader.borrow().is_stopped() {
+            Trader::finish_shutdown(&self.trader, true)
+        } else {
+            Ok(())
+        };
 
         // Execution and data clients are stopped by their engines via `stop_engines` below
 
@@ -983,8 +1071,14 @@ impl NautilusKernel {
         }
         self.ts_shutdown = Some(ts_shutdown);
         log::info!("Stopped");
-        save_result?;
-        self.flush_streaming_writer()
+        let result = save_result.and_then(|()| self.flush_streaming_writer());
+        match (result, stop_result) {
+            (Err(e), Err(stop)) => {
+                let message = format!("{e:#}; {stop:#}");
+                Err(e.context(message))
+            }
+            (result, stop) => result.and(stop),
+        }
     }
 
     /// Collects actor and strategy state at most once for the current trader run and attempts
@@ -1057,22 +1151,40 @@ impl NautilusKernel {
 
     /// Disposes of the Nautilus system kernel, releasing resources.
     pub fn dispose(&mut self) {
+        let _ = self.try_dispose();
+    }
+
+    /// Disposes of the Nautilus system kernel and releases its resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if trader shutdown, state collection, component disposal, or closing the
+    /// streaming writer fails. The kernel attempts the remaining cleanup before returning.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
         log::info!("Disposing");
 
+        let mut errors = Vec::new();
         let trader_state = self.trader.borrow().state();
         match trader_state {
-            ComponentState::Running => self.stop_trader(),
+            ComponentState::Running | ComponentState::Stopping | ComponentState::Stopped => {
+                let shutdown = self.begin_trader_shutdown();
+                if let Err(e) = self.finish_trader_shutdown(shutdown, false) {
+                    errors.push(format!("Failed to complete trader shutdown: {e:#}"));
+                }
+            }
             ComponentState::Starting => {
                 if let Err(e) = self.stop_trader_after_start_failure() {
-                    log::error!("Error stopping partial trader start during disposal: {e:?}");
+                    errors.push(format!(
+                        "Error stopping partial trader start during disposal: {e:#}"
+                    ));
                 }
             }
             _ => {}
         }
 
         if let Err(e) = self.save_trader_state() {
-            log::error!("Error saving trader state during disposal: {e:?}");
+            errors.push(format!("Error saving trader state during disposal: {e:#}"));
         }
 
         {
@@ -1080,13 +1192,18 @@ impl NautilusKernel {
             if trader.state() == ComponentState::PreInitialized
                 && let Err(e) = trader.initialize()
             {
-                log::error!("Error initializing trader for disposal: {e:?}");
+                errors.push(format!("Error initializing trader for disposal: {e:#}"));
             }
 
-            if !trader.is_disposed()
-                && let Err(e) = trader.dispose()
-            {
-                log::error!("Error disposing trader: {e:?}");
+            let disposal = match trader.state() {
+                ComponentState::Disposed => Ok(()),
+                // A faulted trader cannot enter the disposal transition again
+                ComponentState::Faulted => trader.dispose_components(),
+                _ => trader.dispose(),
+            };
+
+            if let Err(e) = disposal {
+                errors.push(format!("Error disposing trader: {e:#}"));
             }
         }
 
@@ -1104,7 +1221,8 @@ impl NautilusKernel {
             event_store.seal(ts_dispose);
         }
 
-        if let Err(e) = self.close_streaming_writer() {
+        let close_result = self.close_streaming_writer();
+        if let Err(e) = &close_result {
             log::warn!("{e}");
         }
 
@@ -1116,6 +1234,20 @@ impl NautilusKernel {
         get_message_bus().borrow_mut().dispose();
 
         log::info!("Disposed");
+
+        for error in &errors {
+            log::error!("{error}");
+        }
+
+        if errors.is_empty() {
+            return close_result;
+        }
+
+        if let Err(e) = close_result {
+            errors.push(format!("{e:#}"));
+        }
+
+        anyhow::bail!("{}", errors.join("; "))
     }
 
     /// Reopens the configured streaming writer after [`Self::close_streaming_writer`].
@@ -1323,11 +1455,11 @@ mod tests {
     fn test_shutdown_system_idempotent() {
         let kernel = NautilusKernelBuilder::default().build().unwrap();
 
-        let make_cmd = || {
+        let make_cmd = |reason: Option<&str>| {
             ShutdownSystem::new(
                 kernel.trader_id(),
                 Ustr::from("TestComponent"),
-                None,
+                reason.map(str::to_owned),
                 UUID4::new(),
                 kernel.generate_timestamp_ns(),
                 None, // correlation_id
@@ -1335,17 +1467,21 @@ mod tests {
         };
 
         let topic = MessagingSwitchboard::shutdown_system_topic();
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(Some("first request")).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason().as_deref(), Some("first request"));
 
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(Some("second request")).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason().as_deref(), Some("first request"));
 
         kernel.reset_shutdown_flag();
         assert!(!kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
 
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(None).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
     }
 
     #[rstest]
@@ -1355,7 +1491,7 @@ mod tests {
         let command = ShutdownSystem::new(
             TraderId::from("OTHER-TRADER"),
             Ustr::from("TestComponent"),
-            None,
+            Some("other trader's reason".to_string()),
             UUID4::new(),
             kernel.generate_timestamp_ns(),
             None, // correlation_id
@@ -1366,12 +1502,13 @@ mod tests {
             command.as_any(),
         );
         assert!(!kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
     }
 }
 
 #[cfg(all(test, feature = "streaming"))]
 mod streaming_tests {
-    use std::{cell::RefCell, rc::Rc, sync::Arc};
+    use std::{cell::RefCell, path::MAIN_SEPARATOR, rc::Rc, sync::Arc};
 
     use nautilus_common::{
         clock::VirtualClock,
@@ -1387,7 +1524,9 @@ mod streaming_tests {
         types::{Price, Quantity},
     };
     use nautilus_persistence::{
-        backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+        backend::parquet::catalog::ParquetDataCatalog,
+        common::{paths::normalize_path_to_uri, storage::RUN_MANIFEST_FILENAME},
+        config::DataCatalogConfig,
         test_data::RustTestCustomData,
     };
     use nautilus_serialization::ensure_custom_data_registered;
@@ -1611,7 +1750,9 @@ mod streaming_tests {
     }
 
     #[rstest]
-    fn test_streaming_replace_existing_creates_missing_catalog_directory() {
+    #[case::native(false)]
+    #[case::file_uri(true)]
+    fn test_streaming_replace_existing_creates_missing_catalog_directory(#[case] file_uri: bool) {
         let directory = tempdir().unwrap();
         let instance_id = UUID4::new();
         let run_directory = directory
@@ -1622,9 +1763,15 @@ mod streaming_tests {
         let existing = run_directory.join("existing.feather");
         std::fs::write(&existing, b"replace").unwrap();
         let catalog_path = directory.path().join("catalog");
+        let writer_path = directory.path().to_str().unwrap();
+        let (writer_root, separator) = if file_uri {
+            (normalize_path_to_uri(writer_path).unwrap(), '/')
+        } else {
+            (writer_path.to_string(), MAIN_SEPARATOR)
+        };
 
         let streaming = StreamingConfig::new(
-            directory.path().to_string_lossy().into_owned(),
+            format!("{writer_root}{separator}"),
             Some(DataCatalogConfig::new(
                 catalog_path.to_string_lossy().into_owned(),
                 None,
@@ -1636,7 +1783,7 @@ mod streaming_tests {
         );
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
 
-        let (_, subscription) = NautilusKernel::setup_streaming_writer(
+        let (uri, subscription) = NautilusKernel::setup_streaming_writer(
             Environment::Backtest,
             instance_id,
             &streaming,
@@ -1645,7 +1792,15 @@ mod streaming_tests {
         .unwrap();
         subscription.close().unwrap();
 
-        assert!(!existing.exists());
+        let run_files = std::fs::read_dir(run_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uri,
+            format!("{writer_root}{separator}backtest/{instance_id}")
+        );
+        assert_eq!(run_files, [RUN_MANIFEST_FILENAME]);
         assert!(catalog_path.is_dir());
     }
 
@@ -1893,8 +2048,8 @@ mod lifecycle_tests {
                 "strategy.on_load",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:STATE-ACTOR",
                 "strategy.on_save",
@@ -1905,6 +2060,44 @@ mod lifecycle_tests {
         );
         assert_eq!(control.actor_state(&actor_id), Some(actor_save));
         assert_eq!(control.strategy_state(&strategy_id), Some(strategy_save));
+    }
+
+    #[rstest]
+    fn test_finalize_stop_finishes_pending_strategy_before_actor() {
+        use nautilus_common::component::component_state;
+        use nautilus_trading::StrategyNative;
+
+        let actor_id = ActorId::from("EXIT-ACTOR");
+        let strategy_id = StrategyId::from("EXIT-001");
+        let control = TestCacheDatabaseControl::default();
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let actor = StateActor::new(actor_id, control.clone(), IndexMap::new());
+        let mut strategy = StateStrategy::new(strategy_id, control.clone(), IndexMap::new());
+        strategy.strategy_core_mut().config.manage_stop = true;
+        add_state_components(&kernel, &control, actor, strategy);
+        kernel.start();
+        kernel.start_trader().unwrap();
+        kernel.stop_trader();
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        let error = finalize(&mut kernel).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to stop trader components: strategy EXIT-001 did not stop before the shutdown deadline"
+        );
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        finalize(&mut kernel).unwrap();
     }
 
     #[rstest]
@@ -1929,8 +2122,8 @@ mod lifecycle_tests {
                 "components.registered",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
             ]
         );
     }
@@ -1961,8 +2154,8 @@ mod lifecycle_tests {
                 "strategy.load:EMPTY-STATE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:EMPTY-STATE-ACTOR",
                 "strategy.on_save",
@@ -2018,8 +2211,8 @@ mod lifecycle_tests {
                 "strategy.load:FAIL-SAVE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "strategy.on_save",
                 "event_store.seal",
@@ -2092,8 +2285,8 @@ mod lifecycle_tests {
                 "strategy.load:FAIL-UPDATE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:FAIL-UPDATE-ACTOR",
                 "strategy.on_save",
@@ -2134,8 +2327,8 @@ mod lifecycle_tests {
                 "strategy.load:PARTIAL-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:PARTIAL-ACTOR",
                 "strategy.on_save",
@@ -2179,8 +2372,8 @@ mod lifecycle_tests {
                 "strategy.load:FORCED-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:FORCED-ACTOR",
                 "strategy.on_save",

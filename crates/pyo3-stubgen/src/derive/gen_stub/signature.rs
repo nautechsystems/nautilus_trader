@@ -36,8 +36,7 @@ impl Parse for SignatureArg {
                 Ok(SignatureArg::Ident(ident))
             }
         } else {
-            dbg!(input);
-            todo!()
+            Err(input.error("expected a parameter name, `/`, or `*`"))
         }
     }
 }

@@ -69,7 +69,10 @@ use crate::{
         },
         symbol::format_instrument_id,
     },
-    futures::{conversions::normalize_futures_asset, http::client::BinanceFuturesHttpClient},
+    futures::{
+        conversions::{normalize_futures_asset, with_reduce_only_limit},
+        http::client::BinanceFuturesHttpClient,
+    },
 };
 
 /// Shared state required by the user data stream dispatch task.
@@ -655,6 +658,7 @@ pub(crate) fn dispatch_order_update(
             msg,
             emitter,
             account_id,
+            product_type,
             instrument_id,
             client_order_id,
             price_precision,
@@ -674,6 +678,7 @@ fn dispatch_untracked_order_update(
     msg: &BinanceFuturesOrderUpdateMsg,
     emitter: &ExecutionEventEmitter,
     account_id: AccountId,
+    product_type: BinanceProductType,
     instrument_id: InstrumentId,
     client_order_id: ClientOrderId,
     price_precision: u8,
@@ -707,6 +712,7 @@ fn dispatch_untracked_order_update(
             msg,
             emitter,
             account_id,
+            product_type,
             instrument_id,
             price_precision,
             size_precision,
@@ -732,8 +738,18 @@ fn dispatch_untracked_order_update(
                 treat_expired_as_canceled,
                 ts_init,
             ) {
-                Ok(status) => emitter
-                    .send_order_status_report(with_venue_position_id(status, venue_position_id)),
+                Ok(status) => {
+                    let status = with_reduce_only_limit(
+                        status,
+                        product_type,
+                        order.is_reduce_only,
+                        Some(order.position_side),
+                    );
+                    emitter.send_order_status_report(with_venue_position_id(
+                        status,
+                        venue_position_id,
+                    ));
+                }
                 Err(e) => log::error!("Failed to parse order status report: {e}"),
             }
         }
@@ -758,6 +774,7 @@ fn dispatch_untracked_trade(
     msg: &BinanceFuturesOrderUpdateMsg,
     emitter: &ExecutionEventEmitter,
     account_id: AccountId,
+    product_type: BinanceProductType,
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
@@ -831,7 +848,15 @@ fn dispatch_untracked_trade(
             treat_expired_as_canceled,
             ts_init,
         )
-        .map(|status| with_venue_position_id(status, venue_position_id))
+        .map(|status| {
+            let status = with_reduce_only_limit(
+                status,
+                product_type,
+                order.is_reduce_only,
+                Some(order.position_side),
+            );
+            with_venue_position_id(status, venue_position_id)
+        })
         .inspect_err(|e| log::error!("Failed to parse order status report: {e}"))
         .ok()
     };
@@ -6120,6 +6145,79 @@ mod tests {
         let expected_position_id = Some(PositionId::from("BTCUSDT-PERP.BINANCE-LONG"));
         assert_eq!(bundled[0].0.venue_position_id, expected_position_id);
         assert_eq!(bundled[0].1[0].venue_position_id, expected_position_id);
+    }
+
+    #[rstest]
+    #[case::new(
+        BinanceExecutionType::New,
+        BinanceOrderStatus::New,
+        "0",
+        OrderStatus::Accepted
+    )]
+    #[case::trade(
+        BinanceExecutionType::Trade,
+        BinanceOrderStatus::PartiallyFilled,
+        "0.001",
+        OrderStatus::PartiallyFilled
+    )]
+    fn test_untracked_order_update_preserves_reduce_only_limit(
+        #[case] execution_type: BinanceExecutionType,
+        #[case] order_status: BinanceOrderStatus,
+        #[case] filled_qty: &str,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let mut msg: BinanceFuturesOrderUpdateMsg =
+            load_user_data_fixture("order_update_trade.json");
+        msg.order.execution_type = execution_type;
+        msg.order.order_status = order_status;
+        msg.order.original_qty = "0.003".to_string();
+        msg.order.cumulative_filled_qty = filled_qty.to_string();
+        msg.order.position_side = BinancePositionSide::Both;
+        msg.order.is_reduce_only = true;
+        let (emitter, mut rx) = create_test_emitter(clock);
+        let http_client = create_test_http_client(clock);
+        let dispatch_state = WsDispatchState::default();
+        let seen_trade_ids = Arc::new(Mutex::new(FifoCache::new()));
+
+        dispatch_order_update(
+            &msg,
+            &emitter,
+            &http_client,
+            AccountId::from("BINANCE-001"),
+            BinanceProductType::UsdM,
+            clock,
+            &dispatch_state,
+            true,
+            Decimal::new(4, 4),
+            Currency::USDT(),
+            false,
+            false,
+            &seen_trade_ids,
+        );
+
+        let events = collect_events(&mut rx);
+        let report = match (execution_type, events.as_slice()) {
+            (
+                BinanceExecutionType::New,
+                [ExecutionEvent::Report(ExecutionReport::Order(report))],
+            ) => report,
+            (
+                BinanceExecutionType::Trade,
+                [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))],
+            ) => {
+                assert_eq!(fills.len(), 1);
+                report
+            }
+            _ => panic!("Expected one report for {execution_type:?}, was {events:?}"),
+        };
+
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.quantity, Quantity::from("0.003"));
+        assert_eq!(report.filled_qty, Quantity::from(filled_qty));
+        assert_eq!(report.venue_position_id, None);
+        assert!(report.reduce_only);
     }
 
     #[rstest]

@@ -20,7 +20,7 @@
 //! - [`CoinbaseHttpClient`]: domain wrapper with instrument caching and Nautilus type conversions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU32,
     sync::{Arc, LazyLock},
 };
@@ -30,6 +30,8 @@ use arc_swap::ArcSwap;
 use jiff::{Timestamp, tz::Offset};
 use nautilus_core::{
     AtomicMap, UnixNanos,
+    datetime::NANOSECONDS_IN_SECOND,
+    serialization::deserialize_decimal_or_zero,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
@@ -49,6 +51,7 @@ use nautilus_network::{
     retry::{RetryConfig, RetryManager},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
@@ -64,19 +67,19 @@ use crate::{
         },
         credential::CoinbaseCredential,
         enums::{
-            CoinbaseEnvironment, CoinbaseMarginType, CoinbaseOrderSide, CoinbaseProductType,
-            CoinbaseStopDirection,
+            CoinbaseEnvironment, CoinbaseMarginType, CoinbaseOrderSide, CoinbaseOrderStatus,
+            CoinbaseProductType, CoinbaseStopDirection,
         },
         parse::format_rfc3339_from_nanos,
         urls,
     },
     http::{
-        error::{Error, Result},
+        error::{Error, FillPageError, Result},
         models::{
             Account, AccountsResponse, CancelOrdersResponse, CfmBalanceSummary,
             CfmBalanceSummaryResponse, CfmPositionResponse, CfmPositionsResponse,
             CreateOrderResponse, EditOrderResponse, Fill, FillsResponse, Order, OrderResponse,
-            OrdersListResponse, ProductsResponse,
+            OrdersListResponse, Product, ProductsResponse,
         },
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
@@ -114,9 +117,7 @@ pub fn default_retry_config() -> RetryConfig {
 
 /// Returns the retry configuration for the Coinbase data client.
 ///
-/// Historical requests spawn detached tasks outside the client's
-/// cancellation token; `max_retries = 0` keeps them bounded by a single
-/// HTTP timeout so a shut-down client cannot keep emitting `DataResponse`s.
+/// The data client disables retries and uses the HTTP client's timeout for each operation.
 #[must_use]
 pub fn data_client_retry_config() -> RetryConfig {
     RetryConfig {
@@ -465,7 +466,26 @@ impl CoinbaseRawHttpClient {
 
     /// Gets market trades for a product via the public endpoint.
     pub async fn get_market_trades(&self, product_id: &str, limit: u32) -> Result<Value> {
-        let query = format!("limit={limit}");
+        self.get_market_trades_in_range(product_id, limit, None, None)
+            .await
+    }
+
+    async fn get_market_trades_in_range(
+        &self,
+        product_id: &str,
+        limit: u32,
+        start_secs: Option<u64>,
+        end_secs: Option<u64>,
+    ) -> Result<Value> {
+        let mut query = format!("limit={limit}");
+        if let Some(start) = start_secs {
+            query.push_str(&format!("&start={start}"));
+        }
+
+        if let Some(end) = end_secs {
+            query.push_str(&format!("&end={end}"));
+        }
+
         self.get_public_with_query(&format!("/market/products/{product_id}/ticker"), &query)
             .await
     }
@@ -572,13 +592,19 @@ impl CoinbaseRawHttpClient {
     ///
     /// Returns the deserialized [`Account`] vector. Domain callers compose
     /// this with [`parse_account_state`] to build a Nautilus [`AccountState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a page request or decoding fails, or if a page with
+    /// `has_next` set to `true` has a missing, empty, or previously seen cursor.
     pub async fn fetch_all_accounts(&self) -> Result<Vec<Account>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
 
         loop {
             let mut pairs: Vec<(&str, &str)> = vec![(QUERY_KEY_LIMIT, ACCOUNTS_PAGE_LIMIT)];
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(c) = cursor.as_deref() {
                 pairs.push((QUERY_KEY_CURSOR, c));
             }
             let query_str = encode_query(&pairs);
@@ -588,9 +614,16 @@ impl CoinbaseRawHttpClient {
 
             all.extend(response.accounts);
 
-            if !response.has_next || response.cursor.is_empty() {
+            if !response.has_next {
                 break;
             }
+
+            if response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()) {
+                return Err(Error::decode(
+                    "Coinbase account list cursor did not advance",
+                ));
+            }
+
             cursor = Some(response.cursor);
         }
 
@@ -603,48 +636,63 @@ impl CoinbaseRawHttpClient {
     /// filter applied to each page (the venue endpoint does not accept that
     /// parameter directly). Stops once the configured `limit` is reached.
     pub async fn fetch_all_orders(&self, query: &OrderListQuery) -> Result<Vec<Order>> {
-        let mut collected: Vec<Order> = Vec::new();
-        let mut cursor: Option<String> = None;
+        let status = query.open_only.then_some(ORDER_STATUS_OPEN);
+        let mut orders = Vec::new();
+        self.collect_order_pages(query, status, false, &mut orders)
+            .await?;
+        Ok(orders)
+    }
+
+    pub(crate) async fn fetch_orders_for_reconciliation(
+        &self,
+        query: &OrderListQuery,
+        status: Option<CoinbaseOrderStatus>,
+    ) -> Result<Vec<Order>> {
+        let status = status.as_ref().map(AsRef::as_ref);
+        let mut orders = Vec::new();
+        self.collect_order_pages(query, status, true, &mut orders)
+            .await?;
+        Ok(orders)
+    }
+
+    pub(crate) async fn collect_order_pages(
+        &self,
+        query: &OrderListQuery,
+        status: Option<&str>,
+        require_complete: bool,
+        collected: &mut Vec<Order>,
+    ) -> Result<()> {
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let start = query
+            .start
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let end = query
+            .end
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let limit = query.limit.map(|limit| limit.to_string());
+
+        let filters = [
+            (QUERY_KEY_PRODUCT_IDS, query.product_id.as_deref()),
+            (QUERY_KEY_ORDER_STATUS, status),
+            (QUERY_KEY_START_DATE, start.as_deref()),
+            (QUERY_KEY_END_DATE, end.as_deref()),
+            (QUERY_KEY_LIMIT, limit.as_deref()),
+        ];
 
         loop {
-            let start_str = query
-                .start
-                .map(|s| s.display_with_offset(Offset::UTC).to_string());
-            let end_str = query
-                .end
-                .map(|e| e.display_with_offset(Offset::UTC).to_string());
-            let limit_str = query.limit.map(|l| l.to_string());
-
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-
-            // Coinbase accepts `product_ids` as a repeated array parameter on
-            // `/orders/historical/batch`; the singular form is silently ignored.
-            if let Some(pid) = query.product_id.as_deref() {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, pid));
-            }
-
-            if query.open_only {
-                pairs.push((QUERY_KEY_ORDER_STATUS, ORDER_STATUS_OPEN));
-            }
-
-            if let Some(s) = start_str.as_deref() {
-                pairs.push((QUERY_KEY_START_DATE, s));
-            }
-
-            if let Some(e) = end_str.as_deref() {
-                pairs.push((QUERY_KEY_END_DATE, e));
-            }
-
-            if let Some(l) = limit_str.as_deref() {
-                pairs.push((QUERY_KEY_LIMIT, l));
-            }
-
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
-                pairs.push((QUERY_KEY_CURSOR, c));
-            }
-
+            let cursor_filter = (!cursor.is_empty()).then_some(cursor.as_str());
+            let pairs: Vec<_> = filters
+                .into_iter()
+                .chain([(QUERY_KEY_CURSOR, cursor_filter)])
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_orders(&query_str).await?;
+            if require_complete {
+                validate_order_page(&json)?;
+            }
+
             let response: OrdersListResponse =
                 serde_json::from_value(json).map_err(Error::Serde)?;
 
@@ -664,61 +712,109 @@ impl CoinbaseRawHttpClient {
                 break;
             }
 
-            if !response.has_next || response.cursor.is_empty() {
+            if !response.has_next {
                 break;
             }
-            cursor = Some(response.cursor);
+
+            if require_complete
+                && (response.cursor.is_empty() || !seen_cursors.insert(response.cursor.clone()))
+            {
+                return Err(Error::decode("Coinbase order list cursor did not advance"));
+            }
+
+            if response.cursor.is_empty() {
+                break;
+            }
+
+            cursor = response.cursor;
         }
 
-        Ok(collected)
+        Ok(())
     }
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
-        let mut collected: Vec<Fill> = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut fills = Vec::new();
+        self.collect_fill_pages(query, None, false, &mut fills)
+            .await
+            .map_err(Error::from)?;
+        Ok(fills)
+    }
+
+    pub(crate) async fn collect_fill_pages(
+        &self,
+        query: &FillListQuery,
+        product_type: Option<CoinbaseProductType>,
+        require_complete: bool,
+        collected: &mut Vec<Fill>,
+    ) -> std::result::Result<(), FillPageError> {
+        let product_type = product_type.map(|kind| kind.to_string());
+        let product_id = query.product_id.as_deref();
+        let order_id = query.venue_order_id.as_deref();
+        let start = query
+            .start
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let end = query
+            .end
+            .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
+        let limit = query.limit.map(|limit| limit.to_string());
+
+        // List Fills rejects combined selectors, so use `order_ids` and filter the product locally
+        let selector = match order_id {
+            Some(_) => (QUERY_KEY_ORDER_IDS, order_id),
+            None => (QUERY_KEY_PRODUCT_IDS, product_id),
+        };
+
+        let filters = [
+            selector,
+            ("product_types", product_type.as_deref()),
+            (QUERY_KEY_START_SEQUENCE_TIMESTAMP, start.as_deref()),
+            (QUERY_KEY_END_SEQUENCE_TIMESTAMP, end.as_deref()),
+            (QUERY_KEY_LIMIT, limit.as_deref()),
+        ];
+
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
 
         loop {
-            let start_str = query
-                .start
-                .map(|s| s.display_with_offset(Offset::UTC).to_string());
-            let end_str = query
-                .end
-                .map(|e| e.display_with_offset(Offset::UTC).to_string());
-            let limit_str = query.limit.map(|l| l.to_string());
-
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-
-            // `/orders/historical/fills` takes repeated array filters for
-            // product and order IDs. Singular keys are accepted by the server
-            // but silently ignored, which would scan the full fill history.
-            if let Some(pid) = query.product_id.as_deref() {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, pid));
-            }
-
-            if let Some(vid) = query.venue_order_id.as_deref() {
-                pairs.push((QUERY_KEY_ORDER_IDS, vid));
-            }
-
-            if let Some(s) = start_str.as_deref() {
-                pairs.push((QUERY_KEY_START_SEQUENCE_TIMESTAMP, s));
-            }
-
-            if let Some(e) = end_str.as_deref() {
-                pairs.push((QUERY_KEY_END_SEQUENCE_TIMESTAMP, e));
-            }
-
-            if let Some(l) = limit_str.as_deref() {
-                pairs.push((QUERY_KEY_LIMIT, l));
-            }
-
-            if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
-                pairs.push((QUERY_KEY_CURSOR, c));
-            }
-
+            let cursor_filter = (!cursor.is_empty()).then_some(cursor.as_str());
+            let pairs: Vec<_> = filters
+                .into_iter()
+                .chain([(QUERY_KEY_CURSOR, cursor_filter)])
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_fills(&query_str).await?;
-            let response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            if require_complete && json["proof_token_required"] == true {
+                return Err(Error::decode("Coinbase fill list requires a proof token").into());
+            }
+
+            let mut response = if require_complete {
+                FillsResponse::deserialize(&json).map_err(|decode_error| {
+                    if let Some(error) = fill_commission_decode_error(&json) {
+                        return FillPageError::Commission(error);
+                    }
+
+                    let fills = json["fills"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| Fill::deserialize(row).ok())
+                        .collect();
+                    FillPageError::Malformed {
+                        error: decode_error,
+                        fills,
+                    }
+                })?
+            } else {
+                serde_json::from_value::<FillsResponse>(json).map_err(Error::Serde)?
+            };
+
+            if let (Some(order_id), Some(product_id)) = (order_id, product_id) {
+                response.fills.retain(|fill| {
+                    fill.order_id == order_id && fill.product_id.as_str() == product_id
+                });
+            }
 
             collected.extend(response.fills);
 
@@ -732,10 +828,15 @@ impl CoinbaseRawHttpClient {
             if response.cursor.is_empty() {
                 break;
             }
-            cursor = Some(response.cursor);
+
+            if require_complete && !seen_cursors.insert(response.cursor.clone()) {
+                return Err(Error::decode("Coinbase fill list cursor did not advance").into());
+            }
+
+            cursor = response.cursor;
         }
 
-        Ok(collected)
+        Ok(())
     }
 
     /// Creates a new order via `POST /orders`.
@@ -776,6 +877,32 @@ impl CoinbaseRawHttpClient {
         let json = self.post("/orders/edit", &body).await?;
         serde_json::from_value(json).map_err(Error::Serde)
     }
+}
+
+fn fill_commission_decode_error(page: &Value) -> Option<serde_json::Error> {
+    page["fills"]
+        .as_array()?
+        .iter()
+        .filter_map(|fill| fill.get("commission"))
+        .find_map(|commission| deserialize_decimal_or_zero(commission).err())
+}
+
+fn validate_order_page(page: &Value) -> Result<()> {
+    if page["proof_token_required"] == true {
+        return Err(Error::decode("Coinbase order list requires a proof token"));
+    }
+
+    if page.get("has_next").is_none()
+        && page["cursor"]
+            .as_str()
+            .is_some_and(|cursor| !cursor.is_empty())
+    {
+        return Err(Error::decode(
+            "Coinbase order list returned a cursor without has_next",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Provides a domain-level HTTP client for the Coinbase Advanced Trade API.
@@ -958,6 +1085,21 @@ impl CoinbaseHttpClient {
         self.inner.get_market_trades(product_id, limit).await
     }
 
+    pub(crate) async fn get_market_trades_in_range(
+        &self,
+        product_id: &str,
+        limit: u32,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+    ) -> Result<Value> {
+        // Widen fractional bounds because the ticker endpoint accepts whole seconds
+        let start_secs = start.map(|ts| ts.as_seconds());
+        let end_secs = end.map(|ts| ts.as_u64().div_ceil(NANOSECONDS_IN_SECOND));
+        self.inner
+            .get_market_trades_in_range(product_id, limit, start_secs, end_secs)
+            .await
+    }
+
     /// Gets best bid/ask for one or more products.
     pub async fn get_best_bid_ask(&self, product_ids: &[&str]) -> Result<Value> {
         self.inner.get_best_bid_ask(product_ids).await
@@ -1025,16 +1167,38 @@ impl CoinbaseHttpClient {
         product_type: Option<CoinbaseProductType>,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
         let ts_init = self.ts_now();
-        let json = self
-            .inner
-            .get_products()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch products: {e}"))?;
-        let response: ProductsResponse =
-            serde_json::from_value(json).map_err(|e| anyhow::anyhow!(e))?;
+        let products = self.fetch_products(None).await?;
+        Ok(self.load_products(&products, product_type, ts_init))
+    }
 
-        let mut instruments = Vec::with_capacity(response.products.len());
-        for product in &response.products {
+    pub(crate) async fn fetch_products(
+        &self,
+        product_type: Option<CoinbaseProductType>,
+    ) -> anyhow::Result<Vec<Product>> {
+        let json = match product_type {
+            Some(kind) => {
+                let query = format!("product_type={kind}");
+                self.inner
+                    .get_public_with_query("/market/products", &query)
+                    .await
+            }
+            None => self.inner.get_products().await,
+        }
+        .context("Failed to fetch products")?;
+
+        let response: ProductsResponse = serde_json::from_value(json)?;
+        Ok(response.products)
+    }
+
+    pub(crate) fn load_products(
+        &self,
+        products: &[Product],
+        product_type: Option<CoinbaseProductType>,
+        ts_init: UnixNanos,
+    ) -> Vec<InstrumentAny> {
+        let mut instruments = Vec::with_capacity(products.len());
+
+        for product in products {
             if let Some(filter) = product_type
                 && product.product_type != filter
             {
@@ -1053,8 +1217,8 @@ impl CoinbaseHttpClient {
         }
 
         self.cache_instruments(&instruments);
-        self.record_product_aliases(&response.products);
-        Ok(instruments)
+        self.record_product_aliases(products);
+        instruments
     }
 
     /// Requests a single instrument by product ID.
@@ -1104,14 +1268,17 @@ impl CoinbaseHttpClient {
 
     /// Requests the current account state.
     ///
-    /// Builds a cash-type [`AccountState`] from `/accounts` with one balance
-    /// per currency. Follows Coinbase's cursor pagination so multi-wallet
-    /// accounts are reported in full. `reported` is set to `true` since the
-    /// values come from the venue.
+    /// Follows Coinbase's cursor pagination on `/accounts` and returns a reported
+    /// cash-type [`AccountState`]. See [`parse_account_state`] for wallet filtering
+    /// and aggregation. An empty wallet list produces one zero USD balance.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the response cannot be parsed.
+    /// Returns an error if:
+    /// - An accounts request fails or its response cannot be deserialized.
+    /// - A page with `has_next` set to `true` has a missing, empty, or previously seen cursor.
+    /// - A non-empty wallet list contains no usable wallets.
+    /// - An aggregated balance cannot be built.
     pub async fn request_account_state(
         &self,
         account_id: AccountId,
@@ -1141,44 +1308,50 @@ impl CoinbaseHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
     ) -> anyhow::Result<OrderStatusReport> {
-        let venue_order_id = match (venue_order_id, client_order_id) {
-            (Some(vid), _) => vid,
-            (None, Some(cid)) => {
-                // Fall back to batched query when only the client order ID is known
-                let query = OrderListQuery {
-                    client_order_id_filter: Some(cid.as_str().to_string()),
-                    ..Default::default()
-                };
-                let orders = self
-                    .inner
-                    .fetch_all_orders(&query)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))?;
-                let order = orders
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("No order found for client_order_id={cid}"))?;
-                let instrument = self.get_or_fetch_instrument(order.product_id).await?;
-                let ts_init = self.ts_now();
-                return parse_order_status_report(&order, &instrument, account_id, ts_init);
-            }
+        let order = match (venue_order_id, client_order_id) {
+            (Some(vid), _) => self.fetch_order(vid).await?,
+            (None, Some(cid)) => self
+                .fetch_orders_by_client_id(cid)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("No order found for client_order_id={cid}"))?,
             (None, None) => {
                 anyhow::bail!("Either client_order_id or venue_order_id is required")
             }
         };
 
+        let instrument = self.get_or_fetch_instrument(order.product_id).await?;
+        parse_order_status_report(&order, &instrument, account_id, self.ts_now())
+    }
+
+    pub(crate) async fn fetch_order(&self, venue_order_id: VenueOrderId) -> anyhow::Result<Order> {
         let json = self
             .inner
             .get_order(venue_order_id.as_str())
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch order: {e}"))?;
-        let response: OrderResponse =
-            serde_json::from_value(json).map_err(|e| anyhow::anyhow!(e))?;
-        let instrument = self
-            .get_or_fetch_instrument(response.order.product_id)
-            .await?;
-        let ts_init = self.ts_now();
-        parse_order_status_report(&response.order, &instrument, account_id, ts_init)
+            .map_err(|e| {
+                let context = format!("Failed to fetch order: {e}");
+                anyhow::Error::new(e).context(context)
+            })?;
+
+        let response: OrderResponse = serde_json::from_value(json)?;
+        Ok(response.order)
+    }
+
+    pub(crate) async fn fetch_orders_by_client_id(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> anyhow::Result<Vec<Order>> {
+        let query = OrderListQuery {
+            client_order_id_filter: Some(client_order_id.as_str().to_string()),
+            ..Default::default()
+        };
+
+        self.inner.fetch_all_orders(&query).await.map_err(|e| {
+            let context = format!("Failed to fetch orders: {e}");
+            anyhow::Error::new(e).context(context)
+        })
     }
 
     /// Requests order status reports, optionally filtered by instrument, open
@@ -1759,6 +1932,64 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::unknown_asset("FUTURES_ASSET_TYPE_INDICES", false)]
+    #[case::non_crypto_asset("FUTURES_ASSET_TYPE_ENERGY", false)]
+    #[case::non_crypto_flag("FUTURES_ASSET_TYPE_CRYPTO", true)]
+    #[tokio::test]
+    async fn test_instrument_requests_skip_unsupported_futures_asset(
+        #[case] futures_asset_type: &str,
+        #[case] non_crypto: bool,
+    ) {
+        let fixture = include_str!("../../test_data/http_products_future.json");
+        let mut response: Value = serde_json::from_str(fixture).unwrap();
+        let products = response["products"].as_array_mut().unwrap();
+        let mut unsupported = products[1].clone();
+        unsupported["product_id"] = serde_json::json!("UNSUPPORTED-CDE");
+        unsupported["fcm_trading_session_details"]["session_state"] =
+            serde_json::json!("FCM_TRADING_SESSION_STATE_CLOSE");
+        unsupported["future_product_details"]["futures_asset_type"] =
+            serde_json::json!(futures_asset_type);
+        unsupported["future_product_details"]["non_crypto"] = serde_json::json!(non_crypto);
+        products[1]["future_product_details"]
+            .as_object_mut()
+            .unwrap()
+            .remove("futures_asset_type");
+        products.push(unsupported.clone());
+        response["num_products"] = serde_json::json!(3);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/v3/brokerage/market/products",
+                axum::routing::get(move || async { axum::Json(response) }),
+            )
+            .route(
+                "/api/v3/brokerage/market/products/UNSUPPORTED-CDE",
+                axum::routing::get(move || async { axum::Json(unsupported) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = CoinbaseHttpClient::new(CoinbaseEnvironment::Live, 5, None, None).unwrap();
+        client.set_base_url(format!("http://{addr}"));
+
+        let instruments = client
+            .request_instruments(Some(CoinbaseProductType::Future))
+            .await
+            .unwrap();
+        let result = client.request_instrument("UNSUPPORTED-CDE").await;
+        server.abort();
+
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].raw_symbol().as_str(), "BIP-20DEC30-CDE");
+        assert_eq!(instruments[1].raw_symbol().as_str(), "BIT-24APR26-CDE");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Unsupported futures asset for 'UNSUPPORTED-CDE'"
+        );
+        assert_eq!(client.instruments().len(), 2);
+    }
 
     #[tokio::test]
     async fn test_report_lookup_uses_definition_accepted_while_fetch_was_in_flight() {

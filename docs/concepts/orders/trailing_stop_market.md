@@ -82,7 +82,7 @@ market. On the first update, its trigger price materializes from `trailing_offse
 :::
 
 See the
-[`TrailingStopMarketOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.TrailingStopMarketOrder)
+[`TrailingStopMarketOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.TrailingStopMarketOrder)
 for further details.
 
 ## Related guides

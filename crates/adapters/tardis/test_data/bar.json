@@ -1,7 +1,7 @@
 {
   "type": "trade_bar",
-  "symbol": "XBTUSD",
-  "exchange": "bitmex",
+  "symbol": "BTC-PERPETUAL",
+  "exchange": "deribit",
   "name": "trade_bar_10000ms",
   "interval": 10000,
   "kind": "time",

@@ -243,12 +243,17 @@ impl PyPolymarketPositionClient {
         })
     }
 
-    /// Approves `ExchangeV3` trading from the Deposit Wallet holding the assets.
+    /// Requests bounded `ExchangeV3` trading approvals from the Deposit Wallet holding the assets.
     ///
-    /// `collateral_limit` is an explicit pUSD limit covering BUY spend plus fees. The same batch
-    /// enables `ExchangeV3` to transfer V2 positions for SELL orders. It does not redeem positions.
-    /// The Relayer requires unlimited `ExchangeV3` approvals and rejects this bounded request.
-    /// V2 trading from a Deposit Wallet therefore requires existing approvals.
+    /// `collateral_limit` is a positive pUSD amount for BUY spend and fees. The same batch requests
+    /// `ExchangeV3` operator approval on `PositionManager` for SELL orders. The batch contains
+    /// only approval calls. Redeeming positions requires a separate submission.
+    ///
+    /// The Relayer rejects this bounded request. Starting with the December 29, 2026 cutover,
+    /// CLOB BUYs require the full `uint256` maximum even when a partial allowance covers the order
+    /// and fees. Use [Polymarket's wallet flow](https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals)
+    /// to authorize that grant explicitly. It lets `ExchangeV3` spend the wallet's pUSD without an
+    /// allowance cap. Router permissions for position operations require a separate grant.
     ///
     /// # Errors
     ///

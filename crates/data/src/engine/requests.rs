@@ -15,9 +15,10 @@
 
 use std::{cmp, str::FromStr};
 
+use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
-use jiff::tz::TimeZone;
+use jiff::{SignedDuration, tz::TimeZone};
 use nautilus_common::messages::data::{DataResponse, RequestBars, RequestCommand, SubscribeBars};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
@@ -28,7 +29,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::time_range::TIME_RANGE_GENERATOR;
+use super::{
+    bar::{BarInput, ensure_historical_bar_source},
+    time_range::TIME_RANGE_GENERATOR,
+};
 
 pub(super) const CONTINUOUS_FUTURE_PARENT_REQUEST_ID: &str = "continuous_future_parent_request_id";
 
@@ -45,6 +49,7 @@ pub(super) struct RequestBarAggregation {
     pub(super) disable_build_with_no_updates: bool,
     pub(super) skip_first_non_full_bar: Option<bool>,
     pub(super) time_zone: Option<TimeZone>,
+    pub(super) time_bars_origin_offset: Option<SignedDuration>,
 }
 
 impl RequestBarAggregation {
@@ -63,6 +68,7 @@ pub(super) struct ContinuousFutureRequest {
     pub(super) request_bar_aggregation: RequestBarAggregation,
     pub(super) transitions: Vec<ContinuousFutureTransition>,
     pub(super) adjustment_mode: ContinuousFutureAdjustmentType,
+    source: ContinuousFutureSource,
     first_pre_instrument_id: Option<InstrumentId>,
     last_post_instrument_id: Option<InstrumentId>,
 }
@@ -174,25 +180,13 @@ impl ContinuousFutureRequest {
         &self,
         segment_instrument_id: InstrumentId,
     ) -> ContinuousFutureSource {
-        let reference_bar_type = if self.primary_bar_type.is_composite() {
-            self.primary_bar_type.composite()
-        } else {
-            self.primary_bar_type
-        };
-
-        if reference_bar_type.is_externally_aggregated() {
-            let source_bar_type = BarType::new(
+        match self.source {
+            ContinuousFutureSource::Bars(bar_type) => ContinuousFutureSource::Bars(BarType::new(
                 segment_instrument_id,
-                reference_bar_type.spec(),
+                bar_type.spec(),
                 AggregationSource::External,
-            );
-            return ContinuousFutureSource::Bars(source_bar_type);
-        }
-
-        if reference_bar_type.spec().price_type == PriceType::Last {
-            ContinuousFutureSource::Trades
-        } else {
-            ContinuousFutureSource::Quotes
+            )),
+            source => source,
         }
     }
 
@@ -306,7 +300,9 @@ pub(super) fn request_bar_aggregation_from_params(
     }
 
     let mut unique_bar_types = Vec::with_capacity(bar_types.len());
+
     for bar_type in bar_types {
+        ensure_historical_bar_source(bar_type)?;
         if !unique_bar_types.contains(&bar_type) {
             unique_bar_types.push(bar_type);
         }
@@ -321,6 +317,7 @@ pub(super) fn request_bar_aggregation_from_params(
         disable_build_with_no_updates: false,
         skip_first_non_full_bar,
         time_zone: time_zone_from_params(Some(params))?,
+        time_bars_origin_offset: origin_offset_from_params(Some(params))?,
     }))
 }
 
@@ -335,6 +332,70 @@ pub(super) fn time_zone_from_params(params: Option<&Params>) -> anyhow::Result<O
     Ok(Some(get_timezone(name).with_context(|| {
         format!("invalid `time_zone` parameter {name:?}")
     })?))
+}
+
+pub(super) fn origin_offset_from_params(
+    params: Option<&Params>,
+) -> anyhow::Result<Option<SignedDuration>> {
+    let Some(value) = params.and_then(|params| params.get("origin_offset")) else {
+        return Ok(None);
+    };
+
+    let nanos = value.as_i64().context(
+        "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds",
+    )?;
+    Ok(Some(SignedDuration::from_nanos(nanos)))
+}
+
+pub(super) fn validate_reference_bar_sources(
+    targets: &[BarType],
+    source: Option<BarType>,
+) -> anyhow::Result<()> {
+    let mut target_keys = AHashSet::new();
+
+    for &target in targets {
+        if !matches!(target.spec().price_type, PriceType::Mark | PriceType::Index) {
+            continue;
+        }
+
+        let Some(source) = source else {
+            anyhow::bail!(
+                "Cannot request {target}: historical MARK and INDEX aggregation requires source bars"
+            );
+        };
+
+        let key = target.standard();
+        anyhow::ensure!(
+            key != source && target_keys.insert(key),
+            "Cannot aggregate {target}: {key} already has a source"
+        );
+        anyhow::ensure!(
+            source_reaches_target(source, target, targets),
+            "Cannot aggregate {target} from {source}: the specified source bar chain is disconnected",
+        );
+    }
+
+    Ok(())
+}
+
+fn source_reaches_target(source: BarType, mut target: BarType, targets: &[BarType]) -> bool {
+    for _ in targets {
+        let BarInput::Bar(input) = BarInput::from(target) else {
+            return false;
+        };
+
+        if input == source {
+            return true;
+        }
+
+        let Some(parent) = targets.iter().find(|bar_type| bar_type.standard() == input) else {
+            return false;
+        };
+
+        target = *parent;
+    }
+
+    false
 }
 
 pub(super) fn remove_request_bar_aggregation_params(params: &mut IndexMap<String, Value>) {
@@ -388,6 +449,25 @@ fn parse_continuous_future(
     if !primary_bar_type.is_internally_aggregated() {
         anyhow::bail!("Continuous future target {primary_bar_type} must be internally aggregated");
     }
+
+    for &bar_type in &bar_types {
+        ensure_historical_bar_source(bar_type)?;
+    }
+
+    validate_reference_bar_sources(&bar_types[1..], Some(primary_bar_type.standard()))?;
+
+    let reference = primary_bar_type.composite();
+    let source = if reference.is_externally_aggregated() {
+        ContinuousFutureSource::Bars(reference)
+    } else {
+        match BarInput::from(reference) {
+            BarInput::Quote => ContinuousFutureSource::Quotes,
+            BarInput::Trade => ContinuousFutureSource::Trades,
+            _ => anyhow::bail!(
+                "Cannot aggregate continuous future {primary_bar_type}: MARK and INDEX require external source bars"
+            ),
+        }
+    };
 
     let transitions_value = params
         .get(CONTINUOUS_FUTURE_TRANSITIONS)
@@ -445,9 +525,11 @@ fn parse_continuous_future(
             disable_build_with_no_updates: true,
             skip_first_non_full_bar: None,
             time_zone: time_zone_from_params(Some(params))?,
+            time_bars_origin_offset: origin_offset_from_params(Some(params))?,
         },
         transitions,
         adjustment_mode,
+        source,
         first_pre_instrument_id,
         last_post_instrument_id,
     })
@@ -969,11 +1051,19 @@ mod tests {
     }
 
     #[rstest]
-    fn test_continuous_future_source_for_external_reference_uses_segment_instrument() {
+    #[case("LAST")]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_continuous_future_source_for_external_reference_uses_segment_instrument(
+        #[case] source: &str,
+    ) {
         let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
         params.insert(
             "bar_types".to_string(),
-            json!(["ES.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL"]),
+            json!([
+                format!("ES.GLBX-5-MINUTE-{source}-INTERNAL@1-MINUTE-EXTERNAL"),
+                format!("ES.GLBX-10-MINUTE-{source}-INTERNAL@5-MINUTE-INTERNAL"),
+            ]),
         );
         let request =
             continuous_future_request_from_bars(&request_with_params(Params::new(params)))
@@ -982,7 +1072,61 @@ mod tests {
 
         assert_eq!(
             request.source_for_segment(InstrumentId::from("ESH24.GLBX")),
-            ContinuousFutureSource::Bars(BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL"))
+            ContinuousFutureSource::Bars(BarType::from(
+                format!("ESH24.GLBX-1-MINUTE-{source}-EXTERNAL").as_str(),
+            ))
+        );
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_continuous_future_rejects_raw_reference_updates(#[case] source: &str) {
+        let target = format!("ES.GLBX-5-MINUTE-{source}-INTERNAL");
+        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
+        params.insert("bar_types".to_string(), json!([&target]));
+        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "Cannot request {target}: historical MARK and INDEX aggregation requires source bars"
+            ),
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_price("ES.GLBX-5-MINUTE-LAST-INTERNAL")]
+    #[case::wrong_interval("ES.GLBX-2-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL")]
+    fn test_continuous_future_rejects_disconnected_index_bar(#[case] primary: &str) {
+        let downstream = "ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL";
+        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
+        params.insert("bar_types".to_string(), json!([primary, downstream]));
+        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+            .unwrap_err();
+        let source = BarType::from(primary).standard();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "Cannot aggregate {downstream} from {source}: the specified source bar chain is disconnected"
+            ),
+        );
+    }
+
+    #[rstest]
+    fn test_continuous_future_rejects_duplicate_reference_bar_key() {
+        let primary = "ES.GLBX-5-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL";
+        let downstream = "ES.GLBX-5-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL";
+        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
+        params.insert("bar_types".to_string(), json!([primary, downstream]));
+        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+            .unwrap_err();
+
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "Cannot aggregate {downstream}: ES.GLBX-5-MINUTE-INDEX-INTERNAL already has a source"
+            ),
         );
     }
 

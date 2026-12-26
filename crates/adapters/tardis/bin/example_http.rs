@@ -48,7 +48,11 @@ async fn main() {
         .build()
         .unwrap();
     let resp = client
-        .instruments_info(TardisExchange::Bitmex, Some("XBTUSD"), Some(&filter))
+        .instruments_info(
+            TardisExchange::Deribit,
+            Some("BTC-PERPETUAL"),
+            Some(&filter),
+        )
         .await;
 
     for inst in resp.unwrap() {
@@ -67,8 +71,8 @@ async fn main() {
     // Nautilus instrument definitions
     let resp = client
         .instruments(
-            TardisExchange::Bitmex,
-            Some("XBTUSD"),
+            TardisExchange::Deribit,
+            Some("BTC-PERPETUAL"),
             Some(&filter),
             None,
             None,

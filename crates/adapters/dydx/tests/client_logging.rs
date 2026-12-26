@@ -22,6 +22,7 @@ use nautilus_dydx::{
 use nautilus_model::identifiers::InstrumentId;
 use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
+use tokio::net::TcpSocket;
 
 #[path = "../../../network/tests/integration/common/client_logging.rs"]
 mod client_logging;
@@ -92,9 +93,9 @@ async fn test_dydx_connection_logging(#[case] backend: TransportBackend) {
 #[tokio::test]
 async fn test_grpc_failure_logging_retains_origin() {
     let _capture = capture_logs().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let url = format!("http://{addr}/URL_SECRET_PATH?token=URL_SECRET_QUERY");
     let result = tokio::time::timeout(
         Duration::from_secs(5),

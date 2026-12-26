@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         DeribitEnvironment::Mainnet
     };
+
     let use_raw = args.iter().any(|a| a == "--raw");
     let instrument_override = args
         .iter()
@@ -92,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         10_000,      // retry_delay_max_ms
         None,        // proxy_url
     )?;
+
     // Resolve target instrument early so we can fetch it explicitly if it's
     // outside the default BTC preload set (e.g., an ETH instrument, or a future
     // combo not returned by the unfiltered BTC query on some venues).
@@ -103,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 format!("{s}.DERIBIT")
             };
+
             InstrumentId::from(with_venue.as_str())
         },
     );
@@ -120,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 InstrumentAny::CryptoOptionSpread(_) => (f, o + 1),
                 _ => (f, o),
             });
+
     log::info!(
         "Fetched {} BTC instruments ({} future combos, {} option combos)",
         instruments.len(),
@@ -190,6 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(secs) => Box::pin(tokio::time::sleep(tokio::time::Duration::from_secs(secs))),
         None => Box::pin(std::future::pending::<()>()),
     };
+
     pin!(timeout);
 
     loop {

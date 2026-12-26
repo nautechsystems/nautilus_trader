@@ -477,6 +477,74 @@ impl PyCache {
     )
 
 
+def test_process_crate_copies_only_mapped_trait_method_docs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Copy the mapped trait docstring and preserve neighboring wrapper docs.
+    """
+    monkeypatch.setattr(generate_docstrings, "ROOT", tmp_path)
+    python_dir = tmp_path / "python"
+    python_dir.mkdir()
+    trait_docs = """\
+    /// Modifies an order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - No supplied value counts as an update.
+    /// - The order is absent from the cache.
+"""
+    (tmp_path / "strategy.rs").write_text(
+        f"""\
+pub trait Strategy: DataActor {{
+{trait_docs}    fn modify_order(&mut self) -> anyhow::Result<()> {{
+        Ok(())
+    }}
+
+    /// Modifies a batch of orders.
+    fn modify_orders(&mut self);
+}}
+
+pub trait Unmapped: Strategy {{}}
+
+/// Returns the default strategy name.
+pub fn default_strategy_name() {{}}
+""",
+        encoding="utf-8",
+    )
+    binding_path = python_dir / "strategy.rs"
+    binding = """\
+#[pymethods]
+impl PyStrategy {
+    fn py_modify_order(&mut self) -> PyResult<()> {}
+
+    /// Modifies orders using the Python batch interface.
+    fn py_modify_orders(&mut self) {}
+}
+"""
+    binding_path.write_text(binding, encoding="utf-8")
+
+    updates = generate_docstrings.process_crate("trading", tmp_path)
+    repeated = generate_docstrings.process_crate("trading", tmp_path)
+    docs = generate_docstrings.collect_source_docs(tmp_path)
+
+    assert updates == 1
+    assert repeated == 0
+    assert docs == {
+        ("Strategy", "modify_order"): [
+            line.removeprefix("    ///").removeprefix(" ") for line in trait_docs.splitlines()
+        ],
+        (None, "default_strategy_name"): ["Returns the default strategy name."],
+    }
+    assert binding_path.read_text(encoding="utf-8") == binding.replace(
+        "    fn py_modify_order(",
+        f"{trait_docs}    fn py_modify_order(",
+    )
+
+
 def test_collect_source_docs_attaches_doc_across_commented_attribute(tmp_path: Path) -> None:
     """
     Test collect source docs attaches doc across commented attribute.

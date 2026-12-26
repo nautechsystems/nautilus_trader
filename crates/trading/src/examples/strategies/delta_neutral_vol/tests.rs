@@ -306,6 +306,37 @@ fn test_portfolio_delta_strangle_with_hedge() {
     assert!((strategy.portfolio_delta() - 0.5).abs() < 1e-10);
 }
 
+#[cfg(feature = "defi")]
+#[rstest]
+fn test_inverse_hedge_rejects_native_midpoint() {
+    let mut strategy = create_initialized_strategy();
+    register_strategy(&mut strategy);
+    let mut hedge = hedge_swap_integer_sized();
+    hedge.is_inverse = true;
+    hedge.settlement_currency = Currency::BTC();
+    let id = hedge.id;
+    strategy
+        .core
+        .cache_rc()
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CryptoPerpetual(hedge))
+        .unwrap();
+
+    strategy.hedge_position = dec!(2);
+    strategy.on_quote(&quote_tick(id, "1.0", "3.0")).unwrap();
+    assert!(strategy.should_rehedge());
+
+    let quote = quote_tick(id, "1.000000000000000001", "3.000000000000000003");
+    let error = strategy.on_quote(&quote).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Fixed-point precision 18 exceeds maximum float precision 16"
+    );
+    assert!(!strategy.should_rehedge());
+    assert_eq!(strategy.portfolio_delta(), 0.0);
+}
+
 #[rstest]
 fn test_should_rehedge_true_above_threshold() {
     let mut strategy = create_initialized_strategy();

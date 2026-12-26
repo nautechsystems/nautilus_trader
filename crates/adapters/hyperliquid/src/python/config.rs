@@ -160,6 +160,7 @@ impl HyperliquidExecutionClientConfig {
         transport_backend = None,
         scheduled_cancel_timeout_secs = None,
         product_types = None,
+        perp_dexes = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -183,6 +184,7 @@ impl HyperliquidExecutionClientConfig {
         transport_backend: Option<TransportBackend>,
         scheduled_cancel_timeout_secs: Option<u64>,
         product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
+        perp_dexes: Option<Vec<String>>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -210,6 +212,7 @@ impl HyperliquidExecutionClientConfig {
             outcome_settlement_poll_secs: defaults.outcome_settlement_poll_secs,
             scheduled_cancel_timeout_secs,
             product_types: product_types.unwrap_or(defaults.product_types),
+            perp_dexes,
         }
     }
 
@@ -229,6 +232,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::default(None, 30)]
+    #[case::configured(Some(2), 2)]
+    fn test_python_websocket_timeout(#[case] timeout_secs: Option<u64>, #[case] expected: u64) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            if let Some(timeout_secs) = timeout_secs {
+                kwargs.set_item("ws_timeout_secs", timeout_secs).unwrap();
+            }
+
+            let config = py
+                .get_type::<HyperliquidDataClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let getter = config
+                .getattr("ws_timeout_secs")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap();
+            let native_config = config.extract::<HyperliquidDataClientConfig>().unwrap();
+
+            assert_eq!(getter, expected);
+            assert_eq!(native_config.ws_timeout_secs, expected);
+        });
+    }
 
     #[rstest]
     #[case::default(None)]
@@ -258,6 +288,36 @@ mod tests {
 
             assert_eq!(getter, timeout_secs);
             assert_eq!(rust_config.scheduled_cancel_timeout_secs, timeout_secs);
+        });
+    }
+
+    #[rstest]
+    #[case::unrestricted(None)]
+    #[case::default_dex_only(Some(vec![]))]
+    #[case::builder_dex(Some(vec!["xyz".to_string()]))]
+    fn test_python_perp_dexes(#[case] perp_dexes: Option<Vec<String>>) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            if let Some(dexes) = &perp_dexes {
+                kwargs.set_item("perp_dexes", dexes).unwrap();
+            }
+
+            let config = py
+                .get_type::<HyperliquidExecutionClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let getter = config
+                .getattr("perp_dexes")
+                .unwrap()
+                .extract::<Option<Vec<String>>>()
+                .unwrap();
+            let rust_config = config
+                .extract::<PyRef<HyperliquidExecutionClientConfig>>()
+                .unwrap();
+
+            assert_eq!(getter, perp_dexes);
+            assert_eq!(rust_config.perp_dexes, perp_dexes);
         });
     }
 }

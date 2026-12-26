@@ -70,6 +70,7 @@ impl KrakenDataClientConfig {
         book_snapshot_timeout_secs: Option<u64>,
     ) -> Self {
         let defaults = Self::default();
+
         Self {
             api_key: api_key.map(SecretString::from),
             api_secret: api_secret.map(SecretString::from),
@@ -180,6 +181,7 @@ impl KrakenExecutionClientConfig {
                 "default_leverage requires spot_account_type=Margin",
             ));
         }
+
         Ok(Self {
             account_id,
             api_key: api_key.into(),
@@ -243,6 +245,7 @@ mod tests {
         Python::attach(|py| {
             let cls = py.get_type::<KrakenDataClientConfig>();
             let none = py.None();
+
             let args = (
                 none.clone_ref(py),
                 none.clone_ref(py),

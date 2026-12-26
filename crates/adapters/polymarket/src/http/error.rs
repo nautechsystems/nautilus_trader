@@ -24,6 +24,8 @@ use thiserror::Error;
 const ORDER_VERSION_MISMATCH: &str = "order_version_mismatch";
 const ORDER_VERSION_MISMATCH_REASON: &str =
     "Polymarket CLOB order format mismatch; expected CTFExchangeV2 orders";
+pub(crate) const POST_ONLY_MODE_REFUSAL: &str =
+    "post-only mode: only post-only orders and cancels are allowed";
 
 /// Error type for Polymarket HTTP operations.
 #[derive(Debug, Error)]
@@ -72,13 +74,20 @@ pub enum Error {
     Decode(String),
 
     #[error("HTTP error {status}: {message}")]
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("URL parse error: {0}")]
     UrlParse(#[from] url::ParseError),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("not sent: {0}")]
+    NotSent(String),
 }
 
 impl Error {
@@ -140,6 +149,10 @@ impl Error {
         Self::BadRequest(msg.into())
     }
 
+    pub fn not_sent(msg: impl Into<String>) -> Self {
+        Self::NotSent(msg.into())
+    }
+
     pub fn exchange(msg: impl Into<String>) -> Self {
         Self::Exchange(msg.into())
     }
@@ -152,6 +165,15 @@ impl Error {
         Self::Http {
             status,
             message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn too_early_from_body(retry_after_ms: Option<u64>, body: &[u8]) -> Self {
+        Self::Http {
+            status: 425,
+            message: venue_error_message(body),
+            retry_after_ms,
         }
     }
 
@@ -202,7 +224,8 @@ impl Error {
             | Self::BadRequest(_)
             | Self::BurstExceeded { .. }
             | Self::Exchange(_)
-            | Self::UrlParse(_) => false,
+            | Self::UrlParse(_)
+            | Self::NotSent(_) => false,
         }
     }
 
@@ -214,6 +237,10 @@ impl Error {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimit {
+                retry_after_ms: Some(retry_after_ms),
+                ..
+            }
+            | Self::Http {
                 retry_after_ms: Some(retry_after_ms),
                 ..
             } => Some(Duration::from_millis(*retry_after_ms)),
@@ -251,6 +278,42 @@ impl Error {
             _ => strategy_rejection_reason(&self.to_string()),
         }
     }
+}
+
+pub(crate) fn standalone_ioc_submit_error(status: u16, body: &[u8]) -> Error {
+    if status == 503 && is_post_only_mode_refusal(body) {
+        Error::exchange(POST_ONLY_MODE_REFUSAL)
+    } else {
+        Error::from_status_code(status, body)
+    }
+}
+
+fn is_post_only_mode_refusal(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refusal {
+        #[serde(alias = "errorMsg")]
+        error: String,
+        code: Option<String>,
+        retry_after_seconds: Option<u64>,
+    }
+
+    if body == POST_ONLY_MODE_REFUSAL.as_bytes() {
+        return true;
+    }
+
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return false;
+    }
+
+    serde_json::from_slice::<Refusal>(body).is_ok_and(|refusal| {
+        refusal.error == POST_ONLY_MODE_REFUSAL
+            && match refusal.code.as_deref() {
+                Some("post_only_mode") => true,
+                None => refusal.retry_after_seconds.is_none(),
+                Some(_) => false,
+            }
+    })
 }
 
 pub(crate) fn decode_response<T: DeserializeOwned>(response: &HttpResponse) -> Result<T> {
@@ -512,6 +575,58 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(Error::from_status_code(status, body).to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::plain(503, POST_ONLY_MODE_REFUSAL.to_string(), true)]
+    #[case::error_msg(503, serde_json::json!({"errorMsg": POST_ONLY_MODE_REFUSAL}).to_string(), true)]
+    #[case::documented(
+        503,
+        serde_json::json!({
+            "error": POST_ONLY_MODE_REFUSAL,
+            "code": "post_only_mode",
+            "retry_after_seconds": 79,
+        }).to_string(),
+        true
+    )]
+    #[case::json_array(
+        503,
+        serde_json::json!([POST_ONLY_MODE_REFUSAL, "post_only_mode", 79]).to_string(),
+        false
+    )]
+    #[case::escaped(
+        503,
+        r#"{"error":"post-only mode\u003a only post-only orders and cancels are allowed"}"#.to_string(),
+        true
+    )]
+    #[case::wrong_status(500, POST_ONLY_MODE_REFUSAL.to_string(), false)]
+    #[case::near_match(503, format!("{POST_ONLY_MODE_REFUSAL}."), false)]
+    #[case::html(503, format!("<html><title>{POST_ONLY_MODE_REFUSAL}</title></html>"), false)]
+    #[case::different_code(
+        503,
+        serde_json::json!({"error": POST_ONLY_MODE_REFUSAL, "code": "trading_disabled"}).to_string(),
+        false
+    )]
+    #[case::order_id(
+        503,
+        serde_json::json!({"error": POST_ONLY_MODE_REFUSAL, "orderID": "0x123"}).to_string(),
+        false
+    )]
+    fn test_standalone_ioc_submit_error(
+        #[case] status: u16,
+        #[case] body: String,
+        #[case] rejected: bool,
+    ) {
+        let error = standalone_ioc_submit_error(status, body.as_bytes());
+        assert_eq!(error.is_retryable(), !rejected);
+        assert_eq!(error.is_submit_outcome_unknown(), !rejected);
+
+        if rejected {
+            assert_eq!(error.strategy_reason(), POST_ONLY_MODE_REFUSAL);
+        } else {
+            let expected = Error::from_status_code(status, body.as_bytes());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
     }
 
     // Both entry points classify identically, so a caller cannot get the raw body through one and

@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
             dataset.as_str(),
             "binance-futures",
             "perpetual-BTC-USDT:USDT",
-            "1m",
+            "1h",
             "true",
             start.as_str(),
             end.as_str(),

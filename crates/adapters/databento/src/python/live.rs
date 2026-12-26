@@ -95,12 +95,17 @@ impl DatabentoLiveClient {
 }
 
 fn call_python(py: Python, callback: &Py<PyAny>, py_obj: Py<PyAny>) {
-    if let Err(e) = callback.call1(py, (py_obj,)) {
-        // TODO: Improve this by checking for the actual exception type
-        if !e.to_string().contains("CancelledError") {
-            log::error!("Error calling Python: {e}");
-        }
+    if let Err(e) = callback.call1(py, (py_obj,))
+        && !is_cancelled(py, &e)
+    {
+        log::error!("Error calling Python: {e}");
     }
+}
+
+fn is_cancelled(py: Python<'_>, e: &PyErr) -> bool {
+    py.import("asyncio")
+        .and_then(|module| module.getattr("CancelledError"))
+        .is_ok_and(|cancelled_error| e.is_instance(py, &cancelled_error))
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -241,7 +246,7 @@ impl DatabentoLiveClient {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{ffi::CStr, path::PathBuf};
 
     use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use rstest::rstest;
@@ -258,6 +263,24 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[rstest]
+    #[case::cancellation(c"__import__('asyncio').CancelledError()", true)]
+    #[case::subclass(
+        c"type('Shutdown', (__import__('asyncio').CancelledError,), {})()",
+        true
+    )]
+    #[case::unrelated_message(c"RuntimeError('while handling CancelledError')", false)]
+    #[case::unrelated_type(c"type('CancelledError', (Exception,), {})()", false)]
+    fn test_is_cancelled(#[case] expression: &CStr, #[case] expected: bool) {
+        Python::initialize();
+        Python::attach(|py| {
+            let exception = py.eval(expression, None, None).unwrap();
+            let error = PyErr::from_value(exception);
+
+            assert_eq!(is_cancelled(py, &error), expected);
+        });
     }
 
     #[rstest]

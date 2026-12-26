@@ -1,0 +1,59 @@
+{
+  "enable_order_book": true,
+  "active": true,
+  "closed": false,
+  "archived": false,
+  "accepting_orders": true,
+  "accepting_order_timestamp": "2026-12-21T18:31:01Z",
+  "minimum_order_size": 5,
+  "minimum_tick_size": 0.01,
+  "condition_id": "0x04e774ed00ac82074b24333bf0a082e310008000000000000000000000803c00",
+  "question_id": "",
+  "question": "Will \"Avengers: Doomsday\" gross at least $150M on its 2nd weekend?",
+  "description": "This market will resolve to \"Yes\" if it contains the domestic gross of \"Avengers: Doomsday\" for its 3-day second weekend (December 25 - 27). Otherwise, this market will resolve to \"No\".\n\nThis market will resolve as soon as a final (i.e., not studio estimates) second weekend figure is available, and no later than January 27, 2027, 11:59 PM ET. The primary resolution source is the second weekend figure in the \"Weekend Box Office Performance\" table on the \"Box Office\" tab of this movie's The Numbers (https://www.the-numbers.com/) page. If The Numbers does not have a final figure by January 27, 2027, 11:59 PM ET, this market will resolve according to the \"Weekend\" figure for the movie's second weekend on the \"Domestic Weekend\" tab of this movie's Box Office Mojo (https://www.boxofficemojo.com/) release page.\n\nIf neither source has a final figure by January 27, 2027, 11:59 PM ET, this market will resolve according to the figure The Numbers reports at that time, or, if The Numbers reports none, the figure Box Office Mojo reports at that time. If neither source reports any figure by January 27, 2027, 11:59 PM ET, the figure will be treated as $0.\n\nA figure exactly equal to a market's lower bound is contained in that market.\n\nThis market will resolve according to the figure for the 3-day weekend, regardless of whether domestic refers to only the USA, or to USA and Canada, etc.",
+  "market_slug": "avengers-doomsday-2nd-weekend-box-office-threshold-60",
+  "end_date_iso": "2026-12-27T00:00:00Z",
+  "game_start_time": null,
+  "seconds_delay": 0,
+  "fpmm": "",
+  "maker_base_fee": 1000,
+  "taker_base_fee": 1000,
+  "notifications_enabled": true,
+  "neg_risk": false,
+  "neg_risk_market_id": "",
+  "neg_risk_request_id": "",
+  "icon": "",
+  "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/bo-doomsday-sq-d6401f7450.jpg",
+  "rewards": {
+    "rates": [
+      {
+        "asset_address": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+        "rewards_daily_rate": 100
+      }
+    ],
+    "min_size": 50,
+    "max_spread": 6.5
+  },
+  "is_50_50_outcome": false,
+  "tokens": [
+    {
+      "token_id": "2218200058451425797420751740423937753586062660731875865052433825867698813952",
+      "outcome": "Yes",
+      "price": 0.21,
+      "winner": false
+    },
+    {
+      "token_id": "2218200058451425797420751740423937753586062660731875865052433825867698813953",
+      "outcome": "No",
+      "price": 0.79,
+      "winner": false
+    }
+  ],
+  "tags": [
+    "Box Office",
+    "Movies",
+    "Culture",
+    "Avengers: Doomsday"
+  ],
+  "version": "v2"
+}

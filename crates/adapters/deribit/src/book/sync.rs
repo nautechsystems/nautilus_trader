@@ -288,6 +288,7 @@ impl BookSyncTracker {
 
         // Any acknowledgement resolves the initial wait the monitor bounds
         book.subscribed_at = None;
+
         if let Some(pending) = book.pending.as_ref() {
             if pending.generation.is_cancelled() || !pending.awaiting_subscribe {
                 return SubscribedOutcome::Ignored;

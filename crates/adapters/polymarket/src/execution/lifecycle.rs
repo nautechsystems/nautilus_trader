@@ -126,7 +126,7 @@ impl Drop for DisconnectGuard<'_> {
         self.client.pending_tasks.abort();
         self.client.session_tasks.abort();
         self.client.ws_client.abort();
-        self.client.core.set_disconnected();
+        self.client.core.clear_session_established();
         log::warn!(
             "Polymarket execution disconnect was canceled before completion; marked the client \
              disconnected"
@@ -648,7 +648,7 @@ impl PolymarketExecutionClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         if self.shutdown_errors.is_empty() {
             Ok(())
@@ -1024,7 +1024,7 @@ impl PolymarketExecutionClient {
         self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         log::info!("Polymarket execution client stopped");
     }
@@ -1036,7 +1036,7 @@ impl PolymarketExecutionClient {
         self.session_tasks.begin_shutdown();
         self.pending_tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.clear_order_event_subscription();
         self.clear_position_event_subscription();
         self.clear_settlement_observers();
@@ -1049,7 +1049,9 @@ impl PolymarketExecutionClient {
     }
 
     pub(super) async fn connect_client(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -1156,7 +1158,7 @@ impl PolymarketExecutionClient {
         }
 
         setup_guard.disarm();
-        self.core.set_connected();
+        self.core.set_session_established();
 
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
@@ -1243,7 +1245,7 @@ impl PolymarketExecutionClient {
         .await;
         let _ = tokio::time::timeout_at(join_deadline, self.ws_client.disconnect()).await;
         self.finish_interrupted_modifies();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
     }
 }
 
@@ -4321,7 +4323,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
-        client.core.set_connected();
+        client.core.set_session_established();
         force_trade_fault(&client.settlement, "fault-trade", "correction declined");
         let expected = "Polymarket submissions for account POLYMARKET-001 are blocked until restart: settlement trade fault-trade is hard-faulted: correction declined";
         let submit = SubmitOrder::from_order(
@@ -4421,7 +4423,7 @@ mod tests {
     #[rstest]
     fn client_fault_refuses_commands_and_reports_disconnected() {
         let (client, _cache) = test_client();
-        client.core.set_connected();
+        client.core.set_session_established();
 
         let cancel_all = || {
             CancelAllOrders::new(

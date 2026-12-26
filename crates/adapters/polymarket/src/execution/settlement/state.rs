@@ -14,6 +14,7 @@
 
 //! Settlement record types for the Polymarket process-local settlement registry.
 
+use ahash::AHashSet;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide},
@@ -48,6 +49,10 @@ pub(crate) enum SettlementState {
 }
 
 impl SettlementState {
+    pub(crate) const fn is_confirmed(self) -> bool {
+        matches!(self, Self::StreamConfirmed | Self::RestConfirmed)
+    }
+
     /// Returns `true` once settlement was established by an admitted terminal REST result.
     pub(crate) const fn is_rest_terminal(self) -> bool {
         matches!(self, Self::RestConfirmed | Self::RestFailed)
@@ -175,6 +180,8 @@ pub(crate) struct SettlementRecord {
     pub venue_trade_id: String,
     pub settlement: SettlementState,
     pub legs: Vec<SettlementLeg>,
+    pub conflicting_order_ids: Option<AHashSet<VenueOrderId>>,
+    pub has_unattributed_evidence: bool,
     /// The stream session epoch in which this trade was first admitted.
     pub admitted_session: u64,
     /// Sticky hard fault reason; a hard-faulted trade admits no new discretionary effects.
@@ -193,6 +200,8 @@ impl SettlementRecord {
             venue_trade_id,
             settlement: SettlementState::Provisional,
             legs: Vec::new(),
+            conflicting_order_ids: None,
+            has_unattributed_evidence: false,
             admitted_session,
             hard_fault: None,
             terminal_rest_legs: None,
@@ -200,9 +209,21 @@ impl SettlementRecord {
         }
     }
 
+    pub(super) fn note_conflicting_orders(&mut self, legs: &[AdmittedLeg]) {
+        if !legs.is_empty() {
+            self.conflicting_order_ids
+                .get_or_insert_with(AHashSet::new)
+                .extend(legs.iter().map(|leg| leg.venue_order_id));
+        }
+    }
+
     /// Returns the leg bound to a trade ID emitted for a fill or void of this trade.
     pub(crate) fn leg_by_trade_id(&mut self, trade_id: &TradeId) -> Option<&mut SettlementLeg> {
         self.legs.iter_mut().find(|leg| &leg.trade_id == trade_id)
+    }
+
+    pub(crate) fn authorizes_terminal_bookkeeping(&self) -> bool {
+        self.hard_fault.is_none() && self.settlement.is_confirmed()
     }
 
     /// Returns `true` while authorized fills of this trade may still be emitted.
@@ -231,9 +252,7 @@ impl SettlementRecord {
     /// Order-status reports use [`Self::blocks_order_status`], so a leg that only awaits
     /// application does not fail the check.
     pub(crate) fn is_unresolved(&self) -> bool {
-        self.hard_fault.is_some()
-            || self.awaits_resolution()
-            || self.legs.iter().any(|leg| self.leg_awaits_application(leg))
+        self.blocks_order_status() || self.legs.iter().any(|leg| self.leg_awaits_application(leg))
     }
 
     pub(super) fn leg_awaits_application(&self, leg: &SettlementLeg) -> bool {

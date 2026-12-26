@@ -35,8 +35,8 @@ use crate::common::{
     },
     models::{
         BybitCursorList, BybitCursorListResponse, BybitListResponse, BybitResponse, LeverageFilter,
-        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, SpotLotSizeFilter,
-        SpotPriceFilter,
+        LinearLotSizeFilter, LinearPriceFilter, OptionLotSizeFilter, OptionPriceFilter,
+        SpotLotSizeFilter, SpotPriceFilter,
     },
     parse::{
         bool_or_int, deserialize_decimal_or_zero, deserialize_i32_or_string,
@@ -653,6 +653,8 @@ pub struct BybitInstrumentLinear {
     /// Market region of the underlying, which sets its trading calendar (TradFi only).
     #[serde(default, deserialize_with = "deserialize_empty_string_as_none")]
     pub market_region: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for inverse contracts.
@@ -681,6 +683,8 @@ pub struct BybitInstrumentInverse {
     pub symbol_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_symbol_type")]
     pub symbol_type: Option<BybitSymbolType>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Instrument definition for option contracts.
@@ -699,7 +703,7 @@ pub struct BybitInstrumentOption {
     pub launch_time: String,
     pub delivery_time: String,
     pub delivery_fee_rate: String,
-    pub price_filter: LinearPriceFilter,
+    pub price_filter: OptionPriceFilter,
     pub lot_size_filter: OptionLotSizeFilter,
     #[serde(default)]
     pub symbol_id: Option<i64>,
@@ -1341,6 +1345,8 @@ pub struct BybitPosition {
     pub updated_time: String,
     #[serde(default)]
     pub open_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_delta_ratio: Option<String>,
 }
 
 const fn default_position_seq() -> i64 {
@@ -1770,6 +1776,10 @@ where
 pub type BybitTransactionLogResponse = BybitCursorListResponse<BybitTransactionLog>;
 
 /// API key permissions.
+///
+/// `FiatBitPay` contains `FaitPayOrder` when the queried, listed, or updated key has Bybit Pay
+/// Orders permission. Omitted list categories default to empty lists. An omitted `Compliance`
+/// category stays absent. An empty list indicates no grant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
@@ -1803,9 +1813,6 @@ pub struct BybitApiKeyPermissions {
     pub nft: Vec<String>,
     #[serde(default)]
     pub affiliate: Vec<String>,
-    // Newer permission buckets. Master-account responses populate them, sub-key
-    // responses typically omit or return empty arrays - both cases deserialize
-    // to an empty `Vec` via `serde(default)`.
     #[serde(default)]
     pub earn: Vec<String>,
     // Bybit uses `"FiatP2P"` - PascalCase rename would emit `"FiatP2p"`.
@@ -1824,6 +1831,8 @@ pub struct BybitApiKeyPermissions {
     // Bybit uses `"ByXPost"` - PascalCase rename would emit `"ByxPost"`.
     #[serde(rename = "ByXPost", default)]
     pub byx_post: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compliance: Option<Vec<String>>,
 }
 
 /// Account details from API key info.
@@ -2696,13 +2705,34 @@ mod tests {
 
         let response: BybitPositionListResponse = serde_json::from_str(json)
             .expect("Failed to parse position list with missing conditional fields");
-
         let position = &response.result.list[0];
+        let serialized = serde_json::to_value(position).unwrap();
+
         assert!(!position.is_reduce_only);
         assert_eq!(position.seq, -1);
         assert_eq!(position.mmr_sys_updated_time, "");
         assert_eq!(position.leverage_sys_updated_time, "");
         assert_eq!(position.open_time, 0);
+        assert_eq!(position.net_delta_ratio, None);
+        assert_eq!(serialized.get("netDeltaRatio"), None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::populated("0.01234567890123456789")]
+    fn deserialize_position_net_delta_ratio(#[case] expected: &str) {
+        let mut json: serde_json::Value = serde_json::from_str(&load_test_json(
+            "http_get_positions_portfolio_margin_linear.json",
+        ))
+        .unwrap();
+        json["result"]["list"][0]["netDeltaRatio"] = serde_json::json!(expected);
+
+        let response: BybitPositionListResponse = serde_json::from_value(json).unwrap();
+
+        assert_eq!(
+            response.result.list[0].net_delta_ratio.as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]
@@ -2807,24 +2837,36 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_sub_api_keys_response() {
+    #[case::granted("http_get_user_sub_apikeys_bybit_pay.json", true, &["FaitPayOrder"])]
+    #[case::omitted("http_get_user_sub_apikeys.json", false, &[])]
+    fn deserialize_sub_api_keys_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] fiat_bit_pay: &[&str],
+    ) {
         // `readOnly` arrives as a bool here; the masked `"******"` secret
         // collapses to `None` through the `masked_secret` Serde adapter.
-        let json = load_test_json("http_get_user_sub_apikeys.json");
+        let json = load_test_json(fixture);
         let response: BybitSubApiKeysResponse =
             serde_json::from_str(&json).expect("parse sub apikeys");
         assert_eq!(response.result.keys.len(), 1);
         let key = &response.result.keys[0];
         let debug = format!("{key:?}");
 
-        assert!(!key.read_only);
+        assert_eq!(key.read_only, read_only);
         assert_eq!(key.secret, None);
         assert_eq!(key.key_type, BybitApiKeyType::Hmac);
         assert_eq!(key.flag, "hmac");
         assert_eq!(key.deadline_day, Some(21));
         assert_eq!(key.permissions.contract_trade, vec!["Order", "Position"]);
         assert_eq!(key.permissions.spot, vec!["SpotTrade"]);
+        assert_eq!(
+            key.permissions.wallet,
+            vec!["AccountTransfer", "SubMemberTransferList"]
+        );
+        assert_eq!(key.permissions.fiat_bit_pay, fiat_bit_pay);
         assert!(key.permissions.earn.is_empty());
+        assert_eq!(key.permissions.compliance, None);
         assert_eq!(response.result.next_page_cursor.as_deref(), Some(""));
         assert!(!response.result.has_more_pages());
         assert!(debug.contains("api_key: <redacted>"));
@@ -2833,17 +2875,28 @@ mod tests {
     }
 
     #[rstest]
-    fn deserialize_update_sub_api_response() {
-        let json = load_test_json("http_post_user_update_sub_api.json");
+    #[case::empty("http_post_user_update_sub_api_bybit_pay.json", true, &[])]
+    #[case::omitted("http_post_user_update_sub_api.json", false, &["AccountTransfer"])]
+    fn deserialize_update_sub_api_response(
+        #[case] fixture: &str,
+        #[case] read_only: bool,
+        #[case] wallet: &[&str],
+    ) {
+        let json = load_test_json(fixture);
         let response: BybitUpdateSubApiResponse =
             serde_json::from_str(&json).expect("parse update sub api");
         let debug = format!("{:?}", response.result);
 
-        assert!(!response.result.read_only);
+        assert_eq!(response.result.read_only, read_only);
         assert_eq!(response.result.secret, None);
         assert_eq!(response.result.ips, vec!["*"]);
         assert_eq!(response.result.permissions.spot, vec!["SpotTrade"]);
-        assert_eq!(response.result.permissions.wallet, vec!["AccountTransfer"]);
+        assert_eq!(response.result.permissions.wallet, wallet);
+        assert_eq!(
+            response.result.permissions.fiat_bit_pay,
+            Vec::<String>::new()
+        );
+        assert_eq!(response.result.permissions.compliance, None);
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: None"));
         assert!(!debug.contains("xxxxxx"));
@@ -2865,6 +2918,29 @@ mod tests {
         assert_eq!(perms.copy_trading, vec!["CopyTrading"]);
         assert!(perms.earn.is_empty());
         assert_eq!(perms.nft, vec!["NFTQueryProductList"]);
+        assert_eq!(perms.compliance, Some(vec!["ComplianceAppeal".to_string()]));
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some(vec![]))]
+    #[case::granted(Some(vec!["ComplianceAppeal"]))]
+    #[case::unknown(Some(vec!["ComplianceAppeal", "FutureCompliancePermission"]))]
+    fn roundtrip_compliance_permissions(#[case] compliance: Option<Vec<&str>>) {
+        let fixture = load_test_json("http_get_user_query_api.json");
+        let response: BybitAccountDetailsResponse = serde_json::from_str(&fixture).unwrap();
+        let mut wire = serde_json::to_value(&response.result.permissions).unwrap();
+        match compliance {
+            Some(values) => wire["Compliance"] = serde_json::json!(values),
+            None => {
+                wire.as_object_mut().unwrap().remove("Compliance");
+            }
+        }
+
+        let parsed: BybitApiKeyPermissions = serde_json::from_value(wire.clone()).unwrap();
+        let parsed = serde_json::to_value(parsed).unwrap();
+
+        assert_eq!(parsed, wire);
     }
 
     #[rstest]
@@ -2903,6 +2979,11 @@ mod tests {
         );
         assert_eq!(response.result.permissions.bit_card, vec!["BitCard"]);
         assert_eq!(response.result.permissions.byx_post, vec!["ByXPost"]);
+        assert_eq!(
+            response.result.permissions.compliance,
+            Some(vec!["ComplianceAppeal".to_string()]),
+        );
+        assert_eq!(response.result.read_only, 0);
         assert_eq!(response.result.unified, Some(0));
         assert!(debug.contains("api_key: <redacted>"));
         assert!(debug.contains("secret: <redacted>"));

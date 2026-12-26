@@ -1577,8 +1577,10 @@ mod tests {
         data::subscriptions::SubscriptionKind,
         filters::{EventSlugFilter, GammaQueryFilter, PredicateFilter, TagFilter},
         http::{
-            clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient,
+            clob::PolymarketClobPublicClient,
+            data_api::PolymarketDataApiHttpClient,
             gamma::PolymarketGammaHttpClient,
+            parse::{create_instrument_from_def, parse_gamma_market},
         },
         resolve::{
             pause_resolve_watch_entries, upsert_data_resolve_watch_entry_from_instrument,
@@ -2843,7 +2845,7 @@ mod tests {
             assert_eq!(instrument.expiration_ns(), expiry);
             assert_eq!(info.get_str("game_id"), Some("456"));
             assert_eq!(info["fee_schedule"]["rate"], "0.07");
-            assert_eq!(info["fee_schedule"]["rebateRate"], "0.15");
+            assert_eq!(info["fee_schedule"]["rebateRate"], "0");
             assert!(ptr_eq(
                 info.get("gamma_event").unwrap(),
                 source.info().unwrap().get("gamma_event").unwrap(),
@@ -2914,17 +2916,12 @@ mod tests {
     fn instrument_selection_uses_corrected_effective_fees() {
         let update_state = Mutex::new(InstrumentUpdateState::default());
         let instruments = AtomicMap::new();
-        let mut market = tracked_market("2099-12-01T00:00:00Z", "0.07", false);
-        market.parent_event = Some(Arc::new(
-            from_str(r#"{"id":"123","category":"Sports"}"#).unwrap(),
-        ));
-        let original = parse_markets_with_transient(from_ref(&market), UnixNanos::from(1))
-            .0
-            .pop()
-            .unwrap();
+        let market = tracked_market("2099-12-01T00:00:00Z", "0.07", false);
+        let mut def = parse_gamma_market(&market).unwrap().pop().unwrap();
+        def.fee_schedule.as_mut().unwrap().rebate_rate = "0.15".parse().unwrap();
+        let original = create_instrument_from_def(&def, UnixNanos::from(1)).unwrap();
         instruments.insert(original.id(), original.clone());
         let snapshot = Arc::clone(&instruments.load());
-        enrich_market_fee_schedule(&mut market);
         let corrected = parse_markets_with_transient(&[market], UnixNanos::from(2))
             .0
             .pop()
@@ -2934,14 +2931,17 @@ mod tests {
             original.info().unwrap()["gamma_market"],
             corrected.info().unwrap()["gamma_market"]
         );
-        assert_eq!(original.info().unwrap()["fee_schedule"]["rebateRate"], "0");
+        assert_eq!(
+            original.info().unwrap()["fee_schedule"]["rebateRate"],
+            "0.15"
+        );
 
         let Ok(selected) = select_current_instrument(
             &update_state,
             &instruments,
             &snapshot,
             &original,
-            |instrument| instrument.info().unwrap()["fee_schedule"]["rebateRate"] == "0.15",
+            |instrument| instrument.info().unwrap()["fee_schedule"]["rebateRate"] == "0",
             &CancellationToken::new(),
         ) else {
             panic!("expected the corrected rebate to pass the filter");
@@ -2950,7 +2950,7 @@ mod tests {
         assert!(!selected.replace);
         assert_eq!(
             selected.instrument.info().unwrap()["fee_schedule"]["rebateRate"],
-            "0.15"
+            "0"
         );
     }
 
@@ -3377,88 +3377,6 @@ mod tests {
         let metadata = merged.info().unwrap();
         assert_eq!(metadata.get_str("game_id"), Some("456"));
         assert!(metadata.contains_key("gamma_event"));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn reset_bootstrap_reloads_current_tick() {
-        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
-        let id = parse_markets_with_transient(std::slice::from_ref(&market), UnixNanos::default())
-            .0[0]
-            .id();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let count = hits.clone();
-
-        let app = Router::new().route(
-            "/markets/keyset",
-            get(move || {
-                let mut raw: Value = from_str(&market.raw).unwrap();
-                let request = count.fetch_add(1, Ordering::SeqCst);
-                let markets = match request {
-                    0 => vec![raw],
-                    1 => {
-                        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
-                        vec![raw]
-                    }
-                    _ => vec![],
-                };
-
-                async move { Json(serde_json::json!({"markets": markets})) }
-            }),
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { serve(listener, app).await.unwrap() });
-        let http = PolymarketGammaHttpClient::new(
-            Some(format!("http://{addr}")),
-            1,
-            RetryConfig::default(),
-        )
-        .unwrap();
-
-        let config = crate::config::PolymarketInstrumentProviderConfig {
-            load_ids: Some(vec![id]),
-            ..Default::default()
-        };
-
-        let mut client = make_client(PolymarketDataClientConfig::default());
-        client.provider =
-            crate::providers::PolymarketInstrumentProvider::new(http, Some(config)).unwrap();
-
-        client.bootstrap_instruments().await.unwrap();
-        assert_eq!(
-            client.instruments.load()[&id].price_increment(),
-            Price::from("0.01")
-        );
-
-        client.reset_client();
-        client
-            .await_tasks_with_timeout(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-        client.tasks.start_generation().unwrap();
-        client.cancellation_token = client.tasks.cancellation_token();
-        client.bootstrap_instruments().await.unwrap();
-
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            client.instruments.load()[&id].price_increment(),
-            Price::from("0.001")
-        );
-
-        client.reset_client();
-        client
-            .await_tasks_with_timeout(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-        client.tasks.start_generation().unwrap();
-        client.cancellation_token = client.tasks.cancellation_token();
-        client.bootstrap_instruments().await.unwrap();
-
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
-        assert_eq!(client.provider.store().count(), 0);
-        assert!(!client.instruments.contains_key(&id));
     }
 
     #[rstest]

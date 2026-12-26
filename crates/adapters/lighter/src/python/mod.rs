@@ -47,11 +47,12 @@ use crate::{
         enums::{LighterDeployment, LighterEnvironment},
         urls::lighter_chain_id,
     },
-    config::{LighterDataClientConfig, LighterExecutionClientConfig},
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
     factories::{LighterDataClientFactory, LighterExecutionClientFactory},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         models::LighterSendTxRequest,
+        query::LighterEventKind,
     },
     signing::tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson},
 };
@@ -196,8 +197,10 @@ pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
         LIGHTER_ROBINHOOD_CLIENT_ID = *LIGHTER_ROBINHOOD_CLIENT_ID,
         LIGHTER_ROBINHOOD_VENUE = *LIGHTER_ROBINHOOD_VENUE,
     );
+    m.add_class::<LighterBinaryOptionsConfig>()?;
     m.add_class::<LighterDeployment>()?;
     m.add_class::<LighterEnvironment>()?;
+    m.add_class::<LighterEventKind>()?;
     m.add_class::<LighterDataClientConfig>()?;
     m.add_class::<LighterDataClientFactory>()?;
     m.add_class::<LighterExecutionClientConfig>()?;

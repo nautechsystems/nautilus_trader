@@ -266,7 +266,9 @@ fn test_parse_currency_or_usd_default(
 #[case("DII", (Some(AssetClass::Index), Some(InstrumentClass::Future)))]
 #[case("EII", (Some(AssetClass::Index), Some(InstrumentClass::Future)))]
 #[case("EIA", (Some(AssetClass::Equity), Some(InstrumentClass::Future)))]
+#[case("DBFXNI", (Some(AssetClass::Debt), None))]
 #[case("XXX", (None, None))]
+#[case("DI", (None, None))]
 #[case("D", (None, None))]
 #[case("", (None, None))]
 fn test_parse_cfi_iso10926(

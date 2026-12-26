@@ -285,6 +285,7 @@ impl sqlx::Encode<'_, sqlx::Postgres> for PriceTypePg {
             PriceType::Mid => "MID",
             PriceType::Last => "LAST",
             PriceType::Mark => "MARK",
+            PriceType::Index => "INDEX",
         };
         <&str as sqlx::Encode<sqlx::Postgres>>::encode(price_type_str, buf)
     }
@@ -432,6 +433,7 @@ mod tests {
     #[case(PriceType::Mid, "MID")]
     #[case(PriceType::Last, "LAST")]
     #[case(PriceType::Mark, "MARK")]
+    #[case(PriceType::Index, "INDEX")]
     fn price_type_pg_encodes_postgres_labels(#[case] value: PriceType, #[case] expected: &str) {
         let mut buf = sqlx::postgres::PgArgumentBuffer::default();
         let _ = sqlx::Encode::<sqlx::Postgres>::encode(PriceTypePg(value), &mut buf);

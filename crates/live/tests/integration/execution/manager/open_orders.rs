@@ -602,9 +602,11 @@ async fn test_targeted_closing_fill_after_startup_snapshot_does_not_reopen_posit
         .with_order_report(report)
         .with_fill_reports(vec![closing.clone()]);
     client.requires_authoritative_fills = true;
+
     for _ in 0..2 {
         for event in ctx.manager.check_open_orders(&[&client]).await {
             ctx.exec_engine.borrow_mut().process(&event);
+
             if matches!(event, OrderEventAny::Filled(_)) {
                 ctx.exec_engine.borrow_mut().process(&event);
             }
@@ -780,10 +782,12 @@ async fn test_targeted_fill_after_startup_snapshot_projects_order_only(
         .with_order_report(report)
         .with_fill_reports(vec![fill.clone()]);
     client.requires_authoritative_fills = true;
+
     for _ in 0..2 {
         let events = ctx.manager.check_open_orders(&[&client]).await;
         for event in &events {
             ctx.exec_engine.borrow_mut().process(event);
+
             if matches!(event, OrderEventAny::Filled(_)) {
                 ctx.exec_engine.borrow_mut().process(event);
             }
@@ -926,6 +930,7 @@ async fn test_terminal_reconciliation_and_stream_fill_apply_once(
     }
 
     let reconciled = ctx.get_order(&client_order_id).unwrap();
+
     for _ in 0..2 {
         let events = ctx.manager.check_open_orders(&[&repeated_client]).await;
         for event in events {
@@ -2243,6 +2248,7 @@ async fn test_check_open_orders_open_only_negative_query_keeps_order_open(
     let client_order_id = ClientOrderId::from("O-OPEN-NEGATIVE");
     let venue_order_id = VenueOrderId::from("V-OPEN-NEGATIVE");
     insert_accepted_limit_order(&ctx, client_order_id, venue_order_id, test_client_id());
+
     if partially_filled {
         let order = ctx.get_order(&client_order_id).unwrap();
         let fill = OrderFilledTestBuilder::new(&order, &instrument)
@@ -2255,6 +2261,7 @@ async fn test_check_open_orders_open_only_negative_query_keeps_order_open(
     let before = ctx.get_order(&client_order_id).unwrap();
     let mut client = MockExecutionClient::new(Vec::new());
     client.fail_order_report = failed;
+
     for expected_queries in [0, 1, 1, 2] {
         let events = ctx.manager.check_open_orders(&[&client]).await;
         assert!(events.is_empty());

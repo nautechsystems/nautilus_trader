@@ -440,12 +440,14 @@ thread_local! {
     static CAPTURE_MANAGER_LOGS: Cell<bool> = const { Cell::new(false) };
 }
 
+// Order info logs stay out of `messages` so tests can assert warning lists exactly
 struct ManagerLogCapture {
     messages: Mutex<Vec<String>>,
+    order_info_messages: Mutex<Vec<String>>,
 }
 
-impl Log for ManagerLogCapture {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+impl ManagerLogCapture {
+    fn captures_warning(metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Warn
             && (matches!(
                 metadata.target(),
@@ -454,9 +456,29 @@ impl Log for ManagerLogCapture {
                 && metadata.level() == Level::Error)
     }
 
+    fn captures_order_info(metadata: &Metadata<'_>) -> bool {
+        metadata.level() == Level::Info
+            && metadata.target() == "nautilus_execution::reconciliation::orders"
+    }
+}
+
+impl Log for ManagerLogCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        Self::captures_warning(metadata) || Self::captures_order_info(metadata)
+    }
+
     fn log(&self, record: &Record<'_>) {
-        if CAPTURE_MANAGER_LOGS.get() && self.enabled(record.metadata()) {
+        if !CAPTURE_MANAGER_LOGS.get() {
+            return;
+        }
+
+        let metadata = record.metadata();
+        if Self::captures_warning(metadata) {
             self.messages.lock().push(record.args().to_string());
+        } else if Self::captures_order_info(metadata) {
+            self.order_info_messages
+                .lock()
+                .push(record.args().to_string());
         }
     }
 
@@ -465,6 +487,7 @@ impl Log for ManagerLogCapture {
 
 static MANAGER_LOG_CAPTURE: ManagerLogCapture = ManagerLogCapture {
     messages: Mutex::new(Vec::new()),
+    order_info_messages: Mutex::new(Vec::new()),
 };
 static MANAGER_LOG_INIT: Once = Once::new();
 static MANAGER_LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -472,10 +495,11 @@ static MANAGER_LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const
 fn install_manager_log_capture() {
     MANAGER_LOG_INIT.call_once(|| {
         log::set_logger(&MANAGER_LOG_CAPTURE).expect("test logger already installed");
-        log::set_max_level(LevelFilter::Warn);
+        log::set_max_level(LevelFilter::Info);
     });
 
     MANAGER_LOG_CAPTURE.messages.lock().clear();
+    MANAGER_LOG_CAPTURE.order_info_messages.lock().clear();
     CAPTURE_MANAGER_LOGS.set(true);
 }
 

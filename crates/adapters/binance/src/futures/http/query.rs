@@ -421,6 +421,10 @@ pub struct BinanceModifyOrderParams {
     pub quantity: String,
     /// Limit price (required).
     pub price: String,
+    /// Binance's string flag for validating an existing reduce-only USD-M order.
+    #[serde(rename = "reduceOnly", skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    pub reduce_only: Option<String>,
     /// Recv window override (ms).
     #[serde(rename = "recvWindow", skip_serializing_if = "Option::is_none")]
     #[builder(default)]

@@ -22,11 +22,12 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::digest::{SHA256, digest};
 use axum::{
     Router,
     body::Body,
@@ -38,6 +39,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, stream};
 #[cfg(feature = "python")]
 use nautilus_binance::common::enums::BinanceProductType;
@@ -54,14 +56,19 @@ use nautilus_binance::{
     spot::{
         execution::BinanceSpotExecutionClient,
         http::client::BinanceRawSpotHttpClient,
-        sbe::spot::{SBE_SCHEMA_ID, SBE_SCHEMA_VERSION},
+        sbe::spot::{
+            SBE_SCHEMA_ID, SBE_SCHEMA_VERSION, order_status::OrderStatus as SbeOrderStatus,
+        },
     },
 };
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
     clock::VirtualClock,
-    live::runner::{replace_system_event_sender, set_exec_event_sender},
+    live::{
+        get_runtime,
+        runner::{replace_system_event_sender, set_exec_event_sender},
+    },
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
@@ -74,6 +81,7 @@ use nautilus_common::{
     testing::wait_until_async,
 };
 use nautilus_core::{DurationNanos, UnixNanos};
+use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
     manager::{ExecutionManager, ExecutionManagerConfig},
@@ -104,13 +112,15 @@ use nautilus_model::{
         stubs::TestOrderEventStubs,
     },
     position::Position,
+    reports::FillReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
 use rstest::rstest;
+use rust_decimal::Decimal;
 use serde_json::json;
 
-use super::http::build_single_order_response;
+use super::http::{build_single_order_response, build_single_order_response_with_execution};
 use crate::run_report_task;
 
 const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
@@ -120,6 +130,7 @@ const ORDER_RATE_LIMIT_CODE: i64 = -1015;
 const PING_TEMPLATE_ID: u16 = 101;
 const EXCHANGE_INFO_TEMPLATE_ID: u16 = 103;
 const NEW_ORDER_FULL_TEMPLATE_ID: u16 = 302;
+const ORDER_TEMPLATE_ID: u16 = 304;
 const CANCEL_ORDER_TEMPLATE_ID: u16 = 305;
 const CANCEL_OPEN_ORDERS_TEMPLATE_ID: u16 = 306;
 const CANCEL_ORDER_LIST_TEMPLATE_ID: u16 = 312;
@@ -317,7 +328,7 @@ fn build_new_order_response(
     buf.push(status);
     buf.push(1); // time_in_force (GTC)
     buf.push(1); // order_type (LIMIT)
-    buf.push(1); // side (BUY)
+    buf.push(0); // side (BUY)
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // stop_price (None)
     buf.extend_from_slice(&[0_u8; 16]); // trailing_delta + trailing_time
     buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // working_time
@@ -363,7 +374,7 @@ fn build_cancel_order_response(
     buf.push(3); // status (CANCELED)
     buf.push(0); // time_in_force (GTC)
     buf.push(1); // order_type (LIMIT)
-    buf.push(1); // side (BUY)
+    buf.push(0); // side (BUY)
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // stop_price (None)
     buf.extend_from_slice(&[0_u8; 38]); // trailing_delta to working_floor
     buf.push(3); // self_trade_prevention_mode (EXPIRE_MAKER)
@@ -405,6 +416,18 @@ fn build_cancel_order_list_response(
     symbol: &str,
     orders: &[(i64, &str)],
 ) -> Vec<u8> {
+    let orders: Vec<_> = orders
+        .iter()
+        .map(|&(id, client_id)| (id, client_id, 0))
+        .collect();
+    build_cancel_order_list_response_with_fills(order_list_id, symbol, &orders)
+}
+
+fn build_cancel_order_list_response_with_fills(
+    order_list_id: i64,
+    symbol: &str,
+    orders: &[(i64, &str, i64)],
+) -> Vec<u8> {
     const REPORT_BLOCK_LENGTH: usize = 135;
 
     let mut buf = Vec::new();
@@ -419,7 +442,7 @@ fn build_cancel_order_list_response(
 
     buf.extend_from_slice(&8_u16.to_le_bytes());
     buf.extend_from_slice(&(orders.len() as u16).to_le_bytes());
-    for (order_id, client_order_id) in orders {
+    for (order_id, client_order_id, _) in orders {
         buf.extend_from_slice(&order_id.to_le_bytes());
         write_var_string(&mut buf, symbol);
         write_var_string(&mut buf, client_order_id);
@@ -427,14 +450,14 @@ fn build_cancel_order_list_response(
 
     buf.extend_from_slice(&(REPORT_BLOCK_LENGTH as u16).to_le_bytes());
     buf.extend_from_slice(&(orders.len() as u16).to_le_bytes());
-    for (order_id, orig_client_order_id) in orders {
+    for (order_id, orig_client_order_id, filled) in orders {
         let report_start = buf.len();
         buf.extend_from_slice(&order_id.to_le_bytes());
         buf.extend_from_slice(&order_list_id.to_le_bytes());
         buf.extend_from_slice(&1_734_300_000_000_000_i64.to_le_bytes());
         buf.extend_from_slice(&100_000_000_000_i64.to_le_bytes());
         buf.extend_from_slice(&10_000_000_i64.to_le_bytes());
-        buf.extend_from_slice(&0_i64.to_le_bytes());
+        buf.extend_from_slice(&filled.to_le_bytes());
         buf.extend_from_slice(&0_i64.to_le_bytes());
         buf.push(3); // status (CANCELED)
         buf.push(0); // time_in_force (GTC)
@@ -616,7 +639,6 @@ enum CommandResponse {
 struct CommandResponses {
     submit: CommandResponse,
     cancel: CommandResponse,
-    modify: CommandResponse,
 }
 
 impl Default for CommandResponses {
@@ -624,7 +646,6 @@ impl Default for CommandResponses {
         Self {
             submit: CommandResponse::Success,
             cancel: CommandResponse::Success,
-            modify: CommandResponse::Success,
         }
     }
 }
@@ -633,6 +654,233 @@ impl Default for CommandResponses {
 struct CommandResponseState {
     responses: CommandResponses,
     request_count: Arc<AtomicUsize>,
+    replacement: Option<ReplacementFixture>,
+}
+
+#[derive(Clone)]
+struct ReplacementFixture {
+    wire_id: String,
+    successor_wire_id: Option<String>,
+    renamed_cancel: Option<(i64, &'static str)>,
+    list_sibling: Option<String>,
+    filled: i64,
+    requests: CapturedQueries,
+    release_cancel: Option<Arc<tokio::sync::Notify>>,
+    successor_closed_at: Option<Arc<AtomicI64>>,
+    first_history_order_id: i64,
+    snapshot_trade_time: Option<i64>,
+    trade_quantities: HashMap<i64, i64>,
+}
+
+impl ReplacementFixture {
+    fn successor_closed_at(&self) -> Option<i64> {
+        self.successor_closed_at
+            .as_ref()
+            .map(|time| time.load(Ordering::Relaxed))
+            .filter(|&time| time != 0)
+    }
+
+    fn cancel(&self, mut params: HashMap<String, String>) -> Vec<u8> {
+        if let Some(id) = params.get("origClientOrderId") {
+            assert_eq!(id, &self.wire_id);
+        }
+
+        let order_id = params
+            .get("orderId")
+            .map(|id| id.parse::<i64>().unwrap())
+            .or_else(|| self.placed_order().map(|order| order.0))
+            .unwrap_or(12345);
+        params
+            .entry("orderId".into())
+            .or_insert_with(|| order_id.to_string());
+
+        let (price, quantity, filled) = self
+            .placed_order()
+            .filter(|order| order.0 == order_id && !params.contains_key("newClientOrderId"))
+            .map_or((5_000_000_000_000, 100_000, self.filled), |order| {
+                (order.3, order.4, self.canceled_fills(order_id))
+            });
+
+        if let Some((renamed_id, cancel_id)) = self.renamed_cancel
+            && renamed_id == order_id
+        {
+            params
+                .entry("newClientOrderId".into())
+                .or_insert_with(|| cancel_id.into());
+        }
+
+        let order_response = build_cancel_order_response(
+            order_id,
+            &params["symbol"],
+            params
+                .get("newClientOrderId")
+                .map_or(self.wire_id.as_str(), String::as_str),
+            &self.wire_id,
+            price,
+            quantity,
+            filled,
+        );
+
+        let response = if let Some(sibling) = &self.list_sibling
+            && order_id == 12345
+        {
+            let children = [
+                (12346, sibling.as_str(), 0),
+                (order_id, self.wire_id.as_str(), self.filled),
+            ];
+
+            build_cancel_order_list_response_with_fills(42, &params["symbol"], &children)
+        } else {
+            order_response
+        };
+
+        self.requests.lock().push(CapturedQuery {
+            path: "cancel",
+            query: params,
+        });
+
+        response
+    }
+
+    fn place(&self, params: HashMap<String, String>) -> Vec<u8> {
+        let quantity = Quantity::from(params["quantity"].as_str()).as_decimal();
+        let qty = (quantity * Decimal::from(100_000_000)).try_into().unwrap();
+        let price = Price::from(params["price"].as_str()).as_decimal();
+        let price = (price * Decimal::from(100_000_000)).try_into().unwrap();
+        let mut requests = self.requests.lock();
+        let previous_placements = requests
+            .iter()
+            .filter(|request| request.path == "place")
+            .count();
+
+        let (executed, status) = if self.successor_closed_at().is_some() {
+            (qty, SbeOrderStatus::Filled)
+        } else {
+            (0, SbeOrderStatus::New)
+        };
+
+        let response = build_new_order_response(
+            99_999 + i64::try_from(previous_placements).unwrap(),
+            &params["symbol"],
+            &params["newClientOrderId"],
+            price,
+            qty,
+            executed,
+            status as u8,
+        );
+        requests.push(CapturedQuery {
+            path: "place",
+            query: params,
+        });
+
+        response
+    }
+
+    fn status(&self, params: &HashMap<String, String>) -> Option<Vec<u8>> {
+        let id = params.get("orderId").and_then(|id| id.parse::<i64>().ok());
+        let current = self.placed_order();
+
+        let group = if let Some(old) = id.and_then(|id| self.canceled_order(id)) {
+            self.canceled_status(old)
+        } else {
+            let current = current?;
+            let by_client_id = params.get("origClientOrderId") == Some(&self.wire_id);
+            (id == Some(current.0) || by_client_id).then_some(())?;
+            self.successor_status(current)
+        };
+
+        let mut response = create_sbe_header(ORDERS_GROUP_BLOCK_LENGTH, ORDER_TEMPLATE_ID).to_vec();
+        response.extend_from_slice(&group[14..]);
+        Some(response)
+    }
+
+    fn canceled_order(&self, id: i64) -> Option<(i64, &str, &str, i64, i64)> {
+        let canceled = self.requests.lock().iter().any(|request| {
+            request.path == "cancel" && request.query["orderId"].parse::<i64>().ok() == Some(id)
+        });
+
+        if !canceled {
+            return None;
+        }
+
+        if id == 12345 {
+            Some((id, "BTCUSDT", &self.wire_id, 5_000_000_000_000, 100_000))
+        } else {
+            self.placed_orders().into_iter().find(|order| order.0 == id)
+        }
+    }
+
+    fn canceled_status(&self, order: (i64, &str, &str, i64, i64)) -> Vec<u8> {
+        let filled = self.canceled_fills(order.0);
+        if filled == order.4 {
+            return build_orders_response_with_execution(
+                &[order],
+                2,
+                filled,
+                1_734_300_000_000,
+                0,
+                0,
+            );
+        }
+
+        let requests = self.requests.lock();
+
+        let cancel_id = requests
+            .iter()
+            .rev()
+            .find(|request| {
+                request.path == "cancel"
+                    && request.query["orderId"].parse::<i64>().ok() == Some(order.0)
+            })
+            .and_then(|request| request.query.get("newClientOrderId"))
+            .map_or(order.2, String::as_str);
+
+        let order = (order.0, order.1, cancel_id, order.3, order.4);
+        build_orders_response_with_execution(&[order], 3, filled, 1_734_300_000_000, 0, 0)
+    }
+
+    fn canceled_fills(&self, venue_order_id: i64) -> i64 {
+        if venue_order_id == 12345 {
+            self.filled
+        } else if self.trade_quantities.get(&venue_order_id) == Some(&0) {
+            0
+        } else {
+            10_000
+        }
+    }
+
+    fn successor_status(&self, order: (i64, &str, &str, i64, i64)) -> Vec<u8> {
+        let (status, filled, time) = self
+            .successor_closed_at()
+            .map_or((0, 0, 1_734_300_000_000), |time| (2, order.4, time));
+        build_orders_response_with_execution(&[order], status, filled, time, 0, 0)
+    }
+
+    fn placed_order(&self) -> Option<(i64, &str, &str, i64, i64)> {
+        self.placed_orders().pop()
+    }
+
+    fn placed_orders(&self) -> Vec<(i64, &str, &str, i64, i64)> {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|request| request.path == "place")
+            .enumerate()
+            .map(|(index, placed)| {
+                let price = Decimal::from_str_exact(&placed.query["price"]).unwrap();
+                let quantity = Decimal::from_str_exact(&placed.query["quantity"]).unwrap();
+                let scale = Decimal::from(100_000_000);
+
+                (
+                    99_999 + i64::try_from(index).unwrap(),
+                    "BTCUSDT",
+                    self.successor_wire_id.as_deref().unwrap_or(&self.wire_id),
+                    (price * scale).try_into().unwrap(),
+                    (quantity * scale).try_into().unwrap(),
+                )
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -644,6 +892,7 @@ enum FillFixtureMode {
     Invalid,
     Paginated,
     PaginatedWithWindowSpill,
+    QueriedOrder(SbeOrderStatus, i64),
     Stable,
     StableWithOpenOrder,
 }
@@ -686,6 +935,9 @@ struct WsSetupState {
     user_data_subscription_acks: Arc<AtomicUsize>,
     user_data_subscription_release: Arc<tokio::sync::Notify>,
     execution_reports: Vec<serde_json::Value>,
+    execution_reports_release: Option<Arc<tokio::sync::Notify>>,
+    replacement: Option<ReplacementFixture>,
+    cancel_report_without_ack: Option<serde_json::Value>,
 }
 
 impl WsSetupState {
@@ -698,7 +950,19 @@ impl WsSetupState {
             user_data_subscription_acks: Arc::new(AtomicUsize::new(0)),
             user_data_subscription_release: Arc::new(tokio::sync::Notify::new()),
             execution_reports: Vec::new(),
+            execution_reports_release: None,
+            replacement: None,
+            cancel_report_without_ack: None,
         }
+    }
+
+    fn push_stream_barrier(&mut self) {
+        self.execution_reports.push(
+            serde_json::from_str(include_str!(
+                "../../../test_data/spot/user_data_json/account_position.json"
+            ))
+            .unwrap(),
+        );
     }
 
     async fn received_methods(&self) -> Vec<String> {
@@ -708,6 +972,42 @@ impl WsSetupState {
 
 fn create_exec_test_router(order_query_received: Option<Arc<tokio::sync::Notify>>) -> Router {
     create_exec_test_router_with_fill_fixture(order_query_received, FillFixtureMode::Stable, None)
+}
+
+async fn place_fixture_order(
+    State(state): State<FillFixtureState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if !has_auth_headers(&headers) {
+        return unauthorized_response().into_response();
+    }
+
+    if let Some(captured_queries) = &state.captured_queries {
+        captured_queries.lock().push(CapturedQuery {
+            path: "order",
+            query: params.clone(),
+        });
+    }
+
+    let symbol = params
+        .get("symbol")
+        .cloned()
+        .unwrap_or_else(|| "BTCUSDT".to_string());
+    let client_order_id = params
+        .get("newClientOrderId")
+        .cloned()
+        .unwrap_or_else(|| "test-order".to_string());
+    sbe_response(build_new_order_response(
+        99999,
+        &symbol,
+        &client_order_id,
+        100_000_000_000,
+        10_000_000,
+        0,
+        1, // NEW
+    ))
+    .into_response()
 }
 
 fn create_exec_test_router_with_fill_fixture(
@@ -823,103 +1123,88 @@ fn create_exec_test_router_with_fill_fixture(
         .route("/api/v3/myTrades", get(handle_account_trades))
         .route(
             "/api/v3/order",
-            post(
-                |State(state): State<FillFixtureState>,
-                 headers: HeaderMap,
-                 Query(params): Query<HashMap<String, String>>| async move {
-                    if !has_auth_headers(&headers) {
-                        return unauthorized_response().into_response();
-                    }
+            post(place_fixture_order)
+                .get(
+                    move |State(state): State<FillFixtureState>,
+                          headers: HeaderMap,
+                          Query(query): Query<HashMap<String, String>>| {
+                        let order_query_received = order_query_received_for_order_route.clone();
 
-                    if let Some(captured_queries) = &state.captured_queries {
-                        captured_queries.lock().push(CapturedQuery {
-                            path: "order",
-                            query: params.clone(),
-                        });
-                    }
+                        async move {
+                            if !has_auth_headers(&headers) {
+                                return unauthorized_response().into_response();
+                            }
 
-                    let symbol = params
-                        .get("symbol")
-                        .cloned()
-                        .unwrap_or_else(|| "BTCUSDT".to_string());
-                    let client_order_id = params
-                        .get("newClientOrderId")
-                        .cloned()
-                        .unwrap_or_else(|| "test-order".to_string());
-                    sbe_response(build_new_order_response(
-                        99999,
-                        &symbol,
-                        &client_order_id,
-                        100_000_000_000,
-                        10_000_000,
-                        0,
-                        1, // NEW
-                    ))
-                    .into_response()
-                },
-            )
-            .get(
-                move |State(state): State<FillFixtureState>,
-                      headers: HeaderMap,
-                      Query(query): Query<HashMap<String, String>>| {
-                    let order_query_received = order_query_received_for_order_route.clone();
+                            if let Some(received) = order_query_received {
+                                received.notify_one();
+                            }
 
-                    async move {
+                            if let FillFixtureMode::QueriedOrder(status, qty) = state.mode
+                                && query.get("orderId").map(String::as_str) == Some("12345")
+                            {
+                                let wire_id = encode_broker_id(
+                                    &ClientOrderId::from(SEED_CLIENT_ORDER_ID),
+                                    BINANCE_NAUTILUS_SPOT_BROKER_ID,
+                                );
+                                let response = build_single_order_response_with_execution(
+                                    12345,
+                                    "BTCUSDT",
+                                    &wire_id,
+                                    100_000_000_000,
+                                    qty,
+                                    10_000_000,
+                                    status,
+                                );
+                                return sbe_response(response).into_response();
+                            }
+
+                            if matches!(state.mode, FillFixtureMode::StableWithOpenOrder)
+                                && query.get("orderId").map(String::as_str) == Some("12345")
+                            {
+                                let response = build_single_order_response(
+                                    12345,
+                                    "BTCUSDT",
+                                    "venue-open-order",
+                                    100_000_000_000,
+                                    10_000_000,
+                                );
+                                return sbe_response(response).into_response();
+                            }
+
+                            no_such_order_response().into_response()
+                        }
+                    },
+                )
+                .delete(
+                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
                         if !has_auth_headers(&headers) {
                             return unauthorized_response().into_response();
                         }
 
-                        if let Some(received) = order_query_received {
-                            received.notify_one();
-                        }
-
-                        if matches!(state.mode, FillFixtureMode::StableWithOpenOrder)
-                            && query.get("orderId").map(String::as_str) == Some("12345")
-                        {
-                            let response = build_single_order_response(
-                                12345,
-                                "BTCUSDT",
-                                "venue-open-order",
-                                100_000_000_000,
-                                10_000_000,
-                            );
-                            return sbe_response(response).into_response();
-                        }
-
-                        no_such_order_response().into_response()
-                    }
-                },
-            )
-            .delete(
-                |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
-                    if !has_auth_headers(&headers) {
-                        return unauthorized_response().into_response();
-                    }
-
-                    let symbol = params
-                        .get("symbol")
-                        .cloned()
-                        .unwrap_or_else(|| "BTCUSDT".to_string());
-                    let order_id = params
-                        .get("orderId")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(12345);
-                    let orig_client_order_id = params
-                        .get("origClientOrderId")
-                        .cloned()
-                        .unwrap_or_else(|| "orig-order".to_string());
-                    sbe_response(build_cancel_order_response(
-                        order_id,
-                        &symbol,
-                        "cancel-req",
-                        &orig_client_order_id,
-                        100_000_000_000,
-                        10_000_000,
-                        0,
-                    ))
-                    .into_response()
-                },
-            ),
+                        let symbol = params
+                            .get("symbol")
+                            .cloned()
+                            .unwrap_or_else(|| "BTCUSDT".to_string());
+                        let order_id = params
+                            .get("orderId")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(12345);
+                        let orig_client_order_id = params
+                            .get("origClientOrderId")
+                            .cloned()
+                            .unwrap_or_else(|| "orig-order".to_string());
+                        sbe_response(build_cancel_order_response(
+                            order_id,
+                            &symbol,
+                            "cancel-req",
+                            &orig_client_order_id,
+                            100_000_000_000,
+                            10_000_000,
+                            0,
+                        ))
+                        .into_response()
+                    },
+                ),
         )
         .with_state(state)
 }
@@ -1028,9 +1313,15 @@ async fn handle_account_trades(
     let from_id = query
         .get("fromId")
         .and_then(|value| value.parse::<i64>().ok());
+    let mut query_count = 0;
 
     if let Some(captured_queries) = &state.captured_queries {
-        captured_queries.lock().push(CapturedQuery {
+        let mut queries = captured_queries.lock();
+        query_count = queries
+            .iter()
+            .filter(|query| query.path == "myTrades")
+            .count();
+        queries.push(CapturedQuery {
             path: "myTrades",
             query,
         });
@@ -1039,6 +1330,7 @@ async fn handle_account_trades(
     let time_micros = state.trade_time_micros;
     let trades = match state.mode {
         FillFixtureMode::Empty => Vec::new(),
+        FillFixtureMode::QueriedOrder(..) if query_count == 0 => Vec::new(),
         FillFixtureMode::Invalid => {
             return sbe_response(vec![0_u8; 4]).into_response();
         }
@@ -1058,15 +1350,26 @@ async fn handle_account_trades(
         FillFixtureMode::Completed
         | FillFixtureMode::CompletedPaged
         | FillFixtureMode::HistoryFailure
+        | FillFixtureMode::QueriedOrder(..)
         | FillFixtureMode::Stable
         | FillFixtureMode::StableWithOpenOrder => {
             vec![(98_765_432, time_micros)]
         }
     };
-    sbe_response(build_account_trade_response(&trades)).into_response()
+
+    let is_buyer = !matches!(state.mode, FillFixtureMode::QueriedOrder(..));
+    let mut response = build_account_trade_response(&trades, is_buyer);
+
+    if matches!(state.mode, FillFixtureMode::QueriedOrder(..)) && query_count == 1 {
+        let quantity_offset = 14 + 3 + 32;
+        response[quantity_offset..quantity_offset + 8]
+            .copy_from_slice(&5_000_000_i64.to_le_bytes());
+    }
+
+    sbe_response(response).into_response()
 }
 
-fn build_account_trade_response(trades: &[(i64, i64)]) -> Vec<u8> {
+fn build_account_trade_response(trades: &[(i64, i64)], is_buyer: bool) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&create_sbe_header(0, ACCOUNT_TRADES_TEMPLATE_ID));
     buf.extend_from_slice(&create_group_header(
@@ -1086,7 +1389,7 @@ fn build_account_trade_response(trades: &[(i64, i64)]) -> Vec<u8> {
         buf.extend_from_slice(&10_000_000_000_i64.to_le_bytes());
         buf.extend_from_slice(&100_000_i64.to_le_bytes());
         buf.extend_from_slice(&time_micros.to_le_bytes());
-        buf.push(1);
+        buf.push(u8::from(is_buyer));
         buf.push(0);
         buf.push(1);
         write_var_string(&mut buf, "BTCUSDT");
@@ -1159,14 +1462,10 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
         )
         .route(
             "/api/v3/openOrders",
-            get(|headers: HeaderMap| async move {
-                if !has_auth_headers(&headers) {
-                    return unauthorized_response().into_response();
-                }
-                let orders: Vec<(i64, &str, &str, i64, i64)> = vec![];
-                sbe_response(build_orders_response(&orders)).into_response()
-            }),
+            get(handle_command_open_orders).delete(handle_replacement_cancel_all),
         )
+        .route("/api/v3/allOrders", get(handle_command_order_history))
+        .route("/api/v3/myTrades", get(handle_replacement_trades))
         .route(
             "/api/v3/userDataStream",
             post(|headers: HeaderMap| async move {
@@ -1183,20 +1482,193 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
             }),
         )
         .route("/ws/test-listen-key", get(handle_ws_setup_complete))
-        .route("/api/v3/order/cancelReplace", post(handle_order_modify))
         .route(
             "/api/v3/order",
             post(handle_order_submit)
-                .get(|headers: HeaderMap| async move {
-                    if !has_auth_headers(&headers) {
-                        return unauthorized_response().into_response();
-                    }
-                    no_such_order_response().into_response()
-                })
+                .get(
+                    |State(state): State<CommandResponseState>,
+                     headers: HeaderMap,
+                     Query(query): Query<HashMap<String, String>>| async move {
+                        if !has_auth_headers(&headers) {
+                            return unauthorized_response().into_response();
+                        }
+
+                        if let Some(status) =
+                            state.replacement.and_then(|fixture| fixture.status(&query))
+                        {
+                            return sbe_response(status).into_response();
+                        }
+
+                        no_such_order_response().into_response()
+                    },
+                )
                 .delete(handle_order_cancel),
         )
         .route("/api/v3/orderList/oco", post(handle_oco_order_list_submit))
         .with_state(state)
+}
+
+async fn handle_command_open_orders(
+    State(state): State<CommandResponseState>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_auth_headers(&headers) {
+        return unauthorized_response().into_response();
+    }
+
+    let order = state
+        .replacement
+        .as_ref()
+        .filter(|fixture| fixture.successor_closed_at().is_none())
+        .and_then(ReplacementFixture::placed_order);
+    sbe_response(build_orders_response_with_execution(
+        order.as_slice(),
+        0,
+        0,
+        1_734_300_000_000,
+        0,
+        0,
+    ))
+    .into_response()
+}
+
+async fn handle_command_order_history(
+    State(state): State<CommandResponseState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(fixture) = state.replacement.as_ref() else {
+        return sbe_response(build_orders_response(&[])).into_response();
+    };
+
+    let start_id = params
+        .get("orderId")
+        .and_then(|id| id.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(fixture.first_history_order_id);
+    let mut rows = Vec::new();
+    if start_id <= 12345
+        && let Some(old) = fixture.canceled_order(12345)
+    {
+        rows.push(fixture.canceled_status(old));
+    }
+
+    for order in fixture
+        .placed_orders()
+        .into_iter()
+        .filter(|order| order.0 >= start_id)
+    {
+        rows.push(if fixture.canceled_order(order.0).is_some() {
+            fixture.canceled_status(order)
+        } else {
+            fixture.successor_status(order)
+        });
+    }
+
+    let mut history = create_sbe_header(0, ORDERS_TEMPLATE_ID).to_vec();
+    history.extend(create_group_header(
+        ORDERS_GROUP_BLOCK_LENGTH,
+        rows.len() as u32,
+    ));
+
+    for row in rows {
+        history.extend_from_slice(&row[14..]);
+    }
+
+    sbe_response(history).into_response()
+}
+
+async fn handle_replacement_cancel_all(
+    State(state): State<CommandResponseState>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_auth_headers(&headers) {
+        return unauthorized_response().into_response();
+    }
+
+    let Some(fixture) = state.replacement.as_ref() else {
+        return sbe_response(build_cancel_open_orders_response(&[])).into_response();
+    };
+
+    let Some((id, symbol, wire_id, price, quantity)) = fixture.placed_order() else {
+        return sbe_response(build_cancel_open_orders_response(&[])).into_response();
+    };
+
+    let order = fixture.cancel(HashMap::from([
+        ("orderId".into(), id.to_string()),
+        ("symbol".into(), symbol.into()),
+    ]));
+
+    if !fixture.trade_quantities.contains_key(&id) {
+        return sbe_response(build_cancel_open_orders_response(&[(
+            id,
+            symbol,
+            "cancel-all",
+            wire_id,
+            price,
+            quantity,
+        )]))
+        .into_response();
+    }
+
+    let mut response = create_sbe_header(0, CANCEL_OPEN_ORDERS_TEMPLATE_ID).to_vec();
+    response.extend_from_slice(&create_group_header(0, 1));
+    response.extend_from_slice(&(order.len() as u16).to_le_bytes());
+    response.extend_from_slice(&order);
+    sbe_response(response).into_response()
+}
+
+async fn handle_replacement_trades(
+    State(state): State<CommandResponseState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let trade = state.replacement.as_ref().and_then(|fixture| {
+        let id = if let Some(id) = params.get("orderId") {
+            id.parse::<i64>().ok()?
+        } else {
+            fixture.snapshot_trade_time.map(|_| 12345)?
+        };
+
+        let trade = if let Some(order) = fixture.canceled_order(id) {
+            Some((
+                id,
+                order.3,
+                fixture.canceled_fills(id),
+                fixture.snapshot_trade_time.unwrap_or(1_734_300_000_000),
+            ))
+        } else {
+            let order = fixture.placed_order().filter(|order| order.0 == id)?;
+            let closed_at = fixture.successor_closed_at();
+            (closed_at.is_some() || fixture.trade_quantities.contains_key(&id)).then_some((
+                id,
+                order.3,
+                order.4,
+                closed_at.unwrap_or(1_734_300_000_000),
+            ))
+        };
+
+        let (id, price, quantity, time) = trade?;
+        let quantity = fixture
+            .trade_quantities
+            .get(&id)
+            .copied()
+            .unwrap_or(quantity);
+        (quantity > 0).then_some((id, price, quantity, time))
+    });
+
+    let Some((order_id, price, quantity, time)) = trade else {
+        return sbe_response(build_account_trade_response(&[], true)).into_response();
+    };
+
+    let trade_id = 98_765_432 + order_id - 12345;
+    let mut response = build_account_trade_response(&[(trade_id, time)], true);
+    let start = 14 + 3 + 8;
+    response[start..start + 8].copy_from_slice(&order_id.to_le_bytes());
+    let terms = start + 16;
+    response[terms..terms + 8].copy_from_slice(&price.to_le_bytes());
+    response[terms + 8..terms + 16].copy_from_slice(&quantity.to_le_bytes());
+    response[terms + 16..terms + 24].copy_from_slice(&(price * quantity).to_le_bytes());
+    response[terms + 24..terms + 32].copy_from_slice(&0_i64.to_le_bytes());
+    sbe_response(response).into_response()
 }
 
 async fn handle_cooldown(Query(query): Query<HashMap<String, String>>) -> Response {
@@ -1224,6 +1696,14 @@ async fn handle_order_submit(
         return unauthorized_response().into_response();
     }
 
+    if let Some(replacement) = &state.replacement {
+        state.request_count.fetch_add(1, Ordering::Relaxed);
+        return command_response(
+            state.responses.submit,
+            sbe_response(replacement.place(params)),
+        );
+    }
+
     let symbol = params
         .get("symbol")
         .cloned()
@@ -1232,6 +1712,7 @@ async fn handle_order_submit(
         .get("newClientOrderId")
         .cloned()
         .unwrap_or_else(|| "test-order".to_string());
+
     let success = if accepts_json(&headers) {
         json_response(&json!({
             "symbol": symbol,
@@ -1264,6 +1745,7 @@ async fn handle_order_submit(
         ))
         .into_response()
     };
+
     let response = command_response(state.responses.submit, success);
     state.request_count.fetch_add(1, Ordering::Relaxed);
     response
@@ -1276,6 +1758,17 @@ async fn handle_order_cancel(
 ) -> Response {
     if !has_auth_headers(&headers) {
         return unauthorized_response().into_response();
+    }
+
+    if let Some(replacement) = &state.replacement {
+        state.request_count.fetch_add(1, Ordering::Relaxed);
+        let response = replacement.cancel(params);
+
+        if let Some(release) = &replacement.release_cancel {
+            release.notified().await;
+        }
+
+        return command_response(state.responses.cancel, sbe_response(response));
     }
 
     state.request_count.fetch_add(1, Ordering::Relaxed);
@@ -1331,30 +1824,6 @@ fn build_cancel_replace_response(symbol: &str, client_order_id: &str) -> Vec<u8>
     response.extend_from_slice(&(replacement.len() as u32).to_le_bytes());
     response.extend_from_slice(&replacement);
     response
-}
-
-async fn handle_order_modify(
-    State(state): State<CommandResponseState>,
-    headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    if !has_auth_headers(&headers) {
-        return unauthorized_response().into_response();
-    }
-
-    state.request_count.fetch_add(1, Ordering::Relaxed);
-    let symbol = params
-        .get("symbol")
-        .cloned()
-        .unwrap_or_else(|| "BTCUSDT".to_string());
-    let client_order_id = params
-        .get("newClientOrderId")
-        .cloned()
-        .unwrap_or_else(|| "replace-order".to_string());
-    command_response(
-        state.responses.modify,
-        sbe_response(build_cancel_replace_response(&symbol, &client_order_id)),
-    )
 }
 
 async fn handle_oco_order_list_submit(
@@ -1580,6 +2049,10 @@ async fn handle_ws_setup_socket(mut socket: WebSocket, state: WsSetupState) {
                             Err(_) => break,
                         }
 
+                        if let Some(release) = &state.execution_reports_release {
+                            release.notified().await;
+                        }
+
                         let reports = state
                             .execution_reports
                             .iter()
@@ -1593,7 +2066,16 @@ async fn handle_ws_setup_socket(mut socket: WebSocket, state: WsSetupState) {
 
                         socket.send_all(&mut reports).await.unwrap();
                     }
-                    _ => {}
+                    _ => {
+                        send_ws_replacement_response(
+                            &mut socket,
+                            &state,
+                            method,
+                            request_id,
+                            &value,
+                        )
+                        .await;
+                    }
                 }
             }
             Message::Ping(payload) => {
@@ -1605,6 +2087,69 @@ async fn handle_ws_setup_socket(mut socket: WebSocket, state: WsSetupState) {
             _ => {}
         }
     }
+}
+
+async fn send_ws_replacement_response(
+    socket: &mut WebSocket,
+    state: &WsSetupState,
+    method: &str,
+    request_id: &str,
+    value: &serde_json::Value,
+) {
+    let Some(replacement) = state.replacement.as_ref() else {
+        return;
+    };
+
+    if !matches!(method, "order.cancel" | "order.place") {
+        return;
+    }
+
+    let mut params: HashMap<String, String> = value["params"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            (name.clone(), value)
+        })
+        .collect();
+
+    if method == "order.cancel"
+        && params
+            .get("newClientOrderId")
+            .is_none_or(|id| !id.starts_with("MR-"))
+        && let Some(report) = state.cancel_report_without_ack.as_ref()
+    {
+        params.insert("orderId".into(), report["i"].as_i64().unwrap().to_string());
+        params.insert(
+            "newClientOrderId".into(),
+            report["c"].as_str().unwrap().to_string(),
+        );
+        replacement.cancel(params);
+        let event = json!({"subscriptionId": 1, "event": report});
+        socket
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        return;
+    }
+
+    let response = if method == "order.cancel" {
+        replacement.cancel(params)
+    } else {
+        replacement.place(params)
+    };
+
+    let mut envelope = create_sbe_header(3, 50).to_vec();
+    envelope.push(0);
+    envelope.extend_from_slice(&200_u16.to_le_bytes());
+    envelope.extend_from_slice(&[0; 4]);
+    write_var_string(&mut envelope, request_id);
+    envelope.extend_from_slice(&(response.len() as u32).to_le_bytes());
+    envelope.extend(response);
+    socket.send(Message::Binary(envelope.into())).await.unwrap();
 }
 
 async fn send_ws_setup_result(
@@ -1703,18 +2248,13 @@ async fn start_exec_test_server_with_command_responses(
     responses: CommandResponses,
 ) -> (SocketAddr, Arc<AtomicUsize>) {
     let request_count = Arc::new(AtomicUsize::new(0));
-    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+
+    let addr = start_exec_command_server(CommandResponseState {
         responses,
         request_count: request_count.clone(),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service())
-            .await
-            .unwrap();
-    });
+        replacement: None,
+    })
+    .await;
 
     let health_url = format!("http://{addr}/api/v3/ping");
     let http_client = HttpClient::builder().build().unwrap();
@@ -1729,6 +2269,14 @@ async fn start_exec_test_server_with_command_responses(
     .await;
 
     (addr, request_count)
+}
+
+async fn start_exec_command_server(state: CommandResponseState) -> SocketAddr {
+    let router = create_exec_test_router_with_command_responses(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
 }
 
 async fn start_ws_setup_test_server(behavior: WsSetupBehavior) -> (SocketAddr, WsSetupState) {
@@ -5082,96 +5630,2739 @@ async fn test_cancel_order_generates_canceled_event() {
     .await;
 }
 
-#[rstest]
-#[tokio::test]
-async fn test_modify_order_generates_events() {
-    let addr = start_exec_test_server().await;
-    let base_url = format!("http://{addr}");
+#[derive(Clone, Copy, Debug)]
+enum SuccessorOutcome {
+    Open,
+    LaggingPredecessor,
+    Filled,
+    Expired,
+    Canceled,
+    Reported,
+    CancelAll,
+    WsStreamCancel,
+    WsStreamExpiry,
+    WsFinalTradeGap,
+    WsCancelNoTrades,
+}
 
-    let (mut client, mut rx, cache) = create_test_execution_client(base_url);
-    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+#[rstest]
+#[case::http_partial(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::ws_partial(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::http_zero(
+    false,
+    Some("0.00040"),
+    None,
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::ws_zero(
+    true,
+    Some("0.00040"),
+    None,
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::placement_rejected(false, None, None, CommandResponse::VenueReject {
+    code: -2010, msg: "Order would immediately match",
+}, false, (CommandResponse::Success, false, false), SuccessorOutcome::Open)]
+#[case::placement_response_lost(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::canceled_during_replace(
+    false,
+    None,
+    None,
+    CommandResponse::Success,
+    true,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::http_cancel_response_lost(
+    false,
+    None,
+    None,
+    CommandResponse::Success,
+    false,
+    (CommandResponse::MalformedSuccess, false, false),
+    SuccessorOutcome::Open
+)]
+#[case::http_list(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, true, false),
+    SuccessorOutcome::Open
+)]
+#[case::ws_list(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, true, false),
+    SuccessorOutcome::Open
+)]
+#[case::http_filled_during_cancel(
+    false,
+    None,
+    None,
+    CommandResponse::Success,
+    false,
+    (CommandResponse::VenueReject { code: -2011, msg: "Unknown order sent" }, false, true),
+    SuccessorOutcome::Open)]
+#[case::filled_after_lost_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Filled
+)]
+#[case::canceled_after_lost_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Canceled
+)]
+#[case::accepted_bulk_report_after_lost_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Reported
+)]
+#[case::cancel_all_after_lost_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::CancelAll
+)]
+#[case::unfilled_expiry_after_lost_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::MalformedSuccess,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Expired
+)]
+#[case::lagging_predecessor_trades(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::LaggingPredecessor
+)]
+#[case::filled_in_successful_placement_reply(
+    false,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::Filled
+)]
+#[case::private_cancel_before_successor_trades(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::WsStreamCancel
+)]
+#[case::bound_unfilled_successor_canceled_by_ack(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::WsCancelNoTrades
+)]
+#[case::private_expiry_before_successor_trades(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::WsStreamExpiry
+)]
+#[case::final_private_trade_preserved_during_history_gap(
+    true,
+    None,
+    Some("0.00060"),
+    CommandResponse::Success,
+    false,
+    (CommandResponse::Success, false, false),
+    SuccessorOutcome::WsFinalTradeGap
+)]
+#[tokio::test]
+async fn test_modify_order_places_confirmed_remainder(
+    #[case] use_ws: bool,
+    #[case] quantity: Option<&str>,
+    #[case] remainder: Option<&str>,
+    #[case] submit: CommandResponse,
+    #[case] cancel_during_replace: bool,
+    #[case] cancellation: (CommandResponse, bool, bool),
+    #[case] successor_outcome: SuccessorOutcome,
+) {
+    let (cancel_response, order_list, filled_during_cancel) = cancellation;
+    let successor_filled = matches!(successor_outcome, SuccessorOutcome::Filled);
+    let cancel_unbound = matches!(
+        successor_outcome,
+        SuccessorOutcome::Canceled | SuccessorOutcome::Reported | SuccessorOutcome::CancelAll
+    );
+    let account_id = AccountId::from("BINANCE-001");
+    let client_order_id = ClientOrderId::new("modify-test-001");
+    let venue_order_id = VenueOrderId::new("12345");
+    let wire_id = client_order_id.to_string();
+    let sibling = ClientOrderId::new("replace-list-sibling");
+    let sibling_id = VenueOrderId::from("12346");
+
+    let fixture = ReplacementFixture {
+        wire_id: wire_id.clone(),
+        successor_wire_id: None,
+        renamed_cancel: None,
+        list_sibling: order_list.then(|| sibling.to_string()),
+        filled: if filled_during_cancel {
+            100_000
+        } else {
+            40_000
+        },
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: cancel_during_replace.then(|| Arc::new(tokio::sync::Notify::new())),
+        successor_closed_at: successor_filled.then(|| Arc::new(AtomicI64::new(1_734_300_010_000))),
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::from([(
+            99_999,
+            match successor_outcome {
+                SuccessorOutcome::Open | SuccessorOutcome::LaggingPredecessor => 40_000,
+                SuccessorOutcome::Filled => 60_000,
+                SuccessorOutcome::Expired | SuccessorOutcome::WsCancelNoTrades => 0,
+                SuccessorOutcome::Canceled
+                | SuccessorOutcome::Reported
+                | SuccessorOutcome::CancelAll
+                | SuccessorOutcome::WsStreamCancel
+                | SuccessorOutcome::WsStreamExpiry
+                | SuccessorOutcome::WsFinalTradeGap => 10_000,
+            },
+        )]),
+    };
+
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    ws_state.replacement = use_ws.then(|| fixture.clone());
+    ws_state.cancel_report_without_ack = stream_successor_cancel(successor_outcome, &wire_id);
+    let ws_addr = start_ws_setup_server(ws_state).await;
+
+    let http = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses {
+            submit,
+            cancel: cancel_response,
+        },
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture.clone()),
+    });
+
+    let (http, hidden_lookup, successor_trade_requests) =
+        with_lagging_replacement_history(http, &fixture, successor_outcome);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, http).await.unwrap() });
+    let (mut client, mut rx, cache) = create_test_execution_client_with_transport(
+        format!("http://{http_addr}"),
+        use_ws,
+        Some(format!("ws://{ws_addr}/ws-api/v3")),
+    );
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(client_order_id)
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .quantity(Quantity::from("0.00100"))
+        .display_qty(Quantity::from("0.00045"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    if order_list {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(sibling)
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .quantity(Quantity::from("0.00100"))
+            .price(Price::from("51000.00"))
+            .build();
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, sibling_id);
+        order.apply(accepted).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+            .unwrap();
+    }
 
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
-    let client_order_id = ClientOrderId::new("modify-test-001");
-    let trader_id = TraderId::from("TESTER-001");
-    let strategy_id = StrategyId::from("TEST-STRATEGY");
+    let mut cmd = modify_order_command(client_order_id);
+    cmd.quantity = quantity.map(Quantity::from);
+    let command_id = cmd.command_id;
+    client.modify_order(cmd).unwrap();
 
-    let order = LimitOrder::new(
-        trader_id,
-        strategy_id,
-        instrument_id,
-        client_order_id,
-        OrderSide::Buy,
-        Quantity::from("0.001"),
-        Price::from("50000.00"),
-        TimeInForce::Gtc,
-        None,
-        true,
-        false,
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        nautilus_core::UUID4::new(),
-        UnixNanos::default(),
+    interrupt_replacement_during_cancel(&client, &fixture, client_order_id, venue_order_id).await;
+
+    if order_list {
+        assert_replacement_sibling_canceled(&mut rx, sibling, sibling_id).await;
+    }
+
+    let fill = recv_replacement_predecessor_fill(&mut rx, client_order_id, venue_order_id).await;
+
+    if filled_during_cancel {
+        assert_eq!(fill.last_qty, Quantity::from("0.00100"));
+        assert_no_event_matching(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+        let requests = fixture.requests.lock();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "cancel");
+        return;
+    }
+
+    assert_eq!(fill.last_qty, Quantity::from("0.00040"));
+
+    if cancel_unbound {
+        assert_cancel_recovers_unbound_replacement(
+            &client,
+            &fixture,
+            &mut rx,
+            client_order_id,
+            command_id,
+            &hidden_lookup,
+            &successor_trade_requests,
+            successor_outcome,
+        )
+        .await;
+        return;
+    }
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+    let requests = fixture.requests.lock().clone();
+    assert_eq!(requests[0].path, "cancel");
+    assert_eq!(requests[0].query["orderId"], "12345");
+    assert_eq!(requests[0].query["newClientOrderId"].len(), 35);
+
+    match (remainder, event) {
+        (Some(remainder), ExecutionEvent::Order(OrderEventAny::Updated(event))) => {
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].path, "place");
+            assert_eq!(
+                Quantity::from(requests[1].query["quantity"].as_str()),
+                Quantity::from(remainder)
+            );
+            assert_eq!(requests[1].query["newClientOrderId"], wire_id);
+            assert_eq!(requests[1].query["price"], "51000.00");
+            assert_eq!(requests[1].query["icebergQty"], "0.00045");
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(VenueOrderId::new("99999")));
+            assert_eq!(event.quantity, Quantity::from("0.00100"));
+            assert_eq!(event.price, Some(Price::from("51000.00")));
+            assert_eq!(event.causation_id, Some(command_id));
+
+            if assert_recovered_terminal_successor(
+                &mut rx,
+                client_order_id,
+                successor_outcome,
+                &successor_trade_requests,
+            )
+            .await
+            {
+                return;
+            }
+
+            assert_stale_modify_denied(&client, &mut rx, client_order_id, venue_order_id).await;
+            assert_eq!(fixture.requests.lock().len(), 2);
+
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Updated(event))
+                .unwrap();
+
+            match successor_outcome {
+                SuccessorOutcome::WsStreamCancel
+                | SuccessorOutcome::WsStreamExpiry
+                | SuccessorOutcome::WsFinalTradeGap
+                | SuccessorOutcome::WsCancelNoTrades => {
+                    assert_bound_ws_cancel(&client, &mut rx, client_order_id, successor_outcome)
+                        .await;
+                }
+                _ => {
+                    assert_repeated_spot_replacement(
+                        &client,
+                        &mut rx,
+                        client_order_id,
+                        &fixture.requests,
+                    )
+                    .await;
+                }
+            }
+        }
+        (None, ExecutionEvent::Order(OrderEventAny::Canceled(event))) => {
+            let expected_requests = if matches!(submit, CommandResponse::VenueReject { .. }) {
+                2
+            } else {
+                1
+            };
+
+            assert_eq!(requests.len(), expected_requests);
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(venue_order_id));
+        }
+        (remainder, event) => {
+            panic!("Unexpected modify event for remainder {remainder:?}: {event:?}")
+        }
+    }
+}
+
+fn stream_successor_cancel(outcome: SuccessorOutcome, wire_id: &str) -> Option<serde_json::Value> {
+    if !matches!(
+        outcome,
+        SuccessorOutcome::WsStreamCancel
+            | SuccessorOutcome::WsStreamExpiry
+            | SuccessorOutcome::WsFinalTradeGap
+    ) {
+        return None;
+    }
+
+    let mut report: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/spot/user_data_json/execution_report_canceled.json"
+    ))
+    .unwrap();
+    report["s"] = json!("BTCUSDT");
+    report["i"] = json!(99_999);
+    report["c"] = json!("successor-cancel-request");
+    report["C"] = json!(wire_id);
+    report["S"] = json!("BUY");
+    report["q"] = json!("0.00060");
+    report["p"] = json!("51000.00");
+    report["z"] = json!("0.00010");
+    report["Z"] = json!("5.10");
+    if matches!(outcome, SuccessorOutcome::WsStreamExpiry) {
+        report["x"] = json!("EXPIRED");
+        report["X"] = json!("EXPIRED");
+        report["c"] = json!(wire_id);
+    }
+
+    if matches!(outcome, SuccessorOutcome::WsFinalTradeGap) {
+        report["x"] = json!("TRADE");
+        report["X"] = json!("FILLED");
+        report["c"] = json!(wire_id);
+        report["z"] = json!("0.00060");
+        report["Z"] = json!("30.60");
+        report["l"] = json!("0.00010");
+        report["L"] = json!("51000.00");
+        report["t"] = json!(98_853_086);
+        report["n"] = json!("0.00001");
+        report["N"] = json!("BNB");
+        report["m"] = json!(false);
+    }
+
+    Some(report)
+}
+
+async fn assert_bound_ws_cancel(
+    client: &BinanceSpotExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    outcome: SuccessorOutcome,
+) {
+    let successor = VenueOrderId::from("99999");
+    let mut command = cancel_order_command(cid);
+    command.venue_order_id = Some(successor);
+    client.cancel_order(command).unwrap();
+
+    let event = recv_until(rx, |event| {
+        matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+    })
+    .await;
+
+    match (outcome, event) {
+        (
+            SuccessorOutcome::WsStreamCancel | SuccessorOutcome::WsStreamExpiry,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)),
+        ) => {
+            assert_eq!(report.client_order_id, Some(cid));
+            assert_eq!(report.venue_order_id, successor);
+
+            let expected = if matches!(outcome, SuccessorOutcome::WsStreamExpiry) {
+                OrderStatus::Expired
+            } else {
+                OrderStatus::Canceled
+            };
+
+            assert_eq!(report.order_status, expected);
+            assert_eq!(report.quantity, Quantity::from("0.00100"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00050"));
+
+            let [fill] = fills.as_slice() else {
+                panic!("Expected one successor trade: {fills:?}")
+            };
+
+            assert_eq!(fill.last_qty, Quantity::from("0.00010"));
+            assert_eq!(fill.venue_order_id, successor);
+            assert_eq!(fill.trade_id, TradeId::from("98853086"));
+        }
+        (
+            SuccessorOutcome::WsFinalTradeGap,
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)),
+        ) => {
+            assert_eq!(fill.client_order_id, Some(cid));
+            assert_eq!(fill.venue_order_id, successor);
+            assert_eq!(fill.trade_id, TradeId::from("98853086"));
+            assert_eq!(fill.last_qty, Quantity::from("0.00010"));
+            assert_eq!(fill.last_px, Price::from("51000.00"));
+            assert_eq!(fill.commission, Money::from("0.00001 BNB"));
+        }
+        (
+            SuccessorOutcome::WsCancelNoTrades,
+            ExecutionEvent::Report(ExecutionReport::Order(report)),
+        ) => {
+            assert_eq!(report.client_order_id, Some(cid));
+            assert_eq!(report.venue_order_id, successor);
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.quantity, Quantity::from("0.00100"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00040"));
+        }
+        (_, event) => panic!("Unexpected bound successor cancel outcome: {event:?}"),
+    }
+}
+
+fn with_lagging_replacement_history(
+    http: Router,
+    fixture: &ReplacementFixture,
+    outcome: SuccessorOutcome,
+) -> (Router, Arc<tokio::sync::Notify>, Arc<AtomicUsize>) {
+    let hidden_lookup = Arc::new(tokio::sync::Notify::new());
+    let trades = Arc::new(AtomicUsize::new(0));
+    if matches!(outcome, SuccessorOutcome::Open) {
+        return (http, hidden_lookup, trades);
+    }
+
+    let hidden = hidden_lookup.clone();
+    let trade_hits = trades.clone();
+    let venue = fixture.clone();
+    let lookup_hits = Arc::new(AtomicUsize::new(0));
+
+    let http = http.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let hidden = hidden.clone();
+            let trade_hits = trade_hits.clone();
+            let lookup_hits = lookup_hits.clone();
+            let venue = venue.clone();
+
+            async move {
+                let uri = request.uri();
+                let query = uri.query().unwrap_or_default();
+
+                if request.method() == axum::http::Method::GET
+                    && uri.path() == "/api/v3/order"
+                    && query.contains("origClientOrderId=")
+                    && let Some(order) = venue.placed_order()
+                {
+                    match outcome {
+                        SuccessorOutcome::Canceled
+                        | SuccessorOutcome::Reported
+                        | SuccessorOutcome::CancelAll
+                            if lookup_hits.fetch_add(1, Ordering::Relaxed) == 0 =>
+                        {
+                            hidden.notify_one();
+                            return no_such_order_response().into_response();
+                        }
+                        SuccessorOutcome::Expired => {
+                            let row = build_orders_response_with_execution(
+                                &[order],
+                                SbeOrderStatus::ExpiredInMatch as u8,
+                                0,
+                                1_734_300_010_000,
+                                0,
+                                0,
+                            );
+                            let mut response =
+                                create_sbe_header(ORDERS_GROUP_BLOCK_LENGTH, ORDER_TEMPLATE_ID)
+                                    .to_vec();
+                            response.extend_from_slice(&row[14..]);
+                            return sbe_response(response).into_response();
+                        }
+                        _ => {}
+                    }
+                }
+
+                let trade_order = if matches!(outcome, SuccessorOutcome::LaggingPredecessor) {
+                    "orderId=12345"
+                } else {
+                    "orderId=99999"
+                };
+
+                if uri.path() == "/api/v3/myTrades"
+                    && query.contains(trade_order)
+                    && trade_hits.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    return sbe_response(build_account_trade_response(&[], true)).into_response();
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    (http, hidden_lookup, trades)
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn assert_cancel_recovers_unbound_replacement(
+    client: &BinanceSpotExecutionClient,
+    fixture: &ReplacementFixture,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    command_id: nautilus_core::UUID4,
+    hidden_lookup: &tokio::sync::Notify,
+    trades: &AtomicUsize,
+    outcome: SuccessorOutcome,
+) {
+    tokio::time::timeout(Duration::from_secs(5), hidden_lookup.notified())
+        .await
+        .unwrap();
+    let cancel_all = matches!(outcome, SuccessorOutcome::CancelAll);
+    let accept_report = matches!(outcome, SuccessorOutcome::Reported);
+
+    if cancel_all {
+        client
+            .cancel_all_orders(CancelAllOrders::new(
+                test_trader_id(),
+                Some(*BINANCE_CLIENT_ID),
+                test_strategy_id(),
+                test_instrument_id(),
+                None,
+                nautilus_core::UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+    } else {
+        let query = GenerateOrderStatusReports::new(
+            nautilus_core::UUID4::new(),
+            UnixNanos::default(),
+            true,
+            Some(test_instrument_id()),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let task = client.generate_order_status_reports_task(&query).unwrap();
+        get_runtime().spawn(task.collection).await.unwrap();
+        assert!(rx.try_recv().is_err());
+
+        if accept_report {
+            let reports = (task.finish)().unwrap();
+
+            let [report] = reports.as_slice() else {
+                panic!("Expected one replacement status, received {reports:?}");
+            };
+
+            assert_eq!(report.client_order_id, Some(cid));
+            assert_eq!(report.venue_order_id, VenueOrderId::new("99999"));
+            assert_eq!(report.order_status, OrderStatus::Accepted);
+            assert_eq!(report.quantity, Quantity::from("0.00100"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00040"));
+        } else {
+            drop(task.finish);
+            assert!(rx.try_recv().is_err());
+            client.cancel_order(cancel_order_command(cid)).unwrap();
+        }
+    }
+
+    let event = if accept_report {
+        rx.try_recv().unwrap()
+    } else {
+        recv_until(rx, |event| {
+            matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+        })
+        .await
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Updated(event)) = event else {
+        panic!("Expected successor binding before cancellation, was {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, cid);
+    assert_eq!(event.venue_order_id, Some(VenueOrderId::new("99999")));
+    assert_eq!(event.quantity, Quantity::from("0.00100"));
+    assert_eq!(event.price, Some(Price::from("51000.00")));
+    assert_eq!(event.causation_id, Some(command_id));
+
+    if accept_report {
+        client.cancel_order(cancel_order_command(cid)).unwrap();
+    }
+
+    assert_recovered_successor_fills(rx, cid, OrderStatus::Canceled, "0.00010").await;
+    let requests = fixture.requests.lock().clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].path, "cancel");
+
+    if cancel_all || accept_report {
+        assert_eq!(requests[2].query["orderId"], "99999");
+        assert!(!requests[2].query.contains_key("origClientOrderId"));
+    } else {
+        assert_eq!(requests[2].query["origClientOrderId"], fixture.wire_id);
+    }
+
+    assert_eq!(trades.load(Ordering::Relaxed), 2);
+}
+
+async fn assert_recovered_terminal_successor(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    outcome: SuccessorOutcome,
+    trade_requests: &AtomicUsize,
+) -> bool {
+    match outcome {
+        SuccessorOutcome::Filled => {
+            assert_recovered_successor_fills(rx, cid, OrderStatus::Filled, "0.00060").await;
+            assert_eq!(trade_requests.load(Ordering::Relaxed), 2);
+            true
+        }
+        SuccessorOutcome::Expired => {
+            let event = recv_until(rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+            let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+                panic!("Expected a terminal successor report after the expiry: {event:?}");
+            };
+
+            assert_eq!(report.client_order_id, Some(cid));
+            assert_eq!(report.venue_order_id, VenueOrderId::from("99999"));
+            assert_eq!(report.order_status, OrderStatus::Expired);
+            assert_eq!(report.quantity, Quantity::from("0.00100"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00040"));
+            assert_eq!(trade_requests.load(Ordering::Relaxed), 0);
+            true
+        }
+        SuccessorOutcome::LaggingPredecessor => {
+            assert_eq!(trade_requests.load(Ordering::Relaxed), 2);
+            false
+        }
+        _ => false,
+    }
+}
+
+async fn interrupt_replacement_during_cancel(
+    client: &BinanceSpotExecutionClient,
+    fixture: &ReplacementFixture,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) {
+    if let Some(release) = &fixture.release_cancel {
+        wait_until_async(
+            || async { fixture.requests.lock().len() == 1 },
+            Duration::from_secs(5),
+        )
+        .await;
+        let query = GenerateOrderStatusReportBuilder::default()
+            .instrument_id(Some(test_instrument_id()))
+            .client_order_id(Some(client_order_id))
+            .venue_order_id(Some(venue_order_id))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            client.generate_order_status_report(&query).await.unwrap(),
+            None
+        );
+        client
+            .cancel_order(cancel_order_command(client_order_id))
+            .unwrap();
+        release.notify_one();
+    }
+}
+
+async fn recv_replacement_predecessor_fill(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> Box<FillReport> {
+    let first = recv_until(rx, |event| {
+        matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = first else {
+        panic!("Expected predecessor fill before the replacement outcome, received {first:?}");
+    };
+
+    assert_eq!(fill.client_order_id, Some(client_order_id));
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(fill.trade_id, TradeId::new("98765432"));
+
+    fill
+}
+
+async fn assert_repeated_spot_replacement(
+    client: &BinanceSpotExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    client_order_id: ClientOrderId,
+    requests: &CapturedQueries,
+) {
+    let mut second = modify_order_command(client_order_id);
+    second.venue_order_id = Some(VenueOrderId::new("99999"));
+    second.quantity = None;
+    second.price = Some(Price::from("52000.00"));
+    let command_id = second.command_id;
+    client.modify_order(second).unwrap();
+    let event = recv_until(rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Updated(event)) = event else {
+        panic!("Expected repeated replacement to update the order, was {event:?}");
+    };
+
+    {
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].path, "cancel");
+        assert_eq!(requests[2].query["orderId"], "99999");
+        assert_eq!(requests[3].path, "place");
+        assert_eq!(
+            Quantity::from(requests[3].query["quantity"].as_str()),
+            Quantity::from("0.00020")
+        );
+        assert_eq!(requests[3].query.get("icebergQty"), None);
+    }
+
+    assert_eq!(event.venue_order_id, Some(VenueOrderId::new("100000")));
+    assert_eq!(event.quantity, Quantity::from("0.00100"));
+    assert_eq!(event.price, Some(Price::from("52000.00")));
+    assert_eq!(event.causation_id, Some(command_id));
+
+    let mut cancel = cancel_order_command(client_order_id);
+    cancel.venue_order_id = Some(VenueOrderId::new("99999"));
+    client.cancel_order(cancel).unwrap();
+    let outcome = recv_until(rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = outcome else {
+        panic!("Expected canceled successor with trades, received {outcome:?}");
+    };
+
+    assert_eq!(report.venue_order_id, VenueOrderId::new("100000"));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, report.venue_order_id);
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[4].path, "cancel");
+    assert_eq!(requests[4].query["orderId"], "100000");
+    assert_eq!(requests[4].query.get("origClientOrderId"), None);
+}
+
+async fn assert_recovered_successor_fills(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    status: OrderStatus,
+    last_qty: &str,
+) {
+    let event = recv_until(rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected replacement execution data after recovering the placement: {event:?}");
+    };
+
+    let successor = VenueOrderId::new("99999");
+    assert_eq!(report.client_order_id, Some(cid));
+    assert_eq!(report.venue_order_id, successor);
+    assert_eq!(report.order_status, status);
+    assert_eq!(report.quantity, Quantity::from("0.00100"));
+    let expected_fill = Quantity::from("0.00040") + Quantity::from(last_qty);
+    assert_eq!(report.filled_qty, expected_fill);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, Some(cid));
+    assert_eq!(fills[0].venue_order_id, successor);
+    assert_eq!(fills[0].trade_id, TradeId::new("98853086"));
+    assert_eq!(fills[0].last_qty, Quantity::from(last_qty));
+    assert_eq!(fills[0].last_px, Price::from("51000.00"));
+}
+
+async fn assert_replacement_sibling_canceled(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    sibling: ClientOrderId,
+    sibling_id: VenueOrderId,
+) {
+    let event = recv_until(rx, |event| {
+        matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = event else {
+        panic!("Expected the list sibling to be canceled, received {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, sibling);
+    assert_eq!(event.venue_order_id, Some(sibling_id));
+}
+
+async fn assert_stale_modify_denied(
+    client: &BinanceSpotExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    predecessor: VenueOrderId,
+) {
+    let mut command = modify_order_command(cid);
+    command.venue_order_id = Some(predecessor);
+    let command_id = command.command_id;
+    client.modify_order(command).unwrap();
+
+    let event = recv_until(rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) = event else {
+        panic!("Expected stale modify denial before applying the successor update: {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, cid);
+    assert_eq!(event.venue_order_id, Some(predecessor));
+    assert_eq!(event.causation_id, Some(command_id));
+    assert_eq!(
+        event.reason.as_str(),
+        "modify-order-error: Cannot modify a superseded Binance Spot order"
+    );
+}
+
+fn hide_first_order_lookup(
+    router: Router,
+    query_key: Option<&'static str>,
+    hidden: Arc<tokio::sync::Notify>,
+) -> Router {
+    let first = Arc::new(AtomicBool::new(true));
+    router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let hidden = hidden.clone();
+            let first = first.clone();
+
+            async move {
+                let uri = request.uri();
+
+                if request.method() == axum::http::Method::GET
+                    && uri.path() == "/api/v3/order"
+                    && query_key
+                        .is_none_or(|key| uri.query().is_some_and(|query| query.contains(key)))
+                    && first.swap(false, Ordering::Relaxed)
+                {
+                    hidden.notify_one();
+                    return no_such_order_response().into_response();
+                }
+
+                next.run(request).await
+            }
+        },
+    ))
+}
+
+#[rstest]
+#[case::during_identity_lookup(true)]
+#[case::during_trade_lookup(false)]
+#[tokio::test]
+async fn test_timed_out_modify_stops_new_venue_commands(#[case] before_cancel: bool) {
+    let cid = ClientOrderId::new(if before_cancel {
+        "O-20260923-000138-V2-001-4194303"
+    } else {
+        "timed-out-modify"
+    });
+
+    let predecessor = VenueOrderId::new("12345");
+
+    let wire_id = if before_cancel {
+        encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID)
+    } else {
+        cid.to_string()
+    };
+
+    let fixture = ReplacementFixture {
+        wire_id: wire_id.clone(),
+        successor_wire_id: None,
+        renamed_cancel: None,
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::default(),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+
+    let lookup_started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lookup = lookup_started.clone();
+    let hold_open = release.clone();
+    let requests = fixture.requests.clone();
+    let started_modify = Arc::new(AtomicBool::new(false));
+    let hold_identity = started_modify.clone();
+    let resting_order = build_single_order_response_with_execution(
+        12_345,
+        "BTCUSDT",
+        &wire_id,
+        5_000_000_000_000,
+        100_000,
+        0,
+        SbeOrderStatus::New,
     );
 
-    let order_any = OrderAny::Limit(order);
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::default(),
+        replacement: Some(fixture),
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let lookup = lookup.clone();
+            let hold_open = hold_open.clone();
+            let hold_identity = hold_identity.clone();
+            let resting_order = resting_order.clone();
+
+            async move {
+                if before_cancel
+                    && request.uri().path() == "/api/v3/order"
+                    && request.method() == axum::http::Method::GET
+                {
+                    if hold_identity.load(Ordering::Relaxed) {
+                        lookup.notify_one();
+                        hold_open.notified().await;
+                    }
+
+                    return sbe_response(resting_order).into_response();
+                }
+
+                if !before_cancel && request.uri().path() == "/api/v3/myTrades" {
+                    lookup.notify_one();
+                    hold_open.notified().await;
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut client, mut rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
     cache
         .borrow_mut()
-        .add_order(order_any, None, None, false)
+        .add_instrument(InstrumentAny::CurrencyPair(currency_pair_btcusdt()))
+        .unwrap();
+    let order = add_limit_order_to_cache(&cache, cid);
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, predecessor);
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let command = modify_order_command(cid);
+    let mut pending = OrderPendingUpdateSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .client_order_id(cid)
+        .instrument_id(test_instrument_id())
+        .account_id(account_id)
+        .venue_order_id(predecessor)
+        .build();
+    pending.causation_id = Some(command.command_id);
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
         .unwrap();
 
-    let modify_cmd = ModifyOrder::new(
-        trader_id,
-        Some(*BINANCE_CLIENT_ID),
-        strategy_id,
-        instrument_id,
-        client_order_id,
-        Some(VenueOrderId::from("12345")),
-        Some(Quantity::from("0.002")),
-        Some(Price::from("51000.00")),
-        None,
-        nautilus_core::UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None, // correlation_id
-    );
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
-    client.modify_order(modify_cmd).unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut manager = ExecutionManager::new(
+        clock.clone(),
+        cache.clone(),
+        ExecutionManagerConfig {
+            trader_id: test_trader_id(),
+            inflight_threshold_ms: 0,
+            inflight_max_retries: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    manager.register_inflight(cid, command.command_id);
+    started_modify.store(true, Ordering::Relaxed);
+    client.modify_order(command).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), lookup_started.notified())
+        .await
+        .unwrap();
+
+    let timeout = manager.check_inflight_orders();
+
+    let [rejected @ OrderEventAny::ModifyRejected(rejection)] = timeout.events.as_slice() else {
+        panic!(
+            "Expected an inflight modify rejection, received {:?}",
+            timeout.events
+        );
+    };
+
+    assert_eq!(rejection.client_order_id, cid);
+    assert_eq!(rejection.reason, "INFLIGHT_TIMEOUT");
+    manager.observe_order_event(rejected);
+    engine.process(rejected);
+    assert_eq!(
+        cache.borrow().order(&cid).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    release.notify_one();
+
+    if before_cancel {
+        assert_no_event_matching(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+        })
+        .await;
+
+        assert!(requests.lock().is_empty());
+        return;
+    }
+
+    let fill = recv_replacement_predecessor_fill(&mut rx, cid, predecessor).await;
+    assert_eq!(fill.last_qty, Quantity::from("0.00040"));
+    let outcome = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = outcome else {
+        panic!("Expected predecessor cancellation, received {outcome:?}");
+    };
+
+    assert_eq!(canceled.venue_order_id, Some(predecessor));
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "cancel");
+    assert_eq!(requests[0].query["orderId"], "12345");
+}
+
+#[rstest]
+#[case::canceled(3, OrderStatus::Canceled)]
+#[case::open(1, OrderStatus::PartiallyFilled)]
+#[case::expired(6, OrderStatus::Expired)]
+#[tokio::test]
+async fn test_modify_order_recovers_predecessor_after_first_lookup(
+    #[case] venue_status: u8,
+    #[case] expected_status: OrderStatus,
+) {
+    let cid = ClientOrderId::from("late-modify-cancel");
+    let predecessor = VenueOrderId::from("12345");
+
+    let fixture = ReplacementFixture {
+        wire_id: cid.to_string(),
+        successor_wire_id: None,
+        renamed_cancel: None,
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+
+    let stale_lookup = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let status_override = (expected_status != OrderStatus::Canceled).then(|| {
+        let group = build_orders_response_with_execution(
+            &[(12345, "BTCUSDT", cid.as_str(), 5_000_000_000_000, 100_000)],
+            venue_status,
+            40_000,
+            1_734_300_000_000,
+            0,
+            0,
+        );
+        let mut response = create_sbe_header(ORDERS_GROUP_BLOCK_LENGTH, ORDER_TEMPLATE_ID).to_vec();
+        response.extend_from_slice(&group[14..]);
+        response
+    });
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses {
+            submit: CommandResponse::Success,
+            cancel: CommandResponse::MalformedSuccess,
+        },
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture.clone()),
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let status_override = status_override.clone();
+
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/v3/order"
+                    && let Some(response) = status_override
+                {
+                    return sbe_response(response).into_response();
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let router = hide_first_order_lookup(router, Some("orderId=12345"), stale_lookup.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut client, mut rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = add_limit_order_to_cache(&cache, cid);
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, predecessor);
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    client.modify_order(modify_order_command(cid)).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stale_lookup.notified())
+        .await
+        .unwrap();
+    let query = GenerateOrderStatusReportBuilder::default()
+        .instrument_id(Some(test_instrument_id()))
+        .client_order_id(Some(cid))
+        .venue_order_id(Some(predecessor))
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut check = tokio::time::interval(Duration::from_millis(100));
+
         loop {
-            if let Some(ExecutionEvent::Order(OrderEventAny::Updated(event))) = rx.recv().await {
-                break event;
+            tokio::select! {
+                _ = check.tick() => {
+                    let _ = client.generate_order_status_report(&query).await;
+                }
+                event = rx.recv() => {
+                    let event = event.expect("Execution event channel closed");
+                    if matches!(event, ExecutionEvent::Report(_)) {
+                        break event;
+                    }
+                }
             }
         }
     })
     .await
-    .expect("Replacement update missing");
-    assert_eq!(event.client_order_id, client_order_id);
-    assert_eq!(event.venue_order_id, Some(VenueOrderId::from("99998")));
-    assert_eq!(event.quantity, Quantity::from("0.1"));
-    assert_eq!(event.price, Some(Price::from("1000.00")));
-    assert_no_order_event_matching(&mut rx, |event| {
+    .expect("Timed out waiting for the recovered predecessor");
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(status, fills)) = event else {
+        panic!("Expected predecessor status and fills after the late REST lookup: {event:?}");
+    };
+
+    assert_eq!(status.client_order_id, Some(cid));
+    assert_eq!(status.venue_order_id, predecessor);
+    assert_eq!(status.order_status, expected_status);
+    assert_eq!(status.filled_qty, Quantity::from("0.00040"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, predecessor);
+    assert_eq!(fills[0].last_qty, Quantity::from("0.00040"));
+    let requests = fixture.requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "cancel");
+}
+
+#[rstest]
+#[case::open_order_check(false)]
+#[case::startup(true)]
+#[tokio::test]
+async fn test_replacement_books_predecessor_fill_once(#[case] startup: bool) {
+    let cid = ClientOrderId::new("spot-replace-missed-fill");
+    let old_id = VenueOrderId::new("12345");
+    let new_id = VenueOrderId::new("99999");
+    let trade_id = TradeId::new("98765432");
+    let filled_qty = Quantity::from("0.00040");
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+    let instrument_id = instrument.id();
+
+    let fixture = ReplacementFixture {
+        wire_id: encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID),
+        successor_wire_id: None,
+        renamed_cancel: None,
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: startup.then(|| {
+            nautilus_core::time::get_atomic_clock_realtime()
+                .get_time_ns()
+                .as_micros() as i64
+        }),
+        trade_quantities: HashMap::new(),
+    };
+
+    let addr = start_exec_command_server(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture),
+    })
+    .await;
+
+    let (mut client, mut rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .client_order_id(cid)
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.00100"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, old_id);
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+            .unwrap();
+        cache.update_order(&accepted).unwrap();
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let mut modify = modify_order_command(cid);
+    modify.quantity = None;
+    client.modify_order(modify).unwrap();
+
+    let first = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+    })
+    .await;
+
+    let ExecutionEvent::Report(report @ ExecutionReport::Fill(_)) = first else {
+        panic!("Expected signed fill before the replacement binding, received {first:?}");
+    };
+
+    let binding = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(binding @ OrderEventAny::Updated(_)) = binding else {
+        panic!("Expected replacement binding, received {binding:?}");
+    };
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let config = ExecutionManagerConfig {
+        trader_id: test_trader_id(),
+        open_check_open_only: true,
+        open_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+
+    let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config).unwrap();
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    engine.reconcile_execution_report(&report);
+    engine.process(&binding);
+
+    let position_id = {
+        let cache = cache.borrow();
+        let order = cache.order(&cid).unwrap();
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        let position_id = order.position_id().unwrap();
+        assert_eq!(cache.position(&position_id).unwrap().quantity, filled_qty);
+        position_id
+    };
+
+    if startup {
+        let status = engine
+            .get_client(&BINANCE_CLIENT_ID)
+            .unwrap()
+            .generate_mass_status(Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.lookback_start().is_some());
+        assert!(status.reports_complete());
+        assert_eq!(status.fill_reports()[&old_id][0].trade_id, trade_id);
+        let mass_engine = RefCell::new(engine);
+        let result = manager.reconcile_execution_mass_status(&status, &mass_engine);
+        assert!(result.unresolved_positions.is_empty());
+        engine = mass_engine.into_inner();
+    }
+
+    let repeat = manager
+        .check_open_orders(&[engine.get_client(&BINANCE_CLIENT_ID).unwrap()])
+        .await;
+    assert!(
+        repeat.is_empty(),
+        "Unexpected events on repeat check: {repeat:?}"
+    );
+
+    let cache = cache.borrow();
+    let order = cache.order(&cid).unwrap();
+    assert_eq!(order.venue_order_id(), Some(new_id));
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(order.trade_ids(), vec![&trade_id]);
+    let positions = cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].id, position_id);
+    assert_eq!(positions[0].quantity, filled_qty);
+    assert_eq!(positions[0].trade_ids, [trade_id].into_iter().collect());
+}
+
+#[rstest]
+#[case::visible_at_later_query(true, false, false, false, false, false)]
+#[case::discarded_order_report(true, false, false, false, true, false)]
+#[case::native_successor(true, false, false, false, true, true)]
+#[case::visible_without_pending_event(false, true, false, false, false, false)]
+#[case::mismatched_wire_id(false, true, true, false, false, false)]
+#[case::visible_after_new_event(false, true, false, true, false, false)]
+#[tokio::test]
+async fn test_connect_restores_confirmed_spot_replacement(
+    #[case] pending_retained: bool,
+    #[case] visible_at_startup: bool,
+    #[case] mismatched_wire_id: bool,
+    #[case] new_event: bool,
+    #[case] discard_report: bool,
+    #[case] native_successor: bool,
+) {
+    let cid = ClientOrderId::new("retained-spot-modify");
+    let old_id = VenueOrderId::new("12345");
+    let new_id = VenueOrderId::new("99999");
+    let account_id = AccountId::from("BINANCE-001");
+    let command = modify_order_command(cid);
+    let fixture = ReplacementFixture {
+        wire_id: if native_successor {
+            cid.to_string()
+        } else {
+            encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID)
+        },
+        successor_wire_id: mismatched_wire_id.then(|| cid.to_string()),
+        renamed_cancel: None,
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+
+    let predecessor_identity = format!("{old_id}:{cid}");
+    let hash = digest(&SHA256, predecessor_identity.as_bytes());
+    let cancel_id = URL_SAFE_NO_PAD.encode(&hash.as_ref()[..24]);
+    fixture.cancel(HashMap::from([
+        ("orderId".into(), old_id.to_string()),
+        ("symbol".into(), "BTCUSDT".into()),
+        ("newClientOrderId".into(), format!("MR-{cancel_id}")),
+    ]));
+
+    let place = || {
+        fixture.place(HashMap::from([
+            ("symbol".into(), "BTCUSDT".into()),
+            ("newClientOrderId".into(), fixture.wire_id.clone()),
+            ("quantity".into(), "0.00060".into()),
+            ("price".into(), "51000.00".into()),
+        ]))
+    };
+
+    if visible_at_startup {
+        place();
+    }
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture.clone()),
+    });
+
+    let hide_predecessor = Arc::new(AtomicBool::new(false));
+
+    let router = if new_event {
+        hide_first_order_lookup(router, Some("origClientOrderId="), Arc::default())
+    } else if discard_report {
+        let hidden = hide_predecessor.clone();
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let hidden = hidden.clone();
+
+                async move {
+                    let uri = request.uri();
+
+                    if hidden.load(Ordering::Relaxed)
+                        && uri.path() == "/api/v3/order"
+                        && uri
+                            .query()
+                            .is_some_and(|query| query.contains("orderId=12345"))
+                    {
+                        return no_such_order_response().into_response();
+                    }
+
+                    next.run(request).await
+                }
+            },
+        ))
+    } else {
+        router
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let ws_addr = start_replacement_recovery_ws(
+        &fixture.wire_id,
+        new_event,
+        !visible_at_startup && !discard_report,
+    )
+    .await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_ws_trading(
+        format!("http://{addr}"),
+        format!("ws://{ws_addr}/ws-api/v3"),
+    );
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(cid)
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .quantity(Quantity::from("0.00100"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, old_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    let mut pending = OrderPendingUpdateSpec::builder()
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(cid)
+        .account_id(account_id)
+        .venue_order_id(old_id)
+        .build();
+    pending.causation_id = Some(command.command_id);
+
+    if pending_retained {
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(pending))
+            .unwrap();
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    if new_event {
+        assert_new_event_recovers_spot_replacement(&mut rx, cid, old_id, new_id).await;
+        return;
+    }
+
+    let query = GenerateOrderStatusReportBuilder::default()
+        .instrument_id(Some(test_instrument_id()))
+        .client_order_id(Some(cid))
+        .venue_order_id(Some(old_id))
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    let successor = GenerateOrderStatusReportBuilder::default()
+        .instrument_id(Some(test_instrument_id()))
+        .client_order_id(Some(cid))
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    assert!(client.requires_authoritative_fills());
+
+    if mismatched_wire_id {
+        let error = client
+            .generate_order_status_report(&successor)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Unconfirmed Binance Spot replacement successor for {cid}")
+        );
+        let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
+        assert!(mass_status.order_reports().is_empty());
+        assert!(matches!(rx.try_recv().unwrap(), ExecutionEvent::Account(_)));
+        assert!(rx.try_recv().is_err());
+        return;
+    }
+
+    if !pending_retained || !visible_at_startup {
+        let status = client.generate_mass_status(None).await.unwrap().unwrap();
+        assert!(status.order_reports().is_empty());
+
+        if !visible_at_startup {
+            assert!(!status.reports_complete());
+        }
+    }
+
+    let old_status = client.generate_order_status_report(&query).await;
+    match (visible_at_startup, old_status) {
+        (true, Ok(status)) => assert_eq!(status, None),
+        (false, Err(e)) => assert_eq!(
+            e.to_string(),
+            format!("Binance Spot replacement history remains unresolved for {cid}"),
+        ),
+        (_, result) => panic!("Unexpected status for the predecessor: {result:?}"),
+    }
+
+    let skipped_lookup = if discard_report {
+        hide_predecessor.store(true, Ordering::Relaxed);
+        let task = client
+            .generate_order_status_report_task(&successor)
+            .unwrap();
+
+        get_runtime().spawn(task.collection).await.unwrap();
+        hide_predecessor.store(false, Ordering::Relaxed);
+        Some(task.finish)
+    } else {
+        None
+    };
+
+    if !visible_at_startup {
+        if !discard_report {
+            wait_for_stream_barrier(&mut rx).await;
+        }
+
+        client.modify_order(command).unwrap();
+        let denied = recv_until(&mut rx, |e| matches!(e, ExecutionEvent::Order(_))).await;
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = denied else {
+            panic!("Expected modification to be denied during recovery, was {denied:?}");
+        };
+
+        assert_eq!(denied.client_order_id, cid);
+        assert_eq!(fixture.requests.lock().len(), 1);
+        place();
+    }
+
+    if discard_report {
+        let task = client
+            .generate_order_status_report_task(&successor)
+            .unwrap();
+
+        get_runtime().spawn(task.collection).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(task.finish);
+        assert!(rx.try_recv().is_err());
+    }
+
+    let task = client
+        .generate_order_status_report_task(&successor)
+        .unwrap();
+    let report = run_report_task(task).await.unwrap().unwrap();
+
+    if let Some(finish) = skipped_lookup {
+        assert_eq!(
+            finish().unwrap_err().to_string(),
+            "Binance Spot order status was not queried during replacement recovery",
+        );
+    }
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Updated(event)) = event else {
+        panic!("Expected a replacement update, received {event:?}");
+    };
+
+    assert_eq!(event.venue_order_id, Some(new_id));
+    assert_eq!(event.quantity, Quantity::from("0.00100"));
+    assert_eq!(event.price, Some(Price::from("51000.00")));
+    assert!(event.reconciliation);
+    assert_eq!(event.causation_id, None);
+    assert_eq!(report.client_order_id, Some(cid));
+    assert_eq!(report.venue_order_id, new_id);
+    assert_eq!(report.quantity, Quantity::from("0.00100"));
+    assert_eq!(report.filled_qty, Quantity::from("0.00040"));
+    assert_eq!(report.avg_px, Some(Decimal::from(50_000)));
+
+    let bundle = recv_until(&mut rx, |event| {
         matches!(
             event,
-            OrderEventAny::Updated(_)
-                | OrderEventAny::Canceled(_)
-                | OrderEventAny::ModifyRejected(_)
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(..))
         )
     })
     .await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(recovered, fills)) = bundle else {
+        panic!("Expected recovered replacement trades, received {bundle:?}");
+    };
+
+    assert_eq!(recovered.venue_order_id, new_id);
+    assert_eq!(recovered.filled_qty, Quantity::from("0.00040"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, old_id);
+    assert_eq!(fills[0].last_qty, Quantity::from("0.00040"));
+
+    if !pending_retained {
+        let queued = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Report(ExecutionReport::Order(snapshot)) = queued else {
+            panic!("Expected the deferred snapshot status, received {queued:?}");
+        };
+
+        assert_eq!(snapshot.venue_order_id, new_id);
+        assert_eq!(snapshot.quantity, Quantity::from("0.00100"));
+        assert_eq!(snapshot.filled_qty, Quantity::from("0.00040"));
+    }
+
+    assert!(rx.try_recv().is_err());
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache
+            .add_instrument(InstrumentAny::CurrencyPair(currency_pair_btcusdt()))
+            .unwrap();
+        cache.update_order(&OrderEventAny::Updated(event)).unwrap();
+    }
+
+    client.disconnect().await.unwrap();
+    let (_, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine.borrow_mut().reconcile_order_status_report(&report);
+    assert_eq!(
+        cache.borrow().order(&cid).unwrap().filled_qty(),
+        Quantity::zero(5)
+    );
+
+    let trade_id = TradeId::new("98765432");
+
+    engine
+        .borrow_mut()
+        .reconcile_order_with_fills(&recovered, &fills);
+    engine
+        .borrow_mut()
+        .reconcile_order_with_fills(&recovered, &fills);
+    let cache = cache.borrow();
+    let order = cache.order(&cid).unwrap();
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(order.venue_order_id(), Some(new_id));
+    assert_eq!(order.filled_qty(), Quantity::from("0.00040"));
+    assert_eq!(order.trade_ids(), vec![&trade_id]);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from("0.00040"));
+}
+
+async fn start_replacement_recovery_ws(
+    wire_id: &str,
+    new_event: bool,
+    send_trade: bool,
+) -> SocketAddr {
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+
+    if new_event {
+        let mut report: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/user_data_json/execution_report_new.json"
+        ))
+        .unwrap();
+        report["s"] = json!("BTCUSDT");
+        report["c"] = json!(wire_id);
+        report["i"] = json!(99_999);
+        report["q"] = json!("0.00060");
+        report["p"] = json!("51000.00");
+        ws_state.execution_reports.push(report);
+    } else if send_trade {
+        let mut trade: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/user_data_json/execution_report_trade.json"
+        ))
+        .unwrap();
+        trade["s"] = json!("BTCUSDT");
+        trade["c"] = json!(wire_id);
+        trade["i"] = json!(99_999);
+        trade["q"] = json!("0.00060");
+        trade["p"] = json!("51000.00");
+        trade["l"] = json!("0.00060");
+        trade["z"] = json!("0.00060");
+        trade["L"] = json!("51000.00");
+        ws_state.execution_reports.push(trade);
+        ws_state.push_stream_barrier();
+    }
+
+    start_ws_setup_server(ws_state).await
+}
+
+async fn assert_new_event_recovers_spot_replacement(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cid: ClientOrderId,
+    predecessor: VenueOrderId,
+    successor: VenueOrderId,
+) {
+    let updated = recv_until(rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+    assert!(matches!(
+        updated,
+        ExecutionEvent::Order(OrderEventAny::Updated(event))
+            if event.client_order_id == cid
+                && event.venue_order_id == Some(successor)
+                && event.quantity == Quantity::from("0.00100")
+    ));
+    let recovered = recv_until(rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(status, fills)) = recovered else {
+        panic!("Expected recovered status and fills after the NEW event: {recovered:?}");
+    };
+
+    assert_eq!(status.venue_order_id, successor);
+    assert_eq!(status.filled_qty, Quantity::from("0.00040"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, predecessor);
+    assert_eq!(fills[0].last_qty, Quantity::from("0.00040"));
+}
+
+#[derive(Clone, Copy)]
+enum HeldSpotResolution {
+    MassStatus,
+    QueryOrder,
+    QueryOrderRestored,
+    QueryOrderWithNewerHistory,
+    LaggingPredecessor,
+    HttpCancel,
+    WsCancel,
+    WsCancelWithoutAck,
+    WsPredecessorCancel,
+    HttpCancelAll,
+}
+
+struct ReplacementQueryGate {
+    path: &'static str,
+    armed: AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+async fn start_replacement_lookup_server(
+    fixture: ReplacementFixture,
+    trade_queries: tokio::sync::mpsc::UnboundedSender<VenueOrderId>,
+    query_gate: Option<Arc<ReplacementQueryGate>>,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<tokio::sync::Notify>,
+) {
+    let successor_visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hidden_lookup = Arc::new(tokio::sync::Notify::new());
+    let visibility = successor_visible.clone();
+    let lookup = hidden_lookup.clone();
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture),
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let visibility = visibility.clone();
+            let lookup = lookup.clone();
+            let trade_queries = trade_queries.clone();
+            let query_gate = query_gate.clone();
+
+            async move {
+                let uri = request.uri();
+                let by_client_id = request.method() == axum::http::Method::GET
+                    && uri.path() == "/api/v3/order"
+                    && uri
+                        .query()
+                        .is_some_and(|query| query.contains("origClientOrderId="));
+
+                if uri.path() == "/api/v3/myTrades"
+                    && let Some(id) = uri.query().and_then(|query| {
+                        query
+                            .split('&')
+                            .find_map(|field| field.strip_prefix("orderId="))
+                    })
+                {
+                    let _ = trade_queries.send(VenueOrderId::new(id));
+                }
+
+                if by_client_id && !visibility.load(Ordering::Relaxed) {
+                    lookup.notify_one();
+                    return no_such_order_response().into_response();
+                }
+
+                if let Some(gate) = query_gate
+                    && (gate.path == "/api/v3/order" && by_client_id
+                        || gate.path == "/api/v3/myTrades" && uri.path() == gate.path)
+                    && gate.armed.swap(false, Ordering::Relaxed)
+                {
+                    gate.reached.notify_one();
+                    gate.release.notified().await;
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, successor_visible, hidden_lookup)
+}
+
+#[rstest]
+#[case::mass_status(HeldSpotResolution::MassStatus)]
+#[case::query_order(HeldSpotResolution::QueryOrder)]
+#[case::query_order_restored(HeldSpotResolution::QueryOrderRestored)]
+#[case::query_order_with_newer_history(HeldSpotResolution::QueryOrderWithNewerHistory)]
+#[case::lagging_predecessor(HeldSpotResolution::LaggingPredecessor)]
+#[case::http_cancel(HeldSpotResolution::HttpCancel)]
+#[case::ws_cancel(HeldSpotResolution::WsCancel)]
+#[case::ws_cancel_without_ack(HeldSpotResolution::WsCancelWithoutAck)]
+#[case::ws_predecessor_cancel(HeldSpotResolution::WsPredecessorCancel)]
+#[case::http_cancel_all(HeldSpotResolution::HttpCancelAll)]
+#[tokio::test]
+async fn test_reconcile_held_spot_replacement_chain(#[case] resolution: HeldSpotResolution) {
+    let use_ws = matches!(
+        resolution,
+        HeldSpotResolution::WsCancel
+            | HeldSpotResolution::WsCancelWithoutAck
+            | HeldSpotResolution::WsPredecessorCancel
+    );
+    let cancel = matches!(
+        resolution,
+        HeldSpotResolution::HttpCancel
+            | HeldSpotResolution::WsCancel
+            | HeldSpotResolution::WsCancelWithoutAck
+            | HeldSpotResolution::HttpCancelAll
+    );
+    let lagging_predecessor = matches!(resolution, HeldSpotResolution::LaggingPredecessor);
+    let cid = ClientOrderId::new("held-spot-replace");
+    let old_id = VenueOrderId::new("12345");
+    let new_id = VenueOrderId::new("100000");
+
+    let query_gate = match resolution {
+        HeldSpotResolution::QueryOrderRestored => Some("/api/v3/order"),
+        HeldSpotResolution::QueryOrderWithNewerHistory => Some("/api/v3/myTrades"),
+        _ => None,
+    }
+    .map(|path| {
+        Arc::new(ReplacementQueryGate {
+            path,
+            armed: AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    });
+
+    let successor_closed_at = query_gate.as_ref().map(|_| Arc::new(AtomicI64::new(0)));
+
+    let fixture = ReplacementFixture {
+        wire_id: encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID),
+        successor_wire_id: None,
+        renamed_cancel: matches!(
+            resolution,
+            HeldSpotResolution::HttpCancel | HeldSpotResolution::WsCancel
+        )
+        .then_some((100_000, "venue-renamed-canceled-successor")),
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: successor_closed_at.clone(),
+        first_history_order_id: 0,
+        snapshot_trade_time: matches!(resolution, HeldSpotResolution::MassStatus)
+            .then_some(1_734_300_000_000),
+        trade_quantities: if lagging_predecessor {
+            HashMap::from([(12_345, 0), (100_000, 50_000)])
+        } else {
+            HashMap::new()
+        },
+    };
+
+    let cancel_leg = |id: &str| {
+        fixture.cancel(HashMap::from([
+            ("orderId".into(), id.into()),
+            ("symbol".into(), "BTCUSDT".into()),
+        ]))
+    };
+
+    let place = |quantity: &str| {
+        fixture.place(HashMap::from([
+            ("symbol".into(), "BTCUSDT".into()),
+            ("newClientOrderId".into(), fixture.wire_id.clone()),
+            ("quantity".into(), quantity.into()),
+            ("price".into(), "51000.00".into()),
+        ]))
+    };
+
+    cancel_leg(old_id.as_str());
+
+    let (trade_queries, mut trade_requests) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, successor_visible, hidden_lookup) =
+        start_replacement_lookup_server(fixture.clone(), trade_queries, query_gate.clone()).await;
+
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    ws_state.replacement = use_ws.then(|| fixture.clone());
+
+    ws_state.cancel_report_without_ack =
+        held_replacement_cancel_report(resolution, &fixture.wire_id);
+
+    let ws_addr = start_ws_setup_server(ws_state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_transport(
+        format!("http://{addr}"),
+        use_ws,
+        Some(format!("ws://{ws_addr}/ws-api/v3")),
+    );
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(cid)
+        .quantity(Quantity::from("0.00100"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, old_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(currency_pair_btcusdt()))
+        .unwrap();
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    place("0.00060");
+    cancel_leg("99999");
+    place("0.00050");
+
+    let predecessor_cancel = matches!(resolution, HeldSpotResolution::WsPredecessorCancel);
+    successor_visible.store(
+        !predecessor_cancel && !matches!(resolution, HeldSpotResolution::WsCancelWithoutAck),
+        Ordering::Relaxed,
+    );
+
+    match resolution {
+        HeldSpotResolution::QueryOrder
+        | HeldSpotResolution::QueryOrderRestored
+        | HeldSpotResolution::QueryOrderWithNewerHistory => {
+            let earlier = if let Some(gate) = &query_gate {
+                let query = GenerateOrderStatusReportBuilder::default()
+                    .instrument_id(Some(test_instrument_id()))
+                    .client_order_id(Some(cid))
+                    .venue_order_id(Some(old_id))
+                    .ts_init(UnixNanos::default())
+                    .build()
+                    .unwrap();
+                let task = client.generate_order_status_report_task(&query).unwrap();
+                get_runtime().spawn(task.collection).await.unwrap();
+                successor_closed_at
+                    .as_ref()
+                    .unwrap()
+                    .store(1_734_300_010_000, Ordering::Relaxed);
+                gate.armed.store(true, Ordering::Relaxed);
+                Some((task.finish, gate))
+            } else {
+                None
+            };
+
+            client
+                .query_order(QueryOrder::new(
+                    test_trader_id(),
+                    Some(*BINANCE_CLIENT_ID),
+                    test_strategy_id(),
+                    test_instrument_id(),
+                    cid,
+                    Some(old_id),
+                    nautilus_core::UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+
+            if let Some((finish, gate)) = earlier {
+                tokio::time::timeout(Duration::from_secs(3), gate.reached.notified())
+                    .await
+                    .unwrap();
+                let earlier = finish().unwrap().unwrap();
+                assert_eq!(earlier.venue_order_id, new_id);
+                assert_eq!(earlier.order_status, OrderStatus::Accepted);
+                assert_eq!(earlier.filled_qty, Quantity::from("0.00050"));
+                gate.release.notify_one();
+            }
+        }
+        HeldSpotResolution::HttpCancelAll => {
+            client
+                .cancel_all_orders(CancelAllOrders::new(
+                    test_trader_id(),
+                    Some(*BINANCE_CLIENT_ID),
+                    test_strategy_id(),
+                    test_instrument_id(),
+                    None,
+                    nautilus_core::UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        HeldSpotResolution::MassStatus | HeldSpotResolution::LaggingPredecessor => {
+            let snapshot = client.generate_mass_status(None).await.unwrap().unwrap();
+            assert!(snapshot.order_reports().is_empty());
+            assert!(snapshot.fill_reports().is_empty());
+            assert_eq!(snapshot.reports_complete(), !lagging_predecessor);
+
+            if lagging_predecessor {
+                assert!(matches!(rx.try_recv().unwrap(), ExecutionEvent::Account(_)));
+                assert!(rx.try_recv().is_err());
+                return;
+            }
+        }
+        _ => {
+            client.cancel_order(cancel_order_command(cid)).unwrap();
+        }
+    }
+
+    if predecessor_cancel {
+        tokio::time::timeout(Duration::from_secs(3), hidden_lookup.notified())
+            .await
+            .unwrap();
+        let query = GenerateOrderStatusReportBuilder::default()
+            .instrument_id(Some(test_instrument_id()))
+            .client_order_id(Some(cid))
+            .venue_order_id(Some(old_id))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        assert!(client.generate_order_status_report(&query).await.is_err());
+        successor_visible.store(true, Ordering::Relaxed);
+        let report = client
+            .generate_order_status_report(&query)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.venue_order_id, new_id);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+    }
+
+    for venue_order_id in [VenueOrderId::new("99999"), new_id] {
+        let event = recv_until(&mut rx, |event| {
+            !matches!(event, ExecutionEvent::Account(_))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = event else {
+            panic!("Expected replacement binding, received {event:?}");
+        };
+
+        assert_eq!(updated.venue_order_id, Some(venue_order_id));
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Updated(updated))
+            .unwrap();
+    }
+
+    let event = recv_until(&mut rx, |event| {
+        !matches!(event, ExecutionEvent::Account(_))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected reconciled replacement with venue trades, received {event:?}");
+    };
+
+    let filled_qty = Quantity::from(if cancel { "0.00060" } else { "0.00050" });
+    assert_eq!(report.venue_order_id, new_id);
+    assert_eq!(report.filled_qty, filled_qty);
+    let expected_ids = [old_id, VenueOrderId::new("99999"), new_id];
+    assert_eq!(
+        fills
+            .iter()
+            .map(|fill| fill.venue_order_id)
+            .collect::<Vec<_>>(),
+        expected_ids[..if cancel { 3 } else { 2 }]
+    );
+
+    if matches!(resolution, HeldSpotResolution::QueryOrder) {
+        for id in expected_ids {
+            assert_eq!(trade_requests.try_recv().unwrap(), id);
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), trade_requests.recv())
+                .await
+                .is_err(),
+            "QueryOrder requested trades again after sending the recovery bundle"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    if cancel {
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(
+            fixture.requests.lock().last().unwrap().query["orderId"],
+            new_id.as_str()
+        );
+    }
+
+    let newer = if query_gate.is_some() {
+        let event = recv_until(&mut rx, |event| {
+            !matches!(event, ExecutionEvent::Account(_))
+        })
+        .await;
+
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(status, trades)) = event else {
+            panic!("Expected the newer queried status and trades, received {event:?}");
+        };
+
+        assert_eq!(status.client_order_id, Some(cid));
+        assert_eq!(status.venue_order_id, new_id);
+        assert_eq!(status.order_status, OrderStatus::Filled);
+        assert_eq!(status.quantity, Quantity::from("0.00100"));
+        assert_eq!(status.filled_qty, Quantity::from("0.00100"));
+        assert_eq!(
+            trades
+                .iter()
+                .map(|fill| (fill.venue_order_id, fill.last_qty))
+                .collect::<Vec<_>>(),
+            expected_ids
+                .into_iter()
+                .zip(["0.00040", "0.00010", "0.00050"].map(Quantity::from))
+                .collect::<Vec<_>>()
+        );
+        assert!(rx.try_recv().is_err());
+        Some((status, trades))
+    } else {
+        None
+    };
+
+    client.disconnect().await.unwrap();
+    let (_, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .reconcile_order_with_fills(&report, &fills);
+
+    let (filled_qty, expected_status) = if let Some((status, trades)) = newer {
+        engine
+            .borrow_mut()
+            .reconcile_order_with_fills(&status, &trades);
+        (status.filled_qty, OrderStatus::Filled)
+    } else if cancel {
+        (filled_qty, OrderStatus::Canceled)
+    } else {
+        (filled_qty, OrderStatus::PartiallyFilled)
+    };
+
+    let cache = cache.borrow();
+    let order = cache.order(&cid).unwrap();
+    assert_eq!(order.venue_order_id(), Some(new_id));
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(order.status(), expected_status);
+    let positions = cache.positions_open(
+        None,
+        Some(&test_instrument_id()),
+        None,
+        Some(&account_id),
+        None,
+    );
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, filled_qty);
+}
+
+fn held_replacement_cancel_report(
+    resolution: HeldSpotResolution,
+    wire_id: &str,
+) -> Option<serde_json::Value> {
+    let canceled_id = match resolution {
+        HeldSpotResolution::WsCancelWithoutAck => Some(100_000),
+        HeldSpotResolution::WsPredecessorCancel => Some(12345),
+        _ => None,
+    };
+
+    canceled_id.map(|id| {
+        let mut report: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/user_data_json/execution_report_canceled.json"
+        ))
+        .unwrap();
+        report["s"] = json!("BTCUSDT");
+        report["C"] = json!(wire_id);
+
+        report["c"] = if matches!(resolution, HeldSpotResolution::WsCancelWithoutAck) {
+            json!("venue-renamed-canceled-successor")
+        } else {
+            json!(wire_id)
+        };
+
+        report["i"] = json!(id);
+        report
+    })
+}
+
+async fn start_held_spot_order_server(
+    fixture: ReplacementFixture,
+    status: Vec<u8>,
+) -> (std::net::SocketAddr, Arc<tokio::sync::Notify>) {
+    let lookup_started = Arc::new(tokio::sync::Notify::new());
+    let lookup = lookup_started.clone();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let renamed = fixture.renamed_cancel.is_some();
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: Some(fixture),
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let lookup = lookup.clone();
+            let first = first.clone();
+            let status = status.clone();
+
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/v3/order"
+                {
+                    if first.swap(false, Ordering::Relaxed) {
+                        lookup.notify_one();
+                        return std::future::pending::<Response>().await;
+                    }
+
+                    if renamed
+                        && request
+                            .uri()
+                            .query()
+                            .is_some_and(|query| !query.contains("orderId="))
+                    {
+                        return no_such_order_response().into_response();
+                    }
+
+                    return sbe_response(status).into_response();
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, lookup_started)
+}
+
+async fn connect_spot_after_lookup_timeout(
+    client: &mut BinanceSpotExecutionClient,
+    lookup_started: &tokio::sync::Notify,
+) {
+    let connecting = client.connect();
+    tokio::pin!(connecting);
+    tokio::select! {
+        () = lookup_started.notified() => {}
+        result = &mut connecting => panic!("Startup bypassed the blocked order lookup: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), connecting)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_spot_mass_status_holds_renamed_cancel_until_trades_arrive() {
+    let cid = ClientOrderId::new("spot-mass-cancel-race");
+    let id = VenueOrderId::new("12345");
+
+    let fixture = ReplacementFixture {
+        wire_id: encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID),
+        successor_wire_id: None,
+        renamed_cancel: Some((12345, "venue-renamed-predecessor")),
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::default(),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+
+    let trade_lookup = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_retry = Arc::new(tokio::sync::Notify::new());
+    let lookup = trade_lookup.clone();
+    let release_trade = release.clone();
+    let release_retry_trade = release_retry.clone();
+    let lookups = Arc::new(AtomicUsize::new(0));
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::default(),
+        replacement: Some(fixture.clone()),
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let lookup = lookup.clone();
+            let release_trade = release_trade.clone();
+            let release_retry_trade = release_retry_trade.clone();
+            let lookups = lookups.clone();
+
+            async move {
+                let uri = request.uri();
+                if uri.path() == "/api/v3/myTrades"
+                    && uri
+                        .query()
+                        .is_some_and(|query| query.contains("orderId=12345"))
+                {
+                    if lookups.fetch_add(1, Ordering::Relaxed) == 0 {
+                        lookup.notify_one();
+                        release_trade.notified().await;
+                    } else {
+                        release_retry_trade.notified().await;
+                    }
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let release_stream = Arc::new(tokio::sync::Notify::new());
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    ws_state.execution_reports_release = Some(release_stream.clone());
+    let mut canceled: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/spot/user_data_json/execution_report_canceled.json"
+    ))
+    .unwrap();
+    canceled["s"] = json!("BTCUSDT");
+    canceled["c"] = json!("venue-renamed-predecessor");
+    canceled["C"] = json!(fixture.wire_id);
+    canceled["i"] = json!(12345);
+    canceled["q"] = json!("0.00100");
+    canceled["p"] = json!("50000.00");
+    canceled["z"] = json!("0.00040");
+    canceled["Z"] = json!("20.00");
+    ws_state.execution_reports.push(canceled);
+    ws_state.push_stream_barrier();
+    let ws_addr = start_ws_setup_server(ws_state).await;
+    let (mut client, mut events, cache) = create_test_execution_client_with_ws_trading(
+        format!("http://{addr}"),
+        format!("ws://{ws_addr}/ws-api/v3"),
+    );
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    let order = add_limit_order_to_cache(&cache, cid);
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, id);
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    fixture.cancel(HashMap::from([
+        ("orderId".into(), id.to_string()),
+        ("symbol".into(), "BTCUSDT".into()),
+    ]));
+
+    let snapshot = {
+        let snapshot = client.generate_mass_status(None);
+        tokio::pin!(snapshot);
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), trade_lookup.notified()) => result.unwrap(),
+            result = &mut snapshot => panic!("Mass status completed before fetching trades: {result:?}"),
+        }
+
+        client.modify_order(modify_order_command(cid)).unwrap();
+
+        let denied = recv_until(&mut events, |event| {
+            matches!(event, ExecutionEvent::Order(_))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = denied else {
+            panic!("Expected a modification denial while recovering fills, received {denied:?}");
+        };
+
+        assert_eq!(
+            denied.reason.as_str(),
+            "modify-order-error: Cannot replace an order with unresolved Binance Spot history",
+        );
+
+        release_stream.notify_one();
+        wait_for_stream_barrier(&mut events).await;
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), snapshot)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    };
+
+    assert!(snapshot.order_reports().is_empty());
+    assert_eq!(fixture.requests.lock().len(), 1);
+
+    let event = recv_until(&mut events, |event| {
+        matches!(event, ExecutionEvent::Report(_))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected canceled order with recovered trades, received {event:?}");
+    };
+
+    assert_eq!(report.client_order_id, Some(cid));
+    assert_eq!(report.venue_order_id, id);
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from("0.00040"));
+
+    let [fill] = fills.as_slice() else {
+        panic!("Expected one authoritative trade, received {fills:?}");
+    };
+
+    assert_eq!(fill.venue_order_id, id);
+    assert_eq!(fill.trade_id, TradeId::new("98765432"));
+    assert_eq!(fill.last_qty, report.filled_qty);
+    release_retry.notify_one();
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::confirmed_cancel(OrderStatus::Canceled, Some("98765432"), false, false)]
+#[case::renamed_cancel_ack(OrderStatus::Canceled, Some("98765432"), true, false)]
+#[case::renamed_offline_cancel(OrderStatus::Canceled, Some("98765432"), false, true)]
+#[case::fill_received_while_held(OrderStatus::Accepted, Some("5"), false, false)]
+#[case::private_expiry(OrderStatus::Expired, None, false, false)]
+#[tokio::test]
+async fn test_startup_recovery_timeout_releases_order(
+    #[case] expected_status: OrderStatus,
+    #[case] expected_trade_id: Option<&str>,
+    #[case] renamed_ack: bool,
+    #[case] offline_cancel: bool,
+) {
+    let cid = ClientOrderId::new("spot-order-after-timeout");
+    let id = VenueOrderId::new("12345");
+
+    let fixture = ReplacementFixture {
+        wire_id: encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID),
+        successor_wire_id: None,
+        renamed_cancel: (renamed_ack || offline_cancel)
+            .then_some((12345, "venue-renamed-predecessor")),
+        list_sibling: None,
+        filled: 40_000,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+
+    let query = HashMap::from([
+        ("orderId".into(), id.to_string()),
+        ("symbol".into(), "BTCUSDT".into()),
+    ]);
+
+    let status = if expected_status == OrderStatus::Canceled {
+        fixture.cancel(query.clone());
+        let status = fixture.status(&query).unwrap();
+        if renamed_ack {
+            fixture.requests.lock().clear();
+        }
+
+        status
+    } else {
+        let group = build_orders_response_with_execution(
+            &[(
+                12345,
+                "BTCUSDT",
+                &fixture.wire_id,
+                5_000_000_000_000,
+                100_000,
+            )],
+            if expected_status == OrderStatus::Expired {
+                6
+            } else {
+                0
+            },
+            0,
+            1_734_300_000_000,
+            0,
+            0,
+        );
+
+        let mut response = create_sbe_header(ORDERS_GROUP_BLOCK_LENGTH, ORDER_TEMPLATE_ID).to_vec();
+        response.extend_from_slice(&group[14..]);
+        response
+    };
+
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+
+    if expected_status == OrderStatus::Accepted {
+        let mut trade: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/user_data_json/execution_report_trade.json"
+        ))
+        .unwrap();
+        trade["c"] = json!(fixture.wire_id);
+        trade["i"] = json!(12345);
+        trade["s"] = json!("BTCUSDT");
+        trade["S"] = json!("BUY");
+        trade["o"] = json!("LIMIT");
+        trade["l"] = json!("0.00040");
+        trade["z"] = json!("0.00040");
+        trade["L"] = json!("50000.00");
+        trade["q"] = json!("0.00100");
+        trade["X"] = json!("PARTIALLY_FILLED");
+        trade["t"] = json!(5);
+        ws_state.execution_reports.extend([trade.clone(), trade]);
+    } else if expected_status == OrderStatus::Expired {
+        let mut event: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/spot/user_data_json/execution_report_expired.json"
+        ))
+        .unwrap();
+        event["c"] = json!(fixture.wire_id);
+        event["i"] = json!(12345);
+        event["s"] = json!("BTCUSDT");
+        event["q"] = json!("0.00100");
+        ws_state.execution_reports.push(event);
+    }
+
+    let ws_addr = start_ws_setup_server(ws_state).await;
+    let (addr, lookup_started) = start_held_spot_order_server(fixture, status).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_transport(
+        format!("http://{addr}"),
+        !renamed_ack,
+        Some(format!("ws://{ws_addr}/ws-api/v3")),
+    );
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(cid)
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .quantity(Quantity::from("0.00100"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    if expected_status == OrderStatus::Canceled && !renamed_ack && !offline_cancel {
+        let pending = OrderPendingUpdateSpec::builder()
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(cid)
+            .account_id(account_id)
+            .venue_order_id(id)
+            .build();
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(pending))
+            .unwrap();
+    }
+
+    client.start().unwrap();
+
+    connect_spot_after_lookup_timeout(&mut client, &lookup_started).await;
+    if renamed_ack {
+        client.cancel_order(cancel_order_command(cid)).unwrap();
+    } else if offline_cancel {
+        let snapshot = client.generate_mass_status(None).await.unwrap().unwrap();
+        assert!(snapshot.order_reports().is_empty());
+    } else if expected_status == OrderStatus::Canceled {
+        let query = GenerateOrderStatusReportBuilder::default()
+            .instrument_id(Some(test_instrument_id()))
+            .client_order_id(Some(cid))
+            .venue_order_id(Some(id))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let report = client
+            .generate_order_status_report(&query)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.venue_order_id, id);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+    }
+
+    let event = recv_until(&mut rx, |event| {
+        !matches!(event, ExecutionEvent::Account(_))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(recovered, fills)) = event else {
+        panic!("Expected the recovered order and its fills, received {event:?}");
+    };
+
+    assert_eq!(recovered.venue_order_id, id);
+    assert_eq!(recovered.order_status, expected_status);
+    let actual_fills: Vec<_> = fills
+        .iter()
+        .map(|fill| (fill.venue_order_id, fill.trade_id, fill.last_qty))
+        .collect();
+    let expected_fills: Vec<_> = expected_trade_id
+        .map(|trade_id| (id, TradeId::from(trade_id), Quantity::from("0.00040")))
+        .into_iter()
+        .collect();
+    assert_eq!(actual_fills, expected_fills);
+
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -5562,7 +8753,7 @@ async fn test_local_cancel_failure_does_not_emit_cancel_rejected() {
 async fn test_ambiguous_modify_failure_does_not_emit_modify_rejected() {
     let (client, mut rx, cache, request_count) =
         connected_client_with_command_responses(CommandResponses {
-            modify: CommandResponse::AmbiguousFailure,
+            cancel: CommandResponse::AmbiguousFailure,
             ..Default::default()
         })
         .await;
@@ -5590,7 +8781,7 @@ async fn test_ambiguous_modify_failure_does_not_emit_modify_rejected() {
 async fn test_modify_response_parse_failure_does_not_emit_modify_rejected() {
     let (client, mut rx, cache, request_count) =
         connected_client_with_command_responses(CommandResponses {
-            modify: CommandResponse::MalformedSuccess,
+            cancel: CommandResponse::MalformedSuccess,
             ..Default::default()
         })
         .await;
@@ -5618,9 +8809,9 @@ async fn test_modify_response_parse_failure_does_not_emit_modify_rejected() {
 async fn test_explicit_venue_modify_rejection_emits_modify_rejected() {
     let (client, mut rx, cache, _request_count) =
         connected_client_with_command_responses(CommandResponses {
-            modify: CommandResponse::VenueReject {
+            cancel: CommandResponse::VenueReject {
                 code: -2010,
-                msg: "Cancel replace order failed",
+                msg: "Cancel request rejected",
             },
             ..Default::default()
         })
@@ -5644,7 +8835,7 @@ async fn test_explicit_venue_modify_rejection_emits_modify_rejected() {
     {
         ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
             assert_eq!(event.client_order_id, client_order_id);
-            assert!(event.reason.contains("Cancel replace order failed"));
+            assert!(event.reason.contains("Cancel request rejected"));
         }
         other => panic!("Expected ModifyRejected event, was {other:?}"),
     }
@@ -5688,7 +8879,7 @@ async fn test_local_modify_failure_emits_modify_denied() {
     {
         ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) => {
             assert_eq!(event.client_order_id, client_order_id);
-            assert!(event.reason.contains("venue_order_id required"));
+            assert!(event.reason.contains("Venue order ID required"));
         }
         other => panic!("Expected ModifyDenied event, was {other:?}"),
     }
@@ -6105,6 +9296,155 @@ async fn test_query_order_missing_order_emits_no_order_report() {
         matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
     })
     .await;
+}
+
+#[rstest]
+#[case::partial(
+    SbeOrderStatus::PartiallyFilled,
+    OrderStatus::PartiallyFilled,
+    20_000_000,
+    "0.20"
+)]
+#[case::full(SbeOrderStatus::Filled, OrderStatus::Filled, 10_000_000, "0.10")]
+#[tokio::test]
+async fn test_query_order_recovers_missing_spot_fill(
+    #[case] venue_status: SbeOrderStatus,
+    #[case] status: OrderStatus,
+    #[case] raw_qty: i64,
+    #[case] quantity: Quantity,
+    #[values(false, true)] late_private_fill: bool,
+) {
+    let mode = FillFixtureMode::QueriedOrder(venue_status, raw_qty);
+    let (addr, queries) = start_exec_test_server_with_fill_fixture(mode).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = client.account_id();
+    let client_order_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from("12345");
+    let instrument_id = test_instrument_id();
+    let price = Price::from("1000.00");
+    let filled_qty = Quantity::from("0.10");
+    let trade_id = TradeId::from("98765432");
+    let commission = Money::from("0.001 BNB");
+    add_test_account_to_cache(&cache, account_id);
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(currency_pair_btcusdt()))
+        .unwrap();
+
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .client_order_id(client_order_id)
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(quantity)
+        .price(price)
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+    order.apply(accepted).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let command = QueryOrder::new(
+        test_trader_id(),
+        Some(*BINANCE_CLIENT_ID),
+        test_strategy_id(),
+        instrument_id,
+        client_order_id,
+        Some(venue_order_id),
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.query_order(command).unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(bundle @ ExecutionReport::OrderWithFills(_, _)) = event else {
+        panic!("Expected queried status and venue trades, received {event:?}");
+    };
+
+    let ExecutionReport::OrderWithFills(report, fills) = &bundle else {
+        unreachable!();
+    };
+
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, venue_order_id);
+    assert_eq!(report.order_status, status);
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, filled_qty);
+    assert_eq!(fills.len(), 1);
+    let fill = &fills[0];
+    assert_eq!(fill.client_order_id, Some(client_order_id));
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(fill.trade_id, trade_id);
+    assert_eq!(fill.last_qty, filled_qty);
+    assert_eq!(fill.last_px, price);
+    assert_eq!(fill.commission, commission);
+    assert_eq!(
+        queries
+            .lock()
+            .iter()
+            .map(|request| request.query["orderId"].as_str())
+            .collect::<Vec<_>>(),
+        ["12345", "12345", "12345"]
+    );
+
+    let (mut manager, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    let early = ExecutionReport::Order(report.clone());
+    manager.observe_execution_report(&early);
+    engine.borrow_mut().reconcile_execution_report(&early);
+
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.filled_qty(), Quantity::zero(quantity.precision));
+        assert!(cache.positions(None, None, None, None, None).is_empty());
+    }
+
+    let private_fill = ExecutionReport::Fill(Box::new(fill.clone()));
+    if late_private_fill {
+        manager.observe_execution_report(&private_fill);
+        engine
+            .borrow_mut()
+            .reconcile_execution_report(&private_fill);
+    }
+
+    manager.observe_execution_report(&bundle);
+    engine.borrow_mut().reconcile_execution_report(&bundle);
+
+    if late_private_fill {
+        manager.observe_execution_report(&private_fill);
+        engine
+            .borrow_mut()
+            .reconcile_execution_report(&private_fill);
+    }
+
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    let position_id = cache.position_id(&client_order_id).unwrap();
+    let position = cache.position(position_id).unwrap();
+    assert_eq!(order.status(), status);
+    assert_eq!(order.quantity(), quantity);
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(order.trade_ids(), vec![&trade_id]);
+    assert_eq!(
+        order.commissions().get(&commission.currency),
+        Some(&commission)
+    );
+    assert_eq!(position.quantity, filled_qty);
+    assert_eq!(position.signed_decimal_qty(), -filled_qty.as_decimal());
+    assert_eq!(position.trade_ids(), vec![trade_id]);
+    assert_eq!(position.commissions(), vec![commission]);
 }
 
 async fn connected_client_with_command_responses(
@@ -6555,6 +9895,21 @@ async fn assert_no_event_matching<F>(
     if let Ok(event) = unexpected {
         panic!("Unexpected execution event: {event:?}");
     }
+}
+
+async fn wait_for_stream_barrier(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    let stream_barrier = UnixNanos::new(1_709_654_400_000_000_000);
+
+    let observed = recv_until(rx, |e| match e {
+        ExecutionEvent::Account(account) => account.ts_event == stream_barrier,
+        _ => true,
+    })
+    .await;
+
+    assert!(
+        matches!(observed, ExecutionEvent::Account(_)),
+        "Unverified replacement reached dispatch: {observed:?}"
+    );
 }
 
 async fn recv_until<F>(

@@ -9,4 +9,5 @@ commands remain internal to the Rust engine.
 
 ```{eval-rst}
 .. automodule:: nautilus_trader.portfolio
+   :members:
 ```

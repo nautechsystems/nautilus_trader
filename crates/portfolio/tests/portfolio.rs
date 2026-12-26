@@ -21,7 +21,7 @@ use nautilus_analysis::{Returns, analyzer::Statistic, statistic::PortfolioStatis
 use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
-    msgbus::{self, MessageBus, MessagingSwitchboard, TypedHandler},
+    msgbus::{self, MessageBus, MessagingSwitchboard, TypedHandler, switchboard},
     timer::TimeEventCallback,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, approx_eq, datetime::NANOSECONDS_IN_DAY};
@@ -61,7 +61,10 @@ use nautilus_model::{
             option_contract_appl, option_spread,
         },
     },
-    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{
+        Order, OrderAny, OrderTestBuilder,
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+    },
     position::Position,
     stubs::TestDefault,
     types::{
@@ -3347,80 +3350,62 @@ fn test_rejected_endpoint_then_topic_republishes_existing_account_state_once(
     assert_eq!(captured.as_slice(), &[cash_account_state]);
 }
 
-//TODO: FIX: It should return an error
 #[rstest]
-fn test_exceed_free_balance_single_currency_raises_account_balance_negative_exception(
+#[case::single_currency(Some(Currency::USD()))]
+#[case::multi_currency(None)]
+fn test_cash_fill_exceeding_balance_records_error(
     mut portfolio: Portfolio,
-    cash_account_state: AccountState,
+    mut cash_account_state: AccountState,
     instrument_audusd: InstrumentAny,
+    #[case] base_currency: Option<Currency>,
 ) {
+    let account_id = cash_account_state.account_id;
+    cash_account_state.base_currency = base_currency;
     portfolio.update_account(&cash_account_state);
 
-    let mut order = OrderTestBuilder::new(OrderType::Market)
+    let cache = portfolio.cache();
+    cache
+        .borrow_mut()
+        .account_mut(&account_id)
+        .unwrap()
+        .set_calculate_account_state(true);
+
+    let order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument_audusd.id())
         .side(OrderSide::Buy)
         .quantity(Quantity::from("1000000.000"))
         .build();
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
 
-    portfolio
-        .cache()
+    cache
         .borrow_mut()
-        .add_order(order.clone(), None, None, false)
+        .add_order(order, None, None, false)
         .unwrap();
+    let order = cache.borrow_mut().update_order(&submitted).unwrap();
+    assert_eq!(portfolio.balance_error(), None);
 
-    let submitted = submit_order(&order);
-    order.apply(OrderEventAny::Submitted(submitted)).unwrap();
-
-    portfolio.update_order(&OrderEventAny::Submitted(submitted));
-
-    let fill = fill_order(&order);
-    order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
-    portfolio.update_order(&OrderEventAny::Filled(fill));
-}
-
-// TODO: It should return an error
-#[rstest]
-fn test_exceed_free_balance_multi_currency_raises_account_balance_negative_exception(
-    mut portfolio: Portfolio,
-    cash_account_state: AccountState,
-    instrument_audusd: InstrumentAny,
-) {
-    portfolio.update_account(&cash_account_state);
-
-    let account = portfolio
-        .cache()
-        .borrow_mut()
-        .account_for_venue(&Venue::test_default())
-        .unwrap()
-        .clone();
-
-    // Create Order
-    let mut order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument_audusd.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("3.0"))
+    let fill = OrderFilledTestBuilder::new(&order, &instrument_audusd)
+        .trade_id(TradeId::new("T-OVERDRAW"))
+        .last_px(Price::from("2.00000"))
+        .without_commission()
         .build();
+    cache.borrow_mut().update_order(&fill).unwrap();
+    let endpoint = MessagingSwitchboard::portfolio_update_order();
+    msgbus::send_order_event(endpoint, fill);
 
-    portfolio
-        .cache()
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .unwrap();
-
-    let submitted = submit_order(&order);
-    order.apply(OrderEventAny::Submitted(submitted)).unwrap();
-    portfolio.update_order(&OrderEventAny::Submitted(submitted));
+    let cache = cache.borrow();
+    let account = cache.account(&account_id).unwrap();
 
     assert_eq!(
-        account
-            .balances()
-            .iter()
-            .next()
-            .unwrap()
-            .1
-            .total
-            .as_decimal(),
-        dec!(1525000.00)
+        portfolio.balance_error(),
+        Some(format!(
+            "Cannot update cash account balance for fill T-OVERDRAW: Cash account balance would \
+             become negative: -475000.00 USD (borrowing not allowed for {account_id})"
+        ))
+    );
+    assert_eq!(
+        account.balances().into_values().collect::<Vec<_>>(),
+        cash_account_state.balances
     );
 }
 
@@ -3815,7 +3800,7 @@ fn test_update_orders_open_margin_account(
         .set_calculate_account_state(true);
 
     // Create Order
-    let mut order1 = OrderTestBuilder::new(OrderType::StopMarket)
+    let order1 = OrderTestBuilder::new(OrderType::StopMarket)
         .client_order_id(ClientOrderId::new("O-001"))
         .instrument_id(instrument_btcusdt.id())
         .side(OrderSide::Buy)
@@ -3853,7 +3838,7 @@ fn test_update_orders_open_margin_account(
         AccountId::new("BINANCE-01234"),
         uuid4(),
     );
-    order1 = portfolio
+    let order1 = portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Submitted(submitted))
@@ -3869,21 +3854,11 @@ fn test_update_orders_open_margin_account(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    order1 = portfolio
+    portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Accepted(accepted))
         .unwrap();
-
-    // TODO: Replace with Execution Engine once implemented.
-    portfolio
-        .cache()
-        .borrow_mut()
-        .add_order(order1.clone(), None, None, true)
-        .unwrap();
-
-    let fill1 = fill_order(&order1);
-    order1.apply(OrderEventAny::Filled(fill1)).unwrap();
 
     let last = get_quote_tick(&instrument_btcusdt, 25001.0, 25002.0, 15.0, 12.0);
     portfolio.update_quote_tick(&last);
@@ -3911,7 +3886,7 @@ fn test_order_accept_updates_margin_init(
         .set_calculate_account_state(true);
 
     // Create Order
-    let mut order = OrderTestBuilder::new(OrderType::Limit)
+    let order = OrderTestBuilder::new(OrderType::Limit)
         .client_order_id(ClientOrderId::new("55"))
         .instrument_id(instrument_btcusdt.id())
         .side(OrderSide::Buy)
@@ -3933,7 +3908,7 @@ fn test_order_accept_updates_margin_init(
         AccountId::new("BINANCE-01234"),
         uuid4(),
     );
-    order = portfolio
+    let order = portfolio
         .cache()
         .borrow_mut()
         .update_order(&OrderEventAny::Submitted(submitted))
@@ -3948,17 +3923,10 @@ fn test_order_accept_updates_margin_init(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    order = portfolio
-        .cache()
-        .borrow_mut()
-        .update_order(&OrderEventAny::Accepted(accepted))
-        .unwrap();
-
-    // TODO: Replace with Execution Engine once implemented.
     portfolio
         .cache()
         .borrow_mut()
-        .add_order(order, None, None, true)
+        .update_order(&OrderEventAny::Accepted(accepted))
         .unwrap();
 
     portfolio.initialize_orders();
@@ -4077,7 +4045,7 @@ fn test_order_rejected_after_trigger_releases_reservation(
 }
 
 #[rstest]
-fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
+fn test_margin_fills_update_initial_margin_and_deduct_commissions(
     mut simple_cache: Cache,
     clock: VirtualClock,
     instrument_audusd: InstrumentAny,
@@ -4130,28 +4098,31 @@ fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
         VenueOrderId::new("1"),
         uuid4(),
     );
-    let filled = build_order_filled(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        VenueOrderId::new("1"),
-        account_id,
-        TradeId::new("1"),
-        OrderSide::Buy,
-        OrderType::Limit,
-        Quantity::from("40"),
-        Price::from("1.00000"),
-        Currency::USD(),
-        LiquiditySide::Maker,
-        Some(PositionId::new("P-001")),
-        None,
-    );
+
+    let fill = |trade_id: &str, quantity: &str, commission: &str| {
+        OrderEventAny::Filled(build_order_filled(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::new("1"),
+            account_id,
+            TradeId::new(trade_id),
+            OrderSide::Buy,
+            OrderType::Limit,
+            Quantity::from(quantity),
+            Price::from("1.00000"),
+            Currency::USD(),
+            LiquiditySide::Maker,
+            Some(PositionId::new("P-001")),
+            Some(Money::from(commission)),
+        ))
+    };
 
     for event in [
         OrderEventAny::Submitted(submitted),
         OrderEventAny::Accepted(accepted),
-        OrderEventAny::Filled(filled),
+        fill("1", "40", "0.25 USD"),
     ] {
         portfolio.cache().borrow_mut().update_order(&event).unwrap();
         msgbus::send_order_event(MessagingSwitchboard::portfolio_update_order(), event);
@@ -4161,6 +4132,48 @@ fn test_margin_partial_fill_updates_margin_init_from_leaves_qty(
     assert_eq!(
         margins,
         IndexMap::from([(instrument_audusd.id(), Money::from("1.80 USD"))])
+    );
+
+    let usd_balance = || {
+        portfolio
+            .cache()
+            .borrow()
+            .account(&account_id)
+            .unwrap()
+            .balance(Some(Currency::USD()))
+            .copied()
+            .unwrap()
+    };
+
+    assert_eq!(
+        usd_balance(),
+        AccountBalance::new(
+            Money::from("9.75 USD"),
+            Money::from("1.80 USD"),
+            Money::from("7.95 USD"),
+        ),
+    );
+
+    let filled = fill("2", "60", "0.50 USD");
+    portfolio
+        .cache()
+        .borrow_mut()
+        .update_order(&filled)
+        .unwrap();
+    msgbus::send_order_event(MessagingSwitchboard::portfolio_update_order(), filled);
+
+    assert!(
+        portfolio
+            .instrument_initial_margins(&Venue::from("SIM"), None)
+            .is_empty()
+    );
+    assert_eq!(
+        usd_balance(),
+        AccountBalance::new(
+            Money::from("9.25 USD"),
+            Money::zero(Currency::USD()),
+            Money::from("9.25 USD"),
+        ),
     );
 }
 
@@ -5072,10 +5085,6 @@ fn test_opening_one_long_position_updates_portfolio_with_bar(
     let mut fill = fill_order(&order);
     fill.position_id = Some(PositionId::new("SSD"));
 
-    // Update the last quote
-    let last = get_bar(&instrument_audusd, 10510.0, 10510.0, 10510.0, 10510.0, 0.0);
-    portfolio.update_bar(&last);
-
     let position = Position::new(&instrument_audusd, fill);
 
     portfolio
@@ -5086,6 +5095,24 @@ fn test_opening_one_long_position_updates_portfolio_with_bar(
 
     let position_opened = get_open_position(&position);
     portfolio.update_position(&PositionEvent::PositionOpened(position_opened));
+
+    let id = instrument_audusd.id();
+    let index_type = BarType::from(format!("{id}-1-MINUTE-INDEX-EXTERNAL").as_str());
+
+    let index = Bar {
+        bar_type: index_type,
+        ts_event: 2.into(),
+        ts_init: 2.into(),
+        ..get_bar(&instrument_audusd, 10000.0, 10000.0, 10000.0, 10000.0, 0.0)
+    };
+
+    msgbus::publish_bar(switchboard::get_bars_topic(index_type), &index);
+    assert_eq!(portfolio.unrealized_pnl(&id), None);
+    assert_eq!(portfolio.net_exposure(&id, None, None, None), None);
+
+    let last = get_bar(&instrument_audusd, 10510.0, 10510.0, 10510.0, 10510.0, 0.0);
+    msgbus::publish_bar(switchboard::get_bars_topic(last.bar_type), &last);
+    msgbus::publish_bar(switchboard::get_bars_topic(index_type), &index);
 
     assert_eq!(
         portfolio
@@ -13233,6 +13260,30 @@ fn test_missing_xrate_flags_instrument(
     clock: VirtualClock,
     instrument_audusd: InstrumentAny,
 ) {
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct MissingXrateWarnings;
+
+    impl log::Log for MissingXrateWarnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nautilus_portfolio::portfolio"
+                && metadata.level() == log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                let message = record.args().to_string();
+                if message.starts_with("Cannot calculate unrealized PnL") {
+                    WARNINGS.with_borrow_mut(|warnings| warnings.push(message));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
     // Account base currency EUR with no mark-xrate configured;
     // calculate_xrate_to_base returns None and the position must surface as unpriced.
     let mut simple_cache = simple_cache;
@@ -13287,7 +13338,16 @@ fn test_missing_xrate_flags_instrument(
         .borrow_mut()
         .add_position(&position, OmsType::Hedging)
         .unwrap();
+    log::set_logger(&MissingXrateWarnings).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
     portfolio.update_position(&PositionEvent::PositionOpened(get_open_position(&position)));
+
+    WARNINGS.with_borrow(|warnings| {
+        assert_eq!(
+            warnings.as_slice(),
+            ["Cannot calculate unrealized PnL for AUD/USD.SIM: missing exchange rate for USD/EUR"],
+        );
+    });
 
     // No xrate data => nothing contributes and the instrument is flagged.
     let mark_values = portfolio.mark_values(&Venue::test_default(), None);

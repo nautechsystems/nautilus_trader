@@ -617,7 +617,7 @@ pub(super) async fn monitor_data_farm_notices(
     data_farm_state: Arc<DataFarmConnectionState>,
     market_data_type: Option<ibapi::market_data::MarketDataType>,
     cancellation_token: CancellationToken,
-    is_connected: Arc<std::sync::atomic::AtomicBool>,
+    session_established: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     let mut notices = client
         .notice_stream()
@@ -632,7 +632,7 @@ pub(super) async fn monitor_data_farm_notices(
                         tracing::warn!(
                             "IB data farm notice stream ended; data client is disconnected",
                         );
-                        is_connected.store(false, std::sync::atomic::Ordering::Relaxed);
+                        session_established.store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                     return Ok(());
                 };
@@ -644,7 +644,7 @@ pub(super) async fn monitor_data_farm_notices(
                         .switch_market_data_type(market_data_type)
                         .await
                     {
-                        is_connected.store(false, std::sync::atomic::Ordering::Relaxed);
+                        session_established.store(false, std::sync::atomic::Ordering::Relaxed);
                         return Err(e).context(
                             "Failed to restore IB market data type after reconnect; data client is disconnected",
                         );

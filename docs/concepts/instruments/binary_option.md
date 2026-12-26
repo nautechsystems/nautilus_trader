@@ -1,10 +1,9 @@
 # Binary Option
 
-`BinaryOption` represents a binary outcome instrument that settles to a fixed payoff
-based on whether a condition is true. It can model prediction markets, binary options,
-or venue-specific yes/no contracts.
-
-Examples include prediction market outcomes and binary event contracts.
+`BinaryOption` represents a binary outcome in a prediction market, binary option, or yes/no event
+contract. The venue determines the settlement price. Many contracts pay 0 or 1, but some venues
+allow fractional settlements. For example, a [Kalshi](../../integrations/kalshi.md#settlement-and-restart)
+contract can settle at 0.67 USD.
 
 ## Fields
 

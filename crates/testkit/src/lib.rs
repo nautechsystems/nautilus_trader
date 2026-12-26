@@ -83,6 +83,7 @@
     )
 )]
 
+pub mod clock;
 pub mod connection;
 pub mod events;
 pub mod http;

@@ -13,42 +13,53 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use ahash::AHashMap;
+use indexmap::IndexMap;
 use nautilus_model::types::fixed::check_float_precision;
 
-use super::{DataEngine, InstrumentId, Quantity, QuoteTick, SyntheticInstrument, TradeTick};
+use super::{
+    Cache, DataEngine, InstrumentId, Quantity, QuoteTick, SyntheticInstrument, TradeTick, msgbus,
+    switchboard,
+};
 
 impl DataEngine {
     /// Returns all synthetic instrument IDs for which quote subscriptions exist.
     #[must_use]
     pub fn subscribed_synthetic_quotes(&self) -> Vec<InstrumentId> {
-        self.subscribed_synthetic_quotes.keys().copied().collect()
+        self.synthetic_quotes.owners.keys().copied().collect()
     }
 
     /// Returns all synthetic instrument IDs for which trade subscriptions exist.
     #[must_use]
     pub fn subscribed_synthetic_trades(&self) -> Vec<InstrumentId> {
-        self.subscribed_synthetic_trades.keys().copied().collect()
+        self.synthetic_trades.owners.keys().copied().collect()
     }
 
-    pub(super) fn synthetic_quotes_from_quote(&self, update: QuoteTick) -> Vec<QuoteTick> {
-        let Some(synthetics) = self.synthetic_quote_feeds.get(&update.instrument_id) else {
-            return Vec::new();
-        };
+    pub(super) fn publish_synthetic_quotes(&mut self, update: QuoteTick) {
+        if self.synthetic_quotes.owners.is_empty() {
+            return;
+        }
 
-        synthetics
-            .iter()
-            .filter_map(|synthetic| self.synthetic_quote_from_update(synthetic, update))
-            .collect()
+        self.synthetic_quotes.refresh(&self.cache.borrow());
+
+        for id in self.synthetic_quotes.for_component(&update.instrument_id) {
+            if let Some(quote) = self.synthetic_quote_from_update(id, update) {
+                let topic = switchboard::get_quotes_topic(*id);
+                msgbus::publish_quote(topic, &quote);
+            }
+        }
     }
 
     fn synthetic_quote_from_update(
         &self,
-        synthetic: &SyntheticInstrument,
+        id: &InstrumentId,
         update: QuoteTick,
     ) -> Option<QuoteTick> {
         let cache = self.cache.borrow();
-        let mut bid_inputs = Vec::with_capacity(synthetic.components.len());
-        let mut ask_inputs = Vec::with_capacity(synthetic.components.len());
+        let synthetic = self
+            .synthetic_quotes
+            .resolve(&cache, id, &update.instrument_id)?;
+        let mut inputs = Vec::with_capacity(synthetic.components.len());
 
         for instrument_id in &synthetic.components {
             let (bid_price, ask_price) = if *instrument_id == update.instrument_id {
@@ -74,35 +85,21 @@ impl DataEngine {
                 return None;
             }
 
-            bid_inputs.push(bid_price.as_f64());
-            ask_inputs.push(ask_price.as_f64());
+            inputs.push((bid_price.as_f64(), ask_price.as_f64()));
         }
 
-        drop(cache);
-
-        let bid_price = match synthetic.calculate(&bid_inputs) {
+        let (bid_price, ask_price) = match synthetic.calculate_quote(&inputs) {
             Ok(price) => price,
             Err(e) => {
                 log::error!(
-                    "Cannot calculate synthetic instrument {} bid price: {e}",
+                    "Cannot calculate synthetic instrument {} quote: {e}",
                     synthetic.id
                 );
                 return None;
             }
         };
 
-        let ask_price = match synthetic.calculate(&ask_inputs) {
-            Ok(price) => price,
-            Err(e) => {
-                log::error!(
-                    "Cannot calculate synthetic instrument {} ask price: {e}",
-                    synthetic.id
-                );
-                return None;
-            }
-        };
-
-        let size_one = Quantity::from(1);
+        let size_one = synthetic_size();
 
         Some(QuoteTick::new(
             synthetic.id,
@@ -115,23 +112,30 @@ impl DataEngine {
         ))
     }
 
-    pub(super) fn synthetic_trades_from_trade(&self, update: TradeTick) -> Vec<TradeTick> {
-        let Some(synthetics) = self.synthetic_trade_feeds.get(&update.instrument_id) else {
-            return Vec::new();
-        };
+    pub(super) fn publish_synthetic_trades(&mut self, update: TradeTick) {
+        if self.synthetic_trades.owners.is_empty() {
+            return;
+        }
 
-        synthetics
-            .iter()
-            .filter_map(|synthetic| self.synthetic_trade_from_update(synthetic, update))
-            .collect()
+        self.synthetic_trades.refresh(&self.cache.borrow());
+
+        for id in self.synthetic_trades.for_component(&update.instrument_id) {
+            if let Some(trade) = self.synthetic_trade_from_update(id, update) {
+                let topic = switchboard::get_trades_topic(*id);
+                msgbus::publish_trade(topic, &trade);
+            }
+        }
     }
 
     fn synthetic_trade_from_update(
         &self,
-        synthetic: &SyntheticInstrument,
+        id: &InstrumentId,
         update: TradeTick,
     ) -> Option<TradeTick> {
         let cache = self.cache.borrow();
+        let synthetic = self
+            .synthetic_trades
+            .resolve(&cache, id, &update.instrument_id)?;
         let mut inputs = Vec::with_capacity(synthetic.components.len());
 
         for instrument_id in &synthetic.components {
@@ -161,8 +165,6 @@ impl DataEngine {
             inputs.push(price.as_f64());
         }
 
-        drop(cache);
-
         let price = match synthetic.calculate(&inputs) {
             Ok(price) => price,
             Err(e) => {
@@ -177,103 +179,103 @@ impl DataEngine {
         Some(TradeTick::new(
             synthetic.id,
             price,
-            Quantity::from(1),
+            synthetic_size(),
             update.aggressor_side,
             update.trade_id,
             update.ts_event,
             self.clock.borrow().timestamp_ns(),
         ))
     }
+}
 
-    pub(super) fn subscribe_synthetic_quotes(&mut self, instrument_id: InstrumentId) {
-        let synthetic = match self.cache.borrow().try_synthetic(&instrument_id).cloned() {
-            Ok(synthetic) => synthetic,
-            Err(e) => {
-                log::error!("Cannot subscribe to `QuoteTick` data for synthetic instrument: {e}");
-                return;
+#[derive(Debug, Default)]
+pub(super) struct SyntheticFeeds {
+    owners: IndexMap<InstrumentId, usize>,
+    by_component: AHashMap<InstrumentId, Vec<InstrumentId>>,
+    revision: Option<u64>,
+}
+
+impl SyntheticFeeds {
+    pub(super) fn subscribe(&mut self, cache: &Cache, ids: &[InstrumentId], tick_type: &str) {
+        for &id in ids {
+            if let Err(e) = cache.try_synthetic(&id) {
+                log::error!("Cannot subscribe to `{tick_type}` data for synthetic instrument: {e}");
+                continue;
             }
-        };
 
-        if let Some(owners) = self.subscribed_synthetic_quotes.get_mut(&instrument_id) {
+            let owners = self.owners.entry(id).or_default();
             *owners += 1;
-            return;
-        }
 
-        self.subscribed_synthetic_quotes.insert(instrument_id, 1);
-
-        for component_id in &synthetic.components {
-            let synthetics = self.synthetic_quote_feeds.entry(*component_id).or_default();
-            if !synthetics
-                .iter()
-                .any(|registered| registered.id == synthetic.id)
-            {
-                synthetics.push(synthetic.clone());
+            if *owners == 1 {
+                self.revision = None;
             }
         }
     }
 
-    pub(super) fn subscribe_synthetic_trades(&mut self, instrument_id: InstrumentId) {
-        let synthetic = match self.cache.borrow().try_synthetic(&instrument_id).cloned() {
-            Ok(synthetic) => synthetic,
-            Err(e) => {
-                log::error!("Cannot subscribe to `TradeTick` data for synthetic instrument: {e}");
-                return;
-            }
-        };
+    pub(super) fn unsubscribe(&mut self, ids: &[InstrumentId], tick_type: &str) {
+        for id in ids {
+            let Some(owners) = self.owners.get_mut(id) else {
+                log::warn!("Cannot unsubscribe from synthetic `{tick_type}` data: not subscribed");
+                continue;
+            };
 
-        if let Some(owners) = self.subscribed_synthetic_trades.get_mut(&instrument_id) {
-            *owners += 1;
-            return;
-        }
-
-        self.subscribed_synthetic_trades.insert(instrument_id, 1);
-
-        for component_id in &synthetic.components {
-            let synthetics = self.synthetic_trade_feeds.entry(*component_id).or_default();
-            if !synthetics
-                .iter()
-                .any(|registered| registered.id == synthetic.id)
-            {
-                synthetics.push(synthetic.clone());
-            }
-        }
-    }
-
-    pub(super) fn unsubscribe_synthetic_quotes(&mut self, instrument_id: InstrumentId) {
-        let Some(owners) = self.subscribed_synthetic_quotes.get_mut(&instrument_id) else {
-            log::warn!("Cannot unsubscribe from synthetic `QuoteTick` data: not subscribed");
-            return;
-        };
-
-        if *owners > 1 {
             *owners -= 1;
+
+            if *owners == 0 {
+                self.owners.shift_remove(id);
+                self.revision = None;
+            }
+        }
+
+        if self.owners.is_empty() {
+            self.by_component.clear();
+        }
+    }
+
+    fn for_component(&self, component: &InstrumentId) -> &[InstrumentId] {
+        self.by_component.get(component).map_or(&[], Vec::as_slice)
+    }
+
+    fn resolve<'a>(
+        &self,
+        cache: &'a Cache,
+        id: &InstrumentId,
+        component: &InstrumentId,
+    ) -> Option<&'a SyntheticInstrument> {
+        let synthetic = cache.synthetic(id)?;
+
+        // A synchronous subscriber can replace a later synthetic during publication.
+        if self.revision != Some(cache.synthetics_revision())
+            && !synthetic.components.contains(component)
+        {
+            return None;
+        }
+
+        Some(synthetic)
+    }
+
+    fn refresh(&mut self, cache: &Cache) {
+        let revision = cache.synthetics_revision();
+        if self.revision == Some(revision) {
             return;
         }
 
-        self.subscribed_synthetic_quotes.remove(&instrument_id);
+        self.by_component.clear();
 
-        self.synthetic_quote_feeds.retain(|_, synthetics| {
-            synthetics.retain(|synthetic| synthetic.id != instrument_id);
-            !synthetics.is_empty()
-        });
-    }
+        for id in self.owners.keys() {
+            let Some(synthetic) = cache.synthetic(id) else {
+                continue;
+            };
 
-    pub(super) fn unsubscribe_synthetic_trades(&mut self, instrument_id: InstrumentId) {
-        let Some(owners) = self.subscribed_synthetic_trades.get_mut(&instrument_id) else {
-            log::warn!("Cannot unsubscribe from synthetic `TradeTick` data: not subscribed");
-            return;
-        };
-
-        if *owners > 1 {
-            *owners -= 1;
-            return;
+            for component in &synthetic.components {
+                self.by_component.entry(*component).or_default().push(*id);
+            }
         }
 
-        self.subscribed_synthetic_trades.remove(&instrument_id);
-
-        self.synthetic_trade_feeds.retain(|_, synthetics| {
-            synthetics.retain(|synthetic| synthetic.id != instrument_id);
-            !synthetics.is_empty()
-        });
+        self.revision = Some(revision);
     }
+}
+
+pub(super) fn synthetic_size() -> Quantity {
+    Quantity::from(1)
 }

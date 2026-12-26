@@ -121,7 +121,8 @@ mod cache_database;
 
 pub use algorithm::{
     ExecutionAlgorithm, ExecutionAlgorithmConfig, ExecutionAlgorithmCore, ExecutionAlgorithmNative,
-    ImportableExecutionAlgorithmConfig, TwapAlgorithm, TwapAlgorithmConfig,
+    ImportableExecutionAlgorithmConfig, SplitAlgorithm, SplitAlgorithmConfig, TwapAlgorithm,
+    TwapAlgorithmConfig,
 };
 pub use controller::ImportableControllerConfig;
 pub use strategy::{

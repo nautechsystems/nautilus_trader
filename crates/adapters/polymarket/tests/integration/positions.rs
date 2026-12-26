@@ -58,6 +58,119 @@ const TEST_DEPOSIT_WALLET: &str = "0x1111111111111111111111111111111111111111";
 const CONDITION_ID: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const CONDITION_ID_2: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+#[cfg(feature = "allowances")]
+#[rstest]
+fn test_allowance_help_without_credentials(#[values("--help", "-h")] flag: &str) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+        .arg(flag)
+        .env_clear()
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--v2-pusd-limit <amount>"));
+    assert!(help.contains("In EOA mode, both V2 flags grant ExchangeV3 operator approval on PositionManager for all V2 positions."));
+    assert!(help.contains("December 29, 2026"));
+    assert!(help.contains("uint256 maximum (2^256 - 1)"));
+    assert!(
+        help.contains("https://docs.polymarket.com/trading/wallets-auth#set-up-trading-approvals")
+    );
+}
+
+#[cfg(feature = "allowances")]
+#[rstest]
+fn test_maximum_allowance_rejects_deposit_wallet_before_rpc() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+        .arg("--v2-pusd-max")
+        .env_clear()
+        .env("POLYMARKET_PK", TEST_PRIVATE_KEY)
+        .env("POLYMARKET_FUNDER", TEST_DEPOSIT_WALLET)
+        .env("POLYGON_RPC_URL", "invalid-rpc-url")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim_end(),
+        "Error: \"Use Polymarket's wallet flow to grant maximum Deposit Wallet approvals\"",
+    );
+}
+
+#[cfg(feature = "allowances")]
+#[tokio::test]
+async fn test_maximum_allowance_encodes_eoa_approval() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+
+    let rpc = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let requests = requests.clone();
+
+            async move {
+                let result = match request["method"].as_str() {
+                    Some("eth_chainId") => json!("0x89"),
+                    Some("eth_getTransactionCount") => json!("0x0"),
+                    Some("eth_gasPrice") => json!("0x1"),
+                    Some("eth_feeHistory") => json!({
+                        "oldestBlock": "0x1",
+                        "baseFeePerGas": ["0x1", "0x1"],
+                        "gasUsedRatio": [0.5],
+                        "reward": [["0x1"]],
+                    }),
+                    Some("eth_estimateGas") => {
+                        requests.send(request["params"][0].clone()).unwrap();
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {"code": -32000, "message": "captured test approval"},
+                        }));
+                    }
+                    method => panic!("unexpected approval RPC method {method:?}"),
+                };
+
+                Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            }
+        }),
+    );
+
+    let server = tokio::spawn(async move { axum::serve(listener, rpc).await.unwrap() });
+
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+            .arg("--v2-pusd-max")
+            .env_clear()
+            .env("POLYMARKET_PK", TEST_PRIVATE_KEY)
+            .env("POLYMARKET_FUNDER", TEST_SIGNER)
+            .env("POLYGON_RPC_URL", format!("http://{address}"))
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    server.abort();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("captured test approval"), "{stderr}");
+    let call = captured.try_recv().unwrap();
+    assert_eq!(call["to"], format!("{POLYMARKET_COLLATERAL_TOKEN:#x}"));
+    let spender = format!("{EXCHANGE_V3:x}");
+    let input = call["input"].as_str().or_else(|| call["data"].as_str());
+    assert_eq!(
+        input.unwrap(),
+        format!(
+            "0x095ea7b3{spender:0>64}{:064x}",
+            alloy_primitives::U256::MAX
+        ),
+    );
+}
+
 #[derive(Clone)]
 struct TestServerState {
     wallet: Arc<tokio::sync::Mutex<String>>,
@@ -73,6 +186,9 @@ struct TestServerState {
     rpc_code: Arc<tokio::sync::Mutex<String>>,
     rpc_error: Arc<tokio::sync::Mutex<bool>>,
     rpc_identity: Arc<tokio::sync::Mutex<Option<Value>>>,
+    finalized_block: Arc<tokio::sync::Mutex<Value>>,
+    finalized_nonce: Arc<tokio::sync::Mutex<Option<Value>>>,
+    nonce_after_finalized: Arc<tokio::sync::Mutex<Option<Value>>>,
     legacy_wallet: Arc<tokio::sync::Mutex<Option<String>>>,
     submit_empty_body: Arc<tokio::sync::Mutex<bool>>,
     last_submit: Arc<tokio::sync::Mutex<Option<Value>>>,
@@ -109,6 +225,12 @@ impl Default for TestServerState {
             rpc_code: Arc::new(tokio::sync::Mutex::new("0x1234".into())),
             rpc_error: Arc::new(tokio::sync::Mutex::new(false)),
             rpc_identity: Arc::new(tokio::sync::Mutex::new(None)),
+            finalized_block: Arc::new(tokio::sync::Mutex::new(json!({
+                "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+                "timestamp": "0x0"
+            }))),
+            finalized_nonce: Arc::new(tokio::sync::Mutex::new(None)),
+            nonce_after_finalized: Arc::new(tokio::sync::Mutex::new(None)),
             legacy_wallet: Arc::new(tokio::sync::Mutex::new(None)),
             submit_empty_body: Arc::new(tokio::sync::Mutex::new(false)),
             last_submit: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1025,6 +1147,14 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
         );
     }
 
+    if body["method"] == "eth_getBlockByNumber" {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": state.finalized_block.lock().await.clone()
+        }));
+    }
+
     let result = if body["method"] == "eth_getCode" {
         state.rpc_code.lock().await.clone()
     } else {
@@ -1047,6 +1177,16 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
             "0x{}",
             alloy_primitives::hex::encode(&nonce_selector[..4])
         )) {
+            if body["params"][1].get("blockHash").is_some()
+                && let Some(response) = state.finalized_nonce.lock().await.clone()
+            {
+                if let Some(nonce) = state.nonce_after_finalized.lock().await.take() {
+                    *state.nonce.lock().await = nonce;
+                }
+
+                return Json(response);
+            }
+
             let nonce: alloy_primitives::U256 = state.nonce.lock().await["nonce"]
                 .as_str()
                 .unwrap()
@@ -1257,6 +1397,200 @@ async fn test_terminal_submission_allows_advanced_nonce(#[values(false, true)] v
     );
 }
 
+async fn setup_blocked_submission(
+    relayer_state: Option<&str>,
+) -> (TestServerState, SocketAddr, u64) {
+    let state = TestServerState::default();
+
+    if let Some(s) = relayer_state {
+        let tx = json!({"transaction_id": "tx-1", "state": s});
+        *state.poll_pages.lock().await = VecDeque::from([tx.clone(), tx]);
+    } else {
+        *state.submit_empty_body.lock().await = true;
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let first = position_client(&addr)
+        .split_position(CONDITION_ID, dec!(1))
+        .await;
+
+    if relayer_state.is_none() {
+        first.unwrap_err();
+        *state.submit_empty_body.lock().await = false;
+    } else {
+        first.unwrap();
+    }
+
+    let deadline =
+        state.last_submit.lock().await.as_ref().unwrap()["depositWalletParams"]["deadline"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+    (state, addr, deadline)
+}
+
+#[rstest]
+#[case(Some("STATE_FAILED"), "nonce has not advanced")]
+#[case(Some("STATE_INVALID"), "nonce has not advanced")]
+#[case(None, "Previous Deposit Wallet submit outcome is unknown")]
+#[tokio::test]
+async fn test_expired_non_advancing_submission_releases_reservation(
+    #[case] relayer_state: Option<&str>,
+    #[case] expected_err: &str,
+) {
+    const HASH: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let (state, addr, deadline) = setup_blocked_submission(relayer_state).await;
+
+    *state.finalized_block.lock().await =
+        json!({"hash": HASH, "timestamp": format!("{deadline:#x}")});
+    let err = position_client(&addr)
+        .merge_positions(CONDITION_ID, dec!(1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(expected_err), "{err}");
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+    assert!(
+        !state
+            .rpc_reads
+            .lock()
+            .await
+            .iter()
+            .any(|r| r["params"][1].get("blockHash").is_some())
+    );
+
+    *state.finalized_block.lock().await =
+        json!({"hash": HASH, "timestamp": format!("{:#x}", deadline + 1)});
+    position_client(&addr)
+        .merge_positions(CONDITION_ID, dec!(1))
+        .await
+        .unwrap();
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.last_submit.lock().await.as_ref().unwrap()["nonce"],
+        "7"
+    );
+
+    let reads = state.rpc_reads.lock().await;
+    assert!(reads.iter().any(|r| {
+        r["method"] == "eth_getBlockByNumber" && r["params"] == json!(["finalized", false])
+    }));
+    assert!(reads.windows(2).any(|w| {
+        w[0]["method"] == "eth_call"
+            && w[0]["params"][1] == json!({"blockHash": HASH, "requireCanonical": true})
+            && w[1]["params"] == json!([w[0]["params"][0], "latest"])
+    }));
+}
+
+#[rstest]
+#[case("unknown_finalized_nonce_advanced", "submit outcome is unknown")]
+#[case("unknown_latest_nonce_advanced", "submit outcome is unknown")]
+#[case("unknown_nonce_advanced_during_check", "submit outcome is unknown")]
+#[case("unknown_latest_nonce_regressed", "submit outcome is unknown")]
+#[case("failed_finalized_nonce_advanced", "nonce has not advanced")]
+#[case("failed_latest_nonce_regressed", "nonce has not advanced")]
+#[case("confirmed_nonce_not_advanced", "nonce has not advanced")]
+#[case("pending_past_deadline", "is still pending")]
+#[case("null_finalized_block", "omitted its result")]
+#[case("zero_finalized_hash", "zero finalized block hash")]
+#[case("oversized_finalized_timestamp", "invalid response")]
+#[case("pinned_nonce_rpc_error", "eth_call failed (code -32000)")]
+#[tokio::test]
+async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected_err: &str) {
+    const HASH: &str = "0x3333333333333333333333333333333333333333333333333333333333333333";
+
+    let relayer_state = match scenario {
+        s if s.starts_with("unknown_") => None,
+        "confirmed_nonce_not_advanced" => Some("STATE_CONFIRMED"),
+        "pending_past_deadline" => Some("STATE_NEW"),
+        _ => Some("STATE_FAILED"),
+    };
+
+    let (state, addr, deadline) = setup_blocked_submission(relayer_state).await;
+    let expired_ts = format!("{:#x}", deadline + 1);
+    *state.finalized_block.lock().await = json!({"hash": HASH, "timestamp": expired_ts});
+    let nonce_ok = |n: u64| json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{n:064x}")});
+
+    let skips_finalized_read = match scenario {
+        "unknown_finalized_nonce_advanced" | "failed_finalized_nonce_advanced" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(8));
+            false
+        }
+        "unknown_latest_nonce_advanced" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce.lock().await = json!({"nonce": "8"});
+            true
+        }
+        "unknown_latest_nonce_regressed" | "failed_latest_nonce_regressed" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce.lock().await = json!({"nonce": "6"});
+            true
+        }
+        "confirmed_nonce_not_advanced" | "pending_past_deadline" => true,
+        "unknown_nonce_advanced_during_check" => {
+            *state.finalized_nonce.lock().await = Some(nonce_ok(7));
+            *state.nonce_after_finalized.lock().await = Some(json!({"nonce": "8"}));
+            false
+        }
+        "oversized_finalized_timestamp" => {
+            *state.finalized_block.lock().await =
+                json!({"hash": HASH, "timestamp": "0x10000000000000000"});
+            false
+        }
+        "null_finalized_block" => {
+            *state.finalized_block.lock().await = Value::Null;
+            false
+        }
+        "zero_finalized_hash" => {
+            *state.finalized_block.lock().await = json!({
+                "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "timestamp": expired_ts
+            });
+            false
+        }
+        "pinned_nonce_rpc_error" => {
+            *state.finalized_nonce.lock().await = Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32000, "message": "pruned at https://rpc.example/dummy-secret"}
+            }));
+            false
+        }
+        _ => unreachable!(),
+    };
+
+    let err = position_client(&addr)
+        .merge_positions(CONDITION_ID, dec!(1))
+        .await
+        .unwrap_err();
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+    assert!(err.to_string().contains(expected_err), "{err}");
+    assert!(!format!("{err}; {err:?}").contains("dummy-secret"));
+
+    if skips_finalized_read {
+        assert!(
+            !state
+                .rpc_reads
+                .lock()
+                .await
+                .iter()
+                .any(|r| r["method"] == "eth_getBlockByNumber")
+        );
+    } else {
+        *state.finalized_block.lock().await =
+            json!({"hash": HASH, "timestamp": format!("{deadline:#x}")});
+        let retry = position_client(&addr)
+            .merge_positions(CONDITION_ID, dec!(1))
+            .await
+            .unwrap_err();
+        assert!(
+            retry.to_string().contains("before further operations"),
+            "{retry}"
+        );
+        assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[rstest]
 #[case("wrong_wallet")]
 #[case("wrong_owner")]
@@ -1457,11 +1791,18 @@ async fn test_v2_trading_approvals_refuse_invalid_limits_before_submit(
 #[tokio::test]
 async fn test_v2_operations_use_router_and_asset_holder(
     #[case] operation: &str,
-    #[values(1_u8, 2_u8)] module: u8,
+    #[values(1_u8, 2_u8, 4_u8)] module: u8,
     #[values(false, true)] native: bool,
 ) {
     let state = TestServerState::default();
-    let market = market_v2_json(module);
+    let market = if module == 4 {
+        serde_json::from_str(include_str!(
+            "../../test_data/clob_market_directional_threshold.json"
+        ))
+        .unwrap()
+    } else {
+        market_v2_json(module)
+    };
     let condition_id = market["condition_id"].as_str().unwrap().to_string();
     *state.market.lock().await = market;
     let addr = start_mock_server(state.clone()).await;
@@ -1944,6 +2285,7 @@ async fn test_rpc_response_errors_do_not_expose_provider_text(
             Error::Http {
                 status: actual,
                 message,
+                ..
             } => {
                 assert_eq!(*actual, status);
                 assert_eq!(message, "Polygon RPC request failed");

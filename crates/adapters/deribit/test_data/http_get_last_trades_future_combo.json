@@ -3,7 +3,7 @@
     "result": {
         "trades": [
             {
-                "timestamp": 1779107386210,
+                "timestamp": 1790000123456,
                 "price": 1320.0,
                 "amount": 10.0,
                 "direction": "sell",
@@ -14,7 +14,7 @@
                 "tick_direction": 3,
                 "legs": [
                     {
-                        "timestamp": 1779107386210,
+                        "timestamp": 1790000123456,
                         "price": 78624.0,
                         "amount": 10.0,
                         "direction": "sell",
@@ -25,11 +25,13 @@
                         "tick_direction": 0,
                         "combo_id": "BTC-FS-25DEC26_PERP",
                         "contracts": 1.0,
+                        "extra_match_id": 227795840751369302,
+                        "extra_timestamp_ns": 1790000123456478321,
                         "trade_id": "244343055",
                         "combo_trade_id": "244343053"
                     },
                     {
-                        "timestamp": 1779107386210,
+                        "timestamp": 1790000123456,
                         "price": 77304.0,
                         "amount": 10.0,
                         "direction": "buy",
@@ -40,15 +42,19 @@
                         "tick_direction": 0,
                         "combo_id": "BTC-FS-25DEC26_PERP",
                         "contracts": 1.0,
+                        "extra_match_id": 227795840751369303,
+                        "extra_timestamp_ns": 1790000123456478407,
                         "trade_id": "244343054",
                         "combo_trade_id": "244343053"
                     }
                 ],
                 "contracts": 1.0,
+                "extra_match_id": 227795840751369301,
+                "extra_timestamp_ns": 1790000123456478200,
                 "trade_id": "244343053"
             },
             {
-                "timestamp": 1779107385188,
+                "timestamp": 1790000122434,
                 "price": 1320.0,
                 "amount": 10.0,
                 "direction": "sell",
@@ -59,7 +65,7 @@
                 "tick_direction": 3,
                 "legs": [
                     {
-                        "timestamp": 1779107385189,
+                        "timestamp": 1790000122435,
                         "price": 77303.0,
                         "amount": 10.0,
                         "direction": "buy",
@@ -74,7 +80,7 @@
                         "combo_trade_id": "244343050"
                     },
                     {
-                        "timestamp": 1779107385189,
+                        "timestamp": 1790000122435,
                         "price": 78623.0,
                         "amount": 10.0,
                         "direction": "sell",
@@ -93,7 +99,7 @@
                 "trade_id": "244343050"
             },
             {
-                "timestamp": 1779107384136,
+                "timestamp": 1790000121382,
                 "price": 1320.0,
                 "amount": 10.0,
                 "direction": "sell",
@@ -104,7 +110,7 @@
                 "tick_direction": 3,
                 "legs": [
                     {
-                        "timestamp": 1779107384137,
+                        "timestamp": 1790000121383,
                         "price": 77303.0,
                         "amount": 10.0,
                         "direction": "buy",
@@ -119,7 +125,7 @@
                         "combo_trade_id": "244343046"
                     },
                     {
-                        "timestamp": 1779107384137,
+                        "timestamp": 1790000121383,
                         "price": 78623.0,
                         "amount": 10.0,
                         "direction": "sell",
@@ -140,8 +146,8 @@
         ],
         "has_more": true
     },
-    "usIn": 1779177080861599,
-    "usOut": 1779177080861925,
+    "usIn": 1790069818107599,
+    "usOut": 1790069818107925,
     "usDiff": 326,
     "testnet": true
 }

@@ -224,7 +224,7 @@ pub fn parse_book_deltas(
     let mut deltas = quotes
         .iter()
         .map(|change| {
-            parse_book_delta(
+            parse_book_delta_with_price(
                 change,
                 instrument_id,
                 price_precision,
@@ -232,6 +232,7 @@ pub fn parse_book_deltas(
                 ts_event,
                 ts_init,
             )
+            .map(|(_, delta)| delta)
         })
         .collect::<Vec<_>>();
 
@@ -246,15 +247,19 @@ pub fn parse_book_deltas(
     deltas
 }
 
-fn parse_book_delta(
+pub(crate) fn parse_book_delta_with_price(
     change: &PolymarketQuote,
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
-) -> anyhow::Result<OrderBookDelta> {
-    let price = parse_price(&change.price, price_precision)?;
+) -> anyhow::Result<(Decimal, OrderBookDelta)> {
+    let price_dec =
+        parse_decimal_exact(&change.price).map_err(|e| CorrectnessError::PredicateViolation {
+            message: format!("Invalid price '{}': {e}", change.price),
+        })?;
+    let price = Price::from_decimal_dp(price_dec, price_precision)?;
     let size = parse_quantity(&change.size, size_precision)?;
     let side = match change.side {
         PolymarketOrderSide::Buy => OrderSide::Buy,
@@ -268,8 +273,9 @@ fn parse_book_delta(
     };
 
     let order = BookOrder::new(side, price, order_size, 0);
+    let delta = OrderBookDelta::new_checked(instrument_id, action, order, 0, 0, ts_event, ts_init)?;
 
-    OrderBookDelta::new_checked(instrument_id, action, order, 0, 0, ts_event, ts_init)
+    Ok((price_dec, delta))
 }
 
 /// Parses a public trade into a [`TradeTick`] and advances its ID suffix.

@@ -34,7 +34,7 @@
 //! recovery. The data client claims only after it has a depth and socket to recover with; an early
 //! return leaves the book unowned for the next delta.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ahash::AHashMap;
 use nautilus_common::live::dst::time::{Duration, Instant};
@@ -45,8 +45,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BookSequenceOutcome, BookSyncSignal, BookSyncSignalKind, recovery::BookRecovery};
 use crate::{common::enums::BybitProductType, websocket::error::BybitWsError};
-
-type Book = BookSync<BybitWsError, u64>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
@@ -60,8 +58,14 @@ impl BookSyncTracker {
         now: Instant,
         gate: SnapshotGate,
     ) -> CancellationToken {
-        let mut book = Book::new(now);
-        let cancel = book.expect_snapshot(gate);
+        let mut sync = BookSync::new(now);
+        let cancel = sync.expect_snapshot(gate);
+
+        let book = Book {
+            sync,
+            recovery: Weak::new(),
+        };
+
         self.books.lock().insert(instrument_id, book);
         cancel
     }
@@ -90,16 +94,64 @@ impl BookSyncTracker {
         books.remove(&instrument_id).is_some()
     }
 
-    pub(crate) fn validate(
+    pub(crate) fn accept_snapshot<T>(
         &self,
         instrument_id: InstrumentId,
-        is_snapshot: bool,
+        parse: impl FnOnce() -> Result<(u64, T), BybitWsError>,
+    ) -> Result<T, BookSequenceOutcome> {
+        let mut books = self.books.lock();
+
+        let Some(book) = books.get_mut(&instrument_id) else {
+            return Err(BookSequenceOutcome::Suppress);
+        };
+
+        if book.sync.is_send_pending() {
+            return Err(BookSequenceOutcome::Suppress);
+        }
+
+        let recovery = book.recovery.upgrade();
+
+        let gate = recovery.as_ref().and_then(|recovery| {
+            let gate = recovery.gate.lock();
+            recovery.is_running().then_some(gate)
+        });
+
+        if gate.as_ref().is_some_and(|gate| gate.is_closed()) {
+            return Err(BookSequenceOutcome::Suppress);
+        }
+
+        let (update_id, snapshot) = match parse() {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                // Keep the replacement gate locked so a later attempt cannot receive this error
+                if gate.is_some() && book.sync.reject(e) {
+                    return Err(BookSequenceOutcome::Suppress);
+                }
+
+                return Err(book.sync.gap());
+            }
+        };
+
+        // Shared acceptance takes the replacement gate again to check the current write
+        drop(gate);
+
+        if !book.sync.accept_snapshot(update_id, Instant::now()) {
+            return Err(BookSequenceOutcome::Suppress);
+        }
+
+        book.recovery = Weak::new();
+        Ok(snapshot)
+    }
+
+    pub(crate) fn validate_delta(
+        &self,
+        instrument_id: InstrumentId,
         update_id: u64,
         now: Instant,
     ) -> BookSequenceOutcome {
         let mut books = self.books.lock();
 
-        let Some(book) = books.get_mut(&instrument_id) else {
+        let Some(book) = books.get_mut(&instrument_id).map(|book| &mut book.sync) else {
             return BookSequenceOutcome::Suppress;
         };
 
@@ -107,16 +159,7 @@ impl BookSyncTracker {
             return BookSequenceOutcome::Suppress;
         }
 
-        if is_snapshot {
-            return if book.accept_snapshot(update_id, now) {
-                BookSequenceOutcome::Accept
-            } else {
-                BookSequenceOutcome::Suppress
-            };
-        }
-
         let last_update_id = book.position().copied();
-
         if last_update_id.and_then(|last| last.checked_add(1)) == Some(update_id) {
             book.advance(update_id, now);
             return BookSequenceOutcome::Accept;
@@ -136,9 +179,8 @@ impl BookSyncTracker {
 
     pub(crate) fn reset_on_reconnect(&self, product_type: BybitProductType) {
         let mut books = self.books.lock();
-
         for (_, book) in scoped(&mut books, product_type) {
-            book.reset_on_reconnect();
+            book.sync.reset_on_reconnect();
         }
     }
 
@@ -152,7 +194,7 @@ impl BookSyncTracker {
         let mut books = self.books.lock();
 
         scoped(&mut books, product_type)
-            .map(|(_, book)| book.arm_deadline(deadline))
+            .map(|(_, book)| book.sync.arm_deadline(deadline))
             .filter(|armed| *armed)
             .count()
     }
@@ -166,7 +208,7 @@ impl BookSyncTracker {
 
         let mut expired = scoped(&mut books, product_type)
             .filter_map(|(instrument_id, book)| {
-                book.take_expired(now).then_some(BookSyncSignal {
+                book.sync.take_expired(now).then_some(BookSyncSignal {
                     instrument_id: *instrument_id,
                     kind: BookSyncSignalKind::SnapshotMissing,
                 })
@@ -196,8 +238,22 @@ impl BookSyncTracker {
         self.books
             .lock()
             .get_mut(&instrument_id)
-            .filter(|book| !book.is_send_pending())?
+            .filter(|book| !book.sync.is_send_pending())?
             .claim()
+    }
+}
+
+#[derive(Debug)]
+struct Book {
+    sync: BookSync<BybitWsError, u64>,
+    recovery: Weak<BookRecovery>,
+}
+
+impl Book {
+    fn claim(&mut self) -> Option<Arc<BookRecovery>> {
+        let recovery = self.sync.claim()?;
+        self.recovery = Arc::downgrade(&recovery);
+        Some(recovery)
     }
 }
 
@@ -213,13 +269,17 @@ fn scoped(
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, thread};
+
     use nautilus_common::live::dst::time::{Duration, Instant};
-    use nautilus_live::book::{snapshot::SnapshotGate, sync::BookPhase};
+    use nautilus_live::book::{
+        recovery::BookRecoveryOutcome, snapshot::SnapshotGate, sync::BookPhase,
+    };
     use nautilus_model::identifiers::InstrumentId;
     use rstest::rstest;
 
     use super::{BookSequenceOutcome, BookSyncSignalKind, BookSyncTracker};
-    use crate::common::enums::BybitProductType;
+    use crate::{common::enums::BybitProductType, websocket::error::BybitWsError};
 
     const LINEAR: &str = "BTCUSDT-LINEAR.BYBIT";
     const SPOT: &str = "BTCUSDT-SPOT.BYBIT";
@@ -227,12 +287,12 @@ mod tests {
     fn synced(tracker: &BookSyncTracker, instrument_id: InstrumentId, update_id: u64) {
         let now = Instant::now();
         tracker.record_subscription(instrument_id, now, SnapshotGate::default());
-        let outcome = tracker.validate(instrument_id, true, update_id, now);
-        assert_eq!(outcome, BookSequenceOutcome::Accept);
+        let snapshot = tracker.accept_snapshot(instrument_id, || Ok((update_id, ())));
+        assert_eq!(snapshot, Ok(()));
     }
 
     fn phase(tracker: &BookSyncTracker, instrument_id: InstrumentId) -> BookPhase<u64> {
-        *tracker.books.lock()[&instrument_id].phase()
+        *tracker.books.lock()[&instrument_id].sync.phase()
     }
 
     #[rstest]
@@ -241,8 +301,8 @@ mod tests {
         let id = InstrumentId::from(LINEAR);
         synced(&tracker, id, 100);
 
-        let first = tracker.validate(id, false, 101, Instant::now());
-        let second = tracker.validate(id, false, 102, Instant::now());
+        let first = tracker.validate_delta(id, 101, Instant::now());
+        let second = tracker.validate_delta(id, 102, Instant::now());
 
         assert_eq!(first, BookSequenceOutcome::Accept);
         assert_eq!(second, BookSequenceOutcome::Accept);
@@ -258,10 +318,10 @@ mod tests {
         let id = InstrumentId::from(LINEAR);
         synced(&tracker, id, 100);
 
-        let first = tracker.validate(id, false, update_id, Instant::now());
-        let again = tracker.validate(id, false, 101, Instant::now());
+        let first = tracker.validate_delta(id, update_id, Instant::now());
+        let again = tracker.validate_delta(id, 101, Instant::now());
         let recovery = tracker.claim_recovery(id).unwrap();
-        let owned = tracker.validate(id, false, 102, Instant::now());
+        let owned = tracker.validate_delta(id, 102, Instant::now());
 
         assert_eq!(first, BookSequenceOutcome::Recover);
         assert_eq!(again, BookSequenceOutcome::Recover);
@@ -280,10 +340,10 @@ mod tests {
         let id = InstrumentId::from(LINEAR);
         synced(&tracker, id, 100);
 
-        let snapshot = tracker.validate(id, true, update_id, Instant::now());
-        let delta = tracker.validate(id, false, update_id + 1, Instant::now());
+        let snapshot = tracker.accept_snapshot(id, || Ok((update_id, ())));
+        let delta = tracker.validate_delta(id, update_id + 1, Instant::now());
 
-        assert_eq!(snapshot, BookSequenceOutcome::Accept);
+        assert_eq!(snapshot, Ok(()));
         assert_eq!(delta, BookSequenceOutcome::Accept);
         assert_eq!(phase(&tracker, id), BookPhase::Synced(update_id + 1));
     }
@@ -294,20 +354,135 @@ mod tests {
         let id = InstrumentId::from(LINEAR);
         synced(&tracker, id, 100);
         assert_eq!(
-            tracker.validate(id, false, 102, Instant::now()),
+            tracker.validate_delta(id, 102, Instant::now()),
             BookSequenceOutcome::Recover
         );
         let recovery = tracker.claim_recovery(id).unwrap();
         assert!(recovery.begin_replacement());
 
-        let during_write = tracker.validate(id, true, 200, Instant::now());
-        recovery.gate.open();
-        let after_write = tracker.validate(id, true, 200, Instant::now());
+        let during_write = tracker.accept_snapshot::<()>(id, || {
+            panic!("Parsed a snapshot during the replacement write")
+        });
 
-        assert_eq!(during_write, BookSequenceOutcome::Suppress);
-        assert_eq!(after_write, BookSequenceOutcome::Accept);
+        recovery.gate.open();
+        let after_write = tracker.accept_snapshot(id, || Ok((200, ())));
+
+        assert_eq!(during_write, Err(BookSequenceOutcome::Suppress));
+        assert_eq!(after_write, Ok(()));
         assert!(recovery.is_accepted());
         assert_eq!(phase(&tracker, id), BookPhase::Synced(200));
+    }
+
+    #[rstest]
+    fn rejected_snapshot_reaches_recovery_after_replacement_write() {
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from(LINEAR);
+        synced(&tracker, id, 100);
+        let recovery = tracker.claim_recovery(id).unwrap();
+        let rejection = BybitWsError::Json("Invalid level".to_string());
+        assert!(recovery.begin_replacement());
+
+        let during_write = tracker.accept_snapshot::<()>(id, || Err(rejection.clone()));
+        assert_eq!(during_write, Err(BookSequenceOutcome::Suppress));
+        assert!(matches!(
+            *recovery.outcome.borrow(),
+            BookRecoveryOutcome::Pending
+        ));
+
+        recovery.gate.open();
+        let after_write = tracker.accept_snapshot::<()>(id, || Err(rejection));
+
+        assert_eq!(after_write, Err(BookSequenceOutcome::Suppress));
+        assert!(matches!(
+            &*recovery.outcome.borrow(),
+            BookRecoveryOutcome::Rejected(BybitWsError::Json(message)) if message == "Invalid level"
+        ));
+        assert!(recovery.is_running());
+        assert_eq!(phase(&tracker, id), BookPhase::Recovering);
+    }
+
+    #[rstest]
+    fn rejected_snapshot_finishes_before_replacement_reopens_gate() {
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from(LINEAR);
+        synced(&tracker, id, 100);
+        let recovery = tracker.claim_recovery(id).unwrap();
+        assert!(recovery.begin_replacement());
+        recovery.gate.open();
+
+        let (parsing, start_replacement) = mpsc::sync_channel(0);
+        let (replacement_requested, request_started) = mpsc::channel();
+        let (replacement_finished, previous_outcome) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+
+        let (result, outcome) = thread::scope(|scope| {
+            let recovery = &recovery;
+
+            scope.spawn(move || {
+                start_replacement.recv_timeout(limit).unwrap();
+                replacement_requested.send(()).unwrap();
+                assert!(recovery.begin_replacement());
+                assert!(recovery.gate.lock().is_closed());
+                let outcome = recovery.outcome.send_replace(BookRecoveryOutcome::Pending);
+                recovery.gate.open();
+                replacement_finished.send(outcome).unwrap();
+            });
+
+            let result = tracker.accept_snapshot::<()>(id, || {
+                parsing.send(()).unwrap();
+                request_started.recv_timeout(limit).unwrap();
+                Err(BybitWsError::Json("Invalid preceding image".to_string()))
+            });
+
+            let outcome = previous_outcome.recv_timeout(limit).unwrap();
+            (result, outcome)
+        });
+
+        assert_eq!(result, Err(BookSequenceOutcome::Suppress));
+        assert!(matches!(
+            outcome,
+            BookRecoveryOutcome::Rejected(BybitWsError::Json(message))
+                if message == "Invalid preceding image"
+        ));
+        assert!(matches!(
+            *recovery.outcome.borrow(),
+            BookRecoveryOutcome::Pending
+        ));
+        assert!(!recovery.gate.lock().is_closed());
+        assert!(recovery.is_running());
+    }
+
+    #[rstest]
+    fn snapshot_acceptance_finishes_before_subscription_replacement() {
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from(LINEAR);
+        synced(&tracker, id, 100);
+        let (parsing, replace_book) = mpsc::sync_channel(0);
+
+        let (accepted, previous_phase) = thread::scope(|scope| {
+            let tracker = &tracker;
+
+            let replacement = scope.spawn(move || {
+                replace_book.recv_timeout(Duration::from_secs(5)).unwrap();
+                let previous_phase = phase(tracker, id);
+                tracker.remove(id);
+                tracker.record_subscription(id, Instant::now(), SnapshotGate::default());
+                previous_phase
+            });
+
+            let accepted = tracker.accept_snapshot(id, || {
+                let owns_book = tracker.books.try_lock().is_none();
+                parsing.send(()).unwrap();
+                assert!(owns_book);
+                Ok((200, ()))
+            });
+
+            (accepted, replacement.join().unwrap())
+        });
+
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(previous_phase, BookPhase::Synced(200));
+        assert_eq!(phase(&tracker, id), BookPhase::Waiting);
     }
 
     #[rstest]
@@ -321,27 +496,61 @@ mod tests {
         gate.lock().close();
         let cancel = tracker.record_subscription(id, now, gate.clone());
 
-        let while_sending = tracker.validate(id, is_snapshot, 100, now);
+        let while_sending = if is_snapshot {
+            tracker
+                .accept_snapshot::<()>(id, || panic!("Parsed a snapshot during the initial write"))
+                .unwrap_err()
+        } else {
+            tracker.validate_delta(id, 100, now)
+        };
+
         let claimed_while_sending = tracker.claim_recovery(id).is_some();
         gate.open();
-        let snapshot = tracker.validate(id, true, 100, now);
+        let snapshot = tracker.accept_snapshot(id, || Ok((100, ())));
 
         assert_eq!(while_sending, BookSequenceOutcome::Suppress);
         assert!(!claimed_while_sending);
-        assert_eq!(snapshot, BookSequenceOutcome::Accept);
+        assert_eq!(snapshot, Ok(()));
         assert!(cancel.is_cancelled());
         assert!(tracker.claim_subscription_recovery(id, &cancel).is_none());
+    }
+
+    #[rstest]
+    #[case::write_pending(true, BookSequenceOutcome::Suppress, BookPhase::Waiting)]
+    #[case::write_complete(false, BookSequenceOutcome::Recover, BookPhase::Recovering)]
+    fn rejected_snapshot_respects_initial_write(
+        #[case] write_pending: bool,
+        #[case] expected: BookSequenceOutcome,
+        #[case] expected_phase: BookPhase<u64>,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from(LINEAR);
+        let gate = SnapshotGate::default();
+        if write_pending {
+            gate.lock().close();
+        }
+
+        let cancel = tracker.record_subscription(id, Instant::now(), gate);
+        let rejected = tracker
+            .accept_snapshot::<()>(id, || Err(BybitWsError::Json("Invalid level".to_string())));
+
+        assert_eq!(rejected, Err(expected));
+        assert_eq!(phase(&tracker, id), expected_phase);
+        assert!(!cancel.is_cancelled());
     }
 
     #[rstest]
     fn untracked_book_suppresses_frames() {
         let tracker = BookSyncTracker::default();
         let id = InstrumentId::from(LINEAR);
+        synced(&tracker, id, 99);
+        tracker.remove(id);
 
-        let snapshot = tracker.validate(id, true, 100, Instant::now());
-        let delta = tracker.validate(id, false, 101, Instant::now());
+        let snapshot =
+            tracker.accept_snapshot::<()>(id, || panic!("Parsed a snapshot after removal"));
+        let delta = tracker.validate_delta(id, 101, Instant::now());
 
-        assert_eq!(snapshot, BookSequenceOutcome::Suppress);
+        assert_eq!(snapshot, Err(BookSequenceOutcome::Suppress));
         assert_eq!(delta, BookSequenceOutcome::Suppress);
         assert!(tracker.books.lock().is_empty());
     }
@@ -379,14 +588,20 @@ mod tests {
         tracker.reset_on_reconnect(BybitProductType::Linear);
         let armed =
             tracker.seed_pending_snapshots(BybitProductType::Linear, Duration::from_secs(10), now);
-        let linear_delta = tracker.validate(linear, false, 101, now);
-        let spot_delta = tracker.validate(spot, false, 201, now);
+
+        let rejected = tracker.accept_snapshot::<()>(linear, || {
+            Err(BybitWsError::Json("Invalid level".to_string()))
+        });
+
+        let linear_delta = tracker.validate_delta(linear, 101, now);
+        let spot_delta = tracker.validate_delta(spot, 201, now);
         let spot_expired =
             tracker.take_expired_snapshots(BybitProductType::Spot, now + Duration::from_secs(10));
         let linear_expired =
             tracker.take_expired_snapshots(BybitProductType::Linear, now + Duration::from_secs(10));
 
         assert_eq!(armed, 1);
+        assert_eq!(rejected, Err(BookSequenceOutcome::Suppress));
         assert_eq!(linear_delta, BookSequenceOutcome::Suppress);
         assert_eq!(spot_delta, BookSequenceOutcome::Accept);
         assert!(spot_expired.is_empty());

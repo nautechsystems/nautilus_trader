@@ -52,7 +52,10 @@ use super::{
         SettlementState, UncertainOrder, UncertainOrderKind,
     },
 };
-use crate::{common::enums::PolymarketTradeStatus, execution::parse::is_composite_taker_trade_id};
+use crate::{
+    common::enums::PolymarketTradeStatus,
+    execution::parse::{is_composite_taker_trade_id, is_nex_trade_id, match_time_span},
+};
 
 #[derive(Default)]
 pub(crate) struct CollectedFillReports {
@@ -396,6 +399,16 @@ impl SettlementRegistry {
             terminal_failed,
             &mut actions,
         );
+
+        if let Some(record) = inner.records.get_mut(key) {
+            if record.hard_fault.is_some() {
+                record.note_conflicting_orders(&admitted.legs);
+            } else if record.settlement.is_rest_terminal() {
+                record.conflicting_order_ids = None;
+                record.has_unattributed_evidence = false;
+            }
+        }
+
         actions
     }
 
@@ -630,12 +643,7 @@ impl SettlementRegistry {
             .lock()
             .records
             .get(venue_trade_id)
-            .is_some_and(|record| {
-                matches!(
-                    record.settlement,
-                    SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                )
-            })
+            .is_some_and(|record| record.settlement.is_confirmed())
     }
 
     /// Returns whether confirmed settlement may authorize terminal order bookkeeping.
@@ -647,13 +655,7 @@ impl SettlementRegistry {
             .lock()
             .records
             .get(venue_trade_id)
-            .is_some_and(|record| {
-                record.hard_fault.is_none()
-                    && matches!(
-                        record.settlement,
-                        SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                    )
-            })
+            .is_some_and(SettlementRecord::authorizes_terminal_bookkeeping)
     }
 
     /// Returns whether the trade holds a sticky hard fault.
@@ -665,13 +667,59 @@ impl SettlementRegistry {
             .is_some_and(|record| record.hard_fault.is_some())
     }
 
+    pub(crate) fn has_submission_evidence(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: &VenueOrderId,
+    ) -> bool {
+        let inner = self.inner.lock();
+        !inner.live
+            || inner.uncertain_orders.contains_key(venue_order_id)
+            || inner.rest_canceled_orders.contains(venue_order_id)
+            || inner
+                .open_orders
+                .get(client_order_id)
+                .is_some_and(|(id, _)| id == venue_order_id)
+            || inner
+                .unbound_legs
+                .values()
+                .any(|leg| &leg.venue_order_id == venue_order_id)
+            || inner.records.values().any(|record| {
+                record_has_order_evidence(record, venue_order_id)
+                    || record
+                        .conflicting_order_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(venue_order_id))
+                    || (record.legs.is_empty()
+                        && record.is_unresolved()
+                        && (record.conflicting_order_ids.is_none()
+                            || record.has_unattributed_evidence))
+            })
+    }
+
     /// Returns whether a hard-faulted trade touches this order.
     ///
     /// The scan includes terminal REST legs when the faulting transition stored them. A missing
     /// record does not block.
     pub(crate) fn blocks_terminal_bookkeeping(&self, venue_order_id: &VenueOrderId) -> bool {
         self.inner.lock().records.values().any(|record| {
-            record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id)
+            record.hard_fault.is_some() && record_touches_order(record, venue_order_id)
+        })
+    }
+
+    pub(crate) fn confirms_legacy_taker_fill(
+        &self,
+        venue_order_id: VenueOrderId,
+        quantity: Decimal,
+    ) -> bool {
+        self.inner.lock().records.iter().any(|(id, record)| {
+            record.authorizes_terminal_bookkeeping()
+                && record.legs.iter().any(|leg| {
+                    leg.venue_order_id == venue_order_id
+                        && leg.liquidity_side == LiquiditySide::Taker
+                        && leg.last_qty.as_decimal() == quantity
+                })
+                && !is_nex_trade_id(id)
         })
     }
 
@@ -687,7 +735,7 @@ impl SettlementRegistry {
         let mut quantity = Decimal::ZERO;
 
         for record in inner.records.values() {
-            if record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id) {
+            if record.hard_fault.is_some() && record_touches_order(record, venue_order_id) {
                 return None;
             }
 
@@ -790,7 +838,10 @@ impl SettlementRegistry {
                 report.last_qty = stored.last_qty;
                 report.last_px = stored.last_px;
                 report.commission = stored.commission.clone();
-                report.ts_event = stored.ts_event;
+                report.ts_event = stored
+                    .applied_fill
+                    .as_ref()
+                    .map_or(stored.ts_event, |fill| fill.ts_event);
             }
         }
 
@@ -1173,6 +1224,7 @@ impl SettlementRegistry {
         if let Some(record) = inner.records.get_mut(venue_trade_id)
             && record.hard_fault.is_none()
         {
+            record.has_unattributed_evidence = true;
             if record.settlement.is_rest_terminal() {
                 if !record.refresh_requested {
                     log::warn!(
@@ -1235,13 +1287,7 @@ impl ConfirmedFills<'_> {
             .leg_trade_ids
             .get(trade_id)
             .and_then(|key| self.inner.records.get(key))
-            .is_some_and(|record| {
-                record.hard_fault.is_none()
-                    && matches!(
-                        record.settlement,
-                        SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                    )
-            })
+            .is_some_and(SettlementRecord::authorizes_terminal_bookkeeping)
     }
 }
 
@@ -1260,12 +1306,7 @@ fn stream_transition(
     let new_legs: Vec<AdmittedLeg> = admitted
         .legs
         .iter()
-        .filter(|incoming| {
-            !record
-                .legs
-                .iter()
-                .any(|leg| leg.venue_order_id == incoming.venue_order_id)
-        })
+        .filter(|incoming| !record_has_order_evidence(record, &incoming.venue_order_id))
         .cloned()
         .collect();
 
@@ -1276,6 +1317,7 @@ fn stream_transition(
     };
 
     if record.hard_fault.is_some() {
+        record.note_conflicting_orders(&new_legs);
         return;
     }
 
@@ -1296,6 +1338,8 @@ fn stream_transition(
                 for leg in &new_legs {
                     inner.leg_trade_ids.insert(leg.trade_id, key.to_string());
                 }
+
+                return;
             }
         }
         // Remain quarantined and continue targeted resolution
@@ -1309,6 +1353,9 @@ fn stream_transition(
             }
         }
     }
+
+    // An unadmitted leg still contradicts a definitive refusal for its order
+    record.note_conflicting_orders(&new_legs);
 }
 
 /// Applies stream evidence to a record not yet settled through REST, returning whether the new
@@ -1645,7 +1692,14 @@ fn admitted_economics_diverge(stored: &SettlementLeg, incoming: &AdmittedLeg) ->
     stored.last_qty != incoming.last_qty
         || stored.last_px != incoming.last_px
         || stored.commission != incoming.commission
-        || stored.ts_event != incoming.ts_event
+        || match_times_diverge(stored.ts_event, incoming.ts_event)
+}
+
+// Stream and cached fills can hold the whole second of a match that REST reports in microseconds
+fn match_times_diverge(stored: UnixNanos, incoming: UnixNanos) -> bool {
+    let stored = match_time_span(stored);
+    let incoming = match_time_span(incoming);
+    stored.end() < incoming.start() || incoming.end() < stored.start()
 }
 
 fn legs_materially_equal(previous: &[AdmittedLeg], incoming: &[AdmittedLeg]) -> bool {
@@ -1703,7 +1757,7 @@ impl RetainedFailedFill {
     }
 }
 
-fn faulted_record_touches_order(record: &SettlementRecord, venue_order_id: &VenueOrderId) -> bool {
+fn record_touches_order(record: &SettlementRecord, venue_order_id: &VenueOrderId) -> bool {
     record
         .legs
         .iter()
@@ -1712,6 +1766,16 @@ fn faulted_record_touches_order(record: &SettlementRecord, venue_order_id: &Venu
             .terminal_rest_legs
             .as_ref()
             .is_some_and(|legs| legs.iter().any(|leg| &leg.venue_order_id == venue_order_id))
+}
+
+fn record_has_order_evidence(record: &SettlementRecord, venue_order_id: &VenueOrderId) -> bool {
+    if let Some(legs) = &record.terminal_rest_legs
+        && record.hard_fault.is_none()
+    {
+        return legs.iter().any(|leg| &leg.venue_order_id == venue_order_id);
+    }
+
+    record_touches_order(record, venue_order_id)
 }
 
 fn hard_fault(inner: &mut RegistryInner, key: &str, reason: String) {
@@ -2928,6 +2992,8 @@ pub(crate) mod tests {
     #[case::price(|leg: &mut AdmittedLeg| leg.last_px = Price::from("0.60"), true)]
     #[case::commission(|leg: &mut AdmittedLeg| leg.commission = Money::from("0.01 pUSD"), true)]
     #[case::timestamp(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(2_000), true)]
+    #[case::whole_second_of_timestamp(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(0), false)]
+    #[case::next_whole_second(|leg: &mut AdmittedLeg| leg.ts_event = UnixNanos::from(1_000_000_000), true)]
     #[case::side(|leg: &mut AdmittedLeg| leg.order_side = OrderSide::Sell, true)]
     #[case::instrument(|leg: &mut AdmittedLeg| leg.instrument_id = InstrumentId::from("TOKEN-B.POLYMARKET"), true)]
     #[case::liquidity(|leg: &mut AdmittedLeg| leg.liquidity_side = LiquiditySide::Maker, true)]
@@ -2993,6 +3059,83 @@ pub(crate) mod tests {
         assert_eq!(stored.instrument_id, original.instrument_id);
         assert_eq!(stored.order_side, original.order_side);
         assert_eq!(stored.liquidity_side, original.liquidity_side);
+    }
+
+    #[rstest]
+    fn test_report_keeps_time_of_fill_applied_from_rest_report() {
+        let registry = live_registry();
+
+        let stream = AdmittedLeg {
+            ts_event: UnixNanos::from(1_000_000_000),
+            ..taker_leg()
+        };
+
+        registry.note_order_submitted(stream.venue_order_id);
+        registry.admit_stream_trade(&trade(PolymarketTradeStatus::Matched, vec![stream.clone()]));
+        registry.note_leg_enqueued(&stream.trade_id);
+
+        let rest = AdmittedLeg {
+            ts_event: UnixNanos::from(1_750_000_000),
+            ..stream
+        };
+
+        registry.admit_rest_result(&trade(PolymarketTradeStatus::Confirmed, vec![rest.clone()]));
+        registry.observe_fill_applied(&applied_fill(&rest, Some(TRADE)));
+
+        let report = registry
+            .build_fill_report(TRADE, &rest, UnixNanos::from(3_000_000_000_u64))
+            .unwrap();
+
+        assert_eq!(report.ts_event, rest.ts_event);
+    }
+
+    #[rstest]
+    #[case::subsecond_in_applied_second(1_000_000_000, 1_750_000_000, false)]
+    #[case::whole_second_of_applied_subsecond(1_750_000_000, 1_000_000_000, false)]
+    #[case::subsecond_in_next_second(1_000_000_000, 2_250_000_000, true)]
+    #[case::distinct_subseconds(1_250_000_000, 1_750_000_000, true)]
+    #[case::subsecond_in_previous_second(2_000_000_000, 1_750_000_000, true)]
+    fn test_terminal_rest_match_time_against_applied_fill(
+        #[case] applied_ts: u64,
+        #[case] rest_ts: u64,
+        #[case] conflicts: bool,
+    ) {
+        let registry = live_registry();
+
+        let applied = AdmittedLeg {
+            ts_event: UnixNanos::from(applied_ts),
+            ..taker_leg()
+        };
+
+        registry.note_order_submitted(applied.venue_order_id);
+        registry.admit_stream_trade(&trade(
+            PolymarketTradeStatus::Matched,
+            vec![applied.clone()],
+        ));
+        registry.note_leg_enqueued(&applied.trade_id);
+        registry.observe_fill_applied(&applied_fill(&applied, Some(TRADE)));
+
+        let rest = AdmittedLeg {
+            ts_event: UnixNanos::from(rest_ts),
+            ..applied
+        };
+
+        let actions = registry
+            .admit_rest_result(&trade(PolymarketTradeStatus::Confirmed, vec![rest.clone()]));
+        let report = registry.build_fill_report(TRADE, &rest, UnixNanos::from(3_000_000_000_u64));
+
+        assert!(actions.is_empty());
+        assert_eq!(trade_hard_fault(&registry, TRADE).is_some(), conflicts);
+
+        if conflicts {
+            assert!(report.is_err());
+        } else {
+            assert_eq!(
+                settlement_state(&registry, TRADE),
+                Some(SettlementState::RestConfirmed)
+            );
+            assert_eq!(report.unwrap().ts_event, applied.ts_event);
+        }
     }
 
     #[rstest]
@@ -3771,6 +3914,154 @@ pub(crate) mod tests {
             Some(SettlementState::Quarantined)
         );
         assert!(resolution_woken(&registry));
+    }
+
+    #[rstest]
+    #[case::quarantine(false, false)]
+    #[case::terminal_refresh(true, false)]
+    #[case::contradictory_rest_refresh(true, true)]
+    fn test_conflicting_replays_keep_submission_evidence_until_rest_resolution(
+        #[case] rest_settled: bool,
+        #[case] contradictory_rest: bool,
+    ) {
+        let registry = live_registry();
+        let original = maker_leg("0xoriginal");
+        let pending = [taker_leg(), maker_leg("0xpending")];
+        for leg in std::iter::once(&original).chain(&pending) {
+            registry.note_order_submitted(leg.venue_order_id);
+        }
+
+        let terminal = trade(PolymarketTradeStatus::Confirmed, vec![original.clone()]);
+        if rest_settled {
+            registry.admit_rest_result(&terminal);
+        } else {
+            registry.admit_stream_trade(&trade(PolymarketTradeStatus::Matched, vec![original]));
+        }
+
+        for leg in &pending {
+            let actions = registry
+                .admit_stream_trade(&trade(PolymarketTradeStatus::Mined, vec![leg.clone()]));
+            assert!(actions.is_empty());
+        }
+
+        let client_order_id = ClientOrderId::from("O-PENDING");
+        assert_eq!(registry.pending_resolutions(), vec![TRADE.to_string()]);
+
+        for leg in &pending {
+            assert!(registry.has_submission_evidence(&client_order_id, &leg.venue_order_id));
+        }
+
+        assert!(
+            !registry
+                .has_submission_evidence(&client_order_id, &VenueOrderId::from("0xunrelated"),)
+        );
+
+        let rest_only = maker_leg("0xrest-only");
+
+        let rest_result = if contradictory_rest {
+            trade(PolymarketTradeStatus::Confirmed, vec![rest_only.clone()])
+        } else {
+            terminal
+        };
+
+        registry.admit_rest_result(&rest_result);
+
+        assert!(registry.pending_resolutions().is_empty());
+        assert_eq!(
+            trade_hard_fault(&registry, TRADE).is_some(),
+            contradictory_rest
+        );
+        assert_eq!(
+            registry.has_submission_evidence(&client_order_id, &rest_only.venue_order_id),
+            contradictory_rest
+        );
+
+        for leg in &pending {
+            assert_eq!(
+                registry.has_submission_evidence(&client_order_id, &leg.venue_order_id),
+                contradictory_rest
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::attributed(false)]
+    #[case::unattributed(true)]
+    fn test_failed_trade_with_no_admitted_legs_scopes_submit_evidence(#[case] unattributed: bool) {
+        let registry = live_registry();
+        let leg = taker_leg();
+        let client_order_id = ClientOrderId::from("O-PENDING");
+        let unrelated = VenueOrderId::from("0xunrelated");
+
+        if unattributed {
+            registry.quarantine_invalid_trade(TRADE);
+        }
+
+        let failed = trade(PolymarketTradeStatus::Failed, vec![leg.clone()]);
+        registry.admit_stream_trade(&failed);
+
+        assert_eq!(registry.pending_resolutions(), vec![TRADE.to_string()]);
+        assert!(registry.has_submission_evidence(&client_order_id, &leg.venue_order_id));
+        assert_eq!(
+            registry.has_submission_evidence(&client_order_id, &unrelated),
+            unattributed
+        );
+
+        registry.admit_rest_result(&failed);
+
+        assert!(registry.pending_resolutions().is_empty());
+        assert!(!registry.has_submission_evidence(&client_order_id, &unrelated));
+    }
+
+    #[rstest]
+    fn test_stream_replay_after_hard_fault_retains_order_evidence() {
+        let registry = live_registry();
+        let original = maker_leg("0xoriginal");
+        registry.note_order_submitted(original.venue_order_id);
+        registry.admit_stream_trade(&trade(PolymarketTradeStatus::Matched, vec![original]));
+        force_trade_fault(&registry, TRADE, "contradictory evidence");
+
+        let pending = taker_leg();
+        let replay = trade(PolymarketTradeStatus::Confirmed, vec![pending.clone()]);
+        let actions = registry.admit_stream_trade(&replay);
+
+        assert!(actions.is_empty());
+        assert!(
+            registry.has_submission_evidence(
+                &ClientOrderId::from("O-PENDING"),
+                &pending.venue_order_id,
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_terminal_rest_supersedes_unapplied_stream_order_evidence() {
+        let registry = live_registry();
+        let pending = taker_leg();
+        let client_order_id = ClientOrderId::from("O-PENDING");
+        let stale = trade(PolymarketTradeStatus::Matched, vec![pending.clone()]);
+
+        assert!(registry.admit_stream_trade(&stale).is_empty());
+        assert!(registry.has_submission_evidence(&client_order_id, &pending.venue_order_id));
+
+        let confirmed = maker_leg("0xconfirmed");
+        let terminal = trade(PolymarketTradeStatus::Confirmed, vec![confirmed.clone()]);
+        registry.admit_rest_result(&terminal);
+
+        assert_eq!(
+            settlement_state(&registry, TRADE),
+            Some(SettlementState::RestConfirmed)
+        );
+        assert!(!registry.has_submission_evidence(&client_order_id, &pending.venue_order_id));
+        assert!(registry.has_submission_evidence(&client_order_id, &confirmed.venue_order_id));
+
+        let replay = trade(
+            PolymarketTradeStatus::Confirmed,
+            vec![pending.clone(), confirmed],
+        );
+        assert!(registry.admit_stream_trade(&replay).is_empty());
+        assert!(registry.has_submission_evidence(&client_order_id, &pending.venue_order_id));
+        assert_eq!(registry.pending_resolutions(), vec![TRADE.to_string()]);
     }
 
     #[rstest]

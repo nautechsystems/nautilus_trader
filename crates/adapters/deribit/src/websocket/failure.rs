@@ -113,6 +113,7 @@ pub(crate) fn sanitize_strategy_reason(message: &str) -> String {
         }
 
         length += usize::from(output.len() != previous_size);
+
         if length >= MAX_REASON_CHARS {
             break;
         }

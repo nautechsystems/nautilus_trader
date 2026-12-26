@@ -1,0 +1,22 @@
+{
+  "id": "pr-8db31",
+  "event": "press_release",
+  "title": "Osprey Robotics opens a second assembly plant",
+  "description": "The new site adds two assembly lines.\n\nOperations begin next month.",
+  "sourceUrl": "https://wire.example/releases/osprey",
+  "source": {
+    "id": "industry-wire",
+    "name": "Industry Wire"
+  },
+  "symbols": ["OSPY"],
+  "timestamp": {
+    "publishedAt": "2026-11-19T15:10:00.500Z",
+    "basis": "estimated",
+    "detectedAt": "2026-11-19T15:09:25.600Z",
+    "catalogedAt": "2026-11-19T15:09:26.800Z"
+  },
+  "stream": {
+    "sequence": "1795100966800-0:0",
+    "replayAvailable": true
+  }
+}

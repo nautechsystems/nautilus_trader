@@ -1,52 +1,295 @@
 # NautilusTrader 2.0.0rc12
 
-Released on TBD (UTC).
+Released on 26th December 2026 (UTC).
 
 ### Enhancements
 
-- Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
+- Added trade-based option chains with moving ATM references from instrument prices or completed bars
+- Added `INDEX` bar prices and time bar aggregation from mark and index price updates
+- Added `origin_offset` parameter to override time bar origin offsets per command (#6005), thanks @faysou
+- Added `Bar::to_trade_ticks` with Python bindings to convert LAST bars into synthetic trades
+- Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
+- Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
+- Added portable bindings for `Strategy::modify_order` and `ExecutionAlgorithm` `spawn_limit` and `submit_order`
+- Added access to `FeeModel` and `FillModel` in `nautilus-model` and `LatencyModel` in `nautilus-common`
+- Added defaults for `FillModel::get_orderbook_for_fill_simulation` and `LatencyModel::get_base_latency`
+- Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
+- Added per-upgrade header provider for `WebSocketClient` handler mode
+- Added Binance Portfolio Margin private streams and typed order, trade, and position models
+- Added Bybit paginated unified account transaction logs in Rust and Python (#5907), thanks @salbang
+- Added Bybit linear and inverse instrument tags to `instrument.info`
+- Added Coinbase four-hour historical bar requests
+- Added Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Deribit historical funding rate requests
+- Added GridNews adapter for historical search and live streaming of news and press releases
+- Added Hyperliquid builder dex allowlist for perpetual execution and reconciliation (#5928), thanks @rannamets
+- Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
+- Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
+- Added Lighter Core binary options limit and market order execution and taker-delay handling
+- Added Lighter Core binary options collateral accounting and zero-fee settlement fill parsing
+- Added Lighter Core binary options position reporting, reconciliation, and collateral reserve sync
+- Added Lighter Core binary options settlement and recovery of pending payouts
+- Added Lighter integrator fee ticks to reported fill commission calculations across markets
+- Added Lighter Core opt-in binary options event discovery and `BinaryOption` instrument mapping
+- Added OKX `get_delta_hedge_currencies` for public delta hedge currency mappings
+- Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
 
+- Removed Python `PositionStatusReport.strategy_id`. Use `instrument_id` for the value it returned
+- Removed `FeeModel::get_commission_with_context` in Rust. Use `get_commission` with a final `Option<Price>`
+- Removed `ExecutionClientCore::is_disconnected`. Use `!session_established()`
+- Removed C `precision_from_cstr`. Determine decimal precision in the calling code
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
+- Removed Kraken `WsDispatchState::forget_order_client_id`. Closing frames clear links (#5926), thanks @zhaow-de
+- Renamed `ExecutionClientCore::is_connected` to `session_established`
+- Renamed `ExecutionClientCore::set_connected` to `set_session_established`
+- Renamed `ExecutionClientCore::set_disconnected` to `clear_session_established`
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
 - Changed `HttpClient::await_rate_limits` to return `Result`. Handle `HttpClientError`
+- Changed shutdown to stop strategies before execution algorithms and actors
+- Changed shutdown to return an error for unfinished TWAP schedules or managed stops that miss the deadline
+- Changed `LiveNode` shutdown to report an error if trading commands remain queued when the grace period ends
+- Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
+- Changed `OrderPendingUpdate::new` to take `quantity`. Pass `None` when the modification does not change quantity
+- Changed `mark_order_pending_update` and `generate_order_pending_update` to take `quantity`. Pass `None` if unchanged
+- Changed non-reconciliation `OrderUpdated` at or below `filled_qty` to close as `FILLED` unless an upsize is pending
+- Changed internal `RIGHT_OPEN` bars to close labels by default. Disable `time_bars_timestamp_on_close` for open labels
+- Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
+- Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
+- Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
+- Changed `PriceType` to include `Index`. Handle the variant in exhaustive matches
+- Changed `BarAggregatorSubscription` to include `Index` and `Mark`. Handle both in exhaustive matches
+- Changed `SpreadPriceRounder::round_prices` to take raw `i128` prices and return `Result` (#6001), thanks @faysou
+- Changed `FixedTickSchemeRounder::new` to take `precision`. Pass the spread price precision (#6001), thanks @faysou
+- Changed `LogEvent` to include `SetTraderId`. Handle the variant in exhaustive matches
+- Changed `PoolProfilerComparison` for fee growth and tokens owed. Handle `FeeAccountingMismatch` in exhaustive matches
+- Changed `OptionStrikeData` to allow trade-only legs. Use `quote: Some(quote)` and `trade: None` in quote-only literals
+- Changed `subscribe_option_chain` to take `leg_source` and `atm_reference`. Pass `OptionChainLegSource::Quotes`, `None`
+- Changed `SubscribeOptionChain` literals to require `leg_source` and `atm_reference`
+- Changed Python `subscribe_option_chain` to require `params` by keyword
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
+- Changed live startup and `ExecutionManager` to reject origin conflicts. Check cached IDs and config, thanks @Tickwhiz
+- Changed Binance `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` and `RequestNotSent` in matches
+- Changed Binance `AlgoOrderUpdateData` literals to require `reject_reason`
+- Changed Binance `BinanceModifyOrderParams` literals to require `reduce_only`
+- Changed Bybit WebSocket option orders to check prices. Cache the instrument before sending priced orders
+- Changed Bybit `BybitSubmitOrderError`. Handle the `NotSent` variant in exhaustive matches
+- Changed Bybit `BybitWsFrame` and `HandlerCommand`. Handle the new option subscription variants
+- Changed Bybit linear and inverse instrument literals to require `tags`
+- Changed Bybit `BybitPosition` and `BybitWsAccountPosition` literals to require `net_delta_ratio`
+- Changed Coinbase `CoinbaseGranularity`. Handle the `FourHour` variant in exhaustive matches
+- Changed Coinbase product and session enums. Handle new `Other` and `Unknown` variants in exhaustive matches
+- Changed Deribit book summary failures to skip `on_historical_data`. Check `failure_reason` in `on_data_response`
+- Changed Hyperliquid execution config literals. Set `perp_dexes` to `None` for all dexes (#5928), thanks @rannamets
+- Changed Kalshi `KalshiWsMessage` to add `EventFinalized`. Update exhaustive matches (#5927), thanks @wangschien
+- Changed Kraken `order_client_id_cache` values to `SpotOrderOwner`. Match `Local` for the ID (#5926), thanks @zhaow-de
+- Changed Kraken `OrderRequestState::handle_response`. Pass a `link_order` callback (#5926), thanks @zhaow-de
+- Changed Kraken `KrakenFuturesOrderType`. Handle `TrailingStop` in exhaustive matches (#5978), thanks @zhaow-de
+- Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
+- Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
+- Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
+- Changed Lighter `NautilusWsMessage`, `LighterWsChannel`, and `LighterWsChannelKind`. Handle `BinaryOptionMarketStats`
+- Changed Lighter `ExecutionReport`. Handle the `Settlement` variant in exhaustive matches
+- Changed Lighter `NautilusWsMessage`. Update `BinaryOptionPosition*` and `AccountOrdersSnapshot` matches
+- Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
+- Changed Lighter client config literals to require `binary_options`
+- Changed OKX `check_and_insert_trade` and `contains_trade` to take `instrument_id` first and `trade_id` by value
 - Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
-- Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` in exhaustive matches
+- Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
+- Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
+- Changed Polymarket `PolymarketTradeReport` to add `match_time_micro`. Set it to `None` if unknown
 
 ### Security
 
+- Fixed process aborts when Deribit sends unknown fee currencies or malformed order IDs, trade IDs, or labels
+
 ### Fixes
 
+- Fixed stale trader IDs in logs from sequential node sessions in the same process
+- Fixed `DataTester` ignoring `request_book_deltas` on startup
+- Fixed execution algorithms silently dropping commands during strategy startup and shutdown
 - Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
 - Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline
 - Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
 - Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
+- Fixed Python `LiveNode.dispose()` ignoring writer close errors, including failed catalog promotion
+- Fixed node disposal skipping remaining components after hook failures and swallowing cleanup errors
 - Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
 - Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
+- Fixed live reconciliation skipping later fills after trade corrections (#5942), thanks @Tickwhiz
+- Fixed live reconciliation inferring fills before applying confirmed quantity increases
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
+- Fixed synthetic bid and ask prices for formulas such as spreads and ratios
+- Fixed active synthetic quote and trade feeds ignoring formula and component updates
+- Fixed internal bar aggregation failing to start for synthetic instruments
+- Fixed `RIGHT_OPEN` backtest time bars including ticks at the close (#4681)
+- Fixed live time bars mixing ticks across intervals when timer and data dispatch are out of order
+- Fixed live time bars reaching indicators before historical bars during actor warmup (#5903), thanks @madebymlai
+- Fixed grouped data requests completing before queued warmup bars finished replaying (#5953), thanks @madebymlai
+- Fixed Python `request_join` queuing redundant callbacks during warmup bar replay (#5977), thanks @madebymlai
+- Fixed grouped data requests completing inside the last replayed bar's callback (#5976), thanks @madebymlai
+- Fixed synthetic formulas treating numeric component IDs as constants
+- Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
+- Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
+- Fixed backtest venue validation and instrument setup to use the same explicit bar types as replay
+- Fixed backtests returning normally when a strategy fails to stop (#5912), thanks for reporting @luk911
+- Fixed HistData tick loading treating UTC-05:00 timestamps as UTC
+- Fixed premature and double rounding when deserializing decimals in scientific notation
+- Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
+- Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
+- Fixed Feather staging for native Windows UNC paths and explicit UNC file URIs
+- Fixed L1 books keeping worse prices from depth snapshots
+- Fixed L3 `OrderBook` best sizes to sum each level and return `None` when the exact total cannot fit
+- Fixed C `orderbook_get_quantity_at_level` aborts on invalid queries. Check for `QUANTITY_UNDEF`
+- Fixed C `orderbook_get_all_crossed_levels` aborts on invalid queries. Check for a null `CVec.ptr`
+- Fixed Python order books applying deltas and depth snapshots for other instruments
+- Fixed incorrect scaling of order book quantities and quote midpoints at 17 and 18 decimal places
+- Fixed bid and ask rounding skipping valid prices on fixed and tiered tick grids
+- Fixed spread quotes with prices a tick too wide and sizes above what the legs can fill (#6001), thanks @faysou
+- Fixed `BetPosition` realized PnL when reversing a position
+- Fixed `PositionChanged.unrealized_pnl` always being zero (#6027), thanks for reporting @snowchris
+- Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
+- Fixed restarted or replaced strategies reusing client order and order list IDs within the same second
+- Fixed order lists missing from the cache after loading orders from Redis or PostgreSQL
+- Fixed simulated bracket entries refilling without exits after their exits close (#5945), thanks @JoanDuarte
+- Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
+- Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
+- Fixed basis-point trailing stops on the wrong side of the market at negative prices (#6015), thanks @ngarid
+- Fixed premature order closure and false overfills when fills arrive before amendment acknowledgements
+- Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
+- Fixed Aperiodic history requests retrying when the rate limit outlasts the request deadline
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
-- Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
-- Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
-- Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
-- Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
-- Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
+- Fixed Binance Spot SBE streams using the live host for testnet and demo
+- Fixed Binance USD-M amendments of reduce-only orders being rejected below the minimum notional
+- Fixed Binance Futures mass status failing on fill history errors and linking history to the wrong orders
 - Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
+- Fixed Binance Spot losing trade IDs and fees when status precedes fills, thanks for reporting @oxarbitrage
+- Fixed Binance Spot replacing partially filled orders at full size, thanks for reporting @oxarbitrage
 - Fixed Binance Spot depth recovery snapshots timestamped after the diffs that follow them
 - Fixed Binance instrument unsubscribe warnings
 - Fixed Binance sending unsupported trigger price amendments to the venue
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
+- Fixed Binance REST pacing allowing requests above the per-minute venue quotas
+- Fixed Binance Portfolio Margin request weights for COIN-M history downloads and algo order queries
+- Fixed Binance Portfolio Margin retries that could create duplicate history download jobs
+- Fixed Binance Portfolio Margin balance and account amounts silently rounding to zero
+- Fixed Bybit reconciliation missing older working orders outside the lookback window (#5920), thanks @yutianjiang39
+- Fixed Bybit reconciliation missing canceled, rejected, and deactivated orders
+- Fixed Bybit subscriptions routing instruments missing from the cache to the linear WebSocket
+- Fixed Bybit option orders, fills, and market data ignoring tick size bands
+- Fixed Bybit option WebSocket subscriptions never being confirmed
+- Fixed Bybit data requests remaining pending on shutdown and dropping valid rows on partial failures
+- Fixed Bybit order book snapshot requests capping spot, linear, and inverse depth below 1,000 levels
+- Fixed Bybit data requests accepting rows for a different instrument
+- Fixed Bybit historical requests returning `LAST` bars for other requested price types
+- Fixed Coinbase product loading failing on unrecognized enum values
+- Fixed Coinbase reconciliation silently skipping orders, fills, and positions with unresolved instruments
+- Fixed Coinbase reconciliation missing working orders created before the lookback window
+- Fixed Coinbase reconciliation missing older closed orders with fills inside the lookback window
+- Fixed Coinbase fill requests failing when filtered by both order and instrument
+- Fixed Coinbase live bar subscriptions labeling five-minute bars with other bar types
+- Fixed Coinbase historical trade requests ignoring `start` and `end`
+- Fixed Coinbase failed data requests remaining pending
+- Fixed Coinbase historical bars using request time instead of bar close for `ts_init`
+- Fixed Coinbase historical requests returning `LAST` bars for other requested price types
+- Fixed Coinbase ignoring `ws_timeout_secs` for market data WebSocket connections
+- Fixed Coinbase Cash accounts reporting a zero balance when no wallet in the response is usable
+- Fixed Coinbase instrument and book snapshot requests accepting responses for a different product
+- Fixed Databento failing to log Python callback errors mistaken for `asyncio.CancelledError`
+- Fixed Deribit clients reporting as connected before a reconnected WebSocket is ready
+- Fixed Deribit reduce-only orders failing at shutdown while the private WebSocket re-authenticates
+- Fixed Deribit ignoring `display_qty` and accepting quote quantities in unsupported units
+- Fixed Deribit reconciliation reporting unknown order states as accepted and unknown types as limit orders
+- Fixed Deribit treating unrecognized derivative instrument types as linear
+- Fixed Deribit ticker and order book HTTP requests exceeding their shared venue quota
+- Fixed Deribit historical trades and bars using request time for `ts_init`
+- Fixed Deribit failed data requests remaining pending
+- Fixed Derive rejecting market sells locally when the price bound rounds below one tick
+- Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
+- Fixed Hyperliquid reconciliation inferring fills at the limit price for untracked orders (#5917), thanks @imbolc
+- Fixed Hyperliquid reconnects duplicating subscriptions or restoring topics pending removal (#5896), thanks @imbolc
+- Fixed Hyperliquid unrelated WebSocket errors resetting compact order books (#5950), thanks @imbolc
+- Fixed Hyperliquid submitting `FOK` market and trigger-market orders instead of denying them
+- Fixed Hyperliquid canceled reduce-only orders reporting venue size reductions as fills
+- Fixed Hyperliquid stop modifications reporting missing or incorrect trigger prices
+- Fixed Hyperliquid never submitting or canceling held bracket exits after a process restart
+- Fixed Hyperliquid startup reconciliation duplicating restored bracket exits as external orders
+- Fixed Hyperliquid reconnect loops from replaying expired outcome subscriptions (#5933), thanks @ssghost
+- Fixed Hyperliquid order queries leaving canceled orders in flight (#5981), thanks for reporting @ganzai-san
+- Fixed Hyperliquid startup reconciliation of builder dexes when account history reaches the venue cap
+- Fixed Hyperliquid failing to warn when the execution stream ends unexpectedly after a restart
+- Fixed Hyperliquid HTTP client ignoring the vault environment variable when `vault_address` is blank
+- Fixed Hyperliquid ignoring `ws_timeout_secs` for data WebSocket connections
+- Fixed Kalshi recovery attributing fills to the wrong orders (#5891), thanks @wangschien
+- Fixed Kalshi lifecycle sequence gaps caused by `event_finalized` messages (#5927), thanks @wangschien
+- Fixed Kalshi WebSocket connections failing to detect silent peers (#5955), thanks @wangschien
+- Fixed Kalshi ticker subscription rejections interrupting unrelated order books (#5956), thanks @wangschien
+- Fixed Kalshi recovery delaying fill notices and disconnect handling during HTTP reads (#5988), thanks @wangschien
+- Fixed Kalshi silently ignoring fill reports that differ from recorded fills (#5994), thanks @wangschien
+- Fixed Kalshi WebSocket sessions never reconnecting after transport loss (#5995), thanks @wangschien
+- Fixed Kraken Futures submission handling for confirmed refusals and ambiguous outcomes (#5960), thanks @zhaow-de
+- Fixed Kraken losing track of open orders after 10,000 cached entries (#5926), thanks @zhaow-de
+- Fixed Kraken Futures dropping updates for external trailing stop orders (#5978), thanks @zhaow-de
+- Fixed Kraken Spot rejecting GTD orders sent over WebSocket (#6007), thanks @zhaow-de
+- Fixed Kraken Spot losing executions when a token request fails after reconnect (#6018), thanks @zhaow-de
+- Fixed Lighter duplicate fills and lost venue trade IDs and fees for orders filled during mass-status collection
+- Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
+- Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
+- Fixed Lighter cancels and cancel-all not reaching orders before `OrderAccepted`, including during taker delays
+- Fixed Lighter order books staying silent for a second consumer after the venue rejected the first subscribe
+- Fixed Lighter WebSocket subscribe calls hanging at the venue subscription limit
+- Fixed OKX rejected reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
+- Fixed OKX algo orders binding to invalid or mismatched submit acknowledgments
+- Fixed OKX startup reporting flat positions for instrument types the client did not query
+- Fixed OKX instrument requests never completing when client filters exclude the instrument
+- Fixed OKX instrument requests caching definitions for a different instrument
+- Fixed OKX reporting an unexpected execution stream closure during shutdown
+- Fixed OKX dropping fills that share a trade ID across instruments (#6009), thanks for reporting @AlphaTraderK
+- Fixed OKX spot and margin `max_quantity` using the USDT market order limit
+- Fixed OKX HTTP regular cancels being resent after transient failures
+- Fixed OKX HTTP cancel-all sending more orders than the venue batch limit
+- Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed Polymarket failed data requests remaining pending (#5883), thanks for reporting @SaneSanders
+- Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
+- Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
+- Fixed Polymarket NEX book recovery looping on stale updates (#5936), thanks for reporting @Welith
+- Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
+- Fixed Polymarket retries counting HTTP 425 `Retry-After` waits against the request timeout
+- Fixed Polymarket rate-limit waits leaving unsent orders and cancels with unknown outcomes
+- Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
+- Fixed Polymarket fill reports and mass status dropping fills in window boundary seconds
+- Fixed Polymarket backtests crediting legacy maker rebates on Gamma-derived instruments
+- Fixed Polymarket dropping taker fills with maker matches when the top-level price is 0 or 1 (#5951), thanks @SoYuCry
+- Fixed Polymarket recovery rejecting confirmed buy fills above the signed quantity (#5962), thanks @SoYuCry
+- Fixed Polymarket position operations staying blocked after a Deposit Wallet batch expires (#5967), thanks @imbolc
+- Fixed Polymarket books staying locked when a level changes sides at the same price (#5997), thanks @SoYuCry
+- Fixed Polymarket split, merge, and redeem failing for directional threshold markets (#6012), thanks @Welith
+- Fixed Polymarket startup, order checks, and amendments failing with HTTP 500 on wide trade history requests
 
 ### Internal Improvements
 
+- Added sequence-based comparisons to the Polymarket live book stress harness
+- Improved adapter loopback test stability under paused time (#5998), thanks @faysou
+- Refined live execution in-flight command tracking, external order handling, and fill adjustment
+- Refined `LiveNode` position fill reconciliation, startup abort draining, and report client order ID lookup
+- Optimized typed message publication
+- Optimized market data replay for backtests without simulation modules
+- Optimized order book snapshot export, market-by-order deletion, and price grouping
+- Optimized L1 order book updates for quotes and trades
+- Optimized order cleanup in backtests with resting limit orders
+- Optimized decimal parsing for `Price`, `Quantity`, and `Money`
+- Optimized Kalshi open-only order status reports by fetching only resting orders (#5958), thanks @wangschien
+- Optimized Kalshi targeted order status reports with direct venue order ID lookups (#5959), thanks @wangschien
+- Optimized Polymarket WebSocket market decoding and price grid checks (#5965), thanks @imbolc
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4
@@ -57,27 +300,40 @@ Released on TBD (UTC).
 - Upgraded `uv` tool to v0.13.13
 - Upgraded `hadolint` pre-commit hook to v2.16.1
 - Upgraded `mermaid-lint` pre-commit hook to v0.68.0
-- Upgraded `ruff` pre-commit hook to v0.17.7
 - Upgraded `uv` pre-commit hook to v0.13.13
 - Upgraded `ahash` crate to v0.8.17
 - Upgraded `alloy` crate to v2.8.0
+- Upgraded `alloy-primitives` crate to v1.8.1
 - Upgraded `aws-lc-rs` crate to v1.20.0
+- Upgraded `databento` crate to v0.65.1
 - Upgraded `hyper` crate to v1.13.1
+- Upgraded `hyper-rustls` crate to v0.27.11
 - Upgraded `hyper-util` crate to v0.1.22
 - Upgraded `indexmap` crate to v2.15.0
+- Upgraded `pem` crate to v4.0.1
 - Upgraded `rand` crate to v0.10.5
 - Upgraded `rcgen` crate to v0.14.12
+- Upgraded `redis` crate to v1.8.5
 - Upgraded `rustls` crate to v0.23.49
 - Upgraded `serde` crate to v1.0.230
 - Upgraded `socket2` crate to v0.6.7
 - Upgraded `tokio` crate to v1.54.2
+- Upgraded `tracing` crate to v0.1.45
+- Upgraded `tracing-subscriber` crate to v0.3.24
+- Upgraded `pytest-xdist` package (test) to v3.9.0
+- Upgraded `ruff` package (dev) and pre-commit hook to v0.17.7
+- Upgraded `ty` package (dev) to v1.4.0
 - Upgraded `uvicorn` package (test) to v0.56.0
+- Upgraded `uvloop` package (test) to v0.24.0
 
 ### Documentation Updates
 
 - Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
-
-### Deprecations
+- Added an Aperiodic tutorial for modeling market impact from measured data in a backtest fill model
+- Added Lighter Core binary options examples and guidance on market selection, pricing, and payouts
+- Documented when `Strategy::modify_order` rejects unchanged values (#5996), thanks @DavidGao520
+- Documented the final nonce check in Polymarket expired batch recovery (#6010), thanks @imbolc
+- Updated Polymarket rate-limit docs for Data API v2, WebSocket connections, and the tier multiplier
 
 ---
 

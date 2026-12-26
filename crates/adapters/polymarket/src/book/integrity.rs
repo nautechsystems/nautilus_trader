@@ -37,6 +37,7 @@ pub(crate) struct BookIntegrity {
     published_timestamp: Option<UnixNanos>,
     withheld: Withheld,
     snapshot_verified: bool,
+    snapshot_unsequenced_timestamp: Option<UnixNanos>,
     expected_tick: Option<ExpectedTick>,
     pub(crate) position: Option<BookPosition>,
     pub(crate) sequence_recovering: bool,
@@ -79,6 +80,10 @@ impl BookIntegrity {
 
     pub(crate) fn is_retired_epoch(&self, epoch: Option<Uuid>) -> bool {
         epoch.is_some_and(|epoch| self.retired_epochs.contains(&epoch))
+    }
+
+    pub(crate) fn has_publisher(&self) -> bool {
+        self.publisher_epoch.is_some()
     }
 
     pub(crate) fn discard_retired_changes(&self, changes: &mut Vec<&PolymarketQuote>) {
@@ -182,6 +187,13 @@ impl BookIntegrity {
 
     pub(crate) fn is_stale(&self, timestamp: UnixNanos) -> bool {
         timestamp < self.latest_timestamp
+    }
+
+    pub(crate) fn is_covered_by_unsequenced_snapshot(&self, timestamp: UnixNanos) -> bool {
+        self.position.is_none()
+            && self
+                .snapshot_unsequenced_timestamp
+                .is_some_and(|snapshot| timestamp < snapshot)
     }
 
     pub(crate) fn is_stale_snapshot(
@@ -324,16 +336,12 @@ impl BookIntegrity {
         })
     }
 
-    pub(crate) fn reseed_tick_mismatch<'a>(
-        &self,
-        timestamp: UnixNanos,
-        prices: impl IntoIterator<Item = &'a str>,
-    ) -> bool {
-        self.expected_tick.is_some_and(|expected| {
-            expected.phase == TickCheckPhase::Reseeded
-                && timestamp == expected.ts_event
-                && prices_off_grid(expected.tick, prices)
-        })
+    pub(crate) fn reseed_tick(&self, timestamp: UnixNanos) -> Option<Decimal> {
+        self.expected_tick
+            .filter(|expected| {
+                expected.phase == TickCheckPhase::Reseeded && timestamp == expected.ts_event
+            })
+            .map(|expected| expected.tick)
     }
 
     pub(crate) fn quote_tick_mismatch(
@@ -420,6 +428,7 @@ impl BookIntegrity {
 
         self.record_publication(timestamp);
         self.snapshot_verified = verified;
+        self.snapshot_unsequenced_timestamp = position.is_none().then_some(timestamp);
 
         if let Some((epoch, _)) = position {
             self.observe_epoch(epoch);
@@ -448,15 +457,12 @@ impl BookIntegrity {
     }
 }
 
-pub(crate) fn prices_off_grid<'a>(
-    tick: Decimal,
-    prices: impl IntoIterator<Item = &'a str>,
-) -> bool {
+fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
     prices
         .into_iter()
         .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))
 }
 
-fn price_off_grid(price: Decimal, tick: Decimal) -> bool {
+pub(crate) fn price_off_grid(price: Decimal, tick: Decimal) -> bool {
     price.checked_rem(tick) != Some(Decimal::ZERO)
 }

@@ -111,6 +111,11 @@ impl TradeStreamRegistry {
         }
     }
 
+    /// Removes a coin's tracked stream entry without sending an unsubscribe.
+    pub(crate) fn remove(&self, coin: &Ustr) {
+        self.streams.remove(coin);
+    }
+
     /// Returns all active logical consumers, for initializing a fresh handler.
     pub(crate) fn snapshot(&self) -> Vec<(Ustr, TradeStreamUses)> {
         self.streams

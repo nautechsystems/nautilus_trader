@@ -1,7 +1,7 @@
 {
   "type": "book_snapshot",
-  "symbol": "XBTUSD",
-  "exchange": "bitmex",
+  "symbol": "BTC-PERPETUAL",
+  "exchange": "deribit",
   "name": "book_snapshot_2_50ms",
   "depth": 2,
   "interval": 50,

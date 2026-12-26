@@ -74,7 +74,7 @@ order: LimitIfTouchedOrder = self.order_factory.limit_if_touched(
 ```
 
 See the
-[`LimitIfTouchedOrder` API reference](/docs/python-api-latest/model/orders.html#nautilus_trader.model.LimitIfTouchedOrder)
+[`LimitIfTouchedOrder` API reference](/docs/python-api-latest/model/index.html#nautilus_trader.model.LimitIfTouchedOrder)
 for further details.
 
 ## Related guides

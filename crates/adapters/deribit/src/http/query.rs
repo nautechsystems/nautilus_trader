@@ -275,6 +275,13 @@ impl GetLastTradesByCurrencyParams {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct GetFundingRateHistoryParams {
+    pub instrument_name: String,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+}
+
 /// Query parameters for `/public/get_tradingview_chart_data` endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetTradingViewChartDataParams {
@@ -703,6 +710,7 @@ mod tests {
             include_old: Some(true),
             sorting: Some("asc".to_string()),
         };
+
         let value: Value = serde_json::to_value(&params).unwrap();
         assert_eq!(
             value,

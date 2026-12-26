@@ -1,0 +1,17 @@
+{
+  "id": "news-4ca27",
+  "title": "North Bay Energy forecasts higher output",
+  "description": "The company revised its production outlook for the next quarter.",
+  "sourceUrl": "https://market.example/news/north-bay",
+  "source": {
+    "id": "market-desk",
+    "name": "Market Desk"
+  },
+  "symbols": ["NBAY", "NBAY.A"],
+  "timestamp": {
+    "publishedAt": "2026-11-19T14:00:00.123Z",
+    "basis": "publisher",
+    "detectedAt": "2026-11-19T14:00:04.234Z",
+    "catalogedAt": "2026-11-19T14:00:05.456Z"
+  }
+}

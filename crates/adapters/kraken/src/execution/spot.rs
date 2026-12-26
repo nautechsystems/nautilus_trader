@@ -138,6 +138,7 @@ impl KrakenSpotExecutionClient {
         config.validate()?;
 
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -242,6 +243,16 @@ impl KrakenSpotExecutionClient {
     }
 
     fn register_order_identity(&self, order: &OrderAny) {
+        self.order_request_state
+            .replace_submission(order.client_order_id(), || {
+                self.ws_dispatch_state
+                    .replace_spot_order(order.client_order_id(), || {
+                        self.register_dispatch_identity(order);
+                    });
+            });
+    }
+
+    fn register_dispatch_identity(&self, order: &OrderAny) {
         // Quote-quantity orders submit a quote amount (e.g. 100 USD), but the
         // venue reports fills in base units (e.g. 0.001 BTC). Registering the
         // raw `order.quantity()` would make the cumulative-fill comparison in
@@ -249,8 +260,11 @@ impl KrakenSpotExecutionClient {
         // order "open" forever. These orders instead flow through the
         // untracked path and the engine reconciles them from status reports.
         if order.is_quote_quantity() {
+            self.ws_dispatch_state
+                .record_pending_submission(order.client_order_id());
             return;
         }
+
         self.ws_dispatch_state.register_identity(
             order.client_order_id(),
             OrderIdentity {
@@ -261,6 +275,7 @@ impl KrakenSpotExecutionClient {
                 quantity: order.quantity(),
             },
         );
+
         self.ws_dispatch_state.record_sent_prices(
             order.client_order_id(),
             order.price(),
@@ -270,31 +285,70 @@ impl KrakenSpotExecutionClient {
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
     /// updates after a restart dispatch as tracked orders rather than as reports. A quote-quantity
-    /// order gets back only its shortened client order ID and venue order ID and still reports, as
-    /// at submission.
+    /// order gets back only its shortened client order ID and the binding of its venue order ID, or
+    /// without one its pending submission, and still reports, as at submission.
     fn restore_active_orders(&self) {
         self.ws_dispatch_state.forget_restored_orders();
 
         for order in active_orders(&self.core) {
             let client_order_id = order.client_order_id();
             let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
-
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map
                     .insert(kraken_cl_ord_id, client_order_id);
             }
 
-            if let Some(venue_order_id) = order.venue_order_id() {
-                self.ws_dispatch_state
-                    .record_restored_venue_order_id(client_order_id, venue_order_id);
-            }
-
             // Untracked as at submission, see `register_order_identity`
             if order.is_quote_quantity() {
+                match order.venue_order_id() {
+                    Some(venue_order_id) => {
+                        self.ws_dispatch_state
+                            .cache_order_client_id(venue_order_id.as_str(), client_order_id);
+                        self.ws_dispatch_state.mark_restored_order(client_order_id);
+                    }
+                    None => self
+                        .ws_dispatch_state
+                        .record_pending_submission(client_order_id),
+                }
+
                 continue;
             }
 
             self.ws_dispatch_state.restore_order(&order);
+        }
+    }
+
+    fn reconcile_dispatch_closes(&self, reports: &[OrderStatusReport]) {
+        let cache = self.core.cache();
+        self.ws_dispatch_state.retire_spot_order_owners(
+            reports
+                .iter()
+                .filter(|report| report.order_status.is_closed())
+                .filter_map(|report| {
+                    let venue_order_id = report.venue_order_id;
+                    let cid = *cache.client_order_id(&venue_order_id)?;
+                    let order = cache.order_ref(&cid)?;
+                    (order.is_closed() && order.venue_order_id() == Some(venue_order_id))
+                        .then_some((venue_order_id, cid))
+                }),
+        );
+
+        drop(cache);
+
+        let quantities = self.order_qty_cache.load();
+        let closed: Vec<_> = reports
+            .iter()
+            .filter(|report| report.order_status.is_closed())
+            .map(|report| report.venue_order_id.as_str())
+            .filter(|id| quantities.contains_key(*id))
+            .collect();
+
+        if !closed.is_empty() {
+            self.order_qty_cache.rcu(|quantities| {
+                for id in &closed {
+                    quantities.remove(*id);
+                }
+            });
         }
     }
 
@@ -355,6 +409,7 @@ impl KrakenSpotExecutionClient {
                 .context("Kraken Spot execution task admission is closed")?;
             self.order_request_state.reset_task_spawner(pending_spawner);
         }
+
         Ok(())
     }
 
@@ -365,7 +420,7 @@ impl KrakenSpotExecutionClient {
         let ws_result = self.ws.close().await;
         self.session_tasks.begin_shutdown();
         let tasks_result = self.finish_tasks().await;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         tasks_result?;
         Ok(ws_result?)
     }
@@ -397,12 +452,6 @@ impl KrakenSpotExecutionClient {
         self.emitter.emit_order_submitted(order);
 
         let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
-
-        if !order.is_quote_quantity() {
-            self.order_qty_cache
-                .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-        }
-
         if kraken_cl_ord_id != client_order_id.as_str() {
             self.truncated_id_map
                 .insert(kraken_cl_ord_id, client_order_id);
@@ -476,6 +525,8 @@ impl KrakenSpotExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
+        let request_state = self.order_request_state.clone();
+        let request_id = request_state.record_rest_submission([client_order_id]);
 
         self.spawn_task(task_name, async move {
             let result = http
@@ -502,7 +553,7 @@ impl KrakenSpotExecutionClient {
                 )
                 .await;
 
-            match result {
+            request_state.settle_rest_submission(request_id, client_order_id, || match result {
                 Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                 Err(e) => match command_failure_from_submit_error(&e) {
                     CommandFailure::Ambiguous(reason) => {
@@ -526,11 +577,12 @@ impl KrakenSpotExecutionClient {
                         );
                     }
                 },
-            }
+            });
 
             Ok(())
         });
     }
+
     fn submit_via_ws(
         &self,
         command: &SubmitOrder,
@@ -543,6 +595,7 @@ impl KrakenSpotExecutionClient {
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
         let params = build_add_order_params(command, order, token, leverage)?;
+
         let identity = PendingRequest {
             operation: PendingOperation::Submit,
             client_order_ids: vec![command.client_order_id],
@@ -552,6 +605,7 @@ impl KrakenSpotExecutionClient {
             new_price: None,
             new_trigger_price: None,
         };
+
         self.order_request_state
             .submit(params, identity, self.clock.get_time_ns().as_u64())?;
         Ok(())
@@ -606,6 +660,7 @@ impl KrakenSpotExecutionClient {
                     command_id,
                 );
             }
+
             Ok(())
         });
     }
@@ -617,6 +672,7 @@ impl KrakenSpotExecutionClient {
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
         let params = build_cancel_order_params(cmd, token);
+
         let identity = PendingRequest {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![cmd.client_order_id],
@@ -626,6 +682,7 @@ impl KrakenSpotExecutionClient {
             new_price: None,
             new_trigger_price: None,
         };
+
         self.order_request_state
             .cancel(params, identity, self.clock.get_time_ns().as_u64())?;
         Ok(())
@@ -823,6 +880,7 @@ impl KrakenSpotExecutionClient {
                     }
                 },
             }
+
             Ok(())
         });
     }
@@ -834,6 +892,7 @@ impl KrakenSpotExecutionClient {
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
         let params = build_amend_order_params(cmd, token);
+
         let identity = PendingRequest {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cmd.client_order_id],
@@ -843,6 +902,7 @@ impl KrakenSpotExecutionClient {
             new_price: cmd.price,
             new_trigger_price: cmd.trigger_price,
         };
+
         self.order_request_state
             .amend(params, identity, self.clock.get_time_ns().as_u64())?;
         Ok(())
@@ -851,7 +911,6 @@ impl KrakenSpotExecutionClient {
     /// Polls the cache until the account is registered or timeout is reached.
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-
         if self.core.cache().account(&account_id).is_some() {
             log::info!("Account {account_id} registered");
             return Ok(());
@@ -860,7 +919,6 @@ impl KrakenSpotExecutionClient {
         let start = Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
-
         loop {
             tokio::time::sleep(interval).await;
 
@@ -982,10 +1040,13 @@ impl KrakenSpotExecutionClient {
                     // The snapshot asked for at connect restates the orders the client tracks, and
                     // any other open order stays with startup reconciliation
                     if connect_snapshot
-                        && !dispatch::spot::resolves_to_tracked_order(
+                        && !dispatch::spot::observe_connect_snapshot_order(
                             exec,
                             dispatch_state,
                             truncated_id_map,
+                            instruments,
+                            account_id,
+                            ts_init,
                         )
                     {
                         log::debug!(
@@ -1010,7 +1071,19 @@ impl KrakenSpotExecutionClient {
             }
             KrakenSpotWsMessage::OrderResponse(response) => {
                 let ts_event = clock.get_time_ns().as_u64();
-                order_request_state.handle_response(&response, ts_event);
+                order_request_state.handle_response(&response, ts_event, &|venue_id, client_id| {
+                    dispatch::spot::link_submitted_order(
+                        venue_id,
+                        client_id,
+                        dispatch_state,
+                        emitter,
+                        instruments,
+                        truncated_id_map,
+                        order_qty_cache,
+                        account_id,
+                        ts_event.into(),
+                    );
+                });
             }
             KrakenSpotWsMessage::Reconnected => {
                 dispatch_state.set_connect_snapshot(false);
@@ -1037,6 +1110,8 @@ impl KrakenSpotExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
+        let request_state = self.order_request_state.clone();
+        let request_id = request_state.record_rest_submission(order_meta.iter().map(|meta| meta.2));
 
         self.spawn_task("submit_order_list", async move {
             let settle = |idx: usize, result: anyhow::Result<SpotBatchOrderResponse>| {
@@ -1047,7 +1122,7 @@ impl KrakenSpotExecutionClient {
                     Err(e) => Err(command_failure_from_spot_batch_error(&e)),
                 };
 
-                match outcome {
+                request_state.settle_rest_submission(request_id, client_order_id, || match outcome {
                     Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                     Err(CommandFailure::Ambiguous(reason)) => {
                         log::warn!(
@@ -1071,7 +1146,7 @@ impl KrakenSpotExecutionClient {
                             due_post_only,
                         );
                     }
-                }
+                });
             };
 
             http.send_order_batches(order_tuples, spot_account_type, settle)
@@ -1093,10 +1168,12 @@ impl KrakenSpotExecutionClient {
 
         let mut batch_orders = Vec::with_capacity(orders.len());
         let mut client_order_ids = Vec::with_capacity(orders.len());
+
         for order in orders {
             batch_orders.push(build_batch_order(order, leverage)?);
             client_order_ids.push(order.client_order_id());
         }
+
         let venue_order_ids = vec![None; orders.len()];
 
         let params = KrakenWsBatchAddParams {
@@ -1104,6 +1181,7 @@ impl KrakenSpotExecutionClient {
             orders: batch_orders,
             token,
         };
+
         let identity = PendingRequest {
             operation: PendingOperation::BatchAdd,
             client_order_ids,
@@ -1113,6 +1191,7 @@ impl KrakenSpotExecutionClient {
             new_price: None,
             new_trigger_price: None,
         };
+
         self.order_request_state
             .batch_add(params, identity, self.clock.get_time_ns().as_u64())?;
         Ok(())
@@ -1144,6 +1223,7 @@ fn build_batch_order(
     leverage: Option<u16>,
 ) -> anyhow::Result<KrakenWsBatchAddOrder> {
     let order_type = order.order_type();
+
     let side = match order.order_side() {
         OrderSide::Buy => KrakenOrderSide::Buy,
         OrderSide::Sell => KrakenOrderSide::Sell,
@@ -1185,6 +1265,7 @@ fn build_batch_order(
 
     let ws_tif =
         compute_ws_time_in_force(is_limit_order, order.time_in_force(), order.expire_time())?;
+
     let expire_time = match (ws_tif, order.expire_time()) {
         (Some(KrakenTimeInForce::GoodTilDate), Some(ts)) => Some(format_expire_time(ts)),
         _ => None,
@@ -1206,6 +1287,7 @@ fn build_batch_order(
                 "Unsupported trigger type for Kraken Spot WS batch: {other:?} (only LastPrice and IndexPrice supported)",
             ),
         };
+
         order.trigger_price().map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
@@ -1277,7 +1359,7 @@ impl KrakenSpotExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KrakenSpotExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1359,7 +1441,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.ws.begin_shutdown();
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Stopped: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -1367,7 +1449,9 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -1472,10 +1556,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                     "Kraken Spot execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -1520,6 +1605,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         });
 
         if matched.is_some() {
+            self.reconcile_dispatch_closes(matched.as_slice());
             return Ok(matched);
         }
 
@@ -1563,6 +1649,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .await?;
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &read.reports);
+        self.reconcile_dispatch_closes(&read.reports);
         Ok(read.reports)
     }
 
@@ -1612,12 +1699,14 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
         let _startup_read = self.ws_dispatch_state.end_startup_read_on_drop();
         let ts_init = self.clock.get_time_ns();
+
         // Saturating arithmetic: an unclamped lookback must not overflow, and a cutoff before the
         // epoch must not panic converting into `UnixNanos`.
         let lookback_start = lookback_mins.map(|mins| {
             let nanos = mins.saturating_mul(60).saturating_mul(1_000_000_000);
             ts_init.saturating_sub(DurationNanos::new(nanos))
         });
+
         let start = lookback_start.map(Timestamp::from);
 
         let account_id = self.core.account_id;
@@ -1628,16 +1717,18 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await?;
-        self.ws_dispatch_state
-            .record_order_report_types(&read.open_order_types, &read.reports);
         let (order_reports, orders_coverage) = (read.reports, read.coverage);
         self.ws_dispatch_state.align_restored_orders(&order_reports);
+        self.ws_dispatch_state
+            .record_order_report_types(&read.open_order_types, &order_reports);
+        self.reconcile_dispatch_closes(&order_reports);
         let orders_complete = orders_coverage.is_complete();
         let (fill_reports, fills_complete) = self
             .http
             .request_fill_reports_checked(account_id, None, start, None)
             .await?;
         let quote_currency = Ustr::from(self.config.spot_positions_quote_currency.as_str());
+
         let (position_reports, wallet_cutoffs) = if self.config.spot_account_type
             != AccountType::Margin
             && self.config.use_spot_position_reports
@@ -1682,6 +1773,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ts_init,
             None,
         );
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
@@ -1749,6 +1841,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .context("Failed to query order")?;
 
             ws_dispatch_state.record_order_report_types(&read.open_order_types, &read.reports);
+
             match read
                 .reports
                 .into_iter()
@@ -1759,6 +1852,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                     "No open order {venue_order_id} found for {instrument_id}; no report emitted"
                 ),
             }
+
             Ok(())
         });
 
@@ -1768,6 +1862,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         self.ws_dispatch_state.end_startup_read();
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
+
         let leverage = match resolve_leverage(cmd.params.as_ref(), self.config.default_leverage) {
             Ok(lev) => lev,
             Err(reason) => {
@@ -1775,6 +1870,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 return Ok(());
             }
         };
+
         self.submit_single_order(&cmd, &order, "submit_order", leverage);
         Ok(())
     }
@@ -1795,6 +1891,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 for order in &orders {
                     self.emitter.emit_order_denied(order, &reason);
                 }
+
                 return Ok(());
             }
         };
@@ -1823,15 +1920,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             self.register_order_identity(order);
             self.emitter.emit_order_submitted(order);
 
-            if !order.is_quote_quantity() {
-                self.order_qty_cache
-                    .insert(kraken_cl_ord_id.clone(), order.quantity().as_decimal());
-            }
-
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map
                     .insert(kraken_cl_ord_id, client_order_id);
             }
+
             order_tuples.push((
                 order.instrument_id(),
                 client_order_id,
@@ -2009,7 +2102,6 @@ async fn cancel_order_for_spot(
 
     let txid = venue_order_id.as_ref().map(ToString::to_string);
     let cl_ord_id = client_order_id.as_ref().map(truncate_cl_ord_id);
-
     if txid.is_none() && cl_ord_id.is_none() {
         return Err(CommandFailure::not_sent(
             "Either client_order_id or venue_order_id must be provided",
@@ -2017,7 +2109,6 @@ async fn cancel_order_for_spot(
     }
 
     let mut builder = KrakenSpotCancelOrderParamsBuilder::default();
-
     if let Some(ref id) = txid {
         builder.txid(id.clone());
     } else if let Some(ref id) = cl_ord_id {
@@ -2174,7 +2265,6 @@ async fn batch_cancel_orders_for_spot(
         }
 
         let params = KrakenSpotCancelOrderBatchParams { orders, cl_ord_ids };
-
         match http.inner.cancel_order_batch(&params).await {
             Ok(response) => {
                 if response.count < chunk.len() as i32 {
@@ -2313,6 +2403,7 @@ fn with_startup_read_fills(
             fill_reports.push(fill.report);
         }
     }
+
     fill_reports
 }
 
@@ -2342,12 +2433,15 @@ fn resolve_leverage(params: Option<&Params>, default: Option<u16>) -> Result<Opt
     let Some(p) = params else {
         return Ok(default);
     };
+
     let Some(raw) = p.get("leverage") else {
         return Ok(default);
     };
+
     let n = raw.as_u64().ok_or_else(|| {
         format!("Invalid leverage param: expected unsigned integer, received {raw}")
     })?;
+
     let lev =
         u16::try_from(n).map_err(|_| format!("leverage {n} exceeds maximum ({})", u16::MAX))?;
     Ok(Some(lev))
@@ -2359,6 +2453,7 @@ fn resolve_use_ws_trade(params: Option<&Params>, default: bool) -> bool {
     let Some(p) = params else {
         return default;
     };
+
     let Some(raw) = p.get("use_ws_trade") else {
         return default;
     };
@@ -2439,11 +2534,13 @@ mod tests {
                 }
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let cache = Rc::new(RefCell::new(Cache::default()));
+
         let core = ExecutionClientCore::new(
             TraderId::from("TRADER-001"),
             ClientId::from("KRAKEN"),
@@ -2454,12 +2551,14 @@ mod tests {
             None,
             cache,
         );
+
         let config = KrakenExecutionClientConfig {
             api_key: "test-key".into(),
             api_secret: "c2VjcmV0".into(),
             base_url: Some(format!("http://{addr}")),
             ..Default::default()
         };
+
         let client = KrakenSpotExecutionClient::new(core, config).unwrap();
         cache_test_spot_instrument(&client.http);
 
@@ -2558,6 +2657,7 @@ mod tests {
             AccountType::Cash,
             None,
         );
+
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let sender: EventSender<ExecutionEvent> = tx.into();
         emitter.set_sender(sender);
@@ -2652,6 +2752,7 @@ mod tests {
     fn test_batch_cancel_item_for_spot_missing_cached_instrument_returns_canonical_error() {
         let http = KrakenSpotHttpClient::default();
         let instrument_id = InstrumentId::from(TEST_INSTRUMENT_ID);
+
         let cancel = CancelOrder::new(
             TraderId::from("TESTER-001"),
             None,
@@ -2666,7 +2767,6 @@ mod tests {
         );
 
         let result = batch_cancel_item_for_spot(&http, &cancel);
-
         match result {
             Err(CommandFailure::NotSent(reason)) => {
                 assert_eq!(
@@ -2733,12 +2833,14 @@ mod tests {
     #[rstest]
     fn test_execution_client_constructs_with_ws_trade_enabled() {
         let factory = KrakenExecutionClientFactory::new();
+
         let config = KrakenExecutionClientConfig {
             product_type: KrakenProductType::Spot,
             use_ws_trade: true,
             ws_request_timeout_secs: 7,
             ..Default::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
@@ -2777,6 +2879,69 @@ mod tests {
             UnixNanos::default(),
             None,
         )
+    }
+
+    #[rstest]
+    fn test_spot_terminal_rest_row_retires_only_the_closed_orders_quantity() {
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            ..Default::default()
+        };
+
+        let client = KrakenSpotExecutionClient::new(core, config).unwrap();
+        let other_venue = VenueOrderId::new("OOTHER-AAAAA-AAAAAA");
+        let first = ClientOrderId::new("O-FIRST");
+        let second = ClientOrderId::new("O-SECOND");
+        client
+            .ws_dispatch_state
+            .cache_order_client_id(STARTUP_VENUE_ORDER_ID, first);
+        client
+            .ws_dispatch_state
+            .cache_order_client_id(other_venue.as_str(), second);
+        let other_qty = Quantity::from("2.0").as_decimal();
+        client.order_qty_cache.insert(
+            STARTUP_VENUE_ORDER_ID.to_string(),
+            Quantity::from("1.0").as_decimal(),
+        );
+        client
+            .order_qty_cache
+            .insert(other_venue.to_string(), other_qty);
+        let mut open = startup_order_row("0", false);
+        open.venue_order_id = other_venue;
+
+        client.reconcile_dispatch_closes(&[startup_order_row("0", true), open]);
+
+        let quantities = client.order_qty_cache.load();
+        assert_eq!(quantities.len(), 1);
+        assert_eq!(
+            quantities.get(other_venue.as_str()).copied(),
+            Some(other_qty)
+        );
+        assert_eq!(quantities.get(STARTUP_VENUE_ORDER_ID), None);
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .lookup_order_client_id(STARTUP_VENUE_ORDER_ID),
+            Some(first)
+        );
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .lookup_order_client_id(other_venue.as_str()),
+            Some(second)
+        );
     }
 
     /// A fill of `STARTUP_VENUE_ORDER_ID` for `last_qty` under `trade_id`.

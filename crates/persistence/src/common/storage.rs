@@ -47,7 +47,8 @@ use crate::{
     backend::parquet::io::{create_object_store_from_path, decode_object_store_segment},
     common::paths::{
         create_local_directory, environment_directory, environment_from_directory,
-        file_uri_to_native_path, make_object_store_path, path_to_file_uri,
+        file_uri_to_native_path, local_writer_directory, local_writer_uri, make_object_store_path,
+        path_to_file_uri, validate_writer_storage_directory,
     },
     writer::run::RunStatus,
 };
@@ -596,6 +597,18 @@ pub fn create_storage_backend_from_path(
     Ok(storage_backend(object_store, base_path, original_uri))
 }
 
+pub(crate) fn create_writer_storage(path: &str) -> anyhow::Result<StorageBackend> {
+    let uri = local_writer_uri(path)?;
+    let directory = local_writer_directory(&uri)?;
+    validate_writer_storage_directory(&directory)?;
+    let mut storage =
+        create_storage_backend_from_path(&format!("file://{}", directory.display()), None)?;
+
+    // Session parsing uses the normalized URI
+    storage.original_uri = uri;
+    Ok(storage)
+}
+
 fn storage_backend(
     inner: Arc<dyn ObjectStore>,
     base_path: String,
@@ -714,6 +727,8 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    #[cfg(windows)]
+    use crate::writer::factory::{WriterConnectConfig, replace_existing_writer_storage_data};
 
     #[derive(Debug, Default)]
     pub(crate) struct RecordingStore {
@@ -910,6 +925,39 @@ pub(crate) mod tests {
             normalize_storage_location("file://nautilus-stream-location/new-destination").unwrap(),
             normalize_storage_location("nautilus-stream-location/new-destination").unwrap(),
         );
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case::native(false)]
+    #[case::file_uri(true)]
+    fn writer_storage_uses_the_replaced_windows_directory(#[case] file_uri: bool) {
+        let directory = TempDir::new().unwrap();
+
+        // Canonicalization supplies a verbatim Windows path without requiring a network share
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.to_str().unwrap();
+        let uri = if file_uri {
+            local_writer_uri(path).unwrap()
+        } else {
+            path.to_string()
+        };
+
+        let stale = root.join("existing.feather");
+        fs::write(&stale, b"stale").unwrap();
+        let config = WriterConnectConfig::new(uri, None);
+
+        replace_existing_writer_storage_data(&config).unwrap();
+        let storage = create_writer_storage(&config.uri).unwrap();
+        futures::executor::block_on(
+            storage
+                .object_store
+                .put(&ObjectPath::from("new.feather"), b"new".to_vec().into()),
+        )
+        .unwrap();
+
+        assert!(!stale.exists());
+        assert_eq!(fs::read(root.join("new.feather")).unwrap(), b"new");
     }
 
     #[rstest]

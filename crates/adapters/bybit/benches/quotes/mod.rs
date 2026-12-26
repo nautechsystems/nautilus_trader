@@ -13,18 +13,23 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[path = "../orderbook/mod.rs"]
+pub(crate) mod orderbook;
+
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
+use nautilus_common::live::runner::replace_data_event_sender;
 
 use super::*;
 
 const MESSAGE_COUNT: usize = 128;
+const TS_INIT: UnixNanos = UnixNanos::new(1_700_000_000_000_000_000);
 
 #[derive(Debug)]
-struct QuoteStream {
+struct MarketDataStream {
     client: BybitDataClient,
-    ws: BybitWebSocketClient,
+    ws_client: BybitWebSocketClient,
     tasks: TaskSpawner,
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     product_type: BybitProductType,
@@ -46,7 +51,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
     let mut group = c.benchmark_group("bybit/option_quotes");
     group.throughput(Throughput::Elements(MESSAGE_COUNT as u64));
 
-    let mut stream = QuoteStream::new(instrument);
+    let mut stream = MarketDataStream::new(instrument, BybitProductType::Option);
 
     for (name, changed, marks) in [
         ("unchanged", false, false),
@@ -113,7 +118,7 @@ pub(crate) fn bench_quotes(c: &mut Criterion) {
     bench_books(c, &mut stream);
 }
 
-fn bench_books(c: &mut Criterion, stream: &mut QuoteStream) {
+fn bench_books(c: &mut Criterion, stream: &mut MarketDataStream) {
     let instrument = linear_instrument();
     let instrument_id = instrument.id();
     stream.instruments = build_instruments(&[instrument]);
@@ -168,35 +173,35 @@ fn bench_books(c: &mut Criterion, stream: &mut QuoteStream) {
     group.finish();
 }
 
-impl QuoteStream {
-    fn new(instrument: InstrumentAny) -> Self {
+impl MarketDataStream {
+    fn new(instrument: InstrumentAny, product_type: BybitProductType) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        set_data_event_sender(sender);
+        replace_data_event_sender(sender);
 
         let client = BybitDataClient::new(
             *BYBIT_CLIENT_ID,
             BybitDataClientConfig {
-                product_types: vec![BybitProductType::Option],
+                product_types: vec![product_type],
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let ws = client
-            .get_ws_client_for_product(BybitProductType::Option)
+        let ws_client = client
+            .get_ws_client_for_product(product_type)
             .unwrap()
             .clone();
         let tasks = client.command_tasks.spawner().unwrap();
 
         Self {
             client,
-            ws,
+            ws_client,
             tasks,
             instruments: build_instruments(&[instrument]),
-            product_type: BybitProductType::Option,
+            product_type,
             funding_cache: AHashMap::new(),
             receiver,
-            clock: AtomicTime::new(false, UnixNanos::new(1_700_000_000_000_000_000)),
+            clock: AtomicTime::new(false, TS_INIT),
         }
     }
 
@@ -219,10 +224,10 @@ impl QuoteStream {
             &self.client.quote_subs,
             &self.client.book_depths,
             &self.client.book_sync,
-            &self.ws,
+            &self.ws_client,
             &self.client.option_greeks_subs,
             &self.client.liquidation_subs,
-            self.ws.bar_types_cache(),
+            self.ws_client.bar_types_cache(),
             true,
             &self.client.last_quotes,
             &mut self.funding_cache,

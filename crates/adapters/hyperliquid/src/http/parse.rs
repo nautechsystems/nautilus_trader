@@ -52,8 +52,8 @@ use crate::{
         },
         parse::{
             format_outcome_nautilus_symbol, is_conditional_order_data, make_fill_report_trade_id,
-            millis_to_nanos, parse_trigger_order_type, parse_trigger_order_type_label,
-            validate_settlement_terms,
+            millis_to_nanos, order_status_from_size, parse_trigger_order_type,
+            parse_trigger_order_type_label, validate_settlement_terms,
         },
         types::HyperliquidAssetId,
     },
@@ -1039,15 +1039,11 @@ pub fn parse_order_status_report_from_basic(
     let filled_qty = Quantity::from_decimal_dp(filled_sz, size_precision)
         .map_err(|e| anyhow::anyhow!("Failed to create quantity from filled_sz: {e}"))?;
 
-    // The venue marks an order `filled` once it stops executing, with `sz` holding any remainder
-    // it canceled (seen on IOC orders). A filled report would leave that remainder open.
     let venue_status = OrderStatus::from(*status);
-    let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < quantity;
-    let order_status = if remainder_canceled {
-        OrderStatus::Canceled
-    } else {
-        venue_status
-    };
+    let reduce_only = *status == HyperliquidOrderStatusEnum::ReduceOnlyCanceled
+        || order.reduce_only == Some(true);
+    let (order_status, filled_qty) =
+        order_status_from_size(venue_status, quantity, filled_qty, reduce_only);
 
     let ts_accepted = UnixNanos::from(order.timestamp * 1_000_000);
     let ts_last = ts_accepted;
@@ -1081,13 +1077,10 @@ pub fn parse_order_status_report_from_basic(
         report = report.with_post_only(true);
     }
 
-    if let Some(reduce_only) = order.reduce_only {
-        report = report.with_reduce_only(reduce_only);
-    }
-
+    report = report.with_reduce_only(reduce_only);
     if let Some(reason) = status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
-    } else if remainder_canceled {
+    } else if venue_status == OrderStatus::Filled && order_status == OrderStatus::Canceled {
         report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
@@ -1103,7 +1096,7 @@ pub fn parse_order_status_report_from_basic(
         report = report.with_price(price);
     }
 
-    if is_conditional && let Some(trigger_px) = order.trigger_px {
+    if is_conditional && let Some(trigger_px) = order.trigger_px.filter(|px| *px > Decimal::ZERO) {
         let trigger_price = Price::from_decimal_dp(trigger_px, price_precision)
             .map_err(|e| anyhow::anyhow!("Failed to create trigger price: {e}"))?;
         report = report
@@ -1339,6 +1332,14 @@ pub(crate) fn parse_fill_commission(
 #[derive(Debug, thiserror::Error)]
 #[error("Failed to create commission from fee: {0}")]
 pub(crate) struct FillCommissionError(#[source] CorrectnessError);
+
+impl FillCommissionError {
+    pub(super) fn invalid(message: impl Into<String>) -> Self {
+        Self(CorrectnessError::PredicateViolation {
+            message: message.into(),
+        })
+    }
+}
 
 /// Parse position data from clearinghouse state to `PositionStatusReport`.
 ///
@@ -3105,12 +3106,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case("Ioc", "0.0005", OrderStatus::Canceled, "0.0145")]
-    #[case("Gtc", "0.0005", OrderStatus::Canceled, "0.0145")]
-    #[case("Ioc", "0.0", OrderStatus::Filled, "0.015")]
-    #[case("Ioc", "0.000001", OrderStatus::Filled, "0.015")] // Below size precision
+    #[case("Ioc", false, "0.0005", OrderStatus::Canceled, "0.0145")]
+    #[case("Gtc", false, "0.0005", OrderStatus::Canceled, "0.0145")]
+    #[case("Gtc", true, "0.0005", OrderStatus::Canceled, "0")]
+    #[case("Ioc", false, "0.0", OrderStatus::Filled, "0.015")]
+    #[case("Ioc", true, "0.0", OrderStatus::Filled, "0.015")]
+    #[case("Ioc", false, "0.000001", OrderStatus::Filled, "0.015")] // Below size precision
     fn test_parse_order_status_report_from_basic_filled_with_remainder(
         #[case] tif: &str,
+        #[case] reduce_only: bool,
         #[case] sz: &str,
         #[case] expected_status: OrderStatus,
         #[case] expected_filled: &str,
@@ -3122,6 +3126,7 @@ mod tests {
         row["origSz"] = json!("0.015");
         row["sz"] = json!(sz);
         row["tif"] = json!(tif);
+        row["reduceOnly"] = json!(reduce_only);
         let order: WsBasicOrderData = serde_json::from_value(row).unwrap();
 
         let report = parse_order_status_report_from_basic(
@@ -3136,6 +3141,7 @@ mod tests {
         assert_eq!(report.order_status, expected_status);
         assert_eq!(report.quantity, Quantity::from("0.015"));
         assert_eq!(report.filled_qty, Quantity::from(expected_filled));
+        assert_eq!(report.reduce_only, reduce_only);
         assert!(report.price.is_none(), "venue-filled rows carry no price");
         assert_eq!(
             report.cancel_reason.is_some(),

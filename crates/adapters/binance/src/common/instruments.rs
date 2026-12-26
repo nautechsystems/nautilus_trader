@@ -13,12 +13,29 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Binance instrument loading filters.
+//! Binance instrument selection and request completion.
 
-use std::str::FromStr;
+use std::{
+    future::Future,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use ahash::AHashSet;
-use nautilus_common::config::ConfigError;
+use anyhow::Context;
+use nautilus_common::{
+    config::ConfigError,
+    live::sender::EventSender,
+    messages::{
+        DataEvent,
+        data::{DataRequestFailed, DataResponse},
+    },
+};
+use nautilus_core::UUID4;
+use nautilus_live::task::TaskGroup;
 use nautilus_model::identifiers::InstrumentId;
 
 use crate::{common::enums::BinanceProductType, config::BinanceInstrumentProviderConfig};
@@ -93,6 +110,31 @@ impl BinanceInstrumentSelector {
             return false;
         }
 
+        self.includes_venue_filters(symbol, base, quote, contract_type)
+    }
+
+    pub(crate) fn validate_venue_filters(
+        &self,
+        instrument_id: InstrumentId,
+        symbol: &str,
+        base: &str,
+        quote: &str,
+        contract_type: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.includes_venue_filters(symbol, base, quote, contract_type),
+            "Binance instrument {instrument_id} is excluded by the configured venue filters"
+        );
+        Ok(())
+    }
+
+    fn includes_venue_filters(
+        &self,
+        symbol: &str,
+        base: &str,
+        quote: &str,
+        contract_type: Option<&str>,
+    ) -> bool {
         matches_filter(&self.symbols, symbol)
             && matches_filter(&self.bases, base)
             && matches_filter(&self.quotes, quote)
@@ -100,6 +142,114 @@ impl BinanceInstrumentSelector {
                 .contract_types
                 .as_ref()
                 .is_none_or(|values| contract_type.is_some_and(|value| contains(values, value)))
+    }
+}
+
+pub(crate) fn find_instrument_symbol<T>(
+    symbols: Vec<T>,
+    instrument_id: InstrumentId,
+    raw_symbol: &str,
+    symbol: impl Fn(&T) -> &str,
+) -> anyhow::Result<T> {
+    let mut matching = symbols
+        .into_iter()
+        .filter(|item| symbol(item) == raw_symbol);
+    let instrument = matching
+        .next()
+        .with_context(|| format!("Binance instrument {instrument_id} not found"))?;
+    anyhow::ensure!(
+        matching.next().is_none(),
+        "Duplicate Binance instrument {instrument_id}"
+    );
+    Ok(instrument)
+}
+
+pub(crate) fn spawn_instrument_request<T: Send + 'static>(
+    command_tasks: &TaskGroup,
+    sender: EventSender<DataEvent>,
+    request_id: UUID4,
+    update_lock: Arc<tokio::sync::Mutex<()>>,
+    publish_lock: Arc<parking_lot::Mutex<()>>,
+    fetch: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    respond: impl FnOnce(T) -> DataResponse + Send + 'static,
+) -> anyhow::Result<()> {
+    let tasks = command_tasks.spawner()?;
+    let cancel = tasks.cancellation_token();
+
+    let completion = Arc::new(InstrumentRequestCompletion {
+        sender,
+        request_id,
+        pending: AtomicBool::new(true),
+    });
+
+    let task_completion = Arc::clone(&completion);
+
+    let admission = tasks.spawn(async move {
+        let update_guard = cancel.run_until_cancelled(update_lock.lock()).await;
+        let fetched = if update_guard.is_some() {
+            cancel.run_until_cancelled(fetch).await
+        } else {
+            None
+        };
+
+        let _publish_guard = publish_lock.lock();
+
+        let result = match fetched {
+            Some(result) if !cancel.is_cancelled() => result.map(respond),
+            _ => Err(InstrumentRequestCompletion::cancelled()),
+        };
+
+        task_completion.complete(result);
+    });
+
+    // Keep the completion alive until admission decides whether the task owes a response
+    if admission.is_err() {
+        completion.pending.store(false, Ordering::Relaxed);
+    }
+
+    admission?;
+    Ok(())
+}
+
+struct InstrumentRequestCompletion {
+    sender: EventSender<DataEvent>,
+    request_id: UUID4,
+    pending: AtomicBool,
+}
+
+impl InstrumentRequestCompletion {
+    fn complete(&self, result: anyhow::Result<DataResponse>) {
+        if !self.pending.swap(false, Ordering::Relaxed) {
+            return;
+        }
+
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                request_id: self.request_id,
+                reason: format!("{e:#}"),
+                response: None,
+            }),
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete Binance instrument request {}: {e}",
+                self.request_id
+            );
+        }
+    }
+
+    fn cancelled() -> anyhow::Error {
+        anyhow::anyhow!("Binance instrument request cancelled")
+    }
+}
+
+impl Drop for InstrumentRequestCompletion {
+    fn drop(&mut self) {
+        if *self.pending.get_mut() {
+            self.complete(Err(Self::cancelled()));
+        }
     }
 }
 
@@ -153,6 +303,53 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_find_instrument_symbol_rejects_duplicates() {
+        let id = InstrumentId::from("BTCUSDT.BINANCE");
+        let error =
+            find_instrument_symbol(vec!["BTCUSDT", "BTCUSDT"], id, "BTCUSDT", |s| s).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Duplicate Binance instrument BTCUSDT.BINANCE"
+        );
+    }
+
+    #[rstest]
+    #[case::cancelled(false, "Binance instrument request cancelled")]
+    #[case::completed(true, "definition unavailable")]
+    fn test_dropped_instrument_request_completion(
+        #[case] completed: bool,
+        #[case] expected_reason: &str,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let request_id = UUID4::new();
+
+        let completion = InstrumentRequestCompletion {
+            sender: sender.into(),
+            request_id,
+            pending: AtomicBool::new(true),
+        };
+
+        if completed {
+            completion.complete(Err(anyhow::anyhow!("definition unavailable")));
+        }
+
+        drop(completion);
+
+        let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
+            panic!("expected a terminal instrument request failure");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, expected_reason);
+        assert!(failure.response.is_none());
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 
     #[rstest]
     fn test_selector_load_ids_and_filters_are_both_discriminating() {

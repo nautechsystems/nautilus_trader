@@ -98,7 +98,7 @@ pub(crate) fn get_levels_for_price_checked(
             break;
         }
 
-        let level_size = Quantity::from_raw_checked(level.size_raw_checked()?, size_precision)?;
+        let level_size = level.size_at_precision(size_precision)?;
         result.push((level.price.value, level_size));
     }
 

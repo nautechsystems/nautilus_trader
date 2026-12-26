@@ -96,6 +96,7 @@ impl L2Depths {
                 snapshot_epoch: 0,
             },
         );
+
         generation
     }
 
@@ -219,6 +220,7 @@ impl L2Depths {
 
     pub(crate) fn remove(&self, symbol: &str) {
         self.depths.lock().remove(symbol);
+
         if let Some(symbol) = Ustr::from_existing(symbol)
             && let Some(recovery) = self
                 .recoveries
@@ -393,6 +395,7 @@ impl L2BookState {
         });
 
         self.live_request.retain(|id, _| held.contains_key(id));
+
         for (&id, subscription) in held {
             self.sync.track(id, subscription.generation, now);
         }
@@ -713,7 +716,6 @@ pub(crate) fn compute_checksum(
     scratch: &mut String,
 ) -> u32 {
     buffer.clear();
-
     for level in book.asks(Some(10)).chain(book.bids(Some(10))) {
         push_scaled(buffer, scratch, level.price.value.as_decimal(), price_scale);
         push_scaled(buffer, scratch, level.size_decimal(), qty_scale);
@@ -761,6 +763,7 @@ fn prune_deltas_to_depth(
             ts_event,
             ts_init,
         );
+
         *next_sequence += 1;
 
         if let Err(e) = book.apply_delta(&delta) {
@@ -885,6 +888,7 @@ mod tests {
             );
             Params::new(map)
         });
+
         InstrumentAny::CurrencyPair(
             CurrencyPair::builder()
                 .instrument_id(InstrumentId::new(Symbol::new("BTC/USD"), *KRAKEN_VENUE))

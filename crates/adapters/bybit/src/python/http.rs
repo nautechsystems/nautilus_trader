@@ -247,7 +247,7 @@ impl BybitHttpClient {
         self.credential().map(|c| c.api_key_masked())
     }
 
-    /// Any existing instrument with the same symbol will be replaced.
+    /// Replaces the instrument with the same symbol, retaining a newer option definition.
     #[pyo3(name = "cache_instrument")]
     fn py_cache_instrument(&self, py: Python, instrument: Py<PyAny>) -> PyResult<()> {
         let inst_any = pyobject_to_instrument_any(py, instrument)?;
@@ -756,6 +756,7 @@ impl BybitHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
+    /// - The option price does not match the cached instrument's tick size.
     /// - The request fails.
     /// - The order doesn't exist.
     /// - The order is already closed.
@@ -848,6 +849,9 @@ impl BybitHttpClient {
 
     /// Cancel all orders for an instrument.
     ///
+    /// Returns available order history after Bybit accepts the request. The reports may omit
+    /// recent cancellations. Use `query_order` to confirm an order's status.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -920,14 +924,11 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request recent trade tick history for a given symbol.
+    /// Requests a sample of recent public trades for a symbol.
     ///
-    /// Returns the most recent public trades from Bybit's `/v5/market/recent-trade` endpoint.
-    /// This endpoint only provides recent trades (up to 1000 most recent), typically covering
-    /// only the last few minutes for active markets.
-    ///
-    /// **Note**: For historical trade data with time ranges, use the klines endpoint instead.
-    /// The Bybit public API does not support fetching historical trades by time range.
+    /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
+    /// for other products. The kline endpoint accepts time ranges and returns aggregated
+    /// candles for Spot, Linear, and Inverse.
     ///
     /// # Errors
     ///
@@ -1009,12 +1010,16 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request an orderbook snapshot for a given symbol.
+    /// Requests an order book snapshot for an instrument.
     ///
-    /// Bybit limits the amount of levels (depth) for each product type to:
-    /// - Spot: `1..=200` (default: `1`)
-    /// - Linear & Inverse: `1..=500` (default: `25`)
-    /// - Options: `1..=25` (default: `1`)
+    /// `limit` sets the maximum number of price levels per side. The adapter clamps
+    /// values above the product maximum. Bybit uses the default when `limit` is omitted.
+    ///
+    /// | Product            | Accepted range | Default |
+    /// | ------------------ | -------------- | ------- |
+    /// | Spot               | `[1, 1000]`    | `1`     |
+    /// | Linear and inverse | `[1, 1000]`    | `25`    |
+    /// | Options            | `[1, 25]`      | `1`     |
     ///
     /// # Errors
     ///
@@ -1025,7 +1030,7 @@ impl BybitHttpClient {
     ///
     /// # References
     ///
-    /// <https://bybit-exchange.github.io/docs/v5/market/orderbook>
+    /// [Bybit Get Orderbook request parameters](https://bybit-exchange.github.io/docs/v5/market/orderbook#request-parameters)
     #[pyo3(name = "request_orderbook_snapshot")]
     #[pyo3(signature = (product_type, instrument_id, limit=None))]
     fn py_request_orderbook_snapshot<'py>(
@@ -1047,11 +1052,12 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request bar/kline history for a given symbol.
+    /// Requests historical trade bars from Bybit klines for an instrument.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `bar_type` specifies a price type other than `LAST`.
     /// - The instrument is not found in cache.
     /// - The request fails.
     /// - Parsing fails.
@@ -1231,20 +1237,31 @@ impl BybitHttpClient {
 
     /// Requests multiple order status reports.
     ///
-    /// When `open_only` is true the realtime endpoint is queried for currently
-    /// open orders and again for recently closed orders, so terminal reports
-    /// are included. The closed pass fetches the most recent page only.
+    /// When `open_only` is true, the client queries the realtime endpoint for open orders
+    /// and the most recent page of closed orders.
     ///
-    /// Terminal orders are filtered by `updatedTime` against `start` and `end`.
-    /// Open orders are returned regardless of age.
+    /// On Mainnet and Testnet, full-history requests query ordinary history and separately
+    /// request `Cancelled`, `Rejected`, and `Deactivated`. Without explicit time bounds, ordinary
+    /// history covers seven days. The three terminal statuses have 24-hour retention and share
+    /// a limit of 10,000 orders per query.
+    ///
+    /// In Demo, a full-history request can return reports when open orders and ordinary history
+    /// satisfy the requested limit. Use `open_only` for a recent snapshot.
+    ///
+    /// Bybit applies `start` and `end` to creation time in full-history queries. The client filters
+    /// closed reports by `updatedTime` and returns open reports regardless of age.
+    /// A limit of zero returns no reports without checking the time window or querying Bybit.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - The request fails.
-    /// - The API returns an error.
+    /// - The request fails, the instrument ID is invalid, or pagination cannot advance.
     /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
+    /// - A full-history request reaches the terminal-history pass in Demo.
+    /// - A full-history query reaches the 10,000-order cap for the three terminal statuses.
+    /// - A full-history request supplies `end` without `start`, or `start` is at least 24 hours
+    ///   old when collection completes.
     #[pyo3(name = "request_order_status_reports")]
     #[pyo3(signature = (account_id, product_type, instrument_id=None, open_only=false, start=None, end=None, limit=None))]
     #[expect(clippy::too_many_arguments)]

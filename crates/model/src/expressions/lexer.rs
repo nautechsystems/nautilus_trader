@@ -13,7 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use super::{Bindings, Result, error::ExpressionError, is_ident_continue, is_ident_start};
+use super::{
+    Bindings, Result, SpecialBinding, error::ExpressionError, is_ident_continue, is_ident_start,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Token {
@@ -111,10 +113,23 @@ fn next_token(source: &str, position: usize, bindings: &Bindings) -> Result<(Tok
         .ok_or(ExpressionError::EmptyExpression)?;
 
     let special = best_special_match(source, position, bindings);
+    if let Some(binding) = special
+        && binding.ambiguous
+    {
+        return Err(ExpressionError::AmbiguousAlias {
+            name: binding.name.to_string(),
+        });
+    }
+
+    let special = special.map(|binding| Candidate {
+        kind: TokenKind::Binding(binding.slot),
+        len: binding.name.len(),
+    });
+
     let number = scan_number(source, position);
     let ident = scan_ident(source, position);
 
-    let best = [special, number, ident]
+    let best = [number, ident, special]
         .into_iter()
         .flatten()
         .max_by_key(|candidate| candidate.len);
@@ -134,56 +149,26 @@ fn next_token(source: &str, position: usize, bindings: &Bindings) -> Result<(Tok
         '/' => Ok((TokenKind::Slash, 1)),
         '%' => Ok((TokenKind::Percent, 1)),
         '^' => Ok((TokenKind::Caret, 1)),
-        '!' => {
-            if source[position + 1..].starts_with('=') {
-                Ok((TokenKind::BangEqual, 2))
-            } else {
-                Ok((TokenKind::Bang, 1))
-            }
-        }
-        '=' => {
-            if source[position + 1..].starts_with('=') {
-                Ok((TokenKind::EqualEqual, 2))
-            } else {
-                Ok((TokenKind::Assign, 1))
-            }
-        }
-        '<' => {
-            if source[position + 1..].starts_with('=') {
-                Ok((TokenKind::LessEqual, 2))
-            } else {
-                Ok((TokenKind::Less, 1))
-            }
-        }
-        '>' => {
-            if source[position + 1..].starts_with('=') {
-                Ok((TokenKind::GreaterEqual, 2))
-            } else {
-                Ok((TokenKind::Greater, 1))
-            }
-        }
-        '&' => {
-            if source[position + 1..].starts_with('&') {
-                Ok((TokenKind::AndAnd, 2))
-            } else {
-                Err(ExpressionError::UnexpectedToken {
-                    expected: "`&&`",
-                    found: "&".to_string(),
-                    position,
-                })
-            }
-        }
-        '|' => {
-            if source[position + 1..].starts_with('|') {
-                Ok((TokenKind::OrOr, 2))
-            } else {
-                Err(ExpressionError::UnexpectedToken {
-                    expected: "`||`",
-                    found: "|".to_string(),
-                    position,
-                })
-            }
-        }
+        '!' if source[position..].starts_with("!=") => Ok((TokenKind::BangEqual, 2)),
+        '!' => Ok((TokenKind::Bang, 1)),
+        '=' if source[position..].starts_with("==") => Ok((TokenKind::EqualEqual, 2)),
+        '=' => Ok((TokenKind::Assign, 1)),
+        '<' if source[position..].starts_with("<=") => Ok((TokenKind::LessEqual, 2)),
+        '<' => Ok((TokenKind::Less, 1)),
+        '>' if source[position..].starts_with(">=") => Ok((TokenKind::GreaterEqual, 2)),
+        '>' => Ok((TokenKind::Greater, 1)),
+        '&' if source[position..].starts_with("&&") => Ok((TokenKind::AndAnd, 2)),
+        '&' => Err(ExpressionError::UnexpectedToken {
+            expected: "`&&`",
+            found: "&".to_string(),
+            position,
+        }),
+        '|' if source[position..].starts_with("||") => Ok((TokenKind::OrOr, 2)),
+        '|' => Err(ExpressionError::UnexpectedToken {
+            expected: "`||`",
+            found: "|".to_string(),
+            position,
+        }),
         _ => Err(ExpressionError::UnexpectedCharacter {
             found: ch,
             position,
@@ -197,28 +182,21 @@ struct Candidate {
     len: usize,
 }
 
-fn best_special_match(source: &str, position: usize, bindings: &Bindings) -> Option<Candidate> {
-    let first = source[position..].chars().next()?;
-    let candidates = bindings.special_candidates(first)?;
-
-    candidates.iter().find_map(|candidate| {
-        let name = candidate.name.as_ref();
-        if !source[position..].starts_with(name) {
-            return None;
-        }
-
-        let len = name.len();
-        if let Some(next) = source[position + len..].chars().next()
-            && !is_binding_boundary(next)
-        {
-            return None;
-        }
-
-        Some(Candidate {
-            kind: TokenKind::Binding(candidate.slot),
-            len,
+fn best_special_match<'a>(
+    source: &str,
+    position: usize,
+    bindings: &'a Bindings,
+) -> Option<&'a SpecialBinding> {
+    let remaining = &source[position..];
+    let first = remaining.chars().next()?;
+    bindings
+        .special_candidates(first)?
+        .iter()
+        .find(|candidate| {
+            remaining
+                .strip_prefix(candidate.name.as_ref())
+                .is_some_and(|rest| rest.chars().next().is_none_or(is_binding_boundary))
         })
-    })
 }
 
 fn is_binding_boundary(ch: char) -> bool {

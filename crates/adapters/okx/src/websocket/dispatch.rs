@@ -22,7 +22,7 @@
 
 use std::{collections::VecDeque, fmt::Debug, hash::Hash, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use dashmap::DashMap;
 use nautilus_common::{
     cache::fifo::{FifoCache, FifoCacheMap},
@@ -37,7 +37,7 @@ use nautilus_live::{
     },
 };
 use nautilus_model::{
-    enums::{AccountType, OrderStatus, OrderType},
+    enums::{AccountType, OrderSide, OrderStatus, OrderType},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderRejected, OrderTriggered,
         OrderUpdated,
@@ -50,7 +50,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport},
     types::Currency,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use ustr::Ustr;
 
 use crate::{
@@ -58,12 +58,13 @@ use crate::{
         consts::{
             OKX_CONDITIONAL_ORDER_TYPES, OKX_FIELD_CLORDID, OKX_FIELD_SCODE, OKX_FIELD_SMSG,
             OKX_FIELD_SUBCODE, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
-            OKX_SUCCESS_CODE,
+            OKX_SUCCESS_CODE, validate_okx_client_order_id,
         },
         enums::{
-            OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXOrderStatus, OKXOrderType,
+            OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXOrderStatus,
+            OKXOrderType, OKXSide,
         },
-        failure::{classify_okx_venue_code, classify_okx_ws_failure},
+        failure::{classify_okx_http_failure, classify_okx_venue_code, classify_okx_ws_failure},
         parse::{
             is_market_price, parse_client_order_id, parse_millisecond_timestamp, parse_price,
             parse_quantity,
@@ -71,7 +72,10 @@ use crate::{
     },
     http::{
         client::ChaseOrderLink,
-        models::{OKXAccount, OKXCancelAlgoOrderResponse, OKXPosition, OKXSpreadOrder},
+        error::OKXHttpError,
+        models::{
+            OKXAccount, OKXCancelAlgoOrderResponse, OKXOrderAlgo, OKXPosition, OKXSpreadOrder,
+        },
     },
     websocket::{
         client::PendingOrderInfo,
@@ -91,6 +95,7 @@ use crate::{
 const DEDUP_CAPACITY: usize = 10_000;
 const CHASE_CHILD_BIND_TIMEOUT: Duration = Duration::from_secs(2);
 const CHASE_ORDER_SOURCE: &str = "34";
+const MAX_PENDING_LINKED_CHILDREN: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OrderVenueBinding {
@@ -110,6 +115,7 @@ struct OrderLifecycleBindings {
     client_by_parent: AHashMap<VenueOrderId, ClientOrderId>,
     venue_by_client: AHashMap<ClientOrderId, OrderVenueBinding>,
     terminal_client_by_parent: FifoCacheMap<VenueOrderId, ClientOrderId, DEDUP_CAPACITY>,
+    algo_parent_lookups: FifoCacheMap<VenueOrderId, Option<RecoveredAlgoParent>, DEDUP_CAPACITY>,
 }
 
 impl Default for OrderLifecycleBindings {
@@ -118,6 +124,7 @@ impl Default for OrderLifecycleBindings {
             client_by_parent: AHashMap::new(),
             venue_by_client: AHashMap::new(),
             terminal_client_by_parent: FifoCacheMap::new(),
+            algo_parent_lookups: FifoCacheMap::new(),
         }
     }
 }
@@ -128,6 +135,96 @@ impl OrderLifecycleBindings {
             .get(parent)
             .or_else(|| self.terminal_client_by_parent.get(parent))
             .copied()
+    }
+
+    fn has_other_owner(&self, parent: VenueOrderId, client_order_id: ClientOrderId) -> bool {
+        self.client_order_id(&parent)
+            .or_else(|| {
+                self.recovered_algo_parent(&parent)
+                    .map(|order| order.client_order_id)
+            })
+            .is_some_and(|owner| owner != client_order_id)
+    }
+
+    fn has_terminal_owner(&self, client_order_id: ClientOrderId) -> bool {
+        self.terminal_client_by_parent
+            .iter()
+            .any(|(_, owner)| *owner == client_order_id)
+    }
+
+    fn recovered_algo_parent(&self, parent_id: &VenueOrderId) -> Option<&RecoveredAlgoParent> {
+        self.algo_parent_lookups.get(parent_id)?.as_ref()
+    }
+
+    fn allows_algo_child(&self, parent_id: &VenueOrderId, child: &OKXOrderMsg) -> bool {
+        self.recovered_algo_parent(parent_id)
+            .filter(|parent| {
+                matches!(parent.ownership, AlgoChildOwnership::Tracked)
+                    && child.source.as_deref() != Some(CHASE_ORDER_SOURCE)
+            })
+            .is_none_or(|parent| {
+                parent.matches_identity(child)
+                    && (parent.contains_child(child)
+                        || self
+                            .venue_by_client
+                            .get(&parent.client_order_id)
+                            .and_then(|binding| binding.child)
+                            .is_some_and(|id| id.as_str() == child.ord_id.as_str()))
+            })
+    }
+
+    fn allows_terminal_algo_child(
+        &self,
+        client_order_id: ClientOrderId,
+        child: &OKXOrderMsg,
+    ) -> bool {
+        self.algo_parent_lookups.iter().all(|(id, proof)| {
+            proof.as_ref().is_none_or(|parent| {
+                parent.client_order_id != client_order_id || self.allows_algo_child(id, child)
+            })
+        })
+    }
+
+    fn recovered_external_algo_child(
+        &self,
+        parent_id: VenueOrderId,
+        child: &OKXOrderMsg,
+    ) -> Option<ClientOrderId> {
+        let parent = self.recovered_algo_parent(&parent_id)?;
+
+        if matches!(parent.ownership, AlgoChildOwnership::Tracked)
+            || self.client_order_id(&parent_id).is_some()
+            || !parent.matches_identity(child)
+            || (child.algo_cl_ord_id.is_none() && !parent.contains_child(child))
+        {
+            return None;
+        }
+
+        Some(parent.client_order_id)
+    }
+
+    fn bind(&mut self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId) -> bool {
+        let binding = self.venue_by_client.get(&client_order_id).copied();
+        if binding.is_some_and(|binding| binding.parent != venue_order_id) {
+            log::error!(
+                "Ignoring conflicting order binding for {client_order_id}: expected={:?} received={venue_order_id}",
+                binding.map(|binding| binding.parent),
+            );
+            return false;
+        }
+
+        self.client_by_parent
+            .insert(venue_order_id, client_order_id);
+        self.venue_by_client.insert(
+            client_order_id,
+            binding.unwrap_or(OrderVenueBinding {
+                parent: venue_order_id,
+                chase: None,
+                child: None,
+            }),
+        );
+
+        true
     }
 
     fn finish(&mut self, client_order_id: ClientOrderId, binding: OrderVenueBinding) {
@@ -159,6 +256,37 @@ enum LinkedChildResolution {
     Bound(ClientOrderId),
     Held,
     External,
+    Unresolved,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AlgoChildOwnership {
+    Tracked,
+    External,
+}
+
+#[derive(Debug)]
+struct RecoveredAlgoParent {
+    client_order_id: ClientOrderId,
+    ownership: AlgoChildOwnership,
+    inst_id: Ustr,
+    side: OKXSide,
+    children: Vec<String>,
+}
+
+impl RecoveredAlgoParent {
+    fn matches_identity(&self, child: &OKXOrderMsg) -> bool {
+        self.inst_id == child.inst_id
+            && self.side == child.side
+            && child
+                .algo_cl_ord_id
+                .as_deref()
+                .is_none_or(|id| id == self.client_order_id.as_str())
+    }
+
+    fn contains_child(&self, child: &OKXOrderMsg) -> bool {
+        self.children.iter().any(|id| id == child.ord_id.as_str())
+    }
 }
 
 #[derive(Debug)]
@@ -215,7 +343,7 @@ pub struct WsDispatchState {
     triggered_orders: DedupCache<ClientOrderId>,
     filled_orders: DedupCache<ClientOrderId>,
     terminal_orders: DedupCache<ClientOrderId>,
-    emitted_trades: DedupCache<TradeId>,
+    emitted_trades: DedupCache<(InstrumentId, TradeId)>,
     post_only_rejections: DedupCache<Ustr>,
     lifecycle_bindings: Mutex<OrderLifecycleBindings>,
     pending_linked_children: Mutex<VecDeque<PendingLinkedChild>>,
@@ -227,6 +355,7 @@ pub(crate) struct AlgoOrderState {
     pub(crate) order_type: OKXAlgoOrderType,
     pub(crate) ts_last: UnixNanos,
     pub(crate) advance_ord_type: Option<OKXAdvanceOrderType>,
+    pub(crate) submit_ack_ambiguous: bool,
 }
 
 impl Default for WsDispatchState {
@@ -346,6 +475,7 @@ impl WsDispatchState {
                 order_type: OKXAlgoOrderType::Trigger,
                 ts_last,
                 advance_ord_type: Some(OKXAdvanceOrderType::Chase),
+                submit_ack_ambiguous: false,
             },
         );
 
@@ -371,28 +501,34 @@ impl WsDispatchState {
     }
 
     pub(crate) fn bind_order(&self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId) {
+        if self
+            .lifecycle_bindings
+            .lock()
+            .bind(client_order_id, venue_order_id)
+        {
+            self.linked_child_notify.notify_one();
+        }
+    }
+
+    pub(crate) fn bind_algo_submit(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) {
         let mut bindings = self.lifecycle_bindings.lock();
-        let binding = bindings.venue_by_client.get(&client_order_id).copied();
-        if binding.is_some_and(|binding| binding.parent != venue_order_id) {
-            log::error!(
-                "Ignoring conflicting order binding for {client_order_id}: expected={:?} received={venue_order_id}",
-                binding.map(|binding| binding.parent),
-            );
+
+        if self.contains_terminal(&client_order_id) {
             return;
         }
 
-        bindings
-            .client_by_parent
-            .insert(venue_order_id, client_order_id);
-        bindings.venue_by_client.insert(
-            client_order_id,
-            binding.unwrap_or(OrderVenueBinding {
-                parent: venue_order_id,
-                chase: None,
-                child: None,
-            }),
-        );
-        self.linked_child_notify.notify_one();
+        if bindings.has_other_owner(venue_order_id, client_order_id) {
+            self.mark_algo_submit_ack_ambiguous(client_order_id);
+            log::warn!(
+                "Ignoring conflicting algo submit acknowledgment for {client_order_id}: algo order ID {venue_order_id} belongs to another order"
+            );
+        } else if bindings.bind(client_order_id, venue_order_id) {
+            self.linked_child_notify.notify_one();
+        }
     }
 
     pub(crate) fn order_venue_binding(
@@ -497,17 +633,46 @@ impl WsDispatchState {
     pub(crate) fn resolve_algo_submit_failure(
         &self,
         client_order_id: ClientOrderId,
-        failure: &CommandFailure,
-    ) {
-        let bindings = self.lifecycle_bindings.lock();
+        error: &OKXHttpError,
+    ) -> CommandFailure {
+        let failure = classify_okx_http_failure(error);
 
-        if matches!(failure, CommandFailure::Ambiguous(_))
-            && bindings.venue_by_client.contains_key(&client_order_id)
-        {
-            return;
+        match error {
+            OKXHttpError::EmptyResponse
+            | OKXHttpError::MalformedResponse(_)
+            | OKXHttpError::ResponseDecoding(_) => {
+                self.mark_algo_submit_ack_ambiguous(client_order_id);
+            }
+            _ => {
+                let bindings = self.lifecycle_bindings.lock();
+
+                if !matches!(failure, CommandFailure::Ambiguous(_))
+                    || !bindings.venue_by_client.contains_key(&client_order_id)
+                {
+                    self.remove_order_tracking(client_order_id);
+                }
+            }
         }
 
-        self.remove_order_tracking(client_order_id);
+        failure
+    }
+
+    fn mark_algo_submit_ack_ambiguous(&self, client_order_id: ClientOrderId) {
+        let _pending = self.pending_linked_children.lock();
+
+        if let Some(mut state) = self.algo_order_states.get_mut(&client_order_id) {
+            state.submit_ack_ambiguous = true;
+            self.linked_child_notify.notify_one();
+        }
+    }
+
+    fn matches_algo_submit(&self, identity: &OrderIdentity, inst_id: Ustr, side: OKXSide) -> bool {
+        (identity.instrument_id.symbol.as_str() == inst_id.as_str()
+            && identity.order_side == OrderSide::from(side))
+            || self
+                .algo_order_states
+                .get(&identity.client_order_id)
+                .is_none_or(|order| !order.submit_ack_ambiguous)
     }
 
     pub(crate) async fn wait_for_linked_child_route(&self) {
@@ -545,9 +710,17 @@ impl WsDispatchState {
                 .then_some(entry.identity.client_order_id)
             })
             .collect::<Vec<_>>();
+
         let bindings = self.lifecycle_bindings.lock();
         if let Some(client_order_id) = bindings.client_order_id(&parent_venue_order_id) {
             return LinkedChildResolution::Bound(client_order_id);
+        }
+
+        if bindings
+            .recovered_external_algo_child(parent_venue_order_id, message)
+            .is_some()
+        {
+            return LinkedChildResolution::External;
         }
 
         let mut pending = self.pending_linked_children.lock();
@@ -571,12 +744,22 @@ impl WsDispatchState {
             return LinkedChildResolution::External;
         }
 
+        if pending.len() >= MAX_PENDING_LINKED_CHILDREN {
+            log::warn!(
+                "OKX linked child {} requires reconciliation, pending child limit reached",
+                message.ord_id,
+            );
+            return LinkedChildResolution::Unresolved;
+        }
+
         pending.push_back(PendingLinkedChild {
             parent_venue_order_id,
             candidate_client_order_ids,
             message: message.clone(),
             chase_deadline: can_hold_chase.then(|| Instant::now() + CHASE_CHILD_BIND_TIMEOUT),
         });
+
+        self.linked_child_notify.notify_one();
         LinkedChildResolution::Held
     }
 
@@ -592,6 +775,164 @@ impl WsDispatchState {
                 .is_none_or(|binding| binding.chase.is_none())
     }
 
+    pub(crate) fn reserve_algo_parent_lookups(&self, limit: usize) -> AHashSet<VenueOrderId> {
+        let mut parents = AHashSet::new();
+        if limit == 0 {
+            return parents;
+        }
+
+        let mut bindings = self.lifecycle_bindings.lock();
+
+        for child in self.pending_linked_children.lock().iter() {
+            let parent = child.parent_venue_order_id;
+
+            if child.chase_deadline.is_some()
+                || bindings.algo_parent_lookups.contains_key(&parent)
+                || bindings.client_order_id(&parent).is_some()
+            {
+                continue;
+            }
+
+            let mut unbound = child
+                .candidate_client_order_ids
+                .iter()
+                .filter(|id| {
+                    self.order_contexts.contains_key(id)
+                        && !bindings.venue_by_client.contains_key(id)
+                })
+                .peekable();
+
+            if unbound.peek().is_some()
+                && unbound.all(|id| {
+                    self.algo_order_states
+                        .get(id)
+                        .is_some_and(|state| state.submit_ack_ambiguous)
+                })
+            {
+                parents.insert(parent);
+
+                if parents.len() == limit {
+                    break;
+                }
+            }
+        }
+
+        for parent in &parents {
+            bindings.algo_parent_lookups.insert(*parent, None);
+        }
+
+        parents
+    }
+
+    pub(crate) fn take_recovered_algo_children(
+        &self,
+        parent_id: VenueOrderId,
+        mut parent: OKXOrderAlgo,
+    ) -> Vec<OKXOrderMsg> {
+        if parent.ord_id_list.is_empty() && !parent.ord_id.is_empty() {
+            parent.ord_id_list.push(std::mem::take(&mut parent.ord_id));
+        }
+
+        let mut bindings = self.lifecycle_bindings.lock();
+        let mut pending = self.pending_linked_children.lock();
+        let mut recovered = Vec::new();
+        let mut remaining = VecDeque::with_capacity(pending.len());
+        let mut recovered_owner = None;
+
+        while let Some(mut child) = pending.pop_front() {
+            if child.parent_venue_order_id != parent_id || child.chase_deadline.is_some() {
+                remaining.push_back(child);
+                continue;
+            }
+
+            let owner = self.resolve_algo_child_owner(&parent, &child.message, &bindings);
+            if let Some((client_order_id, ownership)) = owner
+                && !bindings.has_other_owner(parent_id, client_order_id)
+                && (matches!(ownership, AlgoChildOwnership::External)
+                    || bindings.bind(client_order_id, parent_id))
+            {
+                recovered_owner = Some((client_order_id, ownership));
+                child.message.algo_cl_ord_id = Some(client_order_id.to_string());
+                recovered.push(child.message);
+            } else {
+                log::warn!(
+                    "OKX linked child {} requires reconciliation, ownership of parent {} is unresolved",
+                    child.message.ord_id,
+                    parent.algo_id,
+                );
+                remaining.push_back(child);
+            }
+        }
+
+        *pending = remaining;
+
+        if let Some((client_order_id, ownership)) = recovered_owner {
+            bindings.algo_parent_lookups.insert(
+                parent_id,
+                Some(RecoveredAlgoParent {
+                    client_order_id,
+                    ownership,
+                    inst_id: parent.inst_id,
+                    side: parent.side,
+                    children: parent.ord_id_list,
+                }),
+            );
+        }
+
+        recovered
+    }
+
+    fn resolve_algo_child_owner(
+        &self,
+        parent: &OKXOrderAlgo,
+        child: &OKXOrderMsg,
+        bindings: &OrderLifecycleBindings,
+    ) -> Option<(ClientOrderId, AlgoChildOwnership)> {
+        if !parent
+            .ord_id_list
+            .iter()
+            .any(|id| id == child.ord_id.as_str())
+            || parent.inst_id != child.inst_id
+            || parent.side != child.side
+            || child
+                .algo_cl_ord_id
+                .as_deref()
+                .is_some_and(|id| id != parent.algo_cl_ord_id)
+            || validate_okx_client_order_id(&parent.algo_cl_ord_id).is_err()
+        {
+            return None;
+        }
+
+        let Ok(client_order_id) = ClientOrderId::new_checked(&parent.algo_cl_ord_id) else {
+            return None;
+        };
+
+        if let Some(context) = self.order_context(client_order_id) {
+            let algo_type_matches = self
+                .algo_order_states
+                .get(&client_order_id)
+                .is_some_and(|state| state.order_type == parent.ord_type);
+
+            return if algo_type_matches
+                && context.identity.instrument_id.symbol.as_str() == child.inst_id.as_str()
+                && context.identity.order_side == OrderSide::from(child.side)
+            {
+                Some((client_order_id, AlgoChildOwnership::Tracked))
+            } else {
+                None
+            };
+        }
+
+        if self.order_identity(client_order_id).is_none()
+            && (!self.contains_terminal(&client_order_id)
+                || !bindings.has_terminal_owner(client_order_id))
+        {
+            Some((client_order_id, AlgoChildOwnership::External))
+        } else {
+            None
+        }
+    }
+
     fn take_routable_linked_children(&self) -> Vec<OKXOrderMsg> {
         if self.pending_linked_children.lock().is_empty() {
             return Vec::new();
@@ -604,9 +945,19 @@ impl WsDispatchState {
         let now = Instant::now();
 
         while let Some(child) = pending.pop_front() {
+            if !bindings.allows_algo_child(&child.parent_venue_order_id, &child.message) {
+                log::warn!(
+                    "Ignoring held linked child {} with conflicting evidence for algo parent {}",
+                    child.message.ord_id,
+                    child.parent_venue_order_id,
+                );
+                continue;
+            }
+
             let is_bound = bindings
                 .client_order_id(&child.parent_venue_order_id)
                 .is_some();
+
             let is_pending = child
                 .candidate_client_order_ids
                 .iter()
@@ -685,15 +1036,17 @@ impl WsDispatchState {
         let _ = self.terminal_orders.insert(cid);
     }
 
-    /// Returns `true` if this trade was already emitted (duplicate).
-    /// Uses atomic insert to avoid TOCTOU races between concurrent streams.
-    pub fn check_and_insert_trade(&self, trade_id: TradeId) -> bool {
-        !self.emitted_trades.insert(trade_id)
+    /// Atomically records a trade for the instrument, returning `true` if it was already recorded.
+    ///
+    /// OKX trade IDs are unique per instrument, not across instruments.
+    pub fn check_and_insert_trade(&self, instrument_id: InstrumentId, trade_id: TradeId) -> bool {
+        !self.emitted_trades.insert((instrument_id, trade_id))
     }
 
+    /// Returns whether the trade is recorded for the instrument.
     #[must_use]
-    pub fn contains_trade(&self, trade_id: &TradeId) -> bool {
-        self.emitted_trades.contains(trade_id)
+    pub fn contains_trade(&self, instrument_id: InstrumentId, trade_id: TradeId) -> bool {
+        self.emitted_trades.contains(&(instrument_id, trade_id))
     }
 
     fn remove_accepted(&self, cid: &ClientOrderId) {
@@ -757,6 +1110,7 @@ pub fn dispatch_ws_message(
                     false,
                 );
             }
+
             dispatch_order_messages(
                 &order_msgs,
                 emitter,
@@ -819,6 +1173,7 @@ pub fn dispatch_ws_message(
                             log::warn!("No cached instrument for position: {}", position.inst_id);
                             continue;
                         };
+
                         let instrument_id = instrument.id();
                         let size_precision = instrument.size_precision();
 
@@ -910,6 +1265,7 @@ pub fn dispatch_ws_message(
                         }
                         _ => {}
                     }
+
                     continue;
                 }
 
@@ -1076,7 +1432,6 @@ fn dispatch_send_failure(
 ) {
     let failure = classify_okx_ws_failure(error);
     let is_ambiguous = matches!(failure, CommandFailure::Ambiguous(_));
-
     let command_ids = if is_ambiguous {
         state
             .pending_command_ids
@@ -1204,6 +1559,7 @@ fn route_algo_order_message(
     }
 
     let parent_venue_order_id = VenueOrderId::new(msg.algo_id.as_str());
+
     let client_order_id = {
         let bindings = state.lifecycle_bindings.lock();
         bindings.client_order_id(&parent_venue_order_id)
@@ -1235,7 +1591,6 @@ fn dispatch_algo_order_message(
     ts_init: UnixNanos,
 ) {
     let route = route_algo_order_message(msg, state);
-
     match route {
         ExecutionUpdateRoute::External => {
             match parse_algo_order_msg(msg, account_id, instruments, ts_init) {
@@ -1259,15 +1614,25 @@ fn dispatch_algo_order_message(
                 );
                 return;
             };
+
+            if !state.matches_algo_submit(&context.identity, msg.inst_id, msg.side) {
+                log::warn!(
+                    "Suppressing algo update for {client_order_id}: instrument or side disagrees"
+                );
+                return;
+            }
+
+            let parent_id = VenueOrderId::new(msg.algo_id.as_str());
+            let bindings = state.lifecycle_bindings.lock();
+            if bindings.has_other_owner(parent_id, client_order_id) {
+                log::warn!(
+                    "Suppressing algo update for {client_order_id}: algo order ID {parent_id} belongs to another order"
+                );
+                return;
+            }
+
             dispatch_tracked_algo_order_message(
-                msg,
-                client_order_id,
-                context,
-                instrument,
-                emitter,
-                state,
-                account_id,
-                ts_init,
+                msg, context, parent_id, bindings, instrument, emitter, state, account_id, ts_init,
             );
         }
     }
@@ -1279,18 +1644,19 @@ fn dispatch_algo_order_message(
 )]
 fn dispatch_tracked_algo_order_message(
     msg: &OKXAlgoOrderMsg,
-    client_order_id: ClientOrderId,
     mut context: OrderContext,
+    parent_venue_order_id: VenueOrderId,
+    mut bindings: MutexGuard<'_, OrderLifecycleBindings>,
     instrument: &InstrumentAny,
     emitter: &ExecutionEventEmitter,
     state: &WsDispatchState,
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    let parent_venue_order_id = VenueOrderId::new(msg.algo_id.as_str());
+    let client_order_id = context.identity.client_order_id;
     let ts_event = parse_millisecond_timestamp(msg.u_time);
-    let mut bindings = state.lifecycle_bindings.lock();
     let mut is_terminal = false;
+
     let mut binding = bindings
         .venue_by_client
         .get(&client_order_id)
@@ -1373,6 +1739,7 @@ fn dispatch_tracked_algo_order_message(
                     ts_event,
                     ts_init,
                 );
+
                 let canceled = OrderCanceled::new(
                     emitter.trader_id(),
                     context.identity.strategy_id,
@@ -1386,6 +1753,7 @@ fn dispatch_tracked_algo_order_message(
                     Some(account_id),
                     None,
                 );
+
                 state.insert_terminal(client_order_id);
                 state.remove_accepted(&client_order_id);
                 state.remove_order_tracking(client_order_id);
@@ -1404,6 +1772,7 @@ fn dispatch_tracked_algo_order_message(
                 } else {
                     format_order_response_reason(&msg.fail_code, "", "")
                 };
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     context.identity.strategy_id,
@@ -1417,6 +1786,7 @@ fn dispatch_tracked_algo_order_message(
                     false,
                     false,
                 );
+
                 state.insert_terminal(client_order_id);
                 state.remove_accepted(&client_order_id);
                 state.remove_order_tracking(client_order_id);
@@ -1714,6 +2084,7 @@ fn dispatch_pending_algo_order(
             order_type: msg.ord_type,
             ts_last: ts_event,
             advance_ord_type,
+            submit_ack_ambiguous: false,
         },
     );
 
@@ -1764,6 +2135,7 @@ fn refresh_regular_child_context(
             }
         }
     };
+
     context
 }
 
@@ -1786,6 +2158,7 @@ fn bind_algo_child_and_emit_transition(
                 "Suppressing conflicting algo child binding for {client_order_id}: expected={bound_child} received={child_venue_order_id}"
             );
         }
+
         return;
     }
 
@@ -1856,6 +2229,7 @@ fn emit_algo_child_transition(
                 Some(child_venue_order_id),
                 Some(account_id),
             );
+
             emitter.send_order_event(OrderEventAny::Triggered(triggered));
         }
     }
@@ -1881,6 +2255,7 @@ fn refresh_bound_child_and_emit_update(
                 || previous.price != context.price
                 || previous.trigger_price != context.trigger_price
         });
+
     state.track_order_context(context);
 
     if !terms_changed || !emit_update {
@@ -1925,6 +2300,7 @@ fn emit_order_update(
         None,
         context.is_quote_quantity,
     );
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
@@ -1949,17 +2325,7 @@ fn dispatch_order_messages(
             continue;
         };
 
-        let linked_parent_venue_order_id = msg
-            .algo_id
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                msg.linked_algo_ord
-                    .as_ref()
-                    .map(|linked| linked.algo_id.as_str())
-                    .filter(|value| !value.is_empty())
-            })
-            .map(VenueOrderId::new);
+        let linked_parent_venue_order_id = linked_algo_parent(msg);
 
         let Ok(resolved) = resolve_regular_order_identity(
             msg,
@@ -2034,6 +2400,7 @@ fn dispatch_order_messages(
                 } else {
                     "Post-only order would have taken liquidity"
                 };
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     ident.strategy_id,
@@ -2047,6 +2414,7 @@ fn dispatch_order_messages(
                     false,
                     true, // due_post_only
                 );
+
                 state.remove_order_tracking(client_order_id);
                 if let Some(bindings) = lifecycle_bindings.as_mut() {
                     state.insert_terminal(client_order_id);
@@ -2173,6 +2541,19 @@ fn dispatch_order_messages(
     }
 }
 
+fn linked_algo_parent(msg: &OKXOrderMsg) -> Option<VenueOrderId> {
+    msg.algo_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            msg.linked_algo_ord
+                .as_ref()
+                .map(|linked| linked.algo_id.as_str())
+                .filter(|value| !value.is_empty())
+        })
+        .map(VenueOrderId::new)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn bind_regular_algo_child(
     msg: &OKXOrderMsg,
@@ -2202,6 +2583,23 @@ fn bind_regular_algo_child(
 
     let child_venue_order_id = VenueOrderId::new(msg.ord_id);
     let parent_venue_order_id = parent_venue_order_id.unwrap_or(child_venue_order_id);
+
+    if !state.matches_algo_submit(&context.identity, msg.inst_id, msg.side)
+        || (linked_parent_venue_order_id.is_none()
+            && !bindings.allows_algo_child(&parent_venue_order_id, msg))
+    {
+        log::warn!(
+            "Ignoring linked child {child_venue_order_id} with conflicting algo parent evidence"
+        );
+        return Err(());
+    }
+
+    if bindings.has_other_owner(parent_venue_order_id, client_order_id) {
+        log::warn!(
+            "Suppressing linked child for {client_order_id}: algo order ID {parent_venue_order_id} belongs to another order"
+        );
+        return Err(());
+    }
 
     let mut binding = bindings
         .venue_by_client
@@ -2265,7 +2663,14 @@ fn bind_regular_algo_child(
         );
     }
 
-    bindings.venue_by_client.insert(client_order_id, binding);
+    if bindings
+        .venue_by_client
+        .insert(client_order_id, binding)
+        .is_none()
+    {
+        state.linked_child_notify.notify_one();
+    }
+
     if binding.chase.is_some() && binding.child == Some(child_venue_order_id) {
         bindings
             .client_by_parent
@@ -2283,11 +2688,21 @@ fn resolve_regular_order_identity(
     allow_chase_hold: bool,
 ) -> Result<Option<(ClientOrderId, Option<OrderIdentity>)>, ()> {
     let is_chase_order = msg.source.as_deref() == Some(CHASE_ORDER_SOURCE);
-    let direct_client_order_id = state
-        .lifecycle_bindings
-        .lock()
+    let bindings = state.lifecycle_bindings.lock();
+
+    if linked_parent_venue_order_id.is_some_and(|parent| !bindings.allows_algo_child(&parent, msg))
+    {
+        log::warn!(
+            "Ignoring linked child {} with conflicting algo parent evidence",
+            msg.ord_id,
+        );
+        return Err(());
+    }
+
+    let direct_client_order_id = bindings
         .client_order_id(&VenueOrderId::new(msg.ord_id))
         .or_else(|| parse_client_order_id(&msg.cl_ord_id));
+    drop(bindings);
     let parent_client_order_id = msg
         .algo_cl_ord_id
         .as_deref()
@@ -2322,6 +2737,7 @@ fn resolve_regular_order_identity(
                 return Err(());
             }
             LinkedChildResolution::External => None,
+            LinkedChildResolution::Unresolved => return Err(()),
         }
     } else {
         None
@@ -2436,13 +2852,13 @@ fn dispatch_spread_order_messages(
         };
 
         let identity = state.order_identity(client_order_id);
-
         if let Some(ident) = identity {
             if is_spread_post_only_auto_cancel(msg) {
                 let ts_event = msg
                     .u_time
                     .or(msg.c_time)
                     .map_or(ts_init, parse_millisecond_timestamp);
+
                 let rejected = OrderRejected::new(
                     emitter.trader_id(),
                     ident.strategy_id,
@@ -2456,6 +2872,7 @@ fn dispatch_spread_order_messages(
                     false,
                     true,
                 );
+
                 state.remove_order_tracking(client_order_id);
                 order_state_cache.remove(&client_order_id);
                 filled_qty_cache.remove(&msg.ord_id);
@@ -2666,9 +3083,10 @@ fn dispatch_parsed_order_event(
         ParsedOrderEvent::Fill(fill_report) => {
             is_terminal = venue_status == OKXOrderStatus::Filled;
 
-            if state.check_and_insert_trade(fill_report.trade_id) {
+            if state.check_and_insert_trade(fill_report.instrument_id, fill_report.trade_id) {
                 log::debug!(
-                    "Skipping duplicate fill for {client_order_id}: trade_id={}",
+                    "Skipping duplicate fill for {client_order_id}: instrument_id={}, trade_id={}",
+                    fill_report.instrument_id,
                     fill_report.trade_id
                 );
             } else {
@@ -2751,6 +3169,7 @@ fn ensure_accepted_emitted(
     }
 
     state.insert_accepted(client_order_id, venue_order_id);
+
     let accepted = OrderAccepted::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -2763,6 +3182,7 @@ fn ensure_accepted_emitted(
         ts_init,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
@@ -2791,6 +3211,7 @@ fn emit_venue_order_id_update_if_changed(
     };
 
     state.insert_accepted(client_order_id, venue_order_id);
+
     let updated = OrderUpdated::new(
         emitter.trader_id(),
         identity.strategy_id,
@@ -2808,6 +3229,7 @@ fn emit_venue_order_id_update_if_changed(
         None,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
@@ -2856,6 +3278,21 @@ fn dispatch_order_msg_as_report(
     state: &WsDispatchState,
     ts_init: UnixNanos,
 ) {
+    let recovered = linked_algo_parent(msg)
+        .and_then(|parent| {
+            state
+                .lifecycle_bindings
+                .lock()
+                .recovered_external_algo_child(parent, msg)
+        })
+        .map(|external_owner| {
+            let mut child = msg.clone();
+            child.algo_cl_ord_id = Some(external_owner.to_string());
+            child
+        });
+
+    let msg = recovered.as_ref().unwrap_or(msg);
+
     match parse_order_msg(
         msg,
         account_id,
@@ -2977,6 +3414,20 @@ fn dispatch_terminal_order_fill_as_report(
     state: &WsDispatchState,
     ts_init: UnixNanos,
 ) {
+    if msg.algo_cl_ord_id.is_some()
+        && linked_algo_parent(msg).is_none()
+        && !state
+            .lifecycle_bindings
+            .lock()
+            .allows_terminal_algo_child(client_order_id, msg)
+    {
+        log::warn!(
+            "Ignoring terminal linked child {} with conflicting algo parent evidence",
+            msg.ord_id,
+        );
+        return;
+    }
+
     match parse_order_msg(
         msg,
         account_id,
@@ -3033,6 +3484,7 @@ fn update_order_state_cache(
 ) {
     let venue_order_id = VenueOrderId::new(msg.ord_id);
     let quantity = parse_quantity(&msg.sz, instrument.size_precision()).unwrap_or_default();
+
     let price = if is_market_price(&msg.px) {
         None
     } else {
@@ -3057,6 +3509,7 @@ fn update_spread_order_state_cache(
 ) {
     let venue_order_id = VenueOrderId::new(msg.ord_id.as_str());
     let quantity = parse_quantity(&msg.sz, instrument.size_precision()).unwrap_or_default();
+
     let price = if is_market_price(&msg.px) {
         None
     } else {
@@ -3181,9 +3634,10 @@ fn update_order_report_state(order_report: &OrderStatusReport, state: &WsDispatc
 }
 
 fn update_fill_report_state(fill_report: &FillReport, state: &WsDispatchState) -> bool {
-    if state.check_and_insert_trade(fill_report.trade_id) {
+    if state.check_and_insert_trade(fill_report.instrument_id, fill_report.trade_id) {
         log::debug!(
-            "Skipping duplicate fill report: trade_id={}",
+            "Skipping duplicate fill report: instrument_id={}, trade_id={}",
+            fill_report.instrument_id,
             fill_report.trade_id
         );
         return false;
@@ -3207,6 +3661,7 @@ fn emit_send_failed_submit(
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
     };
+
     let Some(ident) = state.order_identity(client_order_id) else {
         return;
     };
@@ -3233,6 +3688,7 @@ fn emit_send_failed_modify(
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
     };
+
     let Some(ident) = state.order_identity(client_order_id) else {
         return;
     };
@@ -3348,6 +3804,7 @@ pub fn emit_algo_cancel_rejections(
                     item.algo_id
                 );
             }
+
             continue;
         }
 
@@ -3433,9 +3890,11 @@ mod tests {
             .join(fixture);
         let content = std::fs::read_to_string(path).unwrap();
         let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
         let OKXWsFrame::Data { data, .. } = frame else {
             panic!("Expected algo order data frame");
         };
+
         serde_json::from_value(data).unwrap()
     }
 
@@ -3445,9 +3904,11 @@ mod tests {
             .join(fixture);
         let content = std::fs::read_to_string(path).unwrap();
         let frame: OKXWsFrame = serde_json::from_str(&content).unwrap();
+
         let OKXWsFrame::Data { data, .. } = frame else {
             panic!("Expected regular order data frame");
         };
+
         serde_json::from_value(data).unwrap()
     }
 
@@ -3486,6 +3947,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) {
         let clock = get_atomic_clock_realtime();
+
         let mut emitter = ExecutionEventEmitter::new(
             clock,
             TraderId::from("TRADER-001"),
@@ -3493,6 +3955,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         (emitter, receiver)
@@ -3525,6 +3988,7 @@ mod tests {
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
+
         events
     }
 
@@ -3851,7 +4315,6 @@ mod tests {
         let instruments = AtomicMap::new();
         instruments.insert(msg.inst_id, InstrumentAny::CurrencyPair(instrument));
         let state = WsDispatchState::default();
-
         if tracked {
             state.order_identities.insert(
                 client_order_id,
@@ -3874,7 +4337,6 @@ mod tests {
         if partial_first {
             let mut partial = msg.clone();
             partial.state = OKXOrderStatus::PartiallyFilled;
-
             if status_only {
                 partial.fill_sz = "0.00296475".to_string();
                 msg.fill_sz = "0".to_string();
@@ -4029,6 +4491,7 @@ mod tests {
 
         let events = drain_execution_events(&mut receiver);
         assert_eq!(events.len(), 1);
+
         match &events[0] {
             ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -4381,6 +4844,7 @@ mod tests {
     #[tokio::test]
     async fn pre_binding_child_is_held_until_parent_binding() {
         let child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+
         let parent_venue_order_id = VenueOrderId::new(
             child
                 .linked_algo_ord
@@ -4389,6 +4853,7 @@ mod tests {
                 .algo_id
                 .as_str(),
         );
+
         let client_order_id = ClientOrderId::new("STOP003BTCUSDT20250120");
         let child_venue_order_id = VenueOrderId::new(child.ord_id);
         let state = WsDispatchState::default();
@@ -4503,6 +4968,300 @@ mod tests {
     }
 
     #[rstest]
+    fn ambiguous_algo_submit_ack_holds_child_until_private_evidence() {
+        let mut child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+        let client_order_id = ClientOrderId::from("STOP003BTCUSDT20250120");
+        let context = test_algo_context(client_order_id);
+        let state = WsDispatchState::default();
+        state.track_order_context(context);
+        state.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last: UnixNanos::default(),
+                advance_ord_type: None,
+                submit_ack_ambiguous: false,
+            },
+        );
+
+        let instruments = test_algo_instruments();
+        let (emitter, mut receiver) = test_execution_emitter();
+
+        dispatch_test_message(
+            OKXWsMessage::Orders(vec![child.clone()]),
+            &emitter,
+            &state,
+            &instruments,
+        );
+        assert!(drain_execution_events(&mut receiver).is_empty());
+        assert_eq!(state.pending_linked_children.lock().len(), 1);
+
+        state.mark_algo_submit_ack_ambiguous(client_order_id);
+        dispatch_test_message(
+            OKXWsMessage::Orders(Vec::new()),
+            &emitter,
+            &state,
+            &instruments,
+        );
+
+        let parent_venue_order_id = VenueOrderId::from("706620792746729474");
+        assert_eq!(
+            state.reserve_algo_parent_lookups(1),
+            AHashSet::from_iter([parent_venue_order_id]),
+        );
+        assert_eq!(state.pending_linked_children.lock().len(), 1);
+        assert_eq!(state.order_context(client_order_id), Some(context));
+        assert_eq!(state.order_venue_binding(client_order_id), None);
+        assert!(drain_execution_events(&mut receiver).is_empty());
+
+        let child_venue_order_id = VenueOrderId::from(child.ord_id.as_str());
+        child.algo_cl_ord_id = Some(client_order_id.to_string());
+        dispatch_test_message(
+            OKXWsMessage::Orders(vec![child]),
+            &emitter,
+            &state,
+            &instruments,
+        );
+
+        dispatch_test_message(
+            OKXWsMessage::Orders(Vec::new()),
+            &emitter,
+            &state,
+            &instruments,
+        );
+        assert!(state.pending_linked_children.lock().is_empty());
+
+        let events = drain_execution_events(&mut receiver);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                    ExecutionEvent::Order(OrderEventAny::Updated(updated)),
+                    ExecutionEvent::Order(OrderEventAny::Triggered(triggered)),
+                    ExecutionEvent::Order(OrderEventAny::Filled(filled))]
+                    if accepted.client_order_id == client_order_id
+                        && accepted.venue_order_id == parent_venue_order_id
+                        && updated.client_order_id == client_order_id
+                        && updated.venue_order_id == Some(child_venue_order_id)
+                        && triggered.client_order_id == client_order_id
+                        && triggered.venue_order_id == Some(child_venue_order_id)
+                        && filled.client_order_id == client_order_id
+                        && filled.venue_order_id == child_venue_order_id
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::active(false)]
+    #[case::terminal(true)]
+    fn algo_submit_ack_does_not_replace_another_orders_binding(#[case] terminal: bool) {
+        let state = WsDispatchState::default();
+        let owner = ClientOrderId::from("OSTOP1");
+        let client_order_id = ClientOrderId::from("OSTOP2");
+        let venue_order_id = VenueOrderId::from("1234");
+        state.bind_order(owner, venue_order_id);
+        if terminal {
+            state.lifecycle_bindings.lock().finish(
+                owner,
+                OrderVenueBinding {
+                    parent: venue_order_id,
+                    chase: None,
+                    child: None,
+                },
+            );
+
+            state.insert_terminal(owner);
+        }
+
+        state.bind_algo_submit(owner, venue_order_id);
+        state.bind_algo_submit(client_order_id, venue_order_id);
+
+        assert_eq!(state.order_venue_binding(client_order_id), None);
+        assert_eq!(
+            state.order_venue_binding(owner),
+            (!terminal).then_some((venue_order_id, false)),
+        );
+        assert_eq!(
+            state
+                .lifecycle_bindings
+                .lock()
+                .client_order_id(&venue_order_id),
+            Some(owner)
+        );
+    }
+
+    #[rstest]
+    #[case::algo_stream(false)]
+    #[case::orders_stream(true)]
+    fn algo_submit_ack_cannot_be_recovered_with_another_orders_parent(#[case] linked_child: bool) {
+        let mut parent = load_algo_order_messages("ws_orders_algo.json").remove(2);
+        let owner = ClientOrderId::from("OSTOP1");
+        let client_order_id = ClientOrderId::from("OSTOP2");
+        let parent_id = VenueOrderId::from(parent.algo_id.as_str());
+        let context = test_algo_context(client_order_id);
+        let state = WsDispatchState::default();
+        state.track_order_context(context);
+        state.bind_order(owner, parent_id);
+        state.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last: UnixNanos::default(),
+                advance_ord_type: None,
+                submit_ack_ambiguous: false,
+            },
+        );
+
+        state.mark_algo_submit_ack_ambiguous(client_order_id);
+        let instruments = test_algo_instruments();
+        let (emitter, mut receiver) = test_execution_emitter();
+
+        let update = if linked_child {
+            let mut child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+            child.algo_cl_ord_id = Some(client_order_id.to_string());
+            OKXWsMessage::Orders(vec![child])
+        } else {
+            parent.algo_cl_ord_id = client_order_id.to_string();
+            OKXWsMessage::AlgoOrders(vec![parent])
+        };
+
+        dispatch_test_message(update, &emitter, &state, &instruments);
+
+        assert!(drain_execution_events(&mut receiver).is_empty());
+        assert_eq!(state.order_context(client_order_id), Some(context));
+        assert_eq!(state.order_venue_binding(client_order_id), None);
+        assert_eq!(
+            state.lifecycle_bindings.lock().client_order_id(&parent_id),
+            Some(owner)
+        );
+    }
+
+    #[rstest]
+    #[case::instrument("ETH-USDT-SWAP.OKX", OrderSide::Sell)]
+    #[case::side("BTC-USDT-SWAP.OKX", OrderSide::Buy)]
+    fn algo_submit_ack_cannot_be_recovered_with_inconsistent_private_terms(
+        #[case] instrument_id: &str,
+        #[case] side: OrderSide,
+        #[values(false, true)] linked_child: bool,
+    ) {
+        let parent = load_algo_order_messages("ws_orders_algo.json").remove(2);
+        let client_order_id = ClientOrderId::from(parent.algo_cl_ord_id.as_str());
+        let mut context = test_algo_context(client_order_id);
+        context.identity.instrument_id = InstrumentId::from(instrument_id);
+        context.identity.order_side = side;
+        let state = WsDispatchState::default();
+        state.track_order_context(context);
+        state.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last: UnixNanos::default(),
+                advance_ord_type: None,
+                submit_ack_ambiguous: true,
+            },
+        );
+
+        let instruments = test_algo_instruments();
+        let (emitter, mut receiver) = test_execution_emitter();
+
+        let update = if linked_child {
+            let mut child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+            child.algo_cl_ord_id = Some(client_order_id.to_string());
+            OKXWsMessage::Orders(vec![child])
+        } else {
+            OKXWsMessage::AlgoOrders(vec![parent])
+        };
+
+        dispatch_test_message(update, &emitter, &state, &instruments);
+
+        assert!(drain_execution_events(&mut receiver).is_empty());
+        assert_eq!(state.order_context(client_order_id), Some(context));
+        assert_eq!(state.order_venue_binding(client_order_id), None);
+    }
+
+    #[rstest]
+    fn recovered_algo_submit_ack_does_not_hold_an_expired_chase_child() {
+        let mut child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+        child.source = Some(CHASE_ORDER_SOURCE.into());
+        let parent_id = linked_algo_parent(&child).unwrap();
+        let client_order_id = ClientOrderId::from("OSTOP1");
+        let state = WsDispatchState::default();
+        let mut context = test_algo_context(client_order_id);
+        context.identity.order_type = OrderType::StopMarket;
+        context.price = None;
+        state.track_order_context(context);
+        state.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last: UnixNanos::default(),
+                advance_ord_type: Some(OKXAdvanceOrderType::Chase),
+                submit_ack_ambiguous: false,
+            },
+        );
+
+        state.lifecycle_bindings.lock().algo_parent_lookups.insert(
+            parent_id,
+            Some(RecoveredAlgoParent {
+                client_order_id,
+                ownership: AlgoChildOwnership::Tracked,
+                inst_id: child.inst_id,
+                side: child.side,
+                children: vec!["7001".into()],
+            }),
+        );
+
+        state
+            .pending_linked_children
+            .lock()
+            .push_back(PendingLinkedChild {
+                parent_venue_order_id: parent_id,
+                candidate_client_order_ids: vec![client_order_id],
+                message: child.clone(),
+                chase_deadline: Some(Instant::now()),
+            });
+
+        let drained = state.take_routable_linked_children();
+
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].ord_id, child.ord_id);
+        assert!(state.pending_linked_children.lock().is_empty());
+    }
+
+    #[rstest]
+    fn recovered_algo_submit_ack_discards_a_contradictory_held_sibling() {
+        let child = load_regular_order_messages("ws_orders_trigger.json").remove(0);
+        let parent_id = linked_algo_parent(&child).unwrap();
+        let owner = ClientOrderId::from("OSTOP1");
+        let state = WsDispatchState::default();
+        state.bind_algo_submit(owner, parent_id);
+        state.lifecycle_bindings.lock().algo_parent_lookups.insert(
+            parent_id,
+            Some(RecoveredAlgoParent {
+                client_order_id: owner,
+                ownership: AlgoChildOwnership::Tracked,
+                inst_id: child.inst_id,
+                side: child.side,
+                children: vec!["7001".into()],
+            }),
+        );
+
+        state
+            .pending_linked_children
+            .lock()
+            .push_back(PendingLinkedChild {
+                parent_venue_order_id: parent_id,
+                candidate_client_order_ids: vec![owner],
+                message: child,
+                chase_deadline: None,
+            });
+
+        assert!(state.take_routable_linked_children().is_empty());
+        assert!(state.pending_linked_children.lock().is_empty());
+    }
+
+    #[rstest]
     #[case::algo(false)]
     #[case::imported(true)]
     fn active_order_bindings_are_not_evicted_with_replay_state(#[case] imported: bool) {
@@ -4512,6 +5271,7 @@ mod tests {
 
         for index in 0..=DEDUP_CAPACITY {
             let client_order_id = ClientOrderId::new(format!("STOP-ACTIVE-{index:05}").as_str());
+
             let venue_order_id = VenueOrderId::new(
                 format!("{}", 700_000_000_000_000_000_u64 + index as u64).as_str(),
             );
@@ -4545,11 +5305,11 @@ mod tests {
     #[rstest]
     fn ambiguous_submit_failure_preserves_only_bound_context() {
         let client_order_id = ClientOrderId::new("STOP-AMBIGUOUS-001");
-        let failure = CommandFailure::Ambiguous("request timed out".to_string());
+        let error = OKXHttpError::OperationTimeout { timeout_ms: 1 };
         let unbound_state = WsDispatchState::default();
         unbound_state.track_order_context(test_algo_context(client_order_id));
 
-        unbound_state.resolve_algo_submit_failure(client_order_id, &failure);
+        unbound_state.resolve_algo_submit_failure(client_order_id, &error);
         assert_eq!(unbound_state.order_identity(client_order_id), None);
 
         let bound_state = WsDispatchState::default();
@@ -4558,7 +5318,7 @@ mod tests {
         bound_state.track_order_context(context);
         bound_state.bind_order(client_order_id, parent_venue_order_id);
 
-        bound_state.resolve_algo_submit_failure(client_order_id, &failure);
+        bound_state.resolve_algo_submit_failure(client_order_id, &error);
         assert_eq!(
             bound_state.order_identity(client_order_id),
             Some(context.identity)
@@ -4583,11 +5343,13 @@ mod tests {
         } else {
             load_algo_order_messages("ws_orders_algo_states.json")
         };
+
         let mut message = if index == 2 {
             messages.remove(2)
         } else {
             messages.remove(index)
         };
+
         let client_order_id = ClientOrderId::new(message.algo_cl_ord_id.as_str());
         let child_venue_order_id = VenueOrderId::new(message.ord_id.as_str());
         if use_order_id_list {
@@ -4692,6 +5454,7 @@ mod tests {
         child.linked_algo_ord = Some(crate::websocket::messages::OKXLinkedAlgoOrd {
             algo_id: parent_venue_order_id,
         });
+
         child.ord_id = Ustr::from(child_venue_order_id.as_str());
         child.ord_type = OKXOrderType::Limit;
         child.state = OKXOrderStatus::Live;
@@ -4836,6 +5599,7 @@ mod tests {
         child.linked_algo_ord = Some(crate::websocket::messages::OKXLinkedAlgoOrd {
             algo_id: parent_venue_order_id,
         });
+
         child.ord_id = Ustr::from(child_venue_order_id.as_str());
         let mut canceled = child.clone();
         canceled.state = OKXOrderStatus::Canceled;
@@ -5071,7 +5835,9 @@ mod tests {
         if reverse {
             response["data"].as_array_mut().unwrap().reverse();
         }
+
         let frame: OKXWsFrame = serde_json::from_value(response.clone()).unwrap();
+
         let OKXWsFrame::OrderResponse {
             id,
             op,
@@ -5082,14 +5848,17 @@ mod tests {
         else {
             panic!("Expected order response");
         };
+
         let state = WsDispatchState::default();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
         let strategy_id = StrategyId::from("RPI-003");
+
         let pending = if amend {
             &state.pending_amends
         } else {
             &state.pending_orders
         };
+
         let unrelated = "ORPI003";
         pending.insert(
             unrelated.to_string(),
@@ -5099,9 +5868,12 @@ mod tests {
                 instrument_id,
             },
         );
+
         let mut originals = Vec::new();
+
         for item in &data {
             let client_order_id = ClientOrderId::new(item["clOrdId"].as_str().unwrap());
+
             let context = OrderContext {
                 identity: OrderIdentity {
                     client_order_id,
@@ -5119,6 +5891,7 @@ mod tests {
                 is_reduce_only: false,
                 is_quote_quantity: false,
             };
+
             state.track_order_context(context);
             state
                 .order_identities
@@ -5131,8 +5904,10 @@ mod tests {
                     instrument_id,
                 },
             );
+
             originals.push(context);
         }
+
         let (emitter, mut receiver) = test_execution_emitter();
 
         dispatch_test_message(
@@ -5188,6 +5963,7 @@ mod tests {
             }
             event => panic!("Unexpected event: {event:?}"),
         }
+
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(unrelated));
 
@@ -5266,10 +6042,12 @@ mod tests {
         #[case] ambiguous: bool,
     ) {
         let state = WsDispatchState::default();
+
         let client_order_ids = [
             ClientOrderId::from("O-cancel-first"),
             ClientOrderId::from("O-cancel-second"),
         ];
+
         let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
         let strategy_id = StrategyId::from("S-CANCEL-FAILURE");
         let reason = error.to_string();
@@ -5314,6 +6092,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         dispatch_ws_message(
@@ -5454,6 +6233,7 @@ mod tests {
             ClientOrderId::from("O-batch-pending-1"),
             ClientOrderId::from("O-batch-pending-2"),
         ];
+
         let state = WsDispatchState::default();
         let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
         let strategy_id = StrategyId::from("STRATEGY-001");
@@ -5467,6 +6247,7 @@ mod tests {
                     instrument_id,
                 },
             );
+
             state.order_identities.insert(
                 client_order_id,
                 OrderIdentity {
@@ -5480,6 +6261,7 @@ mod tests {
         }
 
         let clock = get_atomic_clock_realtime();
+
         let mut emitter = ExecutionEventEmitter::new(
             clock,
             TraderId::from("TRADER-001"),
@@ -5487,6 +6269,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         let instruments = AtomicMap::new();

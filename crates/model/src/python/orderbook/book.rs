@@ -268,7 +268,7 @@ impl OrderBook {
     /// An ambiguous no-side `Update` or `Delete` is skipped with a warning.
     #[pyo3(name = "apply_delta")]
     fn py_apply_delta(&mut self, delta: &OrderBookDelta) -> PyResult<()> {
-        self.apply_delta_unchecked(delta).map_err(to_pyruntime_err)
+        self.apply_delta(delta).map_err(to_pyruntime_err)
     }
 
     /// Applies multiple order book delta operations.
@@ -280,8 +280,7 @@ impl OrderBook {
     /// - Any individual delta application fails (see `Self.apply_delta`).
     #[pyo3(name = "apply_deltas")]
     fn py_apply_deltas(&mut self, deltas: &OrderBookDeltas) -> PyResult<()> {
-        self.apply_deltas_unchecked(deltas)
-            .map_err(to_pyruntime_err)
+        self.apply_deltas(deltas).map_err(to_pyruntime_err)
     }
 
     /// Replaces current book state with a depth snapshot.
@@ -291,7 +290,7 @@ impl OrderBook {
     /// Returns an error if the depth's instrument ID does not match this book's instrument ID.
     #[pyo3(name = "apply_depth")]
     fn py_apply_depth(&mut self, depth: &OrderBookDepth) -> PyResult<()> {
-        self.apply_depth_unchecked(depth).map_err(to_pyruntime_err)
+        self.apply_depth(depth).map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "check_integrity")]
@@ -482,13 +481,19 @@ impl OrderBook {
         self.best_ask_price()
     }
 
-    /// Returns the size at the best bid price if available.
+    /// Returns the aggregate size at the best bid price.
+    ///
+    /// Uses the highest precision among the orders, reducing it only when needed
+    /// to fit the exact total. Returns `None` if the level is absent or no exact total fits.
     #[pyo3(name = "best_bid_size")]
     fn py_best_bid_size(&self) -> Option<Quantity> {
         self.best_bid_size()
     }
 
-    /// Returns the size at the best ask price if available.
+    /// Returns the aggregate size at the best ask price.
+    ///
+    /// Uses the highest precision among the orders, reducing it only when needed
+    /// to fit the exact total. Returns `None` if the level is absent or no exact total fits.
     #[pyo3(name = "best_ask_size")]
     fn py_best_ask_size(&self) -> Option<Quantity> {
         self.best_ask_size()
@@ -656,5 +661,33 @@ fn side_levels(book: &OrderBook, order_side: OrderSide) -> impl Iterator<Item = 
     match order_side {
         OrderSide::Buy => book.asks.levels.values(),
         OrderSide::Sell => book.bids.levels.values(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case("MSFT.XNAS")]
+    #[case("AAPL.XNYS")]
+    fn test_python_book_rejects_mismatched_instrument(#[case] id: &str) {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L2_MBP);
+        let bid = BookOrder::new(OrderSide::Buy, Price::from("100"), Quantity::from(3), 1);
+        book.add(bid, 0, 1, 1.into());
+        let other = InstrumentId::from(id);
+        let clear = OrderBookDelta::clear(other, 2, 2.into(), 2.into());
+        let deltas = OrderBookDeltas::new(other, vec![clear]);
+        let depth = OrderBookDepth::new(other, [], [], [], [], 0, 3, 3.into(), 3.into());
+
+        assert!(book.py_apply_delta(&clear).is_err());
+        assert!(book.py_apply_deltas(&deltas).is_err());
+        assert!(book.py_apply_depth(&depth).is_err());
+        assert_eq!(book.best_bid_price(), Some(bid.price));
+        assert_eq!(book.best_bid_size(), Some(bid.size));
+        assert_eq!(book.update_count, 1);
+        assert_eq!(book.sequence, 1);
     }
 }

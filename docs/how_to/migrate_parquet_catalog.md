@@ -148,11 +148,12 @@ migrated files carry the same schema and metadata as files that later writes pro
 that the current decoders reject fail the migration.
 
 Custom-data `ts_event` and `ts_init` columns stored as `uint64` nanoseconds convert to
-`timestamp("ns", tz="UTC")`. Legacy dictionary-encoded string columns become plain UTF-8;
-other supported custom-data columns pass through unchanged.
-Custom files whose timestamps are already nanosecond Arrow timestamps pass through unchanged.
-Files whose timestamps use any other physical type (notably `int64` from older pandas-written
-catalogs) fail preflight: recast them to `uint64` nanoseconds before migrating.
+`timestamp("ns", tz="UTC")`. Any top-level Arrow nanosecond timestamp without a timezone
+gets the UTC annotation. Both conversions preserve epoch nanosecond values. Nanosecond timestamps
+with a timezone keep their annotation. Legacy dictionary-encoded string columns become plain UTF-8.
+Other supported custom-data columns pass through unchanged. If `ts_event` or `ts_init` uses another
+type, such as `int64` from older pandas-written catalogs, preflight fails. Recast those columns to
+`uint64` nanoseconds before migrating.
 
 Type-name inference from `custom_<type>` directories is a best-effort snake_case to PascalCase
 conversion: acronyms do not survive it, so verify the inferred destination directories before

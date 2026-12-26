@@ -97,6 +97,18 @@ pub fn send_auth_request(
     scope: Option<String>,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
 ) {
+    enqueue_auth_request(credential, scope, |command| {
+        cmd_tx
+            .send(command)
+            .map_err(|_| tokio::sync::mpsc::error::SendError(()))
+    });
+}
+
+pub(super) fn enqueue_auth_request(
+    credential: &Credential,
+    scope: Option<String>,
+    send: impl FnOnce(HandlerCommand) -> Result<(), tokio::sync::mpsc::error::SendError<()>>,
+) {
     let timestamp = get_atomic_clock_realtime().get_time_ms();
     let nonce = UUID4::new().to_string();
     let signature = credential.sign_ws_auth(timestamp, &nonce, "");
@@ -116,7 +128,7 @@ pub fn send_auth_request(
 
     match serialized {
         Ok(auth_params) => {
-            if let Err(e) = cmd_tx.send(HandlerCommand::Authenticate { auth_params }) {
+            if let Err(e) = send(HandlerCommand::Authenticate { auth_params }) {
                 log::error!("Failed to send auth command: {e}");
             }
         }
@@ -139,6 +151,25 @@ pub async fn refresh_token_after_delay(
     cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     cancel_token: CancellationToken,
 ) {
+    enqueue_refresh_after_delay(
+        expires_in,
+        refresh_token,
+        move |command| {
+            cmd_tx
+                .send(command)
+                .map_err(|_| tokio::sync::mpsc::error::SendError(()))
+        },
+        cancel_token,
+    )
+    .await;
+}
+
+pub(super) async fn enqueue_refresh_after_delay(
+    expires_in: u64,
+    refresh_token: SecretString,
+    send: impl FnOnce(HandlerCommand) -> Result<(), tokio::sync::mpsc::error::SendError<()>>,
+    cancel_token: CancellationToken,
+) {
     let refresh_delay_secs = (expires_in as f64 * 0.8) as u64;
 
     log::debug!(
@@ -154,6 +185,7 @@ pub async fn refresh_token_after_delay(
     }
 
     log::debug!("Refreshing authentication token...");
+
     let mut refresh_params = DeribitRefreshTokenParams {
         grant_type: "refresh_token".to_string(),
         refresh_token,
@@ -163,7 +195,7 @@ pub async fn refresh_token_after_delay(
     refresh_params.zeroize();
 
     if let Ok(auth_params) = serialized {
-        let _ = cmd_tx.send(HandlerCommand::Authenticate { auth_params });
+        let _ = send(HandlerCommand::Authenticate { auth_params });
     }
 }
 
@@ -195,9 +227,11 @@ mod tests {
         .await;
 
         let command = cmd_rx.try_recv().expect("refresh command");
+
         let HandlerCommand::Authenticate { auth_params } = command else {
             panic!("expected authenticate command");
         };
+
         let auth_params: serde_json::Value =
             serde_json::from_str(auth_params.expose_secret()).expect("valid auth params");
         assert_eq!(

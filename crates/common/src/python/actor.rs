@@ -39,7 +39,9 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        option_chain::{OptionChainSlice, OptionGreeks},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks,
+        },
     },
     enums::BookType,
     identifiers::{
@@ -276,7 +278,7 @@ impl PyDataActorInner {
         }
 
         if self.core.state() != ComponentState::Running {
-            return Ok(None);
+            return Ok(Some(Primary::Inactive));
         }
 
         match command {
@@ -759,7 +761,12 @@ impl PyDataActor {
     }
 }
 
-pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmId) {
+/// Registers a Python data actor as an execution algorithm. Inactive actors route
+/// commands to the trading layer for denial without invoking Python hooks.
+pub fn register_python_exec_algorithm_endpoint(
+    exec_algorithm_id: ExecAlgorithmId,
+    deny: fn(&ActorEntry<PyDataActorInner>, TradingCommand) -> anyhow::Result<()>,
+) {
     let actor_id = exec_algorithm_id.inner();
     let endpoint: Ustr = format!("{exec_algorithm_id}.execute").into();
 
@@ -769,7 +776,7 @@ pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmI
             return;
         };
 
-        if let Err(e) = execute_exec_algorithm_command(&entry, command) {
+        if let Err(e) = execute_exec_algorithm_command(&entry, command, deny) {
             log::error!("Error executing command on Python algorithm {actor_id}: {e}");
         }
     });
@@ -783,6 +790,7 @@ pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmI
     reason = "the value moves once, from the command step to the hook"
 )]
 enum Primary {
+    Inactive,
     Order(OrderAny),
     List(OrderList, Vec<OrderAny>),
 }
@@ -791,26 +799,24 @@ enum Primary {
 fn execute_exec_algorithm_command(
     entry: &ActorEntry<PyDataActorInner>,
     command: &TradingCommand,
+    deny: fn(&ActorEntry<PyDataActorInner>, TradingCommand) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (primary, order_call, list_call) = entry.step(|actor| {
         let primary = actor.begin_exec_algorithm_command(command);
         (primary, actor.hook("on_order"), actor.hook("on_order_list"))
     })?;
 
-    let (Some(primary), Some(order_call), Some(list_call)) = (primary?, order_call, list_call)
-    else {
-        return Ok(());
-    };
-
-    match primary {
-        Primary::Order(order) => call_on_order(order_call, order),
-        Primary::List(order_list, orders) => {
+    match (primary?, order_call, list_call) {
+        (Some(Primary::Inactive), _, _) => deny(entry, command.clone()),
+        (Some(Primary::Order(order)), Some(order_call), _) => call_on_order(order_call, order),
+        (Some(Primary::List(order_list, orders)), Some(order_call), Some(list_call)) => {
             let has_list_hook = try_invoke(list_call.clone(), |py, instance, name| {
                 instance.bind(py).hasattr(name)
             })?;
 
             call_order_list_hooks(&order_call, list_call, order_list, orders, has_list_hook)
         }
+        _ => Ok(()),
     }
 }
 
@@ -1947,7 +1953,11 @@ impl PyDataActor {
     }
 
     #[pyo3(name = "subscribe_option_chain")]
-    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, params=None))]
+    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, *, leg_source=None, atm_reference=None, params=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the actor subscription API"
+    )]
     fn py_subscribe_option_chain(
         &mut self,
         py: Python<'_>,
@@ -1955,6 +1965,8 @@ impl PyDataActor {
         strike_range: PyStrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: Option<OptionChainLegSource>,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Py<PyDict>>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
@@ -1965,6 +1977,8 @@ impl PyDataActor {
             strike_range.inner,
             snapshot_interval_ms,
             client_id,
+            leg_source.unwrap_or_default(),
+            atm_reference,
             params,
         )
         .map_err(to_pyvalue_err)?;
@@ -3473,7 +3487,10 @@ mod tests {
     use alloy_primitives::{I256, U160, U256};
     use indexmap::IndexMap;
     use log::LevelFilter;
-    use nautilus_core::{UUID4, UnixNanos, python::IntoPyObjectNautilusExt};
+    use nautilus_core::{
+        UUID4, UnixNanos,
+        python::{IntoPyObjectNautilusExt, to_pyvalue_err},
+    };
     #[cfg(feature = "defi")]
     use nautilus_model::defi::{
         AmmType, Block, Blockchain, Chain, Dex, DexType, Pool, PoolFeeCollect, PoolFlash,
@@ -9606,7 +9623,11 @@ class OwnerIndicator:
             let queued_delivery = QueuedCallbackScope::enter();
 
             let entry = ActorEntry::<PyDataActorInner>::find(&id).unwrap();
-            let result = execute_exec_algorithm_command(&entry, &command);
+
+            let result = execute_exec_algorithm_command(&entry, &command, |_, _| {
+                panic!("running algorithm denied a command")
+            });
+
             drop(queued_delivery);
 
             let error = result.err().map(|e| e.to_string());
@@ -9680,6 +9701,8 @@ class BarWarmupActor:
         self.events.append(("response", response.completed, response.failure_reason))
         for hook in AFTER_RESPONSE:
             hook()
+    def on_signal(self, signal):
+        self.events.append(("signal", signal.value))
 
 class BarWarmupIndicator:
     initialized = True
@@ -9720,6 +9743,25 @@ def install_retry(actor, bar_type, events):
             events.append(("retry", str(error)))
 
     AFTER_RESPONSE.append(retry)
+
+def join_on_response(actor, request_ids, events):
+    def join():
+        # Joins from the response that completes the last of the requests
+        if any(actor.is_pending_request(request_id) for request_id in request_ids):
+            return
+        AFTER_RESPONSE.clear()
+        actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
+        actor.publish_signal("joined", "sent")
+
+    actor.subscribe_signal("joined")
+    AFTER_RESPONSE.append(join)
+
+def join_on_live(actor, request_ids, events):
+    def join():
+        AFTER_LIVE.clear()
+        actor.request_join(request_ids, callback=lambda _: events.append(("join", True)))
+
+    AFTER_LIVE.append(join)
 
 def released(first, last):
     return [(kind, minute) for minute in range(first, last + 1) for kind in ("indicator", "live")]
@@ -10333,6 +10375,412 @@ def released(first, last):
             );
         });
     }
+
+    // Joins `request_ids` with a callback that appends `('join', True)` to `events`
+    fn join_python_warmup(
+        py: Python<'_>,
+        actor: &Py<PyDataActor>,
+        events: &Bound<'_, PyAny>,
+        request_ids: Vec<String>,
+    ) {
+        let events = events.clone().unbind();
+        let callback = PyCFunction::new_closure(py, None, None, move |args, _| {
+            events
+                .bind(args.py())
+                .call_method1("append", (("join", true),))?;
+            PyResult::Ok(())
+        })
+        .unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("callback", callback).unwrap();
+        actor
+            .bind(py)
+            .call_method("request_join", (request_ids,), Some(&kwargs))
+            .unwrap();
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_notifies_after_held_bars(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), \
+                 ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_bar_notifies_after_it(
+        #[values(false, true)] queued: bool,
+        #[values(false, true)] unsubscribes: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_bar = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+
+                if unsubscribes {
+                    hook_actor
+                        .bind(args.py())
+                        .call_method1("unsubscribe_bars", (bar_type,))?;
+                }
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("on_bar_end", 4),))?;
+                PyResult::Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_LIVE")
+                .unwrap()
+                .call_method1("append", (join_from_bar,))
+                .unwrap();
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \
+                 ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_indicator_notifies_after_it(
+        #[values(false, true)] queued: bool,
+        #[values(false, true)] fails: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_indicator = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("indicator_end", 4),))?;
+
+                if fails {
+                    return Err(to_pyvalue_err("indicator failed"));
+                }
+                Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_INDICATOR")
+                .unwrap()
+                .call_method1("append", (join_from_indicator,))
+                .unwrap();
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            let live = if fails { "" } else { "('live', 4), " };
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                format!(
+                    "[('response', True, None), ('indicator', 4), ('indicator_end', 4), {live}\
+                     ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+                )
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_after_registering_again_notifies(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(drain_callbacks(1), Ok(true));
+
+            // Cancels the queued replay and the group step behind it
+            actor.borrow(py).register_in_global_registries().unwrap();
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            let drained = drain_callbacks(16);
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(false));
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('response', True, None), ('join', True), \
+                 ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_from_last_replayed_bar_at_callback_capacity(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        // The documented limit on pending callbacks, which counts the running callback
+        const PENDING_CALLBACKS: usize = 65_536;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            actor
+                .bind(py)
+                .call_method1("subscribe_signal", ("filler",))
+                .unwrap();
+            let hook_actor = actor.clone_ref(py);
+            let hook_events = events.clone().unbind();
+            let join_from_bar = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let events = hook_events.bind(args.py());
+                let actor = hook_actor.bind(args.py());
+
+                // The running replay and the group step waiting for it hold the other two slots
+                for _ in 2..PENDING_CALLBACKS {
+                    actor.call_method1("publish_signal", ("filler", "queued"))?;
+                }
+                join_python_warmup(args.py(), &hook_actor, events, vec![child.to_string()]);
+                events.call_method1("append", (("on_bar_end", 4),))?;
+                PyResult::Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_LIVE")
+                .unwrap()
+                .call_method1("append", (join_from_bar,))
+                .unwrap();
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            let drained = drain_callbacks(3);
+            let failure = callback_failure();
+            clear_callbacks().unwrap();
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(true));
+            assert_eq!(failure, None);
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), ('on_bar_end', 4), \
+                 ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::bar("bar", 2, "[('response', True, None), ('indicator', 4), ('live', 4)]")]
+    #[case::join_then_signal_from_response_hook(
+        "response_join",
+        4,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('response', True, None), \
+         ('join', True), ('signal', 'sent')]"
+    )]
+    #[case::unrelated_response_after_join(
+        "unrelated_response",
+        4,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_from_replayed_bar(
+        "bar_join",
+        4,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('indicator', 5), ('live', 5), \
+         ('response', True, None), ('join', True), ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_waits_for_later_replay(
+        "second_replay",
+        6,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('live', 4), ('response', True, None), ('join', True)]"
+    )]
+    #[case::join_then_signal_from_later_replay_response(
+        "second_replay_signal",
+        7,
+        "[('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4), \
+         ('live', 4), ('response', True, None), ('join', True), ('response', True, None), \
+         ('join', True), ('signal', 'sent')]"
+    )]
+    fn test_python_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar(
+        #[case] scenario: &str,
+        #[case] callbacks: usize,
+        #[case] expected: &str,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let request_id = request_python_warmup_bars(py, &actor, bar_type);
+            let mut requests = vec![request_id];
+            let mut bars = vec![python_warmup_bar(bar_type, 4)];
+
+            match scenario {
+                "response_join" => {
+                    module
+                        .getattr("join_on_response")
+                        .unwrap()
+                        .call1((actor.bind(py), vec![request_id.to_string()], &events))
+                        .unwrap();
+                }
+                "unrelated_response" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    let unrelated = actor
+                        .bind(py)
+                        .call_method1("request_bars", (bar_type,))
+                        .unwrap();
+                    requests.push(unrelated.extract::<String>().unwrap().parse().unwrap());
+                }
+                "bar_join" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    module
+                        .getattr("join_on_live")
+                        .unwrap()
+                        .call1((actor.bind(py), vec![request_id.to_string()], &events))
+                        .unwrap();
+                    bars.push(python_warmup_bar(bar_type, 5));
+                }
+                "second_replay" | "second_replay_signal" => {
+                    join_python_warmup(py, &actor, &events, vec![request_id.to_string()]);
+                    let other = BarType::from_str("NZD/USD.SIM-1-MINUTE-LAST-EXTERNAL").unwrap();
+                    actor
+                        .bind(py)
+                        .call_method1("subscribe_bars", (other,))
+                        .unwrap();
+                    let other_request = request_python_warmup_bars(py, &actor, other);
+
+                    if scenario == "second_replay_signal" {
+                        module
+                            .getattr("join_on_response")
+                            .unwrap()
+                            .call1((actor.bind(py), vec![other_request.to_string()], &events))
+                            .unwrap();
+                    }
+                    requests.push(other_request);
+                    bars.push(python_warmup_bar(other, 4));
+                }
+                _ => {}
+            }
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            for bar in &bars {
+                msgbus::publish_bar(get_bars_topic(bar.bar_type), bar);
+            }
+
+            for request_id in requests {
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            }
+            let drained = drain_callbacks(callbacks);
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(false));
+            assert_eq!(events.repr().unwrap().to_string(), expected);
+        });
+    }
+
+    #[rstest]
+    #[case::registered_while_replay_pending(
+        "registered",
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('response', True, None), \
+         ('join', True)]"
+    )]
+    #[case::replay_cancelled_by_unsubscribe(
+        "cancelled",
+        "[('response', True, None), ('response', True, None), ('join', True)]"
+    )]
+    fn test_python_update_subscriptions_bar_queued_join_waits_for_replay(
+        #[case] scenario: &str,
+        #[case] expected: &str,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            if scenario == "cancelled" {
+                join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            }
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            let first = drain_callbacks(1);
+
+            if scenario == "registered" {
+                join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            } else {
+                actor
+                    .bind(py)
+                    .call_method1("unsubscribe_bars", (bar_type,))
+                    .unwrap();
+            }
+            let rest = drain_callbacks(64);
+            drop(queued_delivery);
+
+            assert_eq!(first, Ok(true));
+            assert_eq!(rest, Ok(false));
+            assert_eq!(events.repr().unwrap().to_string(), expected);
+        });
+    }
+
     #[rstest]
     fn test_python_update_subscriptions_bar_synchronous_request_rejects_full_hold(
         clock: Rc<RefCell<VirtualClock>>,

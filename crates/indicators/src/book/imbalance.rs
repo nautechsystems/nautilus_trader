@@ -15,7 +15,14 @@
 
 use std::fmt::Display;
 
-use nautilus_model::{orderbook::OrderBook, types::Quantity};
+use nautilus_model::{
+    orderbook::OrderBook,
+    types::{
+        Quantity,
+        fixed::{FIXED_PRECISION, MAX_FLOAT_PRECISION},
+        quantity::QuantityRaw,
+    },
+};
 
 use crate::indicator::Indicator;
 
@@ -87,8 +94,17 @@ impl BookImbalanceRatio {
             let smaller = std::cmp::min(best_bid, best_ask);
             let larger = std::cmp::max(best_bid, best_ask);
 
-            let ratio = smaller.as_f64() / larger.as_f64();
-            self.value = ratio;
+            let precision = smaller.precision.max(larger.precision);
+            self.value = if precision > MAX_FLOAT_PRECISION {
+                let scaled = |size: Quantity| {
+                    let shift = precision - size.precision.max(FIXED_PRECISION);
+                    (size.raw() * QuantityRaw::pow(10, u32::from(shift))) as f64
+                };
+
+                scaled(smaller) / scaled(larger)
+            } else {
+                smaller.as_f64() / larger.as_f64()
+            };
 
             self.initialized = true;
         }
@@ -127,6 +143,44 @@ mod tests {
         assert_eq!(imbalance.value, 1.0);
         assert!(imbalance.initialized);
         assert!(imbalance.has_inputs);
+    }
+
+    #[rstest]
+    #[case(2, 6)]
+    #[case(5, 3)]
+    fn test_l3_mixed_size_precision(#[case] bid: u64, #[case] ask: u64) {
+        use nautilus_model::{
+            data::BookOrder,
+            enums::{BookType, OrderSide},
+            types::Price,
+        };
+
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L3_MBO);
+        let unit = Quantity::from(1);
+        let fine = unit
+            .checked_rescale(18)
+            .unwrap_or_else(|| unit.checked_rescale(FIXED_PRECISION).unwrap());
+
+        for (id, side, price, size) in [
+            (1, OrderSide::Buy, "100", Quantity::from(bid)),
+            (2, OrderSide::Buy, "100", fine),
+            (3, OrderSide::Sell, "101", Quantity::from(ask)),
+        ] {
+            book.add(
+                BookOrder::new(side, Price::from(price), size, id),
+                0,
+                id,
+                id.into(),
+            );
+        }
+
+        let mut imbalance = BookImbalanceRatio::new();
+        imbalance.handle_book(&book);
+
+        assert_eq!(imbalance.value, 0.5);
+        assert_eq!(imbalance.count, 1);
+        assert!(imbalance.initialized());
+        assert!(imbalance.has_inputs());
     }
 
     #[rstest]

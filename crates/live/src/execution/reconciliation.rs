@@ -39,12 +39,15 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_execution::reconciliation::{
-    create_position_reconciliation_venue_order_id, inferred_reconciliation_trade_ids,
-    should_reconciliation_update,
+    create_position_reconciliation_venue_order_id, incremental_inferred_fill_price_and_liquidity,
+    inferred_reconciliation_trade_ids, should_reconciliation_update,
 };
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected},
+    events::{
+        OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected,
+        OrderUpdated,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, Venue,
         VenueOrderId,
@@ -140,22 +143,38 @@ impl TargetedOrderQuery {
 #[derive(Debug)]
 pub(crate) struct TargetedOrderReportResult {
     pub(super) client_order_id: ClientOrderId,
-    pub(super) client_id: Option<ClientId>,
-    pub(super) report: Option<OrderStatusReport>,
+    pub(super) report: Option<SourcedOrderStatusReport>,
     pub(super) fills: Vec<FillReport>,
     pub(super) coverage_complete: bool,
 }
 
-#[cfg(feature = "node")]
 impl TargetedOrderReportResult {
+    fn new(client_order_id: ClientOrderId) -> Self {
+        Self {
+            client_order_id,
+            report: None,
+            fills: Vec::new(),
+            coverage_complete: true,
+        }
+    }
+
+    fn missing_client(&mut self, client_id: ClientId) {
+        self.coverage_complete = false;
+        log::warn!(
+            "Cannot run targeted order status query for {}: execution client {client_id} is unavailable",
+            self.client_order_id,
+        );
+    }
+
     /// Returns whether an order status report is present.
+    #[cfg(feature = "node")]
     pub(crate) const fn has_report(&self) -> bool {
         self.report.is_some()
     }
 }
 
 /// Order status report paired with its source execution client.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SourcedOrderStatusReport {
     pub client_id: ClientId,
     pub report: OrderStatusReport,
@@ -295,6 +314,20 @@ pub(super) struct InflightCheck {
     pub last_query_at: Option<dst::time::Instant>,
 }
 
+impl InflightCheck {
+    // A resolution without a command ID retires the oldest tracked command
+    pub(super) fn remove_command(&mut self, command_id: Option<UUID4>) {
+        let index = match command_id {
+            Some(command_id) => self.command_ids.iter().position(|id| *id == command_id),
+            None => (!self.command_ids.is_empty()).then_some(0),
+        };
+
+        if let Some(index) = index {
+            self.command_ids.remove(index);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PositionReportShape {
     Unambiguous,
@@ -318,25 +351,11 @@ pub(crate) async fn request_targeted_order_reports(
     let mut request_count = 0_usize;
 
     for mut query in queries {
-        let mut result = TargetedOrderReportResult {
-            client_order_id: query.client_order_id(),
-            client_id: None,
-            report: None,
-            fills: Vec::new(),
-            coverage_complete: true,
-        };
+        let mut result = TargetedOrderReportResult::new(query.client_order_id());
 
-        for client_id in &query.responsible_clients {
-            let client_id = *client_id;
-            let Some(client) = clients
-                .iter()
-                .find(|client| client.client_id() == client_id)
-            else {
-                result.coverage_complete = false;
-                log::warn!(
-                    "Cannot run targeted order status query for {}: execution client {client_id} is unavailable",
-                    query.client_order_id,
-                );
+        for &client_id in &query.responsible_clients {
+            let Some(client) = report_client(clients, client_id) else {
+                result.missing_client(client_id);
                 continue;
             };
 
@@ -352,7 +371,7 @@ pub(crate) async fn request_targeted_order_reports(
                 client.generate_order_status_report(&query.command).await
             };
 
-            let Some(report) = targeted_report_response(
+            let Some(sourced) = targeted_report_response(
                 &query,
                 client_id,
                 response,
@@ -361,20 +380,17 @@ pub(crate) async fn request_targeted_order_reports(
                 continue;
             };
 
-            if order_report_has_missing_fills(
-                &report,
-                query.filled_qty,
+            if let Some(command) = targeted_fill_command(
+                &query,
+                &sourced.report,
                 client.requires_authoritative_fills(),
             ) {
-                let command = targeted_fill_command(&query, &report);
                 let response = client.generate_fill_reports(command).await;
-                result.fills =
-                    targeted_fill_response(query.client_order_id, client_id, &report, response)
-                        .unwrap_or_default();
+                result.fills = targeted_fill_response(query.client_order_id, &sourced, response)
+                    .unwrap_or_default();
             }
 
-            result.report = Some(report);
-            result.client_id = Some(client_id);
+            result.report = Some(sourced);
             break;
         }
 
@@ -413,38 +429,28 @@ pub(crate) async fn collect_targeted_order_reports(
             return false;
         };
 
-        let requires_authoritative_fills = result.client_id.is_some_and(|client_id| {
-            clients.iter().any(|client| {
-                client.client_id() == client_id && client.requires_authoritative_fills()
-            })
+        let fill_query = result.report.as_ref().and_then(|sourced| {
+            let requires_authoritative_fills = clients.iter().any(|client| {
+                client.client_id() == sourced.client_id && client.requires_authoritative_fills()
+            });
+
+            let command =
+                targeted_fill_command(&query, &sourced.report, requires_authoritative_fills)?;
+            Some((command, sourced.clone()))
         });
 
-        let fill_query = result
-            .report
-            .as_ref()
-            .filter(|report| {
-                order_report_has_missing_fills(
-                    report,
-                    query.filled_qty,
-                    requires_authoritative_fills,
-                )
-            })
-            .map(|report| (targeted_fill_command(&query, report), report.clone()));
-
-        let client_id = result.client_id;
         let result_index = results.borrow().len();
         results.borrow_mut().push(result);
 
-        if let Some((command, report)) = fill_query {
-            let client_id = client_id.expect("matched status has a reporting client");
-
+        if let Some((command, sourced)) = fill_query {
             if dst::time::Instant::now() >= deadline {
                 return false;
             }
 
             let receipt = async {
                 let collector =
-                    ReportCollector::for_client(&mut collectors, &clients, client_id).await?;
+                    ReportCollector::for_client(&mut collectors, &clients, sourced.client_id)
+                        .await?;
                 collector.fill_reports(command).await
             }
             .await;
@@ -453,9 +459,7 @@ pub(crate) async fn collect_targeted_order_reports(
                 return false;
             };
 
-            if let Some(fills) =
-                targeted_fill_response(query.client_order_id, client_id, &report, response)
-            {
+            if let Some(fills) = targeted_fill_response(query.client_order_id, &sourced, response) {
                 results.borrow_mut()[result_index].fills = fills;
             }
         }
@@ -472,19 +476,14 @@ async fn collect_targeted_order_status(
     deadline: dst::time::Instant,
     request_count: &mut usize,
 ) -> Option<TargetedOrderReportResult> {
-    let mut coverage_complete = true;
+    let mut result = TargetedOrderReportResult::new(query.client_order_id());
 
-    for client_id in &query.responsible_clients {
-        let client_id = *client_id;
+    for &client_id in &query.responsible_clients {
         let Some(client) = clients
             .iter()
             .find(|client| client.client_id() == client_id)
         else {
-            coverage_complete = false;
-            log::warn!(
-                "Cannot run targeted order status query for {}: execution client {client_id} is unavailable",
-                query.client_order_id
-            );
+            result.missing_client(client_id);
             continue;
         };
 
@@ -506,26 +505,15 @@ async fn collect_targeted_order_status(
             accept_collected_report(receipt, deadline)?
         };
 
-        if let Some(report) =
-            targeted_report_response(query, client_id, response, &mut coverage_complete)
-        {
-            return Some(TargetedOrderReportResult {
-                client_order_id: query.client_order_id(),
-                client_id: Some(client_id),
-                report: Some(report),
-                fills: Vec::new(),
-                coverage_complete,
-            });
+        result.report =
+            targeted_report_response(query, client_id, response, &mut result.coverage_complete);
+
+        if result.report.is_some() {
+            break;
         }
     }
 
-    Some(TargetedOrderReportResult {
-        client_order_id: query.client_order_id(),
-        client_id: None,
-        report: None,
-        fills: Vec::new(),
-        coverage_complete,
-    })
+    Some(result)
 }
 
 #[cfg(feature = "node")]
@@ -540,14 +528,26 @@ fn accept_collected_report<T>(
     Some(receipt.and_then(CollectedReport::finish))
 }
 
+pub(super) fn report_client<'a>(
+    clients: &[&'a dyn ExecutionClient],
+    client_id: ClientId,
+) -> Option<&'a dyn ExecutionClient> {
+    clients
+        .iter()
+        .copied()
+        .find(|client| client.client_id() == client_id)
+}
+
 fn targeted_report_response(
     query: &TargetedOrderQuery,
     client_id: ClientId,
     response: anyhow::Result<Option<OrderStatusReport>>,
     coverage_complete: &mut bool,
-) -> Option<OrderStatusReport> {
+) -> Option<SourcedOrderStatusReport> {
     match response {
-        Ok(Some(report)) if targeted_report_matches(query, &report) => Some(report),
+        Ok(Some(report)) if targeted_report_matches(query, &report) => {
+            Some(SourcedOrderStatusReport { client_id, report })
+        }
         Ok(Some(candidate)) => {
             *coverage_complete = false;
             log::warn!(
@@ -574,7 +574,12 @@ fn targeted_report_response(
 fn targeted_fill_command(
     query: &TargetedOrderQuery,
     report: &OrderStatusReport,
-) -> GenerateFillReports {
+    requires_authoritative_fills: bool,
+) -> Option<GenerateFillReports> {
+    if !order_report_has_missing_fills(report, query.filled_qty, requires_authoritative_fills) {
+        return None;
+    }
+
     let mut command = GenerateFillReports::new(
         UUID4::new(),
         query.command.ts_init,
@@ -587,23 +592,23 @@ fn targeted_fill_command(
     );
 
     command.log_receipt_level = LogLevel::Debug;
-    command
+    Some(command)
 }
 
 fn targeted_fill_response(
     client_order_id: ClientOrderId,
-    client_id: ClientId,
-    report: &OrderStatusReport,
+    sourced: &SourcedOrderStatusReport,
     response: anyhow::Result<Vec<FillReport>>,
 ) -> Option<Vec<FillReport>> {
     match response {
         Ok(fills) => Some(
             fills
                 .into_iter()
-                .filter(|fill| targeted_fill_matches(report, fill))
+                .filter(|fill| targeted_fill_matches(&sourced.report, fill))
                 .collect(),
         ),
         Err(e) => {
+            let client_id = sourced.client_id;
             log::warn!("Failed fill report query from {client_id} for {client_order_id}: {e}");
             None
         }
@@ -765,6 +770,14 @@ pub(super) fn create_orphan_fill_order_report(
     Ok(report)
 }
 
+pub(super) fn order_fill_key(fill: &OrderFilled) -> FillKey {
+    (fill.account_id, fill.instrument_id, fill.trade_id)
+}
+
+pub(super) fn fill_report_key(report: &FillReport) -> FillKey {
+    (report.account_id, report.instrument_id, report.trade_id)
+}
+
 /// Checks whether a fill belongs in the retained position projection.
 pub(super) fn should_project_fill(
     fill: &OrderFilled,
@@ -773,7 +786,7 @@ pub(super) fn should_project_fill(
     order_only_ids: &IndexSet<VenueOrderId>,
     order_only_fill_keys: &IndexSet<FillKey>,
 ) -> bool {
-    let fill_key = (fill.account_id, fill.instrument_id, fill.trade_id);
+    let fill_key = order_fill_key(fill);
     if retained_fill_state.fill_keys.contains(&fill_key)
         || order_only_ids.contains(&fill.venue_order_id)
         || order_only_fill_keys.contains(&fill_key)
@@ -840,6 +853,26 @@ pub(super) fn sort_reconciliation_events(events: &mut Vec<OrderEventAny>) {
 /// Returns an error if the order requires replay and its cached history cannot be replayed.
 pub(super) fn has_active_inferred_fill(order: &OrderAny) -> anyhow::Result<bool> {
     Ok(!inferred_reconciliation_trade_ids(order)?.is_empty())
+}
+
+pub(super) fn resolve_incremental_fill_commission(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    instrument: Option<&InstrumentAny>,
+    client: Option<&dyn ExecutionClient>,
+) -> anyhow::Result<Option<Money>> {
+    if report.filled_qty <= order.filled_qty() {
+        return Ok(None);
+    }
+
+    let Some(instrument) = instrument else {
+        return Ok(None);
+    };
+
+    let fill_qty = report.filled_qty - order.filled_qty();
+    let price_and_liquidity =
+        incremental_inferred_fill_price_and_liquidity(order, report, instrument);
+    resolve_inferred_fill_commission(fill_qty, price_and_liquidity, instrument, client)
 }
 
 /// Calculates inferred-fill commission using the responsible execution client.
@@ -1051,6 +1084,31 @@ pub(super) fn create_position_reconciliation_report(
     }
 
     report
+}
+
+/// Builds a terminal reconciliation update closing an open order whose fills already reached
+/// or exceeded its confirmed quantity without altering the confirmed terms.
+pub(super) fn create_reconciliation_filled_update(
+    order: &OrderAny,
+    ts_now: UnixNanos,
+) -> OrderEventAny {
+    OrderEventAny::Updated(OrderUpdated::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.quantity(),
+        UUID4::new(),
+        ts_now,
+        ts_now,
+        true, // reconciliation
+        order.venue_order_id(),
+        order.account_id(),
+        None, // price (preserve existing price / protection_price)
+        None, // trigger_price (preserve existing trigger_price)
+        None, // protection_price
+        order.is_quote_quantity(),
+    ))
 }
 
 /// Builds a reconciliation cancel for an order resolved without a venue status report.
@@ -1470,8 +1528,9 @@ pub(super) mod tests {
 
             for result in results.iter() {
                 assert_eq!(result.client_order_id, ClientOrderId::from("O-TARGETED"));
-                assert_eq!(result.client_id, Some(ClientId::from("B")));
-                assert_eq!(result.report, Some(report()));
+                let sourced = result.report.as_ref().unwrap();
+                assert_eq!(sourced.client_id, ClientId::from("B"));
+                assert_eq!(sourced.report, report());
                 assert!(!result.coverage_complete);
             }
 
@@ -1601,10 +1660,37 @@ pub(super) mod tests {
             assert_eq!(results.len(), usize::from(release_at == 2));
 
             if release_at == 2 {
-                assert_eq!(results[0].report, Some(report()));
+                assert_eq!(results[0].report.as_ref().unwrap().report, report());
                 assert!(results[0].fills.is_empty());
             }
         }
+    }
+
+    #[rstest]
+    #[case::tracked(3, Some(1), vec![0, 2])]
+    #[case::untracked(3, Some(3), vec![0, 1, 2])]
+    #[case::uncorrelated(3, None, vec![1, 2])]
+    #[case::uncorrelated_empty(0, None, vec![])]
+    fn test_inflight_check_remove_command(
+        #[case] tracked: usize,
+        #[case] command: Option<usize>,
+        #[case] expected: Vec<usize>,
+    ) {
+        let ids: Vec<UUID4> = (0..4).map(|_| UUID4::new()).collect();
+
+        let mut check = InflightCheck {
+            command_ids: ids[..tracked].to_vec(),
+            submitted_at: dst::time::Instant::now(),
+            retry_count: 0,
+            last_query_at: None,
+        };
+
+        let command_id = command.map(|idx| ids[idx]);
+
+        check.remove_command(command_id);
+
+        let expected: Vec<UUID4> = expected.into_iter().map(|idx| ids[idx]).collect();
+        assert_eq!(check.command_ids, expected);
     }
 
     #[rstest]
@@ -1642,8 +1728,7 @@ pub(super) mod tests {
         assert_eq!(results.len(), 1);
         let result = &results[0];
         assert_eq!(result.client_order_id, client_order_id);
-        assert_eq!(result.client_id, None);
-        assert_eq!(result.report, None);
+        assert!(result.report.is_none());
         assert!(result.fills.is_empty());
         assert!(!result.coverage_complete);
     }

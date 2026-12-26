@@ -28,6 +28,10 @@ pub(super) struct RequestLifecycle {
     ready: VecDeque<UUID4>,
     generation: Rc<()>,
     depth: Rc<Cell<usize>>,
+    // The last release ID replayed ahead of the newest queued group step, and the actor
+    // registration that step is bound to
+    #[cfg(feature = "python")]
+    group_step: Option<(u64, Rc<()>)>,
 }
 
 impl RequestLifecycle {
@@ -140,6 +144,25 @@ impl RequestLifecycle {
         true
     }
 
+    #[cfg(feature = "python")]
+    pub(super) fn has_ready_groups(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    // Returns `false` when a group step already queued behind the replay delivers every group ready
+    // when it runs. A step bound to an earlier registration never runs
+    #[cfg(feature = "python")]
+    pub(super) fn claim_group_step(&mut self, replayed_through: u64, registration: Rc<()>) -> bool {
+        if self.group_step.as_ref().is_some_and(|(after, bound)| {
+            *after == replayed_through && Rc::ptr_eq(bound, &registration)
+        }) {
+            return false;
+        }
+
+        self.group_step = Some((replayed_through, registration));
+        true
+    }
+
     pub(super) fn next_group_response(
         &mut self,
     ) -> Option<(
@@ -196,6 +219,8 @@ impl Clone for RequestLifecycle {
             ready: self.ready.clone(),
             generation: Rc::new(()),
             depth: Rc::default(),
+            #[cfg(feature = "python")]
+            group_step: None,
         }
     }
 }

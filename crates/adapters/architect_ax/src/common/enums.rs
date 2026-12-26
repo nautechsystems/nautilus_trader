@@ -19,7 +19,7 @@ use nautilus_model::{
     data::BarSpecification,
     enums::{
         AggressorSide, AssetClass, BarAggregation, MarketStatusAction, OrderSide, OrderStatus,
-        PositionSide, TimeInForce,
+        PositionSide, PriceType, TimeInForce,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -636,6 +636,12 @@ impl TryFrom<&BarSpecification> for AxCandleWidth {
     type Error = anyhow::Error;
 
     fn try_from(spec: &BarSpecification) -> Result<Self, Self::Error> {
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "AX candles do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         match (step, spec.aggregation) {
             (1, BarAggregation::Second) => Ok(Self::Seconds1),

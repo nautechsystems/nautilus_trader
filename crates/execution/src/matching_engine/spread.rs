@@ -747,7 +747,7 @@ impl OrderMatchingEngine {
 
             let commission = self
                 .fee_model
-                .get_commission_with_context(
+                .get_commission(
                     &commission_order,
                     leg_quantity,
                     leg_price,

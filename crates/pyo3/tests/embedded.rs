@@ -59,6 +59,7 @@ fn test_embedded_module_shares_host_types_and_selects_adapters() {
             "derive",
             "dydx",
             "finfeed",
+            "gridnews",
             "hyperliquid",
             "interactive_brokers",
             "kalshi",

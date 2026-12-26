@@ -23,14 +23,12 @@ nautilus-model = { version = "0.70", features = ["test-support"] }
 nautilus-persistence = "0.70"
 nautilus-trading = { version = "0.70", features = ["examples"] }
 
-ahash = "0.8"
 anyhow = "1"
 tempfile = "3"
-ustr = "1"
 ```
 
 If you only need the low-level `BacktestEngine`, drop `streaming`,
-`nautilus-persistence`, `tempfile`, and `ustr`.
+`nautilus-persistence` and `tempfile`.
 
 ## BacktestEngine (low-level API)
 
@@ -77,6 +75,9 @@ Override any default by chaining setters, e.g. `.reject_stop_orders(false)` or
 
 ### 3. Add instruments and data
 
+Use the `generate_quotes` function from `engine_ema_cross.rs` below. It returns
+`Vec<Data>`. To use your own typed quotes, wrap each tick in `Data::Quote`.
+
 ```rust
 use nautilus_model::instruments::{
     Instrument, InstrumentAny, stubs::audusd_sim,
@@ -86,8 +87,8 @@ let instrument = InstrumentAny::CurrencyPair(audusd_sim());
 let instrument_id = instrument.id();
 engine.add_instrument(&instrument)?;
 
-let quotes = generate_quotes(instrument_id); // Your data loading function
-engine.add_data(quotes, None, true, true)?;
+let data = generate_quotes(instrument_id);
+engine.add_data(data, None, true, true)?;
 ```
 
 ### 4. Register a strategy and run
@@ -124,7 +125,11 @@ configurable chunk sizes. Requires the `streaming` feature on
 
 ### 1. Write data to a catalog
 
+Use the `generate_quotes` function from `node_ema_cross.rs` below. It returns
+`Vec<QuoteTick>` for the typed catalog writer.
+
 ```rust
+use anyhow::Context;
 use nautilus_model::instruments::{
     Instrument, InstrumentAny, stubs::audusd_sim,
 };
@@ -147,11 +152,15 @@ catalog.write_to_parquet(&quotes, None, None, None)?;
 
 ### 2. Configure the run
 
+`BacktestVenueConfig` requires an explicit fee model. This example uses zero fees.
+
 ```rust
-use nautilus_backtest::config::{
-    BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig, NautilusDataType,
+use nautilus_backtest::config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig};
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_model::{
+    data::NautilusDataType,
+    enums::{AccountType, BookType, OmsType},
 };
-use nautilus_model::enums::{AccountType, BookType, OmsType};
 use nautilus_persistence::config::DataCatalogConfig;
 
 let venue_config = BacktestVenueConfig::builder()
@@ -160,6 +169,7 @@ let venue_config = BacktestVenueConfig::builder()
     .account_type(AccountType::Margin)
     .book_type(BookType::L1_MBP)
     .starting_balances(vec!["1_000_000 USD".to_string()])
+    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
     .build()?;
 
 let data_config = BacktestDataConfig::builder()

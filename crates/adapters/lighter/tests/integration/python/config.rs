@@ -13,7 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_lighter::config::{LighterDataClientConfig, LighterExecutionClientConfig};
+use nautilus_lighter::{
+    common::enums::LighterDeployment,
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
+    http::query::LighterEventKind,
+};
 use nautilus_model::identifiers::{AccountId, Venue};
 use pyo3::{
     PyRef, Python,
@@ -257,5 +261,110 @@ fn test_data_config_py_new_book_timeout_default() {
             .unwrap();
 
         assert_eq!(config.book_snapshot_timeout_secs, 10);
+    });
+}
+
+#[rstest]
+fn test_python_binary_options_config_defaults_and_validation() {
+    Python::initialize();
+    Python::attach(|py| {
+        let default_data = py
+            .get_type::<LighterDataClientConfig>()
+            .call0()
+            .unwrap()
+            .extract::<LighterDataClientConfig>()
+            .unwrap();
+        assert_eq!(default_data.binary_options, None);
+
+        let bo_kwargs = PyDict::new(py);
+        bo_kwargs.set_item("creator_account_index", 11_u64).unwrap();
+        bo_kwargs
+            .set_item("operator_account_index", 17_u64)
+            .unwrap();
+        bo_kwargs.set_item("tag", "eth-updown-15m").unwrap();
+        bo_kwargs
+            .set_item("event_kind", LighterEventKind::Recurrent)
+            .unwrap();
+        bo_kwargs.set_item("market_ids", vec![4249_u64]).unwrap();
+        bo_kwargs.set_item("active", py.None()).unwrap();
+
+        let bo_obj = py
+            .get_type::<LighterBinaryOptionsConfig>()
+            .call((), Some(&bo_kwargs))
+            .unwrap();
+        let bo_cfg = bo_obj.extract::<LighterBinaryOptionsConfig>().unwrap();
+        assert_eq!(bo_cfg.creator_account_index, Some(11));
+        assert_eq!(bo_cfg.operator_account_index, Some(17));
+        assert_eq!(bo_cfg.tag.as_deref(), Some("eth-updown-15m"));
+        assert_eq!(bo_cfg.event_kind, Some(LighterEventKind::Recurrent));
+        assert_eq!(bo_cfg.market_ids, vec![4249]);
+        assert_eq!(bo_cfg.active, None);
+
+        // Wire into both data and execution configs on Lighter Core.
+        let data_kwargs = PyDict::new(py);
+        data_kwargs.set_item("binary_options", &bo_obj).unwrap();
+        let data_cfg = py
+            .get_type::<LighterDataClientConfig>()
+            .call((), Some(&data_kwargs))
+            .unwrap()
+            .extract::<LighterDataClientConfig>()
+            .unwrap();
+        assert_eq!(data_cfg.binary_options.as_ref(), Some(&bo_cfg));
+
+        let exec_kwargs = PyDict::new(py);
+        exec_kwargs
+            .set_item("account_id", AccountId::from("LIGHTER-001"))
+            .unwrap();
+        exec_kwargs.set_item("binary_options", &bo_obj).unwrap();
+        let exec_cfg = py
+            .get_type::<LighterExecutionClientConfig>()
+            .call((), Some(&exec_kwargs))
+            .unwrap()
+            .extract::<LighterExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(exec_cfg.binary_options.as_ref(), Some(&bo_cfg));
+
+        // Robinhood rejects binary_options in both configs.
+        data_kwargs
+            .set_item("deployment", LighterDeployment::Robinhood)
+            .unwrap();
+        let rh_data_err = py
+            .get_type::<LighterDataClientConfig>()
+            .call((), Some(&data_kwargs))
+            .unwrap_err();
+        assert!(rh_data_err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        assert!(
+            rh_data_err
+                .value(py)
+                .to_string()
+                .contains("Lighter Core deployment")
+        );
+
+        exec_kwargs
+            .set_item("deployment", LighterDeployment::Robinhood)
+            .unwrap();
+        let rh_exec_err = py
+            .get_type::<LighterExecutionClientConfig>()
+            .call((), Some(&exec_kwargs))
+            .unwrap_err();
+        assert!(rh_exec_err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+
+        // Mutually exclusive event_ids and market_ids raises ValueError.
+        let invalid_kwargs = PyDict::new(py);
+        invalid_kwargs.set_item("event_ids", vec![50_u64]).unwrap();
+        invalid_kwargs
+            .set_item("market_ids", vec![4249_u64])
+            .unwrap();
+        let invalid_err = py
+            .get_type::<LighterBinaryOptionsConfig>()
+            .call((), Some(&invalid_kwargs))
+            .unwrap_err();
+        assert!(invalid_err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        assert!(
+            invalid_err
+                .value(py)
+                .to_string()
+                .contains("mutually exclusive")
+        );
     });
 }

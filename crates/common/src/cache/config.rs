@@ -16,6 +16,7 @@
 use nautilus_core::correctness::{
     CorrectnessResult, CorrectnessResultExt, FAILED, check_in_range_inclusive_usize,
 };
+use nautilus_model::data::{CustomDataTrait, NautilusDataType};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 use crate::{
@@ -81,6 +82,13 @@ pub struct CacheConfig {
     /// If market data should be persisted to disk.
     #[builder(default)]
     pub save_market_data: bool,
+    /// The data types to persist when `save_market_data` is enabled.
+    /// `None` enables all market-data write paths. An empty list skips them.
+    ///
+    /// The cache recognizes `QuoteTick`, `TradeTick`, `Bar`, `FundingRateUpdate` (bulk
+    /// additions), and the custom types `GreeksData` and `YieldCurve`. It ignores other selectors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_data_types: Option<Vec<NautilusDataType>>,
 }
 
 impl<S: cache_config_builder::IsComplete> CacheConfigBuilder<S> {
@@ -142,6 +150,7 @@ impl CacheConfig {
             bar_capacity,
             persist_account_events,
             save_market_data,
+            market_data_types: None,
         }
     }
 
@@ -166,6 +175,27 @@ impl CacheConfig {
         }
 
         errors.into_result()
+    }
+
+    pub(super) fn should_persist_market_data(&self, data_type: &NautilusDataType) -> bool {
+        self.should_persist_market_data_if(|selected| selected == data_type)
+    }
+
+    pub(super) fn should_persist_custom_market_data<T: CustomDataTrait>(&self) -> bool {
+        self.should_persist_market_data_if(|selected| {
+            matches!(selected, NautilusDataType::Custom { type_name } if type_name == T::type_name_static())
+        })
+    }
+
+    fn should_persist_market_data_if(
+        &self,
+        matches: impl FnMut(&NautilusDataType) -> bool,
+    ) -> bool {
+        self.save_market_data
+            && self
+                .market_data_types
+                .as_ref()
+                .is_none_or(|filter| filter.iter().any(matches))
     }
 }
 
@@ -329,6 +359,37 @@ mod tests {
 
         assert_eq!(config.data_capacity, 10_000);
         assert_eq!(config.bar_capacity, 10_000);
+    }
+
+    #[rstest]
+    #[case::omitted(serde_json::json!({"save_market_data": true}), None)]
+    #[case::selected(
+        serde_json::json!({"save_market_data": true, "market_data_types": ["TradeTick", "Bar"]}),
+        Some(vec![NautilusDataType::TradeTick, NautilusDataType::Bar]),
+    )]
+    #[case::null(serde_json::json!({"save_market_data": true, "market_data_types": null}), None)]
+    #[case::empty(serde_json::json!({"save_market_data": true, "market_data_types": []}), Some(Vec::new()))]
+    #[case::custom(
+        serde_json::json!({
+            "save_market_data": true,
+            "market_data_types": [{"Custom": {"type_name": "GreeksData"}}],
+        }),
+        Some(vec![NautilusDataType::Custom { type_name: "GreeksData".to_owned() }]),
+    )]
+    fn test_market_data_types_config(
+        #[case] value: serde_json::Value,
+        #[case] expected_types: Option<Vec<NautilusDataType>>,
+    ) {
+        let config: CacheConfig = serde_json::from_value(value.clone()).unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
+        let expected_serialized_types = value.get("market_data_types").filter(|v| !v.is_null());
+
+        assert!(config.save_market_data);
+        assert_eq!(config.market_data_types, expected_types);
+        assert_eq!(
+            serialized.get("market_data_types"),
+            expected_serialized_types
+        );
     }
 
     #[rstest]

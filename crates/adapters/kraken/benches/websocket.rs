@@ -95,6 +95,7 @@ fn bench_futures_batch(c: &mut Criterion) {
     let mut group = c.benchmark_group("Futures Batch");
 
     let batch_sizes = [10, 100, 1000];
+
     let messages = [
         FUTURES_TICKER,
         FUTURES_TRADE,
@@ -206,6 +207,7 @@ fn bench_spot_batch(c: &mut Criterion) {
     let mut group = c.benchmark_group("Spot Batch");
 
     let batch_sizes = [10, 100, 1000];
+
     let messages = [
         SPOT_TICKER,
         SPOT_TRADE,

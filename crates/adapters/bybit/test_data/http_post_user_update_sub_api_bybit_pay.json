@@ -1,0 +1,30 @@
+{
+  "retCode": 0,
+  "retMsg": "",
+  "result": {
+    "id": "16651472",
+    "note": "Updated Bybit Pay Orders key",
+    "apiKey": "xxxxxx",
+    "readOnly": 1,
+    "secret": "",
+    "permissions": {
+      "ContractTrade": [],
+      "Spot": [
+        "SpotTrade"
+      ],
+      "Wallet": [],
+      "Options": [],
+      "Derivatives": [],
+      "CopyTrading": [],
+      "BlockTrade": [],
+      "Exchange": [],
+      "FiatBitPay": [],
+      "NFT": []
+    },
+    "ips": [
+      "*"
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1676431796263
+}

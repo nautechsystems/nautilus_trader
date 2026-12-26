@@ -60,8 +60,17 @@ impl Debug for WebSocketRateLimits {
 #[derive(Debug, Default)]
 struct SubscriptionCounts {
     clients: AHashMap<u64, AHashMap<String, Option<String>>>,
+    queued: Vec<(u64, String)>,
     user_references: AHashMap<String, usize>,
     total: usize,
+}
+
+impl SubscriptionCounts {
+    fn is_queued(&self, client_id: u64, key: &str) -> bool {
+        self.queued
+            .iter()
+            .any(|(id, topic)| *id == client_id && topic == key)
+    }
 }
 
 impl WebSocketRateLimits {
@@ -110,8 +119,20 @@ impl WebSocketRateLimits {
         client_id: u64,
         subscription: &SubscriptionRequest,
     ) -> Result<bool, String> {
-        let key = subscription_to_key(subscription);
-        let user = subscription_user(subscription).map(str::to_lowercase);
+        self.reserve_subscription_key(
+            client_id,
+            subscription_to_key(subscription),
+            subscription_user(subscription),
+        )
+    }
+
+    pub(super) fn reserve_subscription_key(
+        &self,
+        client_id: u64,
+        key: String,
+        user: Option<&str>,
+    ) -> Result<bool, String> {
+        let user = user.map(str::to_lowercase);
         let mut counts = self.subscriptions.lock();
 
         if counts
@@ -150,8 +171,31 @@ impl WebSocketRateLimits {
         Ok(true)
     }
 
+    pub(super) fn queue_subscription(&self, client_id: u64, key: &str) {
+        let entry = (client_id, key.to_string());
+        self.subscriptions.lock().queued.push(entry);
+    }
+
+    pub(super) fn dequeue_subscription(&self, client_id: u64, key: &str) {
+        let queued = &mut self.subscriptions.lock().queued;
+        let mut topics = queued.iter();
+        if let Some(index) = topics.position(|(id, topic)| *id == client_id && topic == key) {
+            queued.swap_remove(index);
+        }
+    }
+
+    pub(super) fn is_subscription_queued(&self, client_id: u64, key: &str) -> bool {
+        self.subscriptions.lock().is_queued(client_id, key)
+    }
+
     pub(super) fn release_subscription(&self, client_id: u64, key: &str) {
         let mut counts = self.subscriptions.lock();
+
+        // A queued subscribe was admitted on this slot
+        if counts.is_queued(client_id, key) {
+            return;
+        }
+
         let removed = counts
             .clients
             .get_mut(&client_id)
@@ -183,6 +227,8 @@ impl WebSocketRateLimits {
 
     pub(super) fn release_client(&self, client_id: u64) {
         let mut counts = self.subscriptions.lock();
+        counts.queued.retain(|(id, _)| *id != client_id);
+
         let Some(subscriptions) = counts.clients.remove(&client_id) else {
             return;
         };

@@ -1,0 +1,132 @@
+{
+  "balance_single_inexact": {
+    "asset": "USDT",
+    "crossMarginBorrowed": "0.00000000000000000000000000001"
+  },
+  "balance_single_numeric": {
+    "asset": "USDT",
+    "crossMarginBorrowed": 123.75
+  },
+  "balance_list_inexact": [
+    {
+      "asset": "USDT",
+      "crossMarginBorrowed": "12.25"
+    },
+    {
+      "asset": "BTC",
+      "crossMarginBorrowed": "0.00000000000000000000000000001"
+    }
+  ],
+  "balance_list_numeric": [
+    {
+      "asset": "USDT",
+      "crossMarginBorrowed": "12.25"
+    },
+    {
+      "asset": "BTC",
+      "crossMarginBorrowed": 123.75
+    }
+  ],
+  "account_inexact": {
+    "accountStatus": "NORMAL",
+    "accountEquity": "0.00000000000000000000000000001"
+  },
+  "account_numeric": {
+    "accountStatus": "NORMAL",
+    "accountEquity": 123.75
+  },
+  "futures_asset_inexact": {
+    "assets": [
+      {
+        "asset": "USDT",
+        "crossWalletBalance": "0.00000000000000000000000000001"
+      }
+    ]
+  },
+  "futures_asset_numeric": {
+    "assets": [
+      {
+        "asset": "USDT",
+        "crossWalletBalance": 123.75
+      }
+    ]
+  },
+  "um_position_inexact": {
+    "positions": [
+      {
+        "symbol": "BTCUSDT",
+        "positionSide": "SHORT",
+        "entryPrice": "0.00000000000000000000000000001"
+      }
+    ]
+  },
+  "um_position_numeric": {
+    "positions": [
+      {
+        "symbol": "BTCUSDT",
+        "positionSide": "SHORT",
+        "entryPrice": 123.75
+      }
+    ]
+  },
+  "um_position_v2_inexact": {
+    "positions": [
+      {
+        "symbol": "ETHUSDT",
+        "positionSide": "LONG",
+        "notional": "0.00000000000000000000000000001"
+      }
+    ]
+  },
+  "um_position_v2_numeric": {
+    "positions": [
+      {
+        "symbol": "ETHUSDT",
+        "positionSide": "LONG",
+        "notional": 123.75
+      }
+    ]
+  },
+  "cm_position_inexact": {
+    "positions": [
+      {
+        "symbol": "BTCUSD_261225",
+        "positionSide": "SHORT",
+        "maxQty": "0.00000000000000000000000000001"
+      }
+    ]
+  },
+  "cm_position_numeric": {
+    "positions": [
+      {
+        "symbol": "BTCUSD_261225",
+        "positionSide": "SHORT",
+        "maxQty": 123.75
+      }
+    ]
+  },
+  "um_account_v2_sparse": {
+    "assets": [
+      {
+        "asset": "USDT",
+        "crossWalletBalance": "0.0000000000000000000000000001",
+        "crossUnPnl": "-0.05",
+        "maintMargin": "",
+        "initialMargin": null,
+        "positionInitialMargin": "0",
+        "updateTime": 1700000005678
+      }
+    ],
+    "positions": [
+      {
+        "symbol": "ETHUSDT",
+        "initialMargin": "0",
+        "maintMargin": null,
+        "unrealizedProfit": "",
+        "positionSide": "LONG",
+        "updateTime": 1700000005679,
+        "notional": "42.125"
+      }
+    ]
+  }
+}

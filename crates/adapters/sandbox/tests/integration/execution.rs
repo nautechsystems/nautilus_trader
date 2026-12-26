@@ -998,6 +998,7 @@ fn mark_pending_update(
         ts,
         false,
         order.venue_order_id(),
+        None,
     );
     event.causation_id = Some(UUID4::new());
     cache
@@ -1577,6 +1578,7 @@ impl FeeModel for TestFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         anyhow::ensure!(!self.used.replace(true), "Fee model reused across clients");
         Ok(Money::from("0.01 USDC"))
@@ -7655,6 +7657,7 @@ fn test_unsent_commands_emit_correlated_denials(
                 ts,
                 false,
                 order.venue_order_id(),
+                None,
             );
             event.causation_id = Some(cause);
             OrderEventAny::PendingUpdate(event)
@@ -8766,18 +8769,10 @@ fn test_reduce_only_oto_bar_fills_preserve_child_lifecycle(
                 _ => None,
             })
             .collect::<Vec<_>>(),
-        if entry_type == OrderType::Limit {
-            vec![
-                (entry_id, Quantity::from("2.000"), Price::from(entry_price)),
-                (tp_id, Quantity::from("2.000"), Price::from("3000.00")),
-            ]
-        } else {
-            vec![
-                (entry_id, Quantity::from("2.000"), Price::from(entry_price)),
-                (tp_id, Quantity::from("2.000"), Price::from("3000.00")),
-                (entry_id, Quantity::from("8.000"), Price::from("2500.01")),
-            ]
-        }
+        vec![
+            (entry_id, Quantity::from("2.000"), Price::from(entry_price)),
+            (tp_id, Quantity::from("2.000"), Price::from("3000.00")),
+        ]
     );
     assert_eq!(
         events
@@ -8793,6 +8788,7 @@ fn test_reduce_only_oto_bar_fills_preserve_child_lifecycle(
                 (OrderEventType::Updated, tp_id),
                 (OrderEventType::Filled, tp_id),
                 (OrderEventType::Canceled, sl_id),
+                (OrderEventType::Canceled, entry_id),
             ]
         } else {
             vec![
@@ -8802,57 +8798,21 @@ fn test_reduce_only_oto_bar_fills_preserve_child_lifecycle(
                 (OrderEventType::Updated, tp_id),
                 (OrderEventType::Filled, tp_id),
                 (OrderEventType::Canceled, sl_id),
-                (OrderEventType::Filled, entry_id),
+                (OrderEventType::Canceled, entry_id),
             ]
         }
     );
     let cache = context.cache.borrow();
     let positions = cache.positions(None, Some(&instrument.id()), Some(&strategy_id), None, None);
     assert_eq!(positions.len(), 1);
-    assert_eq!(
-        positions[0].side,
-        if entry_type == OrderType::Limit {
-            PositionSide::Flat
-        } else {
-            PositionSide::Long
-        }
-    );
-    assert_eq!(
-        positions[0].quantity,
-        Quantity::from(if entry_type == OrderType::Limit {
-            "0.000"
-        } else {
-            "8.000"
-        })
-    );
+    assert_eq!(positions[0].side, PositionSide::Flat);
+    assert_eq!(positions[0].quantity, Quantity::from("0.000"));
     assert_eq!(*cache.position_id(&entry_id).unwrap(), positions[0].id);
     assert_eq!(*cache.position_id(&tp_id).unwrap(), positions[0].id);
     let entry = cache.order(&entry_id).unwrap();
-    assert_eq!(
-        entry.status(),
-        if entry_type == OrderType::Limit {
-            OrderStatus::PartiallyFilled
-        } else {
-            OrderStatus::Filled
-        }
-    );
+    assert_eq!(entry.status(), OrderStatus::Canceled);
     assert_eq!(entry.quantity(), Quantity::from("10.000"));
-    assert_eq!(
-        entry.filled_qty(),
-        Quantity::from(if entry_type == OrderType::Limit {
-            "2.000"
-        } else {
-            "10.000"
-        })
-    );
-    assert_eq!(
-        entry.leaves_qty(),
-        Quantity::from(if entry_type == OrderType::Limit {
-            "8.000"
-        } else {
-            "0.000"
-        })
-    );
+    assert_eq!(entry.filled_qty(), Quantity::from("2.000"));
     let tp = cache.order(&tp_id).unwrap();
     assert_eq!(tp.status(), OrderStatus::Filled);
     assert_eq!(tp.quantity(), Quantity::from("2.000"));

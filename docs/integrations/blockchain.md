@@ -477,14 +477,23 @@ fails, the command fails instead of emitting a replayed snapshot with stale pric
 For a replay-derived snapshot, bootstrap compares the profiler against on-chain state before
 marking it valid.
 
-| Class          | Fields                                                                      | Mismatch result                                |
-| -------------- | --------------------------------------------------------------------------- | ---------------------------------------------- |
-| Structural     | Current tick, active liquidity, per-tick liquidity, and position liquidity. | Store `invalid`; exclude from default loading. |
-| Non-structural | Sqrt price, fee protocol, and protocol-fee balances.                        | Warn and accept the snapshot as `on_chain`.    |
+| Class          | Fields                                                                                  | Mismatch result                                          |
+| -------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Structural     | Current tick, active liquidity, per-tick liquidity, and position liquidity.             | Store `invalid`; exclude from default loading.           |
+| Non-structural | Sqrt price, fee protocol, protocol-fee balances, and liquidity-provider fee accounting. | Warn and accept as `on_chain` if structural checks pass. |
+
+Validation compares fee accounting fields for both tokens at each level.
+
+- Global fee growth for the pool.
+- Fee growth outside each initialized tick tracked by the profiler.
+- Last recorded fee growth inside each tracked position and its tokens owed, which can include
+  the underlying tokens from a liquidity burn.
+
+Debug logs show exact values for these accounting differences.
 
 Non-structural differences can arise for these reasons:
 
-- Event replay is transaction-scoped, but an RPC snapshot is block-scoped.
+- RPC reads the end of the block containing the last replayed event and can include later updates.
 - A fork or replay range omits a fee-protocol update.
 - Replay rounding differs from the on-chain fee accumulator.
 

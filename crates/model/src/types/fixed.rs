@@ -131,7 +131,7 @@ pub const PRECISION_DIFF_SCALAR: f64 = 1.0;
 ///
 /// Index i contains 10^i. Table covers 10^0 through 10^16 (sufficient for `FIXED_PRECISION`).
 /// Used by `check_fixed_raw_*` functions to avoid runtime exponentiation.
-const POWERS_OF_10: [u64; 17] = [
+pub(crate) const POWERS_OF_10: [u64; 17] = [
     1,                      // 10^0
     10,                     // 10^1
     100,                    // 10^2
@@ -347,20 +347,30 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     };
 
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if fraction.contains('.') {
-        return Err(format!("Invalid decimal value '{value}'"));
-    }
-
-    let digits = whole.bytes().chain(fraction.bytes());
-
-    if (whole.is_empty() && fraction.is_empty())
-        || !digits.clone().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(format!("Invalid decimal value '{value}'"));
+    let invalid_decimal = || format!("Invalid decimal value '{value}'");
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    let len = whole.len() + fraction.len();
+    let short = len <= 19;
+    if len == 0 || (!short && !digits.clone().all(|byte| byte.is_ascii_digit())) {
+        return Err(invalid_decimal());
     }
 
     let precision = u8::try_from(fraction.len())
         .map_err(|_| format!("Decimal value '{value}' has too many fractional digits"))?;
+
+    // Every 19-digit magnitude fits in u64, so only longer inputs need checked i128 arithmetic
+    if short {
+        let magnitude = digits
+            .try_fold(0_u64, |acc, byte| {
+                byte.is_ascii_digit()
+                    .then(|| acc * 10 + u64::from(byte - b'0'))
+            })
+            .ok_or_else(invalid_decimal)?;
+
+        let mantissa = i128::from(magnitude);
+        return Ok((if negative { -mantissa } else { mantissa }, precision));
+    }
+
     let mut mantissa = 0_i128;
     for digit in digits.map(|byte| i128::from(byte - b'0')) {
         mantissa = if negative {
@@ -398,6 +408,22 @@ pub(crate) fn format_scaled_u128(raw: u128, precision: u8) -> String {
         raw % scale,
         width = usize::from(precision),
     )
+}
+
+pub(super) fn min_increment_precision(raw: u128, precision: u8) -> u8 {
+    let mut fraction = raw % 10_u128.pow(u32::from(precision));
+    if fraction == 0 {
+        return precision;
+    }
+
+    let mut precision = precision;
+
+    while fraction.is_multiple_of(10) {
+        fraction /= 10;
+        precision -= 1;
+    }
+
+    precision
 }
 
 /// Returns `lhs * rhs / FIXED_SCALAR`, truncated toward zero.
@@ -845,7 +871,11 @@ pub fn mantissa_exponent_to_fixed_i128(
     };
 
     let scale_after_rounding = frac_digits.min(precision_i16);
-    let scale_exp = target_scale - scale_after_rounding;
+    let scale_exp = (target_scale - scale_after_rounding).cast_unsigned();
+    if scale_exp == 0 {
+        return Ok(mantissa);
+    }
+
     if scale_exp > 38 {
         return Err(CorrectnessError::PredicateViolation {
             message: format!(
@@ -854,14 +884,16 @@ pub fn mantissa_exponent_to_fixed_i128(
         });
     }
 
-    if scale_exp >= 0 {
-        mantissa.checked_mul(10_i128.pow(u32::from(scale_exp.cast_unsigned())))
-    } else {
-        Some(mantissa / 10_i128.pow(u32::from((-scale_exp).cast_unsigned())))
-    }
-    .ok_or_else(|| CorrectnessError::PredicateViolation {
-        message: "Overflow when scaling mantissa to fixed precision".to_string(),
-    })
+    let scale = POWERS_OF_10.get(usize::from(scale_exp)).map_or_else(
+        || 10_i128.pow(u32::from(scale_exp)),
+        |&scale| i128::from(scale),
+    );
+
+    mantissa
+        .checked_mul(scale)
+        .ok_or_else(|| CorrectnessError::PredicateViolation {
+            message: "Overflow when scaling mantissa to fixed precision".to_string(),
+        })
 }
 
 pub(crate) fn mantissa_exponent_to_raw_checked<R>(
@@ -1210,6 +1242,8 @@ mod tests {
     #[case("-.5", -5, 1)]
     #[case("1.", 1, 0)]
     #[case("0001.0200", 10200, 4)]
+    #[case("-999999999.9999999999", -9_999_999_999_999_999_999, 10)]
+    #[case("1844674407370955161.6", 18_446_744_073_709_551_616, 1)]
     fn test_parse_decimal_mantissa_syntax(
         #[case] input: &str,
         #[case] mantissa: i128,
@@ -1228,6 +1262,7 @@ mod tests {
     #[case("1 ")]
     #[case("1 2")]
     #[case("１")]
+    #[case("170141183460469231731687303715884105728x")]
     fn test_parse_decimal_mantissa_invalid_syntax(#[case] input: &str) {
         assert_eq!(
             parse_decimal_mantissa(input),
@@ -1239,6 +1274,7 @@ mod tests {
     fn test_parse_decimal_mantissa_fraction_length_limit() {
         let accepted = format!("0.{}", "0".repeat(255));
         let rejected = format!("{accepted}0");
+        let invalid = format!("{accepted}x");
 
         assert_eq!(parse_decimal_mantissa(&accepted), Ok((0, 255)));
         assert_eq!(
@@ -1246,6 +1282,10 @@ mod tests {
             Err(format!(
                 "Decimal value '{rejected}' has too many fractional digits"
             )),
+        );
+        assert_eq!(
+            parse_decimal_mantissa(&invalid),
+            Err(format!("Invalid decimal value '{invalid}'")),
         );
     }
 

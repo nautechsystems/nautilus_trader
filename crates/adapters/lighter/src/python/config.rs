@@ -23,11 +23,59 @@ use pyo3::{PyResult, pymethods};
 use crate::{
     common::enums::{LighterDeployment, LighterEnvironment},
     config::{
-        LighterDataClientConfig, LighterExecutionClientConfig, validate_execution_venue,
+        LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig,
+        validate_binary_options_for_deployment, validate_execution_venue,
         validate_execution_ws_url, validate_market_order_slippage_bps, validate_proxy_url,
         validate_scheduled_cancel_timeout,
     },
+    http::query::LighterEventKind,
 };
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl LighterBinaryOptionsConfig {
+    /// Configuration for opt-in Lighter Core binary options event discovery.
+    #[new]
+    #[pyo3(signature = (
+        creator_account_index = None,
+        operator_account_index = None,
+        market_deployer = None,
+        tag = None,
+        event_kind = None,
+        event_ids = None,
+        market_ids = None,
+        active = Some(true),
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn py_new(
+        creator_account_index: Option<u64>,
+        operator_account_index: Option<u64>,
+        market_deployer: Option<String>,
+        tag: Option<String>,
+        event_kind: Option<LighterEventKind>,
+        event_ids: Option<Vec<u64>>,
+        market_ids: Option<Vec<u64>>,
+        active: Option<bool>,
+    ) -> PyResult<Self> {
+        let config = Self {
+            creator_account_index,
+            operator_account_index,
+            market_deployer,
+            tag,
+            event_kind,
+            event_ids: event_ids.unwrap_or_default(),
+            market_ids: market_ids.unwrap_or_default(),
+            active,
+        };
+
+        config.validate().map_err(to_pyvalue_err)?;
+        Ok(config)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
+    }
+}
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -50,6 +98,7 @@ impl LighterDataClientConfig {
         deployment = None,
         venue = None,
         book_snapshot_timeout_secs = None,
+        binary_options = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -68,13 +117,17 @@ impl LighterDataClientConfig {
         deployment: Option<LighterDeployment>,
         venue: Option<Venue>,
         book_snapshot_timeout_secs: Option<u64>,
+        binary_options: Option<LighterBinaryOptionsConfig>,
     ) -> PyResult<Self> {
         let proxy_url = proxy_url.map(SecretString::from);
         validate_proxy_url(proxy_url.as_ref()).map_err(to_pyvalue_err)?;
         let defaults = Self::default();
+        let deployment = deployment.unwrap_or(defaults.deployment);
+        validate_binary_options_for_deployment(deployment, binary_options.as_ref())
+            .map_err(to_pyvalue_err)?;
         Ok(Self {
             environment: environment.unwrap_or(defaults.environment),
-            deployment: deployment.unwrap_or(defaults.deployment),
+            deployment,
             venue,
             account_index,
             api_key_index,
@@ -90,6 +143,7 @@ impl LighterDataClientConfig {
                 .unwrap_or(defaults.book_snapshot_timeout_secs),
             rest_quota_per_min,
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
+            binary_options,
         })
     }
 
@@ -127,6 +181,7 @@ impl LighterExecutionClientConfig {
         venue = None,
         use_gtd = true,
         scheduled_cancel_timeout_secs = None,
+        binary_options = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -148,6 +203,7 @@ impl LighterExecutionClientConfig {
         venue: Option<Venue>,
         use_gtd: bool,
         scheduled_cancel_timeout_secs: Option<u64>,
+        binary_options: Option<LighterBinaryOptionsConfig>,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -155,12 +211,15 @@ impl LighterExecutionClientConfig {
         validate_proxy_url(proxy_url.as_ref()).map_err(to_pyvalue_err)?;
         validate_scheduled_cancel_timeout(scheduled_cancel_timeout_secs).map_err(to_pyvalue_err)?;
         let defaults = Self::default();
+        let deployment = deployment.unwrap_or(defaults.deployment);
+        validate_binary_options_for_deployment(deployment, binary_options.as_ref())
+            .map_err(to_pyvalue_err)?;
         let market_order_slippage_bps =
             market_order_slippage_bps.unwrap_or(defaults.market_order_slippage_bps);
         validate_market_order_slippage_bps(market_order_slippage_bps).map_err(to_pyvalue_err)?;
         Ok(Self {
             environment: environment.unwrap_or(defaults.environment),
-            deployment: deployment.unwrap_or(defaults.deployment),
+            deployment,
             venue,
             account_id,
             account_index,
@@ -177,6 +236,7 @@ impl LighterExecutionClientConfig {
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             use_gtd,
             scheduled_cancel_timeout_secs,
+            binary_options,
         })
     }
 

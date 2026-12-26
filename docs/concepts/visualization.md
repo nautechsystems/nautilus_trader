@@ -460,19 +460,23 @@ and renders directly onto the specified subplot position.
 
 ## Offline analysis
 
-For situations where you have precomputed statistics but not a `BacktestEngine` instance,
-use the lower-level API:
+Use `create_tearsheet_from_stats` to plot precomputed statistics without a `BacktestEngine`.
+This example starts with 10,000 USD and records a 1% gain followed by a 1% loss.
 
 ```python
 import pandas as pd
 
 from nautilus_trader.analysis import create_tearsheet_from_stats
 
-# Load precomputed data. The structure matches BacktestResult stats fields.
-stats_pnls = {"USD": {"PnL (total)": 1500.0, "Win Rate": 0.55, ...}}  # Per-currency
-stats_returns = {"Sharpe Ratio (252 days)": 1.2, "Max Drawdown": -0.15, ...}
-stats_general = {"Avg Winner": 100.0, "Avg Loser": -50.0, ...}
-returns = pd.Series(...)  # Daily returns with datetime index
+stats_pnls = {
+    "USD": {"PnL (total)": -1.0, "Win Rate": 0.5, "Avg Winner": 100.0, "Avg Loser": -101.0},
+}
+stats_returns = {"Sharpe Ratio (252 days)": 0.0, "Max Drawdown": -0.01}
+stats_general = {"Long Ratio": 0.5}
+returns = pd.Series(
+    [0.01, -0.01],
+    index=pd.date_range("2025-01-01", periods=2, freq="D", tz="UTC"),
+)
 
 create_tearsheet_from_stats(
     stats_pnls=stats_pnls,

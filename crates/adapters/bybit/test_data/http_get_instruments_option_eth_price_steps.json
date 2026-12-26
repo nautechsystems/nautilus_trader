@@ -1,0 +1,47 @@
+{
+  "retCode": 0,
+  "retMsg": "success",
+  "result": {
+    "category": "option",
+    "nextPageCursor": "",
+    "list": [
+      {
+        "symbolId": 447553,
+        "symbol": "ETH-24SEP27-7000-C-USDT",
+        "status": "Trading",
+        "baseCoin": "ETH",
+        "quoteCoin": "USDT",
+        "settleCoin": "USDT",
+        "optionsType": "Call",
+        "launchTime": "1791446400000",
+        "deliveryTime": "1821772800000",
+        "deliveryFeeRate": "0.00015",
+        "priceFilter": {
+          "minPrice": "0.01",
+          "maxPrice": "41000",
+          "tickSize": "0.1",
+          "tickSizeStep": [
+            {
+              "min": "0",
+              "max": "5",
+              "tickSize": "0.01"
+            },
+            {
+              "min": "5",
+              "max": "",
+              "tickSize": "0.1"
+            }
+          ]
+        },
+        "lotSizeFilter": {
+          "maxOrderQty": "1500",
+          "minOrderQty": "0.1",
+          "qtyStep": "0.1"
+        },
+        "displayName": "ETHUSDT-24SEP27-7000-C"
+      }
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1797854152671
+}

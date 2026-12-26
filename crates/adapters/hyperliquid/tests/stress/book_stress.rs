@@ -68,7 +68,6 @@ const ENDPOINT: &str = "hyperliquid-data-streams";
 const DEPTH: usize = 20;
 // Replacement attempts in the shared retry budget, including the first
 const BUDGET: usize = 8;
-// The venue pushes `l2Book` about every five seconds, so a stale stream needs a wider margin
 const STALE_SECS: u64 = 20;
 
 type HyperliquidSession = Session<Hyperliquid>;

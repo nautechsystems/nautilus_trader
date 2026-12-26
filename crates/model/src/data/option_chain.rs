@@ -28,14 +28,15 @@ use nautilus_core::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
+use strum::{Display as StrumDisplay, EnumIter, EnumString};
 
 use super::HasTsInit;
 use crate::{
     data::{
-        QuoteTick,
+        BarType, QuoteTick, TradeTick,
         greeks::{HasGreeks, OptionGreekValues},
     },
-    enums::GreeksConvention,
+    enums::{GreeksConvention, PriceType},
     identifiers::{InstrumentId, OptionSeriesId},
     types::Price,
 };
@@ -435,7 +436,59 @@ impl Display for OptionGreeks {
 
 impl Serializable for OptionGreeks {}
 
-/// Combined quote and Greeks data for a single strike in an option chain.
+/// Market data to collect for each option leg.
+///
+/// The engine can attach venue Greeks in each mode when they are available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, EnumIter, EnumString, StrumDisplay)]
+#[strum(ascii_case_insensitive, serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        frozen,
+        eq,
+        eq_int,
+        module = "nautilus_trader.model",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
+pub enum OptionChainLegSource {
+    /// Collects quotes.
+    #[default]
+    Quotes,
+    /// Collects trades.
+    Trades,
+    /// Collects quotes and trades as separate observations.
+    QuotesAndTrades,
+}
+
+crate::enum_strum_serde!(OptionChainLegSource);
+
+/// Source of the moving at-the-money price for an option chain subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_complex_enum(module = "nautilus_trader.model")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
+)]
+pub enum OptionChainReference {
+    /// The selected price from the instrument's market data.
+    Price {
+        instrument_id: InstrumentId,
+        price_type: PriceType,
+    },
+    /// The close of each completed bar of the selected type.
+    Bar { bar_type: BarType },
+}
+
+/// Observed market data for a single strike in an option chain.
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
@@ -446,8 +499,10 @@ impl Serializable for OptionGreeks {}
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
 pub struct OptionStrikeData {
-    /// The latest quote for this strike.
-    pub quote: QuoteTick,
+    /// The latest quote for this strike, if available.
+    pub quote: Option<QuoteTick>,
+    /// The latest trade for this strike, if available.
+    pub trade: Option<TradeTick>,
     /// Exchange-provided Greeks (if available).
     pub greeks: Option<OptionGreeks>,
 }
@@ -473,7 +528,7 @@ pub struct OptionChainSlice {
     pub puts: BTreeMap<Price, OptionStrikeData>,
     /// Source event time as a UNIX timestamp (nanoseconds).
     ///
-    /// For engine-produced slices, this is the maximum `ts_event` of quotes and Greeks
+    /// For engine-produced slices, this is the maximum `ts_event` of observations
     /// accepted by the subscription.
     pub ts_event: UnixNanos,
     /// UNIX timestamp (nanoseconds) when the instance was initialized.
@@ -542,7 +597,7 @@ impl OptionChainSlice {
     /// Returns the call quote for a given strike price.
     #[must_use]
     pub fn get_call_quote(&self, strike: &Price) -> Option<&QuoteTick> {
-        self.calls.get(strike).map(|d| &d.quote)
+        self.calls.get(strike).and_then(|d| d.quote.as_ref())
     }
 
     /// Returns the call Greeks for a given strike price.
@@ -554,7 +609,7 @@ impl OptionChainSlice {
     /// Returns the put quote for a given strike price.
     #[must_use]
     pub fn get_put_quote(&self, strike: &Price) -> Option<&QuoteTick> {
-        self.puts.get(strike).map(|d| &d.quote)
+        self.puts.get(strike).and_then(|d| d.quote.as_ref())
     }
 
     /// Returns the put Greeks for a given strike price.
@@ -611,6 +666,28 @@ mod tests {
             ustr::Ustr::from("BTC"),
             UnixNanos::from(1_700_000_000_000_000_000_u64),
         )
+    }
+
+    #[rstest]
+    #[case(OptionChainLegSource::Quotes, "QUOTES")]
+    #[case(OptionChainLegSource::Trades, "TRADES")]
+    #[case(OptionChainLegSource::QuotesAndTrades, "QUOTES_AND_TRADES")]
+    fn test_option_chain_leg_source_wire_format(
+        #[case] source: OptionChainLegSource,
+        #[case] name: &str,
+    ) {
+        let encoded = serde_json::to_value(source).unwrap();
+        assert_eq!(encoded, serde_json::json!(name));
+        assert_eq!(
+            serde_json::from_value::<OptionChainLegSource>(encoded).unwrap(),
+            source
+        );
+        assert_eq!(
+            name.to_ascii_lowercase()
+                .parse::<OptionChainLegSource>()
+                .unwrap(),
+            source
+        );
     }
 
     #[rstest]
@@ -812,7 +889,8 @@ mod tests {
         calls.insert(
             strike,
             OptionStrikeData {
-                quote: make_quote(call_id),
+                quote: Some(make_quote(call_id)),
+                trade: None,
                 greeks: Some(OptionGreeks {
                     instrument_id: call_id,
                     greeks: OptionGreekValues {
@@ -828,7 +906,8 @@ mod tests {
         puts.insert(
             strike,
             OptionStrikeData {
-                quote: make_quote(put_id),
+                quote: Some(make_quote(put_id)),
+                trade: None,
                 greeks: None,
             },
         );

@@ -1,0 +1,24 @@
+[
+  {
+    "algoId": 9007199254740997,
+    "clientAlgoId": "eth-stop-271",
+    "algoType": "CONDITIONAL",
+    "orderType": "STOP",
+    "symbol": "ETHUSDT",
+    "side": "BUY",
+    "positionSide": "SHORT",
+    "timeInForce": "GTD",
+    "quantity": "0.072",
+    "algoStatus": "NEW",
+    "triggerPrice": "2175.12",
+    "price": "2175.17",
+    "workingType": "MARK_PRICE",
+    "closePosition": false,
+    "priceProtect": true,
+    "reduceOnly": false,
+    "createTime": 1783123101007,
+    "updateTime": 1783123101007,
+    "triggerTime": 0,
+    "goodTillDate": 1783124101000
+  }
+]

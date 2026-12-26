@@ -17,6 +17,12 @@ checks covered Binance and OKX TSLA, inverse OKX BTC-USD, and Hyperliquid XYZ de
 - On 2026-12-02, an entitled key returned Binance BTCUSDT OHLCV and flow on 15s and 30s
   intervals. The typed adapter loaded arrival-clock Parquet history and received live rows
   for all four combinations.
+- On 2026-12-22, 1h listings for July through September 2026 returned no arrival-clock files for
+  `l2_imbalance` or `l2_liquidity` on any venue. BTC files for both datasets start on 2026-10-21.
+  Exchange-clock files cover the period. Some of the July 1h exchange-clock files start with the bar
+  that opens at 2026-06-30T23:00Z, including Hyperliquid BTC `l2_imbalance` and OKX BTC-USDT
+  `funding`. The loader rejects these files. It also rejects the July exchange-clock files for both L2
+  datasets on Hyperliquid BTC, ETH, and SOL at 1h, 4h, and 1d.
 - Live row identities use exchange IDs 11, 21, and 31 for Binance, OKX, and Hyperliquid. Observed
   rows use the arrival clock and microsecond bar opens. The two 15m index channels emitted
   live rows on all three venues. Control timestamps use milliseconds.
@@ -59,7 +65,9 @@ multiplier needs its own mapping and volume evidence. [Binance exchange informat
 ## REST listing
 
 The default listing contains `files` and `expires_at`, the expiry time for the signed URLs.
-Each file has `year`, `month`, and `url`. Daily partitions add `day` from 2026-08-01 onward.
+Each file has `year`, `month`, and `url`. Daily partitions add `day`. On 2026-12-22, listings used
+monthly files before 2026-12-01 and daily files from that date. Earlier captures include daily files
+from 2026-08-01 onward.
 Request the listing with the API key and download each object using its signed URL alone.
 [REST history]
 

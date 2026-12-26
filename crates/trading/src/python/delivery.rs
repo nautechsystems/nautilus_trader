@@ -45,7 +45,7 @@ use nautilus_model::{
 };
 use pyo3::{IntoPyObjectExt, prelude::*};
 
-use crate::strategy::{log_market_exit_stop, report_market_exit_stop_failure};
+use crate::strategy::{MarketExitStop, log_market_exit_stop};
 
 // The state and maintenance a Python component gives to its deliveries
 pub(super) trait Backend: DataActor + HookOwner + Debug + 'static {
@@ -87,13 +87,13 @@ pub(super) enum Maintenance {
     None,
     Done,
     // Completed a market exit, whose hooks the delivery runs; `stop` is the pending stop
-    MarketExit { stop: bool },
+    MarketExit { stop: Option<MarketExitStop> },
 }
 
 // Whether `post_market_exit` has run for a market exit that the delivery completed
 pub(super) enum MarketExit {
     Idle,
-    PostHook { stop: bool },
+    PostHook { stop: Option<MarketExitStop> },
 }
 
 impl Callback {
@@ -162,10 +162,22 @@ impl<B: Backend> DetachedCallback<B> for Callback {
             (Self::Data { .. }, Invocation::PostMarketExit { call, logger }) => {
                 call_logged(call, &logger, is_current);
             }
-            (Self::Data { .. }, Invocation::Stop(actor_id)) => {
-                if let Err(e) = stop_component(&actor_id.inner()) {
-                    report_market_exit_stop_failure(actor_id, &e);
-                }
+            (
+                Self::Data { .. },
+                Invocation::Stop {
+                    actor_id,
+                    stop,
+                    run_hook,
+                },
+            ) => {
+                let result = if run_hook {
+                    log_market_exit_stop(actor_id);
+                    stop_component(&actor_id.inner())
+                } else {
+                    Ok(())
+                };
+
+                stop.finish(actor_id, result);
             }
             (Self::Event { event, .. }, Invocation::Hook { call, logger }) => {
                 let name = call.name();
@@ -179,7 +191,7 @@ impl<B: Backend> DetachedCallback<B> for Callback {
             (Self::Data { .. }, Invocation::Hook { .. })
             | (
                 Self::Event { .. },
-                Invocation::Data(_) | Invocation::PostMarketExit { .. } | Invocation::Stop(_),
+                Invocation::Data(_) | Invocation::PostMarketExit { .. } | Invocation::Stop { .. },
             ) => {}
         }
     }
@@ -187,10 +199,19 @@ impl<B: Backend> DetachedCallback<B> for Callback {
 
 pub(super) enum Invocation {
     Data(DataInvocation),
-    Hook { call: HookCall, logger: PyLogger },
-    PostMarketExit { call: HookCall, logger: PyLogger },
-    // The stop that a market exit left pending, which calls `on_stop`
-    Stop(ActorId),
+    Hook {
+        call: HookCall,
+        logger: PyLogger,
+    },
+    PostMarketExit {
+        call: HookCall,
+        logger: PyLogger,
+    },
+    Stop {
+        actor_id: ActorId,
+        stop: MarketExitStop,
+        run_hook: bool,
+    },
 }
 
 // Calls a hook that takes no argument, and logs a failure as a callback error
@@ -280,9 +301,13 @@ fn prepare_data<B: Backend>(
         MarketExit::PostHook { stop } => {
             // The stop applies while the strategy can still stop, which the hook can change
             let mut state = component.core().state();
-            if stop && state.transition(&ComponentTrigger::Stop).is_ok() {
-                log_market_exit_stop(actor_id);
-                return Some(Invocation::Stop(actor_id));
+
+            if let Some(stop) = stop {
+                return Some(Invocation::Stop {
+                    actor_id,
+                    stop,
+                    run_hook: state.transition(&ComponentTrigger::Stop).is_ok(),
+                });
             }
 
             prepare_data(delivery, exit, component, current)

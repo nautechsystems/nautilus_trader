@@ -215,6 +215,7 @@ impl OKXWsFeedHandler {
                     || {
                         let payload = payload.clone();
                         let keys = keys_owned.clone();
+
                         async move {
                             client
                                 .send_text(payload, keys.as_deref())
@@ -240,6 +241,7 @@ impl OKXWsFeedHandler {
         let client = self.inner.as_ref().ok_or(OKXWsError::NoActiveClient)?;
         // Capture ownership before checking reconnect so recovery cannot select a replacement
         let connection_epoch = client.connection_epoch();
+
         if client.connection_mode().is_reconnect() {
             return Err(OKXWsError::TransportSend(SendError::ConnectionChanged));
         }
@@ -663,6 +665,7 @@ impl OKXWsFeedHandler {
                 if success {
                     let entry = self.subscriptions.entry(topic.clone());
                     self.subscriptions_state.confirm_unsubscribe(&topic);
+
                     if !is_topic_subscribed(&self.subscriptions_state, &topic)
                         && let Entry::Occupied(entry) = entry
                     {
@@ -677,6 +680,7 @@ impl OKXWsFeedHandler {
                     self.subscriptions_state.mark_subscribe(&topic);
                     self.subscriptions_state.confirm_subscribe(&topic);
                 }
+
                 false
             }
         }
@@ -754,10 +758,12 @@ impl OKXWsFeedHandler {
         connection_epoch: u64,
     ) -> Result<(), OKXWsError> {
         let client = self.inner.as_ref().ok_or(OKXWsError::NoActiveClient)?;
+
         let message = OKXSubscription {
             op,
             args: vec![subscription],
         };
+
         let payload =
             serde_json::to_string(&message).map_err(|e| OKXWsError::ClientError(e.to_string()))?;
 
@@ -835,6 +841,7 @@ impl OKXWsFeedHandler {
                     log::debug!("Received WebSocket reconnection signal");
                     return Some(OKXWsFrame::Reconnected.into());
                 }
+
                 log::trace!("Received WebSocket message: {text}");
 
                 match OKXWsInbound::decode(&text, market_data) {
@@ -984,9 +991,11 @@ fn subscription_arg_from_error_message(msg: &str) -> Option<OKXWebSocketArg> {
 
     for field in fields {
         let (key, value) = field.split_once(':')?;
+
         if !matches!(key, "instId" | "sprdId" | "instType" | "instFamily") {
             return None;
         }
+
         arg.insert(key.to_string(), Value::String(value.to_string()));
     }
 
@@ -1042,10 +1051,12 @@ fn parse_array_items<T: serde::de::DeserializeOwned>(
         } else {
             log::error!("Expected {label} payload to be a JSON array");
         }
+
         return None;
     };
 
     let mut parsed = Vec::with_capacity(items.len());
+
     for (idx, item) in items.into_iter().enumerate() {
         match serde_json::from_value::<T>(item) {
             Ok(value) => parsed.push(value),
@@ -1302,6 +1313,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         let client_order_id = ClientOrderId::from("O-disconnected");
         cmd_tx
             .send(HandlerCommand::Send {
@@ -1418,6 +1430,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let mut handler = OKXWsFeedHandler::new(
             signal,
             cmd_rx,
@@ -1435,6 +1448,7 @@ mod tests {
                 .send(HandlerCommand::Subscribe { args: Vec::new() })
                 .unwrap();
         }
+
         raw_tx
             .send((
                 Message::Text(RECONNECTED.to_string().into()),
@@ -1487,6 +1501,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
         cmd_tx
             .send(HandlerCommand::Subscribe { args: Vec::new() })
@@ -1582,6 +1597,7 @@ mod tests {
         let wrong_epoch = client.connection_epoch() + 1;
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let mut handler = OKXWsFeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             cmd_rx,
@@ -1593,6 +1609,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
 
         let result = handler
@@ -1657,6 +1674,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
         let tracker = BookSyncTracker::default();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
@@ -1723,7 +1741,6 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap();
                 wire_tx
@@ -1780,6 +1797,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
         let (messages_tx, mut messages_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -1849,7 +1867,6 @@ mod tests {
         // Paused time keeps the subscribe blocked until the reset completes
         tokio::time::pause();
         tracker.reset_sequences(&channels, BookChannelScope::Public);
-
         if !snapshot_timeout.is_zero() {
             tracker.seed_pending_snapshots(
                 &channels,
@@ -1951,10 +1968,12 @@ mod tests {
     #[rstest]
     fn test_retryability_uses_websocket_error_type_not_message() {
         let message = "connection reset".to_string();
+
         let temporary = OKXWsError::OkxError {
             error_code: "50011".to_string(),
             message: message.clone(),
         };
+
         let permanent = OKXWsError::ClientError(message.clone());
         let ambiguous = OKXWsError::SendFailed(message);
 
@@ -1966,6 +1985,7 @@ mod tests {
     #[rstest]
     fn test_subscription_error_restores_failed_unsubscribe() {
         let handler = create_handler();
+
         let arg = OKXWebSocketArg {
             channel: OKXWsChannel::Books,
             inst_id: Some(Ustr::from("BTC-USD")),
@@ -1973,6 +1993,7 @@ mod tests {
             inst_family: None,
             bar: None,
         };
+
         let topic = topic_from_websocket_arg(&arg);
         handler.subscriptions_state.mark_subscribe(&topic);
         handler.subscriptions_state.confirm_subscribe(&topic);
@@ -2202,6 +2223,7 @@ mod tests {
     #[rstest]
     fn test_subscription_error_ignores_non_pending_topic() {
         let handler = create_handler();
+
         let arg = OKXWebSocketArg {
             channel: OKXWsChannel::Books,
             inst_id: Some(Ustr::from("BTC-USDT-SWAP")),
@@ -2447,6 +2469,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
         handler
             .send_on_connection("active-control".to_string(), None)
@@ -2497,10 +2520,12 @@ mod tests {
     #[tokio::test]
     async fn pending_sends_preserve_exact_bytes_and_fifo() {
         let mut peer = handler_peer().await;
+
         let payloads = [
             serde_json::json!({"id":"17","op":"cancel-order","args":[{"clOrdId":"OQUEUED17","ordId":"70017","instIdCode":1_000_000_101}]}).to_string(),
             serde_json::json!({"id":"29","op":"amend-order","args":[{"clOrdId":"OQUEUED29","newSz":"0.013","newPx":"49731.2","instIdCode":1_000_000_102}]}).to_string(),
         ];
+
         peer.handler.auth_tracker.invalidate();
 
         for (payload, index, op) in [
@@ -2527,10 +2552,12 @@ mod tests {
         peer.handler.auth_tracker.succeed();
         peer.handler.send_pending().await;
         peer.handler.send_pending().await;
+
         let frames = [
             peer.frames.recv().await.unwrap(),
             peer.frames.recv().await.unwrap(),
         ];
+
         assert_eq!(frames, payloads);
         assert!(peer.handler.pending_sends.is_empty());
         assert!(peer.messages.try_recv().is_err());
@@ -2577,10 +2604,12 @@ mod tests {
         peer.handler.auth_tracker.succeed();
         peer.handler.send_pending().await;
         peer.handler.send_pending().await;
+
         let frames = [
             peer.frames.recv().await.unwrap(),
             peer.frames.recv().await.unwrap(),
         ];
+
         assert_eq!(frames, payloads);
         assert!(peer.handler.pending_sends.is_empty());
         assert!(peer.messages.try_recv().is_err());
@@ -2792,6 +2821,7 @@ mod tests {
             fixture["response"]["msg"] = json!("Market permission denied");
             fixture["response"]["data"] = json!([]);
         }
+
         let orders = load_test_json("ws_orders.json");
         let orders_frame: Value = serde_json::from_str(&orders).unwrap();
         let expected_orders: Vec<OKXOrderMsg> =
@@ -3011,6 +3041,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         handler.inner = Some(Arc::new(client));
         handler.auth_tracker.succeed();
         handler
@@ -3154,6 +3185,7 @@ mod tests {
             Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
+
         client.set_auth_tracker(handler.auth_tracker.clone(), false);
         handler.inner = Some(Arc::new(client));
         handler.auth_tracker.succeed();
@@ -3218,6 +3250,7 @@ mod tests {
                 .client_order_ids
                 .push(ClientOrderId::from("OQUEUED18"));
         }
+
         let client_order_ids = pending.client_order_ids.clone();
         peer.handler.pending_sends.push_back(pending);
         peer.handler.send_pending().await;
@@ -3229,6 +3262,7 @@ mod tests {
         if omit_data {
             response.as_object_mut().unwrap().remove("data");
         }
+
         raw_tx
             .send((
                 Message::Text(response.to_string().into()),
@@ -3309,6 +3343,7 @@ mod tests {
                 }
             }
         }
+
         peer.handler.inner.as_ref().unwrap().disconnect().await;
         peer.server.abort();
     }
@@ -3347,12 +3382,14 @@ mod tests {
                 ))
                 .unwrap();
             let response = peer.handler.next().await.unwrap();
+
             let OKXWsMessage::OrderResponse {
                 client_order_ids, ..
             } = &response
             else {
                 panic!("Expected order response");
             };
+
             correlated.push(client_order_ids.clone());
         }
 
@@ -3380,11 +3417,13 @@ mod tests {
         let mut peer = handler_peer().await;
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         peer.handler.raw_rx = raw_rx;
+
         let ids = [
             ClientOrderId::from("OSUCCESS"),
             ClientOrderId::from("OREJECTED"),
             ClientOrderId::from("OTIMEOUT"),
         ];
+
         let mut pending = order_send("request-17".to_string(), 17);
         pending.op = Some(OKXWsOperation::BatchOrders);
         pending.client_order_ids = ids.to_vec();
@@ -3406,6 +3445,7 @@ mod tests {
         let (events, state) = dispatch_response(response, &ids);
         raw_tx.send((Message::Text(json!({"id":"17", "op":"batch-orders", "code":"50124", "msg":"Late reply", "data":[]}).to_string().into()), get_atomic_clock_realtime().get_time_ns())).unwrap();
         let duplicate = peer.handler.next().await.unwrap();
+
         let OKXWsMessage::OrderResponse {
             client_order_ids, ..
         } = duplicate
@@ -3440,6 +3480,7 @@ mod tests {
             peer.handler.send_pending().await;
             peer.frames.recv().await.unwrap();
         }
+
         assert_eq!(peer.handler.sent_requests.len(), PENDING_SENDS_CAPACITY);
         assert!(!peer.handler.sent_requests.contains_key(&"0".to_string()));
 
@@ -3454,6 +3495,7 @@ mod tests {
             .unwrap();
         let response = peer.handler.next().await.unwrap();
         tokio::time::resume();
+
         let OKXWsMessage::OrderResponse {
             client_order_ids, ..
         } = response
@@ -3504,8 +3546,10 @@ mod tests {
                 );
             }
         }
+
         let clock = get_atomic_clock_realtime();
         let account_id = AccountId::from("OKX-009");
+
         let mut emitter = ExecutionEventEmitter::new(
             clock,
             TraderId::from("TRADER-009"),
@@ -3513,6 +3557,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         dispatch_ws_message(
@@ -3531,6 +3576,7 @@ mod tests {
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
+
         (events, state)
     }
 }

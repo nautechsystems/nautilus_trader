@@ -84,6 +84,7 @@ impl BookSession {
         let stream_ws = ws.clone();
         let stream_tracker = tracker.clone();
         let stream_channels = Arc::clone(&channels);
+
         spawner.clone().spawn(async move {
             let http = OKXHttpClient::default();
             let config = OKXDataClientConfig::default();

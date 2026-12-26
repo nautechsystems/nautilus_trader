@@ -88,7 +88,7 @@ use nautilus_model::{
         OrderTriggered, OrderUpdated,
     },
     identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
-    orders::{LIMIT_ORDER_TYPES, Order, OrderAny},
+    orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
 };
@@ -97,7 +97,7 @@ use ustr::Ustr;
 
 use crate::{
     common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
-    http::models::HyperliquidExchangePlaceOrderRequest,
+    http::models::{HyperliquidExchangeOrderKind, HyperliquidExchangePlaceOrderRequest},
 };
 
 pub const DEDUP_CAPACITY: usize = 10_000;
@@ -155,6 +155,7 @@ pub struct CorrectiveReduce {
 struct ModifyChain {
     intents: VecDeque<ModifyIntent>,
     next_generation: u64,
+    acceptance_id: Option<UUID4>,
     held_cancel: Option<OrderStatusReport>,
 }
 
@@ -601,6 +602,22 @@ impl WsDispatchState {
             .and_then(|chain| chain.intents.front().and_then(|i| i.sent_request.clone()))
     }
 
+    // A reconnect can synthesize an identical acceptance. Only the live report may
+    // use the sent trigger, and only if it wins promotion against a concurrent query.
+    pub(crate) fn record_modify_acceptance(&self, report: &OrderStatusReport) {
+        if let Some(id) = report.client_order_id
+            && let Some(mut chain) = self.pending_modify_chains.get_mut(&id)
+            && chain.next_generation == 1
+            && let Some(old) = chain
+                .intents
+                .front()
+                .and_then(|intent| intent.old_venue_order_id)
+            && venue_oid(report.venue_order_id) > venue_oid(old)
+        {
+            chain.acceptance_id.get_or_insert(report.report_id);
+        }
+    }
+
     /// Claims the front (oldest) modify intent for promotion.
     ///
     /// Advances the next queued intent's old leg to `new_venue_order_id`: its
@@ -614,7 +631,20 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         new_venue_order_id: VenueOrderId,
     ) -> Option<ModifyIntent> {
+        self.claim_modify_intent(client_order_id, new_venue_order_id)
+            .map(|(intent, _)| intent)
+    }
+
+    fn claim_modify_intent(
+        &self,
+        client_order_id: &ClientOrderId,
+        new_venue_order_id: VenueOrderId,
+    ) -> Option<(ModifyIntent, Option<UUID4>)> {
         let mut chain = self.pending_modify_chains.get_mut(client_order_id)?;
+        let acceptance_id = chain
+            .acceptance_id
+            .take()
+            .filter(|_| chain.next_generation == 1);
         let claimed = chain.intents.pop_front();
         chain.held_cancel = None;
         if let Some(next) = chain.intents.front_mut() {
@@ -625,7 +655,7 @@ impl WsDispatchState {
         // queue a new intent between the drop above and this remove
         self.pending_modify_chains
             .remove_if(client_order_id, |_, chain| chain.intents.is_empty());
-        claimed
+        claimed.map(|intent| (intent, acceptance_id))
     }
 
     pub(crate) fn record_closed_venue_order_id(&self, venue_order_id: VenueOrderId) {
@@ -1188,7 +1218,7 @@ fn handle_accepted(
             account_id,
             price,
             updated_quantity,
-            report.trigger_price,
+            Some(report),
             ts_event,
             ts_init,
         );
@@ -1207,10 +1237,8 @@ fn handle_accepted(
     }
 
     if state.emitted_accepted.contains(&client_order_id) {
-        // Repeat ACCEPTED for an already-accepted order. Nothing to emit;
-        // refresh the cached price so a subsequent cancel-replace without a
-        // report price can still recover an accurate value.
         state.update_context_price(&client_order_id, report.price);
+        reconcile_accepted_trigger(report, client_order_id, state, emitter, ts_init);
         return DispatchOutcome::Tracked;
     }
 
@@ -1234,6 +1262,92 @@ fn handle_accepted(
     DispatchOutcome::Tracked
 }
 
+fn reconcile_accepted_trigger(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
+) {
+    let Some(trigger) = report.trigger_price.filter(|price| price.is_positive()) else {
+        return;
+    };
+
+    // Hold the binding through emission so a newer promotion cannot overtake the correction.
+    let Some(bound) = state.cached_venue_order_ids.get(&client_order_id) else {
+        return;
+    };
+
+    if *bound != report.venue_order_id {
+        return;
+    }
+
+    // The replacement's original size excludes fills on earlier legs.
+    let prior_fills = state
+        .order_filled_qty_by_venue
+        .lock()
+        .get(&client_order_id)
+        .into_iter()
+        .flatten()
+        .filter_map(|(oid, qty)| (venue_oid(*oid) < venue_oid(*bound)).then_some(*qty))
+        .sum();
+
+    let Some(total) = report.quantity.checked_add(prior_fills) else {
+        return;
+    };
+
+    // A quantity change would make the order manager treat this as a resize response.
+    if state
+        .pending_modify_chains
+        .get(&client_order_id)
+        .is_some_and(|chain| {
+            chain
+                .intents
+                .iter()
+                .any(|intent| intent.target_qty != total)
+        })
+    {
+        return;
+    }
+
+    let Some(mut context) = state.order_contexts.get_mut(&client_order_id) else {
+        return;
+    };
+
+    if !STOP_ORDER_TYPES.contains(&context.identity.order_type)
+        || context.trigger_price == Some(trigger)
+        || context.quantity != total
+        || report.instrument_id != context.identity.instrument_id
+        || report.order_side != Some(context.identity.order_side)
+    {
+        return;
+    }
+
+    context.trigger_price = Some(trigger);
+
+    let mut updated = OrderUpdated::new(
+        emitter.trader_id(),
+        context.identity.strategy_id,
+        context.identity.instrument_id,
+        client_order_id,
+        context.quantity,
+        UUID4::new(),
+        report.ts_last,
+        ts_init,
+        true,
+        Some(*bound),
+        Some(report.account_id),
+        None,
+        Some(trigger),
+        None,
+        context.is_quote_quantity,
+    );
+
+    updated.causation_id = Some(report.report_id);
+
+    emitter.send_order_event(OrderEventAny::Updated(updated));
+}
+
 // Shared by the ACCEPTED branch and the fill path (dropped-ACCEPTED recovery) so the
 // cancel-replace binding is recovered from whichever arrives first. See GH-3827, GH-3972.
 #[allow(
@@ -1249,7 +1363,7 @@ fn promote_cancel_replace(
     account_id: AccountId,
     price: Price,
     quantity: Quantity,
-    trigger_price: Option<Price>,
+    report: Option<&OrderStatusReport>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> bool {
@@ -1257,14 +1371,30 @@ fn promote_cancel_replace(
         return false;
     };
 
-    if *cached == venue_order_id || venue_oid(venue_order_id) < venue_oid(*cached) {
+    if *cached == venue_order_id {
+        drop(cached);
+
+        if let Some(report) = report.filter(|r| r.order_status == OrderStatus::Accepted) {
+            reconcile_accepted_trigger(report, client_order_id, state, emitter, ts_init);
+        }
+
         return false;
     }
 
-    state.update_context_quantity(&client_order_id, quantity);
-    state.update_context_price(&client_order_id, Some(price));
-    // Claim the front intent; the next queued modify advances to this replacement
-    state.claim_front_modify(&client_order_id, venue_order_id);
+    if venue_oid(venue_order_id) < venue_oid(*cached) {
+        return false;
+    }
+
+    let claimed = state.claim_modify_intent(&client_order_id, venue_order_id);
+    let trigger_price =
+        report.and_then(|report| replacement_trigger_price(report, context, *cached, claimed));
+
+    if let Some(mut entry) = state.order_contexts.get_mut(&client_order_id) {
+        entry.quantity = quantity;
+        entry.price = Some(price);
+        entry.trigger_price = trigger_price.or(entry.trigger_price);
+    }
+
     let updated = OrderUpdated::new(
         emitter.trader_id(),
         context.identity.strategy_id,
@@ -1308,6 +1438,43 @@ fn promote_cancel_replace(
     }
 
     true
+}
+
+fn replacement_trigger_price(
+    report: &OrderStatusReport,
+    context: &OrderContext,
+    old_venue_order_id: VenueOrderId,
+    claimed: Option<(ModifyIntent, Option<UUID4>)>,
+) -> Option<Price> {
+    if !STOP_ORDER_TYPES.contains(&context.identity.order_type) {
+        return None;
+    }
+
+    if let Some(price) = report.trigger_price {
+        return price.is_positive().then_some(price);
+    }
+
+    let (intent, acceptance_id) = claimed?;
+    if acceptance_id != Some(report.report_id)
+        || intent.old_venue_order_id != Some(old_venue_order_id)
+        || report.instrument_id != context.identity.instrument_id
+        || report.order_side != Some(context.identity.order_side)
+    {
+        return None;
+    }
+
+    let request = intent.sent_request?;
+
+    let HyperliquidExchangeOrderKind::Trigger { trigger } = request.kind else {
+        return None;
+    };
+
+    let price = report.price?;
+    if price.as_decimal() != request.price || report.quantity.as_decimal() != request.size {
+        return None;
+    }
+
+    Price::from_decimal_dp(trigger.trigger_px, price.precision).ok()
 }
 
 /// Promotes a cancel-replace replacement surfaced by a query during an in-flight modify.
@@ -1368,7 +1535,7 @@ pub fn promote_replacement_from_query(
         report.account_id,
         price,
         updated_quantity,
-        report.trigger_price,
+        Some(report),
         report.ts_last,
         ts_init,
     );
@@ -1530,7 +1697,7 @@ fn handle_canceled(
             report.account_id,
             price,
             quantity,
-            report.trigger_price,
+            Some(report),
             report.ts_last,
             ts_init,
         );
@@ -1841,6 +2008,7 @@ mod tests {
     use super::*;
     use crate::http::models::{
         HyperliquidExchangeLimitParams, HyperliquidExchangeOrderKind, HyperliquidExchangeTif,
+        HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
     };
 
     fn make_context(client_order_id: ClientOrderId) -> OrderContext {
@@ -2523,6 +2691,173 @@ mod tests {
         dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
 
         assert_eq!(released_cancels(&state), vec![canceled]);
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::explicit(Some(Price::from("98.5")))]
+    fn test_query_promotes_before_live_acceptance(#[case] trigger: Option<Price>) {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-STOP-QUERY");
+        let old = VenueOrderId::new("100");
+        let mut context = make_context(cid);
+        context.identity.order_type = OrderType::StopMarket;
+        context.trigger_price = Some(Price::from("97.0"));
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, old);
+        state.mark_pending_modify(cid, old, context.quantity);
+        let mut request = sample_request(context.quantity.as_decimal());
+
+        request.kind = HyperliquidExchangeOrderKind::Trigger {
+            trigger: HyperliquidExchangeTriggerParams {
+                is_market: true,
+                trigger_px: Decimal::from(99),
+                tpsl: HyperliquidExchangeTpSl::Sl,
+            },
+        };
+
+        state.stash_modify_request(cid, request);
+
+        let mut live = canceled_report(cid, "101").with_price(Price::from("100.0"));
+        live.order_status = OrderStatus::Accepted;
+        state.record_modify_acceptance(&live);
+        let mut query = live.clone();
+        query.report_id = UUID4::new();
+        query.trigger_price = trigger;
+        let ts = UnixNanos::default();
+        assert!(promote_replacement_from_query(&query, &state, &emitter, ts));
+        dispatch_order_event(&live, &state, &emitter, ts);
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+        let [ExecutionEvent::Order(OrderEventAny::Updated(update))] = events.as_slice() else {
+            panic!("expected one update: {events:?}");
+        };
+
+        assert_eq!(update.venue_order_id, Some(query.venue_order_id));
+        assert_eq!(update.trigger_price, trigger);
+        assert_eq!(
+            state.lookup_context(&cid).unwrap().trigger_price,
+            trigger.or(context.trigger_price)
+        );
+        assert!(!state.has_pending_modify(&cid));
+    }
+
+    #[rstest]
+    #[case::changed("101", "56735.5", "0.0003", None, None, true)]
+    #[case::unchanged("101", "56730.0", "0.0003", None, None, false)]
+    #[case::zero("101", "0.0", "0.0003", None, None, false)]
+    #[case::pending("101", "56735.5", "0.0003", Some("0.0003"), None, true)]
+    #[case::resize("101", "56735.5", "0.0003", Some("0.0002"), None, false)]
+    #[case::different_size("101", "56735.5", "0.0001", None, None, false)]
+    #[case::superseded("100", "56735.5", "0.0003", None, None, false)]
+    #[case::prior_fill("101", "56735.5", "0.0001", None, Some("100"), true)]
+    #[case::current_fill("101", "56735.5", "0.0001", None, Some("101"), false)]
+    fn test_repeat_acceptance_trigger(
+        #[case] oid: &str,
+        #[case] trigger: &str,
+        #[case] size: &str,
+        #[case] pending: Option<&str>,
+        #[case] fill_oid: Option<&str>,
+        #[case] corrected: bool,
+        #[values(false, true)] query_won_race: bool,
+    ) {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-STOP-REPLAY");
+        let bound = VenueOrderId::new("101");
+        let mut context = make_context(cid);
+        context.identity.order_type = OrderType::StopMarket;
+        context.trigger_price = Some(Price::from("56730.0"));
+        context.quantity = Quantity::from("0.0003");
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, bound);
+        if let Some(target) = pending {
+            state.mark_pending_modify(cid, bound, Quantity::from(target));
+        }
+
+        if let Some(oid) = fill_oid {
+            let fill = fill_report(cid, oid, "T-STOP", "0.0002");
+            dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            ));
+        }
+
+        if query_won_race {
+            // A buffered fill on the replacement has advanced only the cumulative total.
+            let filled = state.previous_filled_qty(&cid).unwrap_or(Quantity::zero(5));
+            state.record_filled_qty(cid, filled + Quantity::from("0.00001"));
+        }
+
+        let mut report = canceled_report(cid, oid);
+        report.order_status = OrderStatus::Accepted;
+        report.order_type = OrderType::StopMarket;
+        report.quantity = Quantity::from(size);
+        report.trigger_price = Some(Price::from(trigger));
+        report.ts_last = UnixNanos::from(123_u64);
+        let ts_init = UnixNanos::from(456_u64);
+
+        for _ in 0..2 {
+            if query_won_race {
+                // The query bound the leg after the stream read the old venue order ID.
+                assert!(!promote_cancel_replace(
+                    cid,
+                    &context,
+                    &state,
+                    &emitter,
+                    report.venue_order_id,
+                    report.account_id,
+                    Price::from("56740.0"),
+                    context.quantity,
+                    Some(&report),
+                    report.ts_last,
+                    ts_init,
+                ));
+            } else {
+                dispatch_order_event(&report, &state, &emitter, ts_init);
+            }
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let tracked = state.lookup_context(&cid).unwrap();
+
+        assert_eq!(state.cached_venue_order_id(&cid), Some(bound));
+        assert_eq!(
+            state.pending_modify_target_qty(&cid),
+            pending.map(Quantity::from)
+        );
+        assert_eq!(tracked.quantity, context.quantity);
+
+        if corrected {
+            let [ExecutionEvent::Order(OrderEventAny::Updated(update))] = events.as_slice() else {
+                panic!("expected one trigger correction: {events:?}");
+            };
+
+            assert_eq!(update.client_order_id, cid);
+            assert_eq!(update.venue_order_id, Some(bound));
+            assert_eq!(update.account_id, Some(report.account_id));
+            assert_eq!(update.trader_id, emitter.trader_id());
+            assert_eq!(update.strategy_id, context.identity.strategy_id);
+            assert_eq!(update.instrument_id, report.instrument_id);
+            assert_eq!(update.quantity, context.quantity);
+            assert_eq!(update.price, None);
+            assert_eq!(update.protection_price, None);
+            assert_eq!(update.trigger_price, report.trigger_price);
+            assert_eq!(update.causation_id, Some(report.report_id));
+            assert_eq!(update.ts_event, report.ts_last);
+            assert_eq!(update.ts_init, ts_init);
+            assert!(update.reconciliation);
+            assert!(!update.is_quote_quantity);
+            assert_eq!(tracked.trigger_price, report.trigger_price);
+        } else {
+            assert!(events.is_empty());
+            assert_eq!(tracked.trigger_price, context.trigger_price);
+        }
     }
 
     #[rstest]

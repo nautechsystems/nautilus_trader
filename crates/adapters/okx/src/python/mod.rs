@@ -151,7 +151,6 @@ pub fn okx(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(urls::get_okx_ws_url_business, m)?)?;
 
     let registry = get_global_pyo3_registry();
-
     if let Err(e) = registry.register_factory_extractor(OKX.to_string(), extract_okx_data_factory) {
         return Err(to_pyruntime_err(format!(
             "Failed to register OKX data factory extractor: {e}"

@@ -2565,6 +2565,7 @@ impl FeeModel for FailingFeeModel {
         _fill_quantity: Quantity,
         _fill_px: Price,
         instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         let calls = self.calls.get();
         self.calls.set(calls + 1);

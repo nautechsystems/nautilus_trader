@@ -15,11 +15,15 @@
 
 //! Parsing functions for converting Coinbase API responses to Nautilus domain types.
 
-use std::str::FromStr;
+use std::{ops::RangeInclusive, str::FromStr};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{
+    DurationNanos, UUID4, UnixNanos,
+    correctness::{CorrectnessError, check_valid_string_utf8},
+    datetime::NANOSECONDS_IN_SECOND,
+};
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, OrderBookDelta, OrderBookDeltas, TradeTick},
     enums::{
@@ -33,6 +37,8 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::{
     common::{
@@ -41,14 +47,14 @@ use crate::{
             ORDER_CONFIG_LIMIT_PRICE, ORDER_CONFIG_POST_ONLY, ORDER_CONFIG_STOP_PRICE,
         },
         enums::{
-            CoinbaseContractExpiryType, CoinbaseFcmPositionSide, CoinbaseLiquidityIndicator,
-            CoinbaseOrderSide, CoinbaseOrderStatus, CoinbaseOrderType, CoinbaseProductType,
-            CoinbaseTimeInForce,
+            CoinbaseContractExpiryType, CoinbaseFcmPositionSide, CoinbaseFuturesAssetType,
+            CoinbaseLiquidityIndicator, CoinbaseOrderSide, CoinbaseOrderStatus, CoinbaseOrderType,
+            CoinbaseProductType, CoinbaseTimeInForce,
         },
     },
     http::models::{
-        Account, BookLevel, Candle, CfmBalanceSummary, CfmPosition, Fill, Order, PriceBook,
-        Product, Trade,
+        Account, BookLevel, Candle, CandlesResponse, CfmBalanceSummary, CfmPosition, Fill,
+        FutureProductDetails, Order, PriceBook, Product, Trade,
     },
     websocket::messages::WsFcmBalanceSummary,
 };
@@ -64,11 +70,19 @@ pub fn parse_rfc3339_timestamp(timestamp: &str) -> anyhow::Result<UnixNanos> {
 }
 
 /// Parses a Unix epoch seconds string to `UnixNanos`.
+///
+/// # Errors
+///
+/// Returns an error if the input is not an unsigned integer or its nanosecond value exceeds the
+/// `UnixNanos` range.
 pub fn parse_epoch_secs_timestamp(epoch_secs: &str) -> anyhow::Result<UnixNanos> {
     let secs: u64 = epoch_secs
         .parse()
         .context(format!("Failed to parse epoch seconds '{epoch_secs}'"))?;
-    Ok(UnixNanos::from(secs * 1_000_000_000))
+    let nanos = secs
+        .checked_mul(NANOSECONDS_IN_SECOND)
+        .with_context(|| format!("epoch seconds out of range: '{epoch_secs}'"))?;
+    Ok(UnixNanos::from(nanos))
 }
 
 /// Parses a price string with the given precision.
@@ -127,44 +141,55 @@ fn parse_optional_quantity(value: &str) -> Option<Quantity> {
 
 /// Derives the base currency from the product, falling back to the first word
 /// in `display_name` when `base_currency_id` is empty (Coinbase futures).
-fn derive_base_currency(product: &Product) -> Currency {
-    if product.base_currency_id.is_empty() {
-        let base_str = product
+fn derive_base_currency(product: &Product) -> anyhow::Result<Currency> {
+    let code = if product.base_currency_id.is_empty() {
+        product
             .display_name
             .split_whitespace()
             .next()
-            .unwrap_or("UNKNOWN");
-        Currency::get_or_create_crypto(base_str)
+            .unwrap_or("UNKNOWN")
     } else {
-        Currency::get_or_create_crypto(product.base_currency_id)
-    }
+        product.base_currency_id.as_str()
+    };
+
+    parse_currency(code)
+}
+
+fn parse_currency(code: &str) -> anyhow::Result<Currency> {
+    check_valid_string_utf8(code, "currency code")?;
+    Ok(Currency::get_or_create_crypto(code))
 }
 
 /// Extracts the contract size as a multiplier from future product details.
-fn contract_size_multiplier(product: &Product) -> Option<Quantity> {
-    product.future_product_details.as_ref().and_then(|d| {
-        if d.contract_size.is_empty() || d.contract_size == "0" {
-            None
-        } else {
-            Some(Quantity::from(d.contract_size.as_str()))
-        }
-    })
+fn contract_size_multiplier(product: &Product) -> anyhow::Result<Option<Quantity>> {
+    let Some(details) = &product.future_product_details else {
+        return Ok(None);
+    };
+
+    let size = details.contract_size.as_str();
+    if size.is_empty() || size == "0" {
+        return Ok(None);
+    }
+
+    let multiplier = Quantity::from_str(size)
+        .map_err(|e| anyhow::anyhow!("Invalid contract size '{size}': {e}"))?;
+    Ok(Some(multiplier))
 }
 
 /// Parses a Coinbase spot product into a `CurrencyPair`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if a product field fails to convert or the resulting pair fails validation.
 pub fn parse_spot_instrument(
     product: &Product,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument_id = InstrumentId::new(Symbol::new(product.product_id), *COINBASE_VENUE);
-    let raw_symbol = Symbol::new(product.product_id);
+    let raw_symbol = Symbol::new_checked(product.product_id)?;
+    let instrument_id = InstrumentId::new(raw_symbol, *COINBASE_VENUE);
 
-    let base_currency = Currency::get_or_create_crypto(product.base_currency_id);
-    let quote_currency = Currency::get_or_create_crypto(product.quote_currency_id);
+    let base_currency = parse_currency(product.base_currency_id.as_str())?;
+    let quote_currency = parse_currency(product.quote_currency_id.as_str())?;
 
     let price_precision = precision_from_increment(&product.price_increment);
     let size_precision = precision_from_increment(&product.base_increment);
@@ -189,26 +214,30 @@ pub fn parse_spot_instrument(
         // maker_fee (loaded separately via transaction_summary)
         .ts_event(ts_init)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CurrencyPair(instrument))
 }
 
 /// Parses a Coinbase perpetual futures product into a `CryptoPerpetual`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if:
+/// - `non_crypto` is true or a supplied `futures_asset_type` differs from `Crypto`.
+/// - A product field fails to convert, such as `price_increment`, `base_increment`, or `contract_size`.
+/// - The perpetual fails validation, for example because an increment is zero.
 pub fn parse_perpetual_instrument(
     product: &Product,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument_id = InstrumentId::new(Symbol::new(product.product_id), *COINBASE_VENUE);
-    let raw_symbol = Symbol::new(product.product_id);
+    validate_futures_asset(product)?;
 
-    let base_currency = derive_base_currency(product);
-    let quote_currency = Currency::get_or_create_crypto(product.quote_currency_id);
+    let raw_symbol = Symbol::new_checked(product.product_id)?;
+    let instrument_id = InstrumentId::new(raw_symbol, *COINBASE_VENUE);
+
+    let base_currency = derive_base_currency(product)?;
+    let quote_currency = parse_currency(product.quote_currency_id.as_str())?;
     let settlement_currency = quote_currency;
 
     let price_precision = precision_from_increment(&product.price_increment);
@@ -220,7 +249,7 @@ pub fn parse_perpetual_instrument(
     let min_quantity = parse_optional_quantity(&product.base_min_size);
     let max_quantity = parse_optional_quantity(&product.base_max_size);
 
-    let multiplier = contract_size_multiplier(product);
+    let multiplier = contract_size_multiplier(product)?;
 
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -238,26 +267,32 @@ pub fn parse_perpetual_instrument(
         .maybe_min_quantity(min_quantity)
         .ts_event(ts_init)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CryptoPerpetual(instrument))
 }
 
 /// Parses a Coinbase dated future into a `CryptoFuture`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the constructed instrument fails validation.
+/// Returns an error if:
+/// - `non_crypto` is true or a supplied `futures_asset_type` differs from `Crypto`.
+/// - A product field fails to convert, such as `price_increment`, `base_increment`, or `contract_size`.
+/// - The future fails validation, for example because an increment is zero.
+/// - `contract_expiry` is missing or empty, fails to parse as RFC 3339, or falls outside the
+///   `UnixNanos` range.
 pub fn parse_future_instrument(
     product: &Product,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument_id = InstrumentId::new(Symbol::new(product.product_id), *COINBASE_VENUE);
-    let raw_symbol = Symbol::new(product.product_id);
+    validate_futures_asset(product)?;
 
-    let underlying = derive_base_currency(product);
-    let quote_currency = Currency::get_or_create_crypto(product.quote_currency_id);
+    let raw_symbol = Symbol::new_checked(product.product_id)?;
+    let instrument_id = InstrumentId::new(raw_symbol, *COINBASE_VENUE);
+
+    let underlying = derive_base_currency(product)?;
+    let quote_currency = parse_currency(product.quote_currency_id.as_str())?;
     let settlement_currency = quote_currency;
 
     let price_precision = precision_from_increment(&product.price_increment);
@@ -285,7 +320,7 @@ pub fn parse_future_instrument(
         product.product_id
     ))?;
 
-    let multiplier = contract_size_multiplier(product);
+    let multiplier = contract_size_multiplier(product)?;
 
     let instrument = CryptoFuture::builder()
         .instrument_id(instrument_id)
@@ -305,8 +340,7 @@ pub fn parse_future_instrument(
         .maybe_min_quantity(min_quantity)
         .ts_event(ts_init)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CryptoFuture(instrument))
 }
@@ -326,6 +360,26 @@ pub fn parse_instrument(product: &Product, ts_init: UnixNanos) -> anyhow::Result
             anyhow::bail!("Unknown product type for '{}'", product.product_id)
         }
     }
+}
+
+fn validate_futures_asset(product: &Product) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        product
+            .future_product_details
+            .as_ref()
+            .is_none_or(is_supported_futures_asset),
+        "Unsupported futures asset for '{}'",
+        product.product_id
+    );
+    Ok(())
+}
+
+pub(crate) fn is_supported_futures_asset(details: &FutureProductDetails) -> bool {
+    !details.non_crypto
+        && matches!(
+            details.futures_asset_type,
+            Some(CoinbaseFuturesAssetType::Crypto) | None
+        )
 }
 
 /// Determines whether a futures product is a perpetual contract.
@@ -352,6 +406,10 @@ pub(crate) fn is_perpetual_product(product: &Product) -> bool {
 }
 
 /// Parses a Coinbase trade into a `TradeTick`.
+///
+/// # Errors
+///
+/// Returns an error if the price, size, trade ID, or timestamp is invalid.
 pub fn parse_trade_tick(
     trade: &Trade,
     instrument_id: InstrumentId,
@@ -359,11 +417,29 @@ pub fn parse_trade_tick(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
+    let ts_event = parse_rfc3339_timestamp(&trade.time)?;
+    parse_trade_tick_at(
+        trade,
+        instrument_id,
+        price_precision,
+        size_precision,
+        ts_event,
+        ts_init,
+    )
+}
+
+pub(crate) fn parse_trade_tick_at(
+    trade: &Trade,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    size_precision: u8,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) -> anyhow::Result<TradeTick> {
     let price = parse_price(&trade.price, price_precision)?;
     let size = parse_quantity(&trade.size, size_precision)?;
     let aggressor_side = coinbase_side_to_aggressor(&trade.side);
-    let trade_id = TradeId::new(&trade.trade_id);
-    let ts_event = parse_rfc3339_timestamp(&trade.time)?;
+    let trade_id = TradeId::new_checked(&trade.trade_id)?;
 
     TradeTick::new_checked(
         instrument_id,
@@ -384,16 +460,110 @@ pub fn parse_bar(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Bar> {
+    // Coinbase candle "start" is epoch seconds for the candle open time
+    let ts_event = parse_epoch_secs_timestamp(&candle.start)?;
+    parse_bar_at(
+        candle,
+        bar_type,
+        price_precision,
+        size_precision,
+        ts_event,
+        ts_init,
+    )
+}
+
+fn parse_bar_at(
+    candle: &Candle,
+    bar_type: BarType,
+    price_precision: u8,
+    size_precision: u8,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Bar> {
     let open = parse_price(&candle.open, price_precision)?;
     let high = parse_price(&candle.high, price_precision)?;
     let low = parse_price(&candle.low, price_precision)?;
     let close = parse_price(&candle.close, price_precision)?;
     let volume = parse_quantity(&candle.volume, size_precision)?;
 
-    // Coinbase candle "start" is epoch seconds for the candle open time
-    let ts_event = parse_epoch_secs_timestamp(&candle.start)?;
-
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
+}
+
+pub(crate) fn parse_bars_response(
+    response: Value,
+    bar_type: BarType,
+    price_precision: u8,
+    size_precision: u8,
+    limit: Option<usize>,
+    interval: DurationNanos,
+    bounds: RangeInclusive<UnixNanos>,
+) -> anyhow::Result<(Vec<Bar>, Option<anyhow::Error>)> {
+    let mut newest_failure = None;
+
+    let rows = parse_response_rows::<CandlesResponse, _>(response, "candles", |index, row| {
+        let start = row
+            .get("start")
+            .and_then(Value::as_str)
+            .with_context(|| format!("missing or invalid candles[{index}].start"))?;
+        let ts_event = parse_epoch_secs_timestamp(start)?;
+
+        let Some(ts_init) = ts_event
+            .checked_add(interval)
+            .filter(|ts_init| bounds.contains(ts_init))
+        else {
+            return Ok(None);
+        };
+
+        let parsed = serde_json::from_value::<Candle>(row)
+            .with_context(|| format!("failed to decode candles[{index}]"))
+            .and_then(|candle| {
+                parse_bar_at(
+                    &candle,
+                    bar_type,
+                    price_precision,
+                    size_precision,
+                    ts_event,
+                    ts_init,
+                )
+                .with_context(|| format!("failed to convert candle starting at '{}'", candle.start))
+            });
+
+        match parsed {
+            Ok(bar) => Ok(Some(bar)),
+            Err(e) => {
+                if newest_failure
+                    .as_ref()
+                    .is_none_or(|(time, _)| ts_init > *time)
+                {
+                    newest_failure = Some((ts_init, e));
+                }
+
+                Ok(None)
+            }
+        }
+    })
+    .context("failed to decode candles response")?;
+
+    let (mut bars, error) = collect_response_rows(rows);
+    bars.sort_by_key(|bar| bar.ts_init);
+    if let Some(limit) = limit
+        && bars.len() > limit
+    {
+        bars.drain(..bars.len() - limit);
+    }
+
+    let error = error.or_else(|| {
+        let (time, e) = newest_failure?;
+
+        // A full result excludes failures strictly older than its first retained bar
+        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_init) {
+            return None;
+        }
+
+        Some(e)
+    });
+
+    Ok((bars, error))
 }
 
 /// Parses a Coinbase order book snapshot into `OrderBookDeltas`.
@@ -682,6 +852,10 @@ pub fn parse_order_status_report(
     Ok(report)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to build commission Money")]
+pub(crate) struct CoinbaseFillCommissionError(#[source] CorrectnessError);
+
 /// Parses a Coinbase [`Fill`] into a [`FillReport`].
 ///
 /// Commission currency defaults to the instrument's quote currency, as reported for spot products.
@@ -720,7 +894,7 @@ pub fn parse_fill_report(
 
     let commission_currency = instrument.quote_currency();
     let commission = Money::from_decimal(fill.commission, commission_currency)
-        .context("failed to build commission Money")?;
+        .map_err(CoinbaseFillCommissionError)?;
 
     let liquidity_side = parse_liquidity_side(&fill.liquidity_indicator);
     let ts_event = parse_rfc3339_timestamp(&fill.trade_time)?;
@@ -745,16 +919,19 @@ pub fn parse_fill_report(
 
 /// Parses a list of Coinbase [`Account`] entries into a Nautilus [`AccountState`].
 ///
-/// Builds one [`AccountBalance`] per currency where
-/// `total = available_balance + hold`, `free = available_balance`, and
-/// `locked = hold`. Accounts with invalid balances are skipped with a debug
-/// log. Always emits at least one balance so the resulting
-/// [`AccountState`] is valid.
+/// Sums available balances and holds by currency. Builds one [`AccountBalance`]
+/// per currency from the combined total and the summed hold using
+/// [`AccountBalance::from_total_and_locked`]. A missing hold counts as zero.
+///
+/// Logs a debug message and skips wallets with a blank currency code or amounts
+/// that cannot be represented as [`Money`]. An empty wallet list produces one
+/// zero USD balance.
 ///
 /// # Errors
 ///
-/// Returns an error if building a balance fails after all accounts have been exhausted (i.e. every
-/// entry was malformed).
+/// Returns an error if:
+/// - A non-empty wallet list contains no usable wallets.
+/// - An aggregated balance cannot be built.
 pub fn parse_account_state(
     accounts: &[Account],
     account_id: AccountId,
@@ -790,10 +967,12 @@ pub fn parse_account_state(
         };
 
         let locked = match account.hold.as_ref() {
-            Some(hold) => {
-                parse_money_field(hold.value, "hold", currency).unwrap_or(Money::zero(currency))
-            }
-            None => Money::zero(currency),
+            Some(hold) => parse_money_field(hold.value, "hold", currency),
+            None => Some(Money::zero(currency)),
+        };
+
+        let Some(locked) = locked else {
+            continue;
         };
 
         aggregated
@@ -815,6 +994,10 @@ pub fn parse_account_state(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     if balances.is_empty() {
+        anyhow::ensure!(
+            accounts.is_empty(),
+            "Coinbase Cash wallet response contains no usable balances"
+        );
         let fallback_currency = Currency::USD();
         let zero = Money::zero(fallback_currency);
         balances.push(AccountBalance::new(zero, zero, zero));
@@ -1171,6 +1354,60 @@ fn end_time_from_configuration(order: &Order) -> Option<UnixNanos> {
     None
 }
 
+pub(crate) fn decode_response_rows<Envelope: DeserializeOwned, Row: DeserializeOwned>(
+    response: Value,
+    field: &'static str,
+) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Row>>> {
+    parse_response_rows::<Envelope, Row>(response, field, move |index, row| {
+        let row = serde_json::from_value(row)
+            .with_context(|| format!("failed to decode {field}[{index}]"))?;
+        Ok(Some(row))
+    })
+}
+
+pub(crate) fn parse_response_rows<Envelope: DeserializeOwned, Row>(
+    mut response: Value,
+    field: &'static str,
+    mut parse: impl FnMut(usize, Value) -> anyhow::Result<Option<Row>>,
+) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Row>>> {
+    let rows = response
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .with_context(|| format!("missing or invalid {field} array"))?;
+    let rows = std::mem::take(rows);
+    // Validate envelope fields independently of any malformed rows
+    let envelope_error = serde_json::from_value::<Envelope>(response)
+        .with_context(|| format!("failed to decode {field} response metadata"))
+        .err()
+        .map(Err);
+
+    let rows = rows
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(index, row)| parse(index, row).transpose());
+
+    Ok(envelope_error.into_iter().chain(rows))
+}
+
+pub(crate) fn collect_response_rows<T>(
+    rows: impl Iterator<Item = anyhow::Result<T>>,
+) -> (Vec<T>, Option<anyhow::Error>) {
+    let (lower, upper) = rows.size_hint();
+    let mut parsed = Vec::with_capacity(upper.unwrap_or(lower));
+    let mut error = None;
+
+    for row in rows {
+        match row {
+            Ok(row) => parsed.push(row),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+
+    (parsed, error)
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
@@ -1180,6 +1417,7 @@ mod tests {
         instruments::Instrument,
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use ustr::Ustr;
 
     use super::*;
@@ -1388,6 +1626,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case::perpetual(0, "BIP-20DEC30-CDE", parse_perpetual_instrument)]
+    #[case::dated(1, "BIT-24APR26-CDE", parse_future_instrument)]
+    fn test_parse_futures_instrument_rejects_unknown_asset(
+        #[case] index: usize,
+        #[case] product_id: &str,
+        #[case] parse: fn(&Product, UnixNanos) -> anyhow::Result<InstrumentAny>,
+    ) {
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut response: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+        let mut product = response["products"][index].take();
+        product["future_product_details"]["futures_asset_type"] =
+            serde_json::json!("FUTURES_ASSET_TYPE_INDICES");
+        let product = serde_json::from_value(product).unwrap();
+
+        let error = parse(&product, UnixNanos::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Unsupported futures asset for '{product_id}'")
+        );
+    }
+
+    #[rstest]
     fn test_parse_perpetual_instrument_derives_base_from_display_name() {
         let json = load_test_fixture("http_products_future.json");
         let response: crate::http::models::ProductsResponse = serde_json::from_str(&json).unwrap();
@@ -1455,6 +1716,26 @@ mod tests {
         assert_eq!(future.multiplier, Quantity::from("0.01"));
         assert_eq!(future.base_currency().unwrap().code, "BTC");
         assert_eq!(future.quote_currency().code, "USD");
+    }
+
+    #[rstest]
+    #[case::perpetual(0)]
+    #[case::dated(1)]
+    fn test_parse_instrument_rejects_invalid_contract_size(#[case] index: usize) {
+        let fixture = load_test_fixture("http_products_future.json");
+        let response: Value = serde_json::from_str(&fixture).unwrap();
+        let mut product: Product =
+            serde_json::from_value(response["products"][index].clone()).unwrap();
+        let details = product.future_product_details.as_mut().unwrap();
+        details.contract_size = "invalid".to_string();
+
+        let reason = parse_instrument(&product, UnixNanos::default()).unwrap_err();
+
+        assert!(
+            reason
+                .to_string()
+                .contains("Invalid contract size 'invalid'")
+        );
     }
 
     #[rstest]
@@ -1822,6 +2103,8 @@ mod tests {
         assert_eq!(state.balances.len(), 1);
         let balance = &state.balances[0];
         assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert_eq!(balance.total.as_decimal(), Decimal::ZERO);
     }
 
@@ -2088,6 +2371,7 @@ mod tests {
         )
         .unwrap_err();
 
+        assert!(err.is::<CoinbaseFillCommissionError>());
         let chain = format!("{err:#}");
         assert!(
             chain.contains("failed to build commission Money"),
@@ -2110,7 +2394,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_account_state_skips_entry_with_out_of_range_money() {
+    #[case::available(dec!(9999999999999999999999999999), dec!(3.25))]
+    #[case::hold(dec!(25.75), dec!(9999999999999999999999999999))]
+    fn test_parse_account_state_skips_entry_with_out_of_range_money(
+        #[case] available: Decimal,
+        #[case] hold: Decimal,
+    ) {
         let valid = Account {
             uuid: "uuid-valid".to_string(),
             name: "USD Wallet".to_string(),
@@ -2126,29 +2415,25 @@ mod tests {
             deleted_at: None,
             account_type: crate::common::enums::CoinbaseAccountType::Fiat,
             ready: true,
-            hold: Some(Balance {
-                value: Decimal::from_str("50.00").unwrap(),
-                currency: Ustr::from("USD"),
-            }),
+            hold: None,
             retail_portfolio_id: String::new(),
         };
 
-        let over_precision = Account {
+        let out_of_range = Account {
             available_balance: Balance {
-                value: Decimal::from_str("9999999999999999999999999999").unwrap(),
-                currency: Ustr::from("USD"),
+                value: available,
+                currency: valid.currency,
             },
             hold: Some(Balance {
-                value: Decimal::ZERO,
-                currency: Ustr::from("USD"),
+                value: hold,
+                currency: valid.currency,
             }),
-            currency: Ustr::from("USD"),
-            uuid: "uuid-over-precision".to_string(),
+            uuid: "uuid-out-of-range".to_string(),
             ..valid.clone()
         };
 
         let state = parse_account_state(
-            &[over_precision, valid],
+            &[out_of_range, valid],
             AccountId::new("COINBASE-001"),
             true,
             UnixNanos::from(1),
@@ -2156,13 +2441,12 @@ mod tests {
         )
         .unwrap();
 
-        // Out-of-range entry was skipped; only the valid USD row survives.
         assert_eq!(state.balances.len(), 1);
-        assert_eq!(state.balances[0].currency.code, "USD");
-        assert_eq!(
-            state.balances[0].free.as_decimal(),
-            Decimal::from_str("1000.00").unwrap()
-        );
+        let balance = &state.balances[0];
+        assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), dec!(1000.00));
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.total.as_decimal(), dec!(1000.00));
     }
 
     #[rstest]

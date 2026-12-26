@@ -54,7 +54,7 @@ use crate::{
     },
     config::{AperiodicDataClientConfig, resolve_api_key},
     http::{client::BinanceMetadataClient, parse::parse_definition},
-    loaders::{AperiodicDataLoader, HistoryRange},
+    loaders::{AperiodicDataLoader, HistoryRange, REQUEST_TIMEOUT},
     websocket::{StreamOptions, StreamSession},
 };
 
@@ -70,7 +70,7 @@ pub struct AperiodicDataClient {
     requests: TaskGroup,
     stream: StreamSession,
     request_state: Arc<Mutex<RequestState>>,
-    connected: bool,
+    session_established: bool,
 }
 
 impl AperiodicDataClient {
@@ -102,7 +102,7 @@ impl AperiodicDataClient {
             requests: TaskGroup::new(),
             stream,
             request_state: Arc::default(),
-            connected: false,
+            session_established: false,
         })
     }
 }
@@ -126,7 +126,7 @@ impl DataClient for AperiodicDataClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.connected = false;
+        self.session_established = false;
         self.stream.stop();
         let mut state = self.request_state.lock();
         self.requests.abort();
@@ -152,15 +152,15 @@ impl DataClient for AperiodicDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.session_established
     }
 
     fn is_disconnected(&self) -> bool {
-        !self.connected
+        !self.session_established
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.connected {
+        if self.session_established {
             return Ok(());
         }
 
@@ -181,7 +181,7 @@ impl DataClient for AperiodicDataClient {
         }
 
         self.stream.start(self.sender.clone()).await?;
-        self.connected = true;
+        self.session_established = true;
         Ok(())
     }
 
@@ -234,7 +234,7 @@ impl DataClient for AperiodicDataClient {
             request.request_id,
             async move {
                 loader
-                    .request_series_range(&series, range, request.limit)
+                    .request_series_range(&series, range, request.limit, REQUEST_TIMEOUT)
                     .await
             },
             move |rows, _, _| {
@@ -310,7 +310,7 @@ impl Debug for AperiodicDataClient {
         f.debug_struct(stringify!(AperiodicDataClient))
             .field("client_id", &self.client_id)
             .field("config", &self.config)
-            .field("connected", &self.connected)
+            .field("session_established", &self.session_established)
             .finish_non_exhaustive()
     }
 }
@@ -427,7 +427,7 @@ impl AperiodicDataClient {
         + Send
         + 'static,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.connected, "Aperiodic client is disconnected");
+        anyhow::ensure!(self.session_established, "Aperiodic client is disconnected");
 
         let sender = self.sender.clone();
         let cancel = self.requests.cancellation_token();

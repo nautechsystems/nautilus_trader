@@ -16,7 +16,7 @@
 //! Integration tests for Bybit HTTP client using a mock server.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc,
@@ -25,10 +25,11 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use axum::{
     Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -44,6 +45,7 @@ use nautilus_bybit::{
             BybitWithdrawStatus, BybitWithdrawType,
         },
         parse::parse_linear_instrument,
+        status::diff_and_emit_statuses,
         urls::bybit_http_base_url,
     },
     http::{
@@ -58,10 +60,12 @@ use nautilus_bybit::{
         },
     },
 };
-use nautilus_common::{cache::InstrumentLookupError, testing::wait_until_async};
+use nautilus_common::{
+    cache::InstrumentLookupError, messages::DataEvent, testing::wait_until_async,
+};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data, InstrumentStatus},
     enums::{
         AvgPxReconciliation, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TriggerType,
@@ -453,7 +457,7 @@ struct TestServerState {
     // (endpoint, settle_coin)
     settle_coin_queries: SettleCoinQueries,
     realtime_requests: Arc<tokio::sync::Mutex<usize>>,
-    history_requests: Arc<tokio::sync::Mutex<usize>>,
+    history_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     position_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     order_submissions: Arc<tokio::sync::Mutex<Vec<CapturedOrder>>>,
     batch_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -472,7 +476,7 @@ impl Default for TestServerState {
             wallet_balance_requests: Arc::new(tokio::sync::Mutex::new(0)),
             settle_coin_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             realtime_requests: Arc::new(tokio::sync::Mutex::new(0)),
-            history_requests: Arc::new(tokio::sync::Mutex::new(0)),
+            history_queries: Arc::default(),
             position_queries: Arc::default(),
             order_submissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             batch_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -1304,7 +1308,7 @@ async fn handle_get_orders_realtime(
 
 #[allow(dead_code)]
 async fn handle_get_orders_history_reconciliation(
-    query: Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
     State(state): State<TestServerState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -1367,11 +1371,6 @@ async fn handle_get_orders_history_reconciliation(
         queries.push(("history".to_string(), settle_coin.clone()));
     }
 
-    {
-        let mut count = state.history_requests.lock().await;
-        *count += 1;
-    }
-
     let mut orders = load_test_data("http_get_orders_history_with_duplicate.json");
 
     // Make order IDs unique per settle coin for regression testing
@@ -1402,6 +1401,7 @@ async fn handle_get_orders_history_reconciliation(
         array.truncate(limit);
     }
 
+    state.history_queries.lock().await.push(query);
     Json(orders).into_response()
 }
 
@@ -1454,47 +1454,188 @@ async fn start_test_server()
 #[case::orderbook_snapshot(RequiredInstrumentCachePath::OrderbookSnapshot)]
 #[case::bars(RequiredInstrumentCachePath::Bars)]
 #[tokio::test]
-async fn test_public_market_data_request_missing_cached_instrument_returns_lookup_error(
+async fn test_public_market_data_request_requires_exact_cached_instrument(
     #[case] path: RequiredInstrumentCachePath,
+    #[values("missing", "foreign_cache", "foreign_request", "wrong_product")] request_case: &str,
 ) {
-    let client = BybitHttpClient::new(
-        Some("http://127.0.0.1:9".to_string()),
-        1,
-        0,
-        1,
-        1,
-        5_000,
-        None,
-    )
-    .unwrap();
-    let instrument_id = InstrumentId::new(Symbol::from("BTCUSDT-LINEAR"), *BYBIT_VENUE);
+    let (addr, _state) = start_test_server().await.unwrap();
+    let client =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let bybit_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let foreign_id = InstrumentId::from("BTCUSDT-LINEAR.OTHER");
+
+    if request_case != "missing" {
+        let mut instruments = client
+            .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+            .await
+            .unwrap();
+
+        let InstrumentAny::CryptoPerpetual(instrument) = &mut instruments[0] else {
+            panic!("expected a perpetual fixture");
+        };
+
+        assert_eq!(instrument.id(), bybit_id);
+
+        if request_case != "wrong_product" {
+            instrument.id = foreign_id;
+        }
+
+        client.cache_instruments(&instruments);
+    }
+
+    let instrument_id = if request_case == "foreign_request" {
+        foreign_id
+    } else {
+        bybit_id
+    };
+
+    let product = if request_case == "wrong_product" {
+        BybitProductType::Spot
+    } else {
+        BybitProductType::Linear
+    };
 
     let result = match path {
         RequiredInstrumentCachePath::Trades => client
-            .request_trades(BybitProductType::Linear, instrument_id, None)
+            .request_trades(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::FundingRates => client
-            .request_funding_rates(BybitProductType::Linear, instrument_id, None, None, None)
+            .request_funding_rates(product, instrument_id, None, None, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::OrderbookSnapshot => client
-            .request_orderbook_snapshot(BybitProductType::Linear, instrument_id, None)
+            .request_orderbook_snapshot(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::Bars => {
-            let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+            let bar_type =
+                BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
             client
-                .request_bars(BybitProductType::Linear, bar_type, None, None, None, true)
+                .request_bars(product, bar_type, None, None, Some(1), true)
                 .await
                 .map(|_| ())
         }
     };
 
-    assert_eq!(
-        result.unwrap_err().to_string(),
+    let expected = if request_case == "wrong_product" {
+        "Bybit instrument BTCUSDT-LINEAR.BYBIT does not match requested category 'spot'".to_string()
+    } else {
         InstrumentLookupError::not_found(instrument_id).to_string()
-    );
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+}
+
+#[rstest]
+#[case::spot(
+    BybitProductType::Spot,
+    "spot",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(200), Some(200)),
+        (Some(201), Some(201)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::linear(
+    BybitProductType::Linear,
+    "linear",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "inverse",
+    "BTCUSD",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::option(
+    BybitProductType::Option,
+    "option",
+    "ETH-26JUN26-16000-P",
+    &[(None, None), (Some(25), Some(25)), (Some(26), Some(25))]
+)]
+#[tokio::test]
+async fn test_request_orderbook_snapshot_depth_limits(
+    #[case] product_type: BybitProductType,
+    #[case] category: &'static str,
+    #[case] symbol: &'static str,
+    #[case] limits: &[(Option<u32>, Option<u32>)],
+) {
+    let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let app = Router::new()
+        .route("/v5/market/instruments-info", get(handle_get_instruments))
+        .route(
+            "/v5/market/orderbook",
+            get({
+                let queries = queries.clone();
+                move |method: Method, Query(params): Query<HashMap<String, String>>| {
+                    let queries = queries.clone();
+                    async move {
+                        queries.lock().await.push((method, params));
+                        StatusCode::BAD_REQUEST
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 5, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = client
+        .request_instruments(product_type, Some(symbol.to_string()), None)
+        .await
+        .unwrap();
+    let instrument_id = instruments
+        .iter()
+        .find(|instrument| instrument.raw_symbol().as_str() == symbol)
+        .unwrap()
+        .id();
+
+    let mut expected = Vec::new();
+
+    for &(limit, expected_limit) in limits {
+        let error = client
+            .request_orderbook_snapshot(product_type, instrument_id, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<BybitHttpError>(),
+            Some(BybitHttpError::UnexpectedStatus { status: 400, .. })
+        ));
+
+        let mut params = HashMap::from([
+            ("category".to_string(), category.to_string()),
+            ("symbol".to_string(), symbol.to_string()),
+        ]);
+
+        if let Some(expected_limit) = expected_limit {
+            params.insert("limit".to_string(), expected_limit.to_string());
+        }
+
+        expected.push((Method::GET, params));
+    }
+
+    server.abort();
+    assert_eq!(*queries.lock().await, expected);
 }
 
 #[rstest]
@@ -2098,6 +2239,107 @@ async fn test_instrument_statuses_preserve_market_actions(
     server.abort();
 
     assert_eq!(statuses, [(id, expected)].into_iter().collect());
+}
+
+#[rstest]
+#[case::linear(
+    BybitProductType::Linear,
+    "BTC-29DEC23",
+    "LinearFutures",
+    "BTC-29DEC23-LINEAR.BYBIT"
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "BTCUSDZ23",
+    "InverseFutures",
+    "BTCUSDZ23-INVERSE.BYBIT"
+)]
+#[tokio::test]
+async fn test_pending_open_future_emits_pre_open_then_trading(
+    #[case] product_type: BybitProductType,
+    #[case] symbol: &str,
+    #[case] contract_type: &str,
+    #[case] instrument_id: &str,
+) {
+    let mut response = load_test_data(&format!(
+        "http_get_instruments_{}.json",
+        product_type.as_str(),
+    ));
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let definition = &mut response["result"]["list"][0];
+    definition["symbol"] = json!(symbol);
+    definition["contractType"] = json!(contract_type);
+    definition["deliveryTime"] = json!("1703836800000");
+
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new().route(
+        "/v5/market/instruments-info",
+        get(move || {
+            let mut response = response.clone();
+            let request = requests.fetch_add(1, Ordering::Relaxed);
+            response["result"]["list"][0]["status"] = json!(["PendingOpen", "Trading"][request]);
+            async move { Json(response) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 60, 0, 1000, 10_000, 5_000, None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = tx.into();
+    let mut cached_statuses = AHashMap::new();
+    let id = InstrumentId::from(instrument_id);
+    let ts_event = UnixNanos::from(1);
+    let ts_init = UnixNanos::from(2);
+
+    for (action, is_trading) in [
+        (MarketStatusAction::PreOpen, false),
+        (MarketStatusAction::Trading, true),
+    ] {
+        let statuses = client
+            .request_instrument_statuses(product_type)
+            .await
+            .unwrap();
+        diff_and_emit_statuses(
+            &statuses,
+            &mut cached_statuses,
+            None,
+            &sender,
+            ts_event,
+            ts_init,
+        );
+
+        let DataEvent::Data(Data::InstrumentStatus(status)) = rx.try_recv().unwrap() else {
+            panic!("Expected instrument status event");
+        };
+
+        let expected = InstrumentStatus::new(
+            id,
+            action,
+            ts_event,
+            ts_init,
+            None,
+            None,
+            Some(is_trading),
+            None,
+            None,
+        );
+
+        assert_eq!(status, expected);
+        assert_eq!(cached_statuses, [(id, action)].into_iter().collect());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    server.abort();
 }
 
 #[rstest]
@@ -3890,8 +4132,18 @@ async fn test_unscoped_spot_position_reports_fail_without_wallet_request() {
 }
 
 #[rstest]
+#[case::retained(None, Some(1), 10, true)]
+#[case::outside_terminal_retention(None, Some(24), 10, false)]
+#[case::zero_limit(None, Some(24), 0, true)]
+#[case::end_without_start(None, None, 10, false)]
+#[case::zero_limit_without_start(Some("ETHUSDT.BYBIT"), None, 0, true)]
 #[tokio::test]
-async fn test_request_order_status_reports_with_time_filtering() {
+async fn test_request_order_status_reports_with_time_filtering(
+    #[case] instrument_id: Option<&str>,
+    #[case] lookback_hours: Option<i64>,
+    #[case] limit: u32,
+    #[case] complete: bool,
+) {
     let (addr, state) = start_reconciliation_test_server().await.unwrap();
     let base_url = format!("http://{addr}");
 
@@ -3918,30 +4170,59 @@ async fn test_request_order_status_reports_with_time_filtering() {
     }
 
     let account_id = AccountId::from("BYBIT-UNIFIED");
-    let start_time = Timestamp::now() - jiff::SignedDuration::from_hours(24 * (7));
     let end_time = Timestamp::now();
+    let start_time = lookback_hours.map(|hours| end_time - jiff::SignedDuration::from_hours(hours));
 
-    let _reports = client
+    let result = client
         .request_order_status_reports(
             account_id,
             BybitProductType::Linear,
-            None,
+            instrument_id.map(InstrumentId::from),
             false, // Query history
-            Some(start_time),
+            start_time,
             Some(end_time),
-            Some(10),
+            Some(limit),
         )
-        .await
-        .unwrap();
+        .await;
 
-    // The history endpoint should have been called with startTime and endTime
     let queries = state.settle_coin_queries.lock().await;
 
-    // Should have called history endpoint for each settle coin (USDT, USDC)
-    assert!(
-        queries.len() >= 2,
-        "Should have called history endpoint at least twice (one per settle coin)"
-    );
+    if limit == 0 {
+        assert_eq!(result.unwrap(), vec![]);
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if start_time.is_none() {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "full order history requests with an end time require a start time"
+        );
+        assert!(queries.is_empty());
+        return;
+    }
+
+    if complete {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "requested order history reaches Bybit's 24-hour terminal-order retention"
+        );
+    }
+
+    let history_queries = state.history_queries.lock().await;
+    let start_ms = start_time.unwrap().as_millisecond().to_string();
+    let end_ms = end_time.as_millisecond().to_string();
+    let mut settle_coins = HashSet::new();
+
+    for query in history_queries.iter() {
+        assert_eq!(query.get("startTime"), Some(&start_ms));
+        assert_eq!(query.get("endTime"), Some(&end_ms));
+        settle_coins.insert(query["settleCoin"].as_str());
+    }
+
+    assert_eq!(settle_coins, HashSet::from(["USDT", "USDC"]));
 }
 
 /// Handler that returns only a partial bar on first page, then closed bars on second page.
@@ -5437,6 +5718,14 @@ async fn user_handle_sub_apikeys(
     Json(load_test_data("http_get_user_sub_apikeys.json")).into_response()
 }
 
+async fn user_handle_query_api(headers: axum::http::HeaderMap) -> Response {
+    if let Some(r) = require_bybit_auth(&headers) {
+        return r;
+    }
+
+    Json(load_test_data("http_get_user_query_api.json")).into_response()
+}
+
 async fn user_handle_update_sub_api(
     State(cap): State<UserApiCapture>,
     headers: axum::http::HeaderMap,
@@ -5461,10 +5750,17 @@ async fn user_handle_update_master_api(
         return r;
     }
 
-    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-        *cap.last_body.lock().await = Some(value);
-    }
-    Json(load_test_data("http_post_user_update_master_api.json")).into_response()
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let response = if value["readOnly"] == 1
+        && value["permissions"]["Compliance"] == json!(["ComplianceAppeal"])
+    {
+        "http_post_user_update_master_api_permission_denied.json"
+    } else {
+        "http_post_user_update_master_api.json"
+    };
+
+    *cap.last_body.lock().await = Some(value);
+    Json(load_test_data(response)).into_response()
 }
 
 fn create_user_api_router(cap: UserApiCapture) -> Router {
@@ -5476,6 +5772,7 @@ fn create_user_api_router(cap: UserApiCapture) -> Router {
             get(user_handle_escrow_sub_members),
         )
         .route("/v5/user/sub-apikeys", get(user_handle_sub_apikeys))
+        .route("/v5/user/query-api", get(user_handle_query_api))
         .route("/v5/user/update-sub-api", post(user_handle_update_sub_api))
         .route("/v5/user/update-api", post(user_handle_update_master_api))
         // Exposed so the readiness probe can reach a known endpoint.
@@ -5678,17 +5975,85 @@ async fn test_update_sub_api_key_serializes_permissions_pascal_case() {
     client.update_sub_api_key(&params).await.unwrap();
 
     let body = cap.last_body.lock().await.clone().expect("body captured");
-    let perms = body
-        .get("permissions")
-        .and_then(Value::as_object)
-        .expect("permissions object");
-    // Permission keys must be serialized in PascalCase and must contain only
-    // the buckets that were explicitly set on the builder.
-    assert!(perms.contains_key("Spot"));
-    assert!(perms.contains_key("Wallet"));
-    assert!(
-        !perms.contains_key("ContractTrade"),
-        "unset permission keys must be skipped: {body}"
+    assert_eq!(
+        body["permissions"],
+        json!({"Spot": ["SpotTrade"], "Wallet": ["AccountTransfer"]}),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_retains_compliance_from_key_info() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdate, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let response = client.get_account_details().await.unwrap();
+    let current = response.result.permissions;
+
+    let permissions = BybitApiKeyPermissionUpdate {
+        wallet: Some(current.wallet),
+        options: Some(vec!["OptionsTrade".to_string()]),
+        compliance: current.compliance,
+        ..Default::default()
+    };
+
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let response = client.update_master_api_key(&params).await.unwrap();
+    let body = cap.last_body.lock().await.clone().unwrap();
+    let updated = response.result.permissions;
+
+    assert!(current.options.is_empty());
+    assert_eq!(
+        body,
+        json!({"permissions": {
+            "Wallet": ["AccountTransfer", "SubMemberTransfer"],
+            "Options": ["OptionsTrade"],
+            "Compliance": ["ComplianceAppeal"],
+        }}),
+    );
+    assert_eq!(updated.options, vec!["OptionsTrade"]);
+    assert_eq!(
+        updated.compliance,
+        Some(vec!["ComplianceAppeal".to_string()])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_update_master_api_key_reports_permission_denied() {
+    use nautilus_bybit::http::query::{
+        BybitApiKeyPermissionUpdateBuilder, BybitUpdateMasterApiParamsBuilder,
+    };
+
+    let (addr, cap) = start_user_api_server().await.unwrap();
+    let client = user_test_client(format!("http://{addr}"));
+    let permissions = BybitApiKeyPermissionUpdateBuilder::default()
+        .compliance(vec!["ComplianceAppeal".to_string()])
+        .build()
+        .unwrap();
+    let params = BybitUpdateMasterApiParamsBuilder::default()
+        .read_only(true)
+        .permissions(permissions)
+        .build()
+        .unwrap();
+
+    let error = client.update_master_api_key(&params).await.unwrap_err();
+    let body = cap.last_body.lock().await.clone().unwrap();
+
+    assert!(matches!(
+        error,
+        BybitHttpError::BybitError { error_code: 10005, message } if message == "Permission denied"
+    ));
+    assert_eq!(
+        body,
+        json!({"readOnly": 1, "permissions": {"Compliance": ["ComplianceAppeal"]}}),
     );
 }
 

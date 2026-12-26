@@ -527,6 +527,22 @@ impl ExecutionClient for LiveExecutionClient {
             .await
     }
 
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "report generation uses a shared client handle during lifecycle-controlled calls"
+    )]
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client
+            .borrow()
+            .generate_startup_mass_status(lookback_mins, instrument_ids)
+            .await
+    }
+
     fn register_external_order(
         &self,
         client_order_id: ClientOrderId,

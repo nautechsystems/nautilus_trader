@@ -13,7 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod data_auto_load;
 mod data_client;
+mod data_resolution;
 mod exec_client;
 mod harness;
 mod http;

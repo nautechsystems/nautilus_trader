@@ -116,6 +116,14 @@ fn build_spread_quotes() -> Vec<QuoteTick> {
 }
 
 fn build_option_spread() -> SpreadQuoteAggregator {
+    build_spread(false)
+}
+
+fn build_net_spread() -> SpreadQuoteAggregator {
+    build_spread(true)
+}
+
+fn build_spread(is_futures_spread: bool) -> SpreadQuoteAggregator {
     let leg1 = InstrumentId::from("AAPL.XNAS");
     let leg2 = InstrumentId::from("MSFT.XNAS");
     let spread_id = InstrumentId::from("AAPL-MSFT.SYNTH");
@@ -127,7 +135,7 @@ fn build_option_spread() -> SpreadQuoteAggregator {
     let mut aggregator = SpreadQuoteAggregator::new(
         spread_id,
         &legs,
-        false,
+        is_futures_spread,
         2,
         0,
         Box::new(|quote| {
@@ -160,13 +168,16 @@ fn bench_bar_update(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("bar_aggregation");
     group.throughput(Throughput::Elements(N_UPDATES));
-
-    for (name, adjusted) in [("tick_update", false), ("tick_spread", true)] {
+    for (name, step, adjusted) in [
+        ("tick_update", 100, false),
+        ("tick_close", 1, false),
+        ("tick_spread", 100, true),
+    ] {
         group.bench_function(name, |b| {
             b.iter_batched_ref(
                 || {
                     let mut aggregator = TickBarAggregator::new(
-                        bar_type(BarAggregation::Tick, 100),
+                        bar_type(BarAggregation::Tick, step),
                         PRICE_PRECISION,
                         SIZE_PRECISION,
                         |bar| {
@@ -406,21 +417,36 @@ fn bench_spread_quote_aggregation(c: &mut Criterion) {
         );
     });
 
+    group.bench_function("net_prices", |b| {
+        b.iter_batched_ref(
+            build_net_spread,
+            |aggregator| {
+                for quote in &quotes {
+                    aggregator.handle_quote_tick(black_box(*quote));
+                }
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
     group.finish();
 }
 
+#[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
 fn bench_spread_tick_rounding(c: &mut Criterion) {
-    let rounder = FixedTickSchemeRounder::new(Price::from("0.05")).unwrap();
+    let rounder = FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap();
     let mut group = c.benchmark_group("spread_tick_rounding");
 
     for (label, bid, ask, expected_bid, expected_ask) in [
-        ("positive", 10.03, 10.07, "10.00", "10.10"),
-        ("negative", -10.07, -10.03, "-10.10", "-10.00"),
+        ("positive", "10.03", "10.07", "10.00", "10.10"),
+        ("negative", "-10.07", "-10.03", "-10.10", "-10.00"),
     ] {
+        let bid = i128::from(Price::from(bid).raw());
+        let ask = i128::from(Price::from(ask).raw());
         let expected_bid = Price::from(expected_bid);
         let expected_ask = Price::from(expected_ask);
         let precision = expected_bid.precision;
-        let (rounded_bid, rounded_ask) = rounder.round_prices(bid, ask, precision);
+        let (rounded_bid, rounded_ask) = rounder.round_prices(bid, ask, precision).unwrap();
         assert_eq!((rounded_bid, rounded_ask), (expected_bid, expected_ask));
         assert_eq!(
             (rounded_bid.precision, rounded_ask.precision),
@@ -428,7 +454,11 @@ fn bench_spread_tick_rounding(c: &mut Criterion) {
         );
 
         group.bench_function(label, |b| {
-            b.iter(|| rounder.round_prices(black_box(bid), black_box(ask), black_box(precision)));
+            b.iter(|| {
+                rounder
+                    .round_prices(black_box(bid), black_box(ask), black_box(precision))
+                    .unwrap()
+            });
         });
     }
 

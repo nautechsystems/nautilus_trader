@@ -77,6 +77,9 @@ pub const LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED: u64 = 21_149;
 /// Venue error code for an invalid (non-contiguous) transaction nonce.
 pub const LIGHTER_ERROR_CODE_INVALID_NONCE: i64 = 21_104;
 
+/// Venue error code for exceeding the WebSocket subscription limit.
+pub const LIGHTER_ERROR_CODE_WS_TOO_MANY_SUBSCRIPTIONS: u64 = 23_001;
+
 /// Venue error code for an idempotent duplicate WebSocket subscription.
 pub const LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED: u64 = 30_003;
 

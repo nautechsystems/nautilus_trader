@@ -1083,8 +1083,11 @@ mod tests {
     };
 
     use databento::dbn::{decode::DecodeRecord, encode::EncodeRecord};
+    use nautilus_core::UnixNanos;
     use nautilus_model::{
-        enums::BookAction,
+        data::BarType,
+        enums::{AggressorSide, BookAction},
+        identifiers::TradeId,
         types::{Price, Quantity},
     };
     use rstest::{fixture, rstest};
@@ -1151,8 +1154,6 @@ mod tests {
         let publishers_filepath = Path::new(env!("CARGO_MANIFEST_DIR")).join("publishers.json");
         DatabentoDataLoader::new(Some(publishers_filepath)).unwrap()
     }
-
-    // TODO: Improve the below assertions that we've actually read the records we expected
 
     #[rstest]
     fn test_set_dataset_venue_mapping(mut loader: DatabentoDataLoader) {
@@ -1480,21 +1481,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_load_tbbo_trades(loader: DatabentoDataLoader) {
-        let path = test_data_path().join("test_data.tbbo.dbn.zst");
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-
-        let trades = loader
-            .load_tbbo_trades(&path, Some(instrument_id), None)
-            .unwrap();
-
-        assert_eq!(trades.len(), 2);
-        assert_eq!(trades[0].instrument_id, instrument_id);
-        assert_eq!(trades[0].price, Price::from("3720.25"));
-        assert_eq!(trades[0].size, Quantity::from("5"));
-    }
-
-    #[rstest]
     fn test_load_tcbbo_trades_rejects_cbbo_fixture(loader: DatabentoDataLoader) {
         let path = test_data_path().join("test_data.cbbo-1s.dbn.zst");
         let instrument_id = InstrumentId::from("ESM4.GLBX");
@@ -1505,28 +1491,123 @@ mod tests {
     }
 
     #[rstest]
-    fn test_load_trades(loader: DatabentoDataLoader) {
-        let path = test_data_path().join("test_data.trades.dbn.zst");
+    #[case::tbbo("test_data.tbbo.dbn.zst", DatabentoDataLoader::load_tbbo_trades)]
+    #[case::trades("test_data.trades.dbn.zst", DatabentoDataLoader::load_trades)]
+    fn test_load_trades(
+        loader: DatabentoDataLoader,
+        #[case] filename: &str,
+        #[case] load: impl FnOnce(
+            &DatabentoDataLoader,
+            &Path,
+            Option<InstrumentId>,
+            Option<u8>,
+        ) -> anyhow::Result<Vec<TradeTick>>,
+    ) {
+        let path = test_data_path().join(filename);
         let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let trades = loader
-            .load_trades(&path, Some(instrument_id), None)
-            .unwrap();
+        let trades = load(&loader, &path, Some(instrument_id), None).unwrap();
+        let price = Price::from("3720.25");
 
-        assert_eq!(trades.len(), 2);
+        let expected = [
+            (5, "1170380", 1_609_160_400_099_150_057),
+            (21, "1170414", 1_609_160_400_108_142_648),
+        ]
+        .map(|(size, trade_id, timestamp)| {
+            let size = Quantity::from(size);
+            let trade_id = TradeId::new(trade_id);
+            let timestamp = UnixNanos::from(timestamp);
+
+            TradeTick::new(
+                instrument_id,
+                price,
+                size,
+                AggressorSide::Sell,
+                trade_id,
+                timestamp,
+                timestamp,
+            )
+        });
+
+        assert_eq!(trades, expected);
+
+        for trade in &trades {
+            assert_eq!(trade.price.precision, 2);
+            assert_eq!(trade.size.precision, 0);
+        }
     }
 
     #[rstest]
-    // #[case(test_data_path().join("test_data.ohlcv-1d.dbn.zst"))]  // TODO: Empty file (0 records)
-    #[case(test_data_path().join("test_data.ohlcv-1h.dbn.zst"))]
-    #[case(test_data_path().join("test_data.ohlcv-1m.dbn.zst"))]
-    #[case(test_data_path().join("test_data.ohlcv-1s.dbn.zst"))]
-    fn test_load_bars(loader: DatabentoDataLoader, #[case] path: PathBuf) {
+    #[case::hour(
+        "test_data.ohlcv-1h.dbn.zst",
+        "ESM4.GLBX-1-HOUR-LAST-EXTERNAL",
+        [
+            (["372025.00", "372350.00", "372025.00", "372225.00"], 9_385, 1_609_164_000_000_000_000),
+            (["372225.00", "372450.00", "371600.00", "371950.00"], 112_698, 1_609_167_600_000_000_000),
+        ],
+    )]
+    #[case::minute(
+        "test_data.ohlcv-1m.dbn.zst",
+        "ESM4.GLBX-1-MINUTE-LAST-EXTERNAL",
+        [
+            (["372025.00", "372150.00", "372025.00", "372100.00"], 353, 1_609_160_460_000_000_000),
+            (["372100.00", "372150.00", "372100.00", "372150.00"], 152, 1_609_160_520_000_000_000),
+        ],
+    )]
+    #[case::second(
+        "test_data.ohlcv-1s.dbn.zst",
+        "ESM4.GLBX-1-SECOND-LAST-EXTERNAL",
+        [
+            (["372025.00", "372050.00", "372025.00", "372050.00"], 57, 1_609_160_401_000_000_000),
+            (["372050.00", "372050.00", "372050.00", "372050.00"], 13, 1_609_160_402_000_000_000),
+        ],
+    )]
+    fn test_load_bars(
+        loader: DatabentoDataLoader,
+        #[case] filename: &str,
+        #[case] bar_type: &str,
+        #[case] records: [([&str; 4], u64, u64); 2],
+    ) {
+        let path = test_data_path().join(filename);
+        let bar_type = BarType::from(bar_type);
+        let instrument_id = bar_type.instrument_id();
+        let bars = loader
+            .load_bars(&path, Some(instrument_id), None, None)
+            .unwrap();
+
+        let expected = records.map(|(ohlc, volume, timestamp)| {
+            let [open, high, low, close] = ohlc.map(Price::from);
+            let volume = Quantity::from(volume);
+            let timestamp = UnixNanos::from(timestamp);
+
+            Bar::new(
+                bar_type, open, high, low, close, volume, timestamp, timestamp,
+            )
+        });
+
+        assert_eq!(bars, expected);
+
+        for bar in &bars {
+            let precisions = [
+                bar.open.precision,
+                bar.high.precision,
+                bar.low.precision,
+                bar.close.precision,
+            ];
+
+            assert_eq!(precisions, [2; 4]);
+            assert_eq!(bar.volume.precision, 0);
+        }
+    }
+
+    #[rstest]
+    fn test_load_bars_empty_daily_file(loader: DatabentoDataLoader) {
+        let path = test_data_path().join("test_data.ohlcv-1d.dbn.zst");
         let instrument_id = InstrumentId::from("ESM4.GLBX");
         let bars = loader
             .load_bars(&path, Some(instrument_id), None, None)
             .unwrap();
 
-        assert_eq!(bars.len(), 2);
+        assert!(bars.is_empty());
     }
 
     #[rstest]

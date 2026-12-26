@@ -105,6 +105,14 @@ impl<T: 'static> ExecutionReportTask<T> {
 /// allows implementations to hold non-Send state for any Python interop.
 #[async_trait(?Send)]
 pub trait ExecutionClient {
+    /// Reports connection status for the configured execution client.
+    ///
+    /// Live clients report `true` only after establishing a session and `false` after a
+    /// successful disconnect. When the client tracks transport readiness, it reports `false`
+    /// while a required transport is down or recovering.
+    ///
+    /// The client can report `false` while it still owns session resources. Await a successful
+    /// [`Self::disconnect`] to confirm teardown.
     fn is_connected(&self) -> bool;
 
     fn client_id(&self) -> ClientId;
@@ -272,6 +280,9 @@ pub trait ExecutionClient {
     }
 
     /// Disconnects the client from the execution venue.
+    ///
+    /// Live clients close owned transports, release shared handles, and finish session tasks
+    /// before returning success.
     ///
     /// # Errors
     ///
@@ -482,6 +493,21 @@ pub trait ExecutionClient {
             get_atomic_clock_realtime().get_time_ns(),
         )
         .await
+    }
+
+    /// Generates startup mass status with the configured reconciliation instrument scope.
+    ///
+    /// An empty scope includes all instruments. By default, the client generates its usual
+    /// mass status and the execution manager applies the scope to the reports.
+    ///
+    /// # Errors
+    /// Returns an error if status generation fails.
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        _instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.generate_mass_status(lookback_mins).await
     }
 
     /// Registers an external order for tracking by the execution client.

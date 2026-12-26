@@ -207,6 +207,36 @@ Fills awaiting cache delivery count toward the available position quantity. A re
 in the same bar when a later step in the [OHLC price simulation](../backtesting/bar-execution.md#ohlc-price-simulation)
 reaches its matching price.
 
+#### Backtest parent cancellation without exits
+
+With reduce-only enforcement and contingent-order support enabled, the backtest and sandbox venues
+cancel a working OTO parent's remainder once none of its exits still works. Otherwise the parent's
+next fill would add exposure that no exit covers.
+
+**Triggers**: the venue checks the parent when one of its reduce-only exits on the same instrument:
+
+- Fills, including a market exit that fills only in part.
+- Is canceled by the venue because it cannot fill, such as the remainder of an `IOC` exit or a whole
+  `FOK` exit.
+- Is canceled by the venue because another order closed the position it reduces.
+- Is rejected, on release by the venue or an order emulator, or when a post-only exit triggers.
+
+**Limits**:
+
+- **Working exits**: exits that await release, are emulated, or rest on another instrument still
+  count as working.
+- **FOK parents**: the rule skips `FOK` parents, which fill in full or not at all.
+- **Other closures**: canceling the last exit yourself, or letting it expire, does not cancel the parent.
+- **Partial entry fills**: the parent keeps only the quantity filled before the cancellation. A bar
+  backtest can thus trade less than the order's quantity, because
+  [each price point carries part of the bar's volume](../backtesting/bar-execution.md#ohlc-price-simulation).
+  To release exits only after a complete fill, use `OtoTriggerMode.FULL`.
+
+:::warning
+Do not rely on this rule in live trading. Venue behavior varies, and
+`StrategyConfig.manage_contingent_orders` does not cancel a parent when its exits close.
+:::
+
 #### Enforcing a full-fill trigger in strategy code
 
 **Full-fill fallback**: if the execution context does not provide the required full-fill behavior,
@@ -284,6 +314,8 @@ conversion, so the order keeps its quantity denomination.
 - When the reduce-only order has no remaining capacity, cancel it and its eligible siblings without
   resizing the siblings. This also covers siblings whose acceptance event is still awaiting delivery.
 - When a sibling exhausts only its own parent allowance, resize it to its filled quantity, then cancel it.
+- When an exit fill leaves a working OTO parent without working exits, cancel the parent's remainder.
+  See [Backtest parent cancellation without exits](#backtest-parent-cancellation-without-exits).
 
 ## Constructing contingent orders
 

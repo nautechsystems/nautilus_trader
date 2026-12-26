@@ -23,7 +23,7 @@ use std::{
 use nautilus_core::{DurationNanos, UnixNanos, correctness::CorrectnessResult};
 use nautilus_model::{
     data::{
-        QuoteTick,
+        QuoteTick, TradeTick,
         option_chain::{OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange},
     },
     enums::OptionKind,
@@ -37,13 +37,44 @@ use super::{
     constants::{DEFAULT_REBALANCE_COOLDOWN, DEFAULT_REBALANCE_HYSTERESIS},
 };
 
-/// Accumulates quotes and Greeks and builds snapshots for an option series.
+#[derive(Debug)]
+struct StrikeObservations {
+    instrument_id: InstrumentId,
+    latest: OptionStrikeData,
+    aliases: Vec<(InstrumentId, OptionStrikeData)>,
+}
+
+impl StrikeObservations {
+    fn get_mut(&mut self, id: InstrumentId) -> Option<&mut OptionStrikeData> {
+        if self.instrument_id == id {
+            Some(&mut self.latest)
+        } else {
+            self.aliases
+                .iter_mut()
+                .find(|(alias, _)| *alias == id)
+                .map(|(_, data)| data)
+        }
+    }
+
+    fn select(&mut self, id: InstrumentId, retain_previous: bool) {
+        if let Some(index) = self.aliases.iter().position(|(alias, _)| *alias == id) {
+            let (_, data) = self.aliases.remove(index);
+            let previous_id = std::mem::replace(&mut self.instrument_id, id);
+            let previous = std::mem::replace(&mut self.latest, data);
+            if retain_previous {
+                self.aliases.push((previous_id, previous));
+            }
+        }
+    }
+}
+
+/// Accumulates quotes, trades, and Greeks and builds snapshots for an option series.
 ///
 /// The active set is a subset of the series catalog, which includes contracts
 /// added through [`Self::add_instrument`]. For delta ranges, the active set
 /// tracks discovery subscriptions, and snapshots apply the delta filter.
 /// Greeks can contribute to the highest accepted source event time before the
-/// first quote arrives. Rebalancing can evict strike data while that time persists.
+/// first quote or trade arrives. Rebalancing can evict strike data while that time persists.
 #[derive(Debug)]
 pub struct OptionChainAggregator {
     series_id: OptionSeriesId,
@@ -57,8 +88,8 @@ pub struct OptionChainAggregator {
     last_rebalance_ns: Option<UnixNanos>,
     max_ts_event: UnixNanos,
     pending_greeks: HashMap<InstrumentId, OptionGreeks>,
-    call_buffer: BTreeMap<Price, OptionStrikeData>,
-    put_buffer: BTreeMap<Price, OptionStrikeData>,
+    call_buffer: BTreeMap<Price, StrikeObservations>,
+    put_buffer: BTreeMap<Price, StrikeObservations>,
 }
 
 impl OptionChainAggregator {
@@ -109,6 +140,13 @@ impl OptionChainAggregator {
         Ok(())
     }
 
+    pub(super) fn update_reference(&mut self, price: Price, ts_event: UnixNanos) -> bool {
+        let changed = self.atm_tracker.atm_price() != Some(price);
+        self.atm_tracker.set_initial_price(price);
+        self.max_ts_event = self.max_ts_event.max(ts_event);
+        changed
+    }
+
     /// Returns the currently active instrument IDs.
     #[must_use]
     pub fn instrument_ids(&self) -> Vec<InstrumentId> {
@@ -154,8 +192,8 @@ impl OptionChainAggregator {
     /// Permanently removes an instrument from the catalog.
     ///
     /// Clears pending Greeks and, for a delta range, discards the active
-    /// contract's quote and Greeks. Price-based ranges retain buffered data
-    /// when another instrument shares the same strike and kind.
+    /// contract's observations. Price-based ranges can fall back to a sibling
+    /// contract's observations or retain a quote-only entry for the strike.
     /// Returns `true` if the instrument was found and removed.
     #[must_use]
     pub fn remove_instrument(&mut self, instrument_id: &InstrumentId) -> bool {
@@ -175,12 +213,22 @@ impl OptionChainAggregator {
                 .any(|(s, k)| *s == strike && *k == kind)
         };
 
+        let buffer = match kind {
+            OptionKind::Call => &mut self.call_buffer,
+            OptionKind::Put => &mut self.put_buffer,
+        };
+
         if remove_buffer {
-            let buffer = match kind {
-                OptionKind::Call => &mut self.call_buffer,
-                OptionKind::Put => &mut self.put_buffer,
-            };
             buffer.remove(&strike);
+        } else if let Some(data) = buffer.get_mut(&strike) {
+            if data.instrument_id != *instrument_id {
+                data.aliases.retain(|(id, _)| id != instrument_id);
+            } else if let Some((id, observations)) = data.aliases.pop() {
+                data.instrument_id = id;
+                data.latest = observations;
+            } else if data.latest.trade.is_some() {
+                buffer.remove(&strike);
+            }
         }
 
         true
@@ -285,7 +333,8 @@ impl OptionChainAggregator {
 
         buffer
             .get(&strike)
-            .and_then(|data| data.greeks.as_ref())
+            .filter(|data| data.instrument_id == *id)
+            .and_then(|data| data.latest.greeks.as_ref())
             .or_else(|| self.pending_greeks.get(id))
     }
 
@@ -308,6 +357,18 @@ impl OptionChainAggregator {
     ) -> bool {
         if self.instruments.contains_key(&instrument_id) {
             return false;
+        }
+
+        let buffer = match kind {
+            OptionKind::Call => &mut self.call_buffer,
+            OptionKind::Put => &mut self.put_buffer,
+        };
+
+        if buffer
+            .get(&strike)
+            .is_some_and(|data| data.instrument_id == instrument_id)
+        {
+            buffer.remove(&strike);
         }
 
         self.instruments.insert(instrument_id, (strike, kind));
@@ -356,40 +417,90 @@ impl OptionChainAggregator {
             return;
         }
 
-        if !self.active_ids.contains(&quote.instrument_id) {
-            return;
-        }
-
-        if let Some(&(strike, kind)) = self.instruments.get(&quote.instrument_id) {
+        if self.update_strike(quote.instrument_id, |data| {
+            data.quote = Some(*quote);
+            true
+        }) {
             self.max_ts_event = self.max_ts_event.max(quote.ts_event);
-
-            let buffer = match kind {
-                OptionKind::Call => &mut self.call_buffer,
-                OptionKind::Put => &mut self.put_buffer,
-            };
-
-            match buffer.get_mut(&strike) {
-                Some(data) => data.quote = *quote,
-                None => {
-                    // Check for pending greeks that arrived before this first quote
-                    let greeks = self.pending_greeks.remove(&quote.instrument_id);
-                    buffer.insert(
-                        strike,
-                        OptionStrikeData {
-                            quote: *quote,
-                            greeks,
-                        },
-                    );
-                }
-            }
         }
     }
 
+    pub(super) fn update_trade(&mut self, trade: &TradeTick) -> bool {
+        if self.is_expired(trade.ts_event.max(trade.ts_init)) {
+            return false;
+        }
+
+        let accepted = self.update_strike(trade.instrument_id, |data| {
+            if data
+                .trade
+                .is_some_and(|last| (trade.ts_event, trade.ts_init) < (last.ts_event, last.ts_init))
+            {
+                return false;
+            }
+
+            data.trade = Some(*trade);
+            true
+        });
+
+        if accepted {
+            self.max_ts_event = self.max_ts_event.max(trade.ts_event);
+        }
+
+        accepted
+    }
+
+    fn update_strike(
+        &mut self,
+        instrument_id: InstrumentId,
+        update: impl FnOnce(&mut OptionStrikeData) -> bool,
+    ) -> bool {
+        if !self.active_ids.contains(&instrument_id) {
+            return false;
+        }
+
+        let (strike, kind) = self.instruments[&instrument_id];
+        let buffer = match kind {
+            OptionKind::Call => &mut self.call_buffer,
+            OptionKind::Put => &mut self.put_buffer,
+        };
+
+        let mut initialize = || OptionStrikeData {
+            quote: None,
+            trade: None,
+            greeks: self.pending_greeks.remove(&instrument_id),
+        };
+
+        let observations = buffer.entry(strike).or_insert_with(|| StrikeObservations {
+            instrument_id,
+            latest: initialize(),
+            aliases: Vec::new(),
+        });
+
+        if instrument_id == observations.instrument_id {
+            return update(&mut observations.latest);
+        }
+
+        let accepted = if let Some(data) = observations.get_mut(instrument_id) {
+            update(data)
+        } else {
+            let mut data = initialize();
+            let accepted = update(&mut data);
+            observations.aliases.push((instrument_id, data));
+            accepted
+        };
+
+        if accepted {
+            observations.select(
+                instrument_id,
+                self.active_ids.contains(&observations.instrument_id),
+            );
+        }
+
+        accepted
+    }
+
     /// Handles incoming greeks by updating the accumulator buffers.
-    ///
-    /// If no quote has arrived yet for this instrument (no buffer entry),
-    /// the greeks are stored in `pending_greeks` and will be attached when
-    /// the first quote arrives.
+    /// Greeks received before the first quote or trade are buffered until it arrives.
     pub fn update_greeks(&mut self, greeks: &OptionGreeks) {
         if self.is_expired(greeks.ts_event) {
             log::warn!(
@@ -413,20 +524,20 @@ impl OptionChainAggregator {
                 OptionKind::Put => &mut self.put_buffer,
             };
 
-            match buffer.get_mut(&strike) {
-                Some(data) => data.greeks = Some(*greeks),
-                None => {
-                    // No quote yet: park the greeks for later
-                    self.pending_greeks.insert(greeks.instrument_id, *greeks);
-                }
+            if let Some(data) = buffer
+                .get_mut(&strike)
+                .and_then(|data| data.get_mut(greeks.instrument_id))
+            {
+                data.greeks = Some(*greeks);
+            } else {
+                self.pending_greeks.insert(greeks.instrument_id, *greeks);
             }
         }
     }
 
     /// Creates a point-in-time snapshot from accumulated buffers, applying strike filtering.
     ///
-    /// Buffers are preserved (keep-latest semantics) so instruments that didn't
-    /// quote since the last tick are still included in subsequent snapshots.
+    /// Buffers retain the latest observations across snapshots.
     ///
     /// # Panics
     ///
@@ -454,14 +565,14 @@ impl OptionChainAggregator {
 
         for (strike, data) in &self.call_buffer {
             if active_strikes.contains(strike) {
-                calls.insert(*strike, data.clone());
+                calls.insert(*strike, data.latest.clone());
             }
         }
         let mut puts = BTreeMap::new();
 
         for (strike, data) in &self.put_buffer {
             if active_strikes.contains(strike) {
-                puts.insert(*strike, data.clone());
+                puts.insert(*strike, data.latest.clone());
             }
         }
 
@@ -550,6 +661,19 @@ impl OptionChainAggregator {
         (!action.add.is_empty() || !action.remove.is_empty()).then_some(action)
     }
 
+    pub(super) fn check_reference_rebalance(&self) -> Option<RebalanceAction> {
+        if matches!(self.strike_range, StrikeRange::Fixed(_)) {
+            return None;
+        }
+
+        let atm = self.atm_tracker.atm_price()?;
+        let strikes = Self::sorted_strikes(&self.instruments);
+        let action = self.rebalance_to(atm, &strikes);
+        let atm_moved =
+            self.is_delta() && Self::find_closest_strike(&strikes, atm) != self.last_atm_strike;
+        (atm_moved || !action.add.is_empty() || !action.remove.is_empty()).then_some(action)
+    }
+
     fn rebalance_to(&self, atm: Price, strikes: &[Price]) -> RebalanceAction {
         let new_active = self.resolve_active_ids(Some(atm), strikes);
         let add = new_active.difference(&self.active_ids).copied().collect();
@@ -569,10 +693,11 @@ impl OptionChainAggregator {
         }
 
         if self.is_delta() {
-            self.call_buffer
-                .retain(|_, data| self.active_ids.contains(&data.quote.instrument_id));
-            self.put_buffer
-                .retain(|_, data| self.active_ids.contains(&data.quote.instrument_id));
+            let is_active =
+                |data: &StrikeObservations| self.active_ids.contains(&data.instrument_id);
+
+            self.call_buffer.retain(|_, data| is_active(data));
+            self.put_buffer.retain(|_, data| is_active(data));
         } else {
             let active_strikes: HashSet<Price> = self
                 .active_ids
@@ -617,7 +742,9 @@ impl OptionChainAggregator {
     }
 
     fn get_call_greeks_from_buffer(&self, strike: &Price) -> Option<&OptionGreeks> {
-        self.call_buffer.get(strike).and_then(|d| d.greeks.as_ref())
+        self.call_buffer
+            .get(strike)
+            .and_then(|d| d.latest.greeks.as_ref())
     }
 
     pub(crate) fn last_atm_strike(&self) -> Option<Price> {
@@ -639,7 +766,13 @@ impl OptionChainAggregator {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{data::greeks::OptionGreekValues, identifiers::Venue, types::Quantity};
+    use nautilus_model::{
+        data::greeks::OptionGreekValues,
+        enums::AggressorSide,
+        identifiers::{TradeId, Venue},
+        types::Quantity,
+    };
+    use proptest::prelude::*;
     use rstest::*;
 
     use super::*;
@@ -741,6 +874,96 @@ mod tests {
 
         assert_eq!(agg.call_buffer_len(), 1);
         assert_eq!(agg.put_buffer_len(), 0);
+    }
+
+    proptest! {
+        #[rstest]
+        fn trade_and_quote_observations_are_independent(
+            price in 1_u32..100_000,
+            ts_event in 2_u64..1_000_000,
+            quote_first in any::<bool>(),
+        ) {
+            let (mut agg, call_id, _) = make_aggregator();
+            let strike = Price::from("50000");
+            let quote = make_quote(call_id, "100.00", "101.00");
+            let trade = TradeTick::new(
+                call_id,
+                Price::from(price.to_string()),
+                Quantity::from("2"),
+                AggressorSide::Buy,
+                TradeId::new("current"),
+                UnixNanos::from(ts_event),
+                UnixNanos::from(ts_event + 1),
+            );
+            if quote_first {
+                agg.update_quote(&quote);
+            }
+            prop_assert!(agg.update_trade(&trade));
+            let trade_only = agg.snapshot(trade.ts_init);
+            let entry = trade_only.get_call(&strike).expect("trade creates the strike");
+            prop_assert_eq!(entry.quote, quote_first.then_some(quote));
+            prop_assert_eq!(entry.trade, Some(trade));
+            prop_assert_eq!(entry.greeks, None);
+
+            let stale = TradeTick {
+                price: Price::from("0.5"),
+                ts_event: UnixNanos::from(ts_event - 1),
+                ts_init: UnixNanos::from(ts_event + 2),
+                ..trade
+            };
+            prop_assert!(!agg.update_trade(&stale));
+            if !quote_first {
+                agg.update_quote(&quote);
+            }
+            let slice = agg.snapshot(stale.ts_init);
+            let entry = slice.get_call(&strike).expect("strike retains both observations");
+            prop_assert_eq!(entry.quote, Some(quote));
+            prop_assert_eq!(entry.trade, Some(trade));
+            prop_assert_eq!(slice.ts_event, trade.ts_event);
+
+            let expiration = agg.series_id().expiration_ns;
+            let late = TradeTick {
+                ts_event: expiration - DurationNanos::new(1),
+                ts_init: expiration,
+                ..trade
+            };
+            prop_assert!(!agg.update_trade(&late));
+        }
+
+        #[rstest]
+        fn explicit_percentage_ranges_rebalance_within_the_same_atm_strike(
+            offset in 0_u32..40,
+        ) {
+            let instruments = [
+                ("BTC-20240101-990-C.DERIBIT", "990"),
+                ("BTC-20240101-1010-C.DERIBIT", "1010"),
+                ("BTC-20240101-1110-C.DERIBIT", "1110"),
+            ]
+            .into_iter()
+            .map(|(id, strike)| (InstrumentId::from(id), (Price::from(strike), OptionKind::Call)))
+            .collect();
+            let far = InstrumentId::from("BTC-20240101-1110-C.DERIBIT");
+            let mut tracker = AtmTracker::new();
+            tracker.set_initial_price(Price::from("1009"));
+            let mut agg = OptionChainAggregator::new(
+                make_series_id(),
+                StrikeRange::AtmPercent { pct: 0.1 },
+                tracker,
+                instruments,
+            );
+            prop_assert_eq!(agg.last_atm_strike, Some(Price::from("1010")));
+            prop_assert!(!agg.active_ids().contains(&far));
+
+            let reference = Price::from((1010 + offset).to_string());
+            let timestamp = UnixNanos::from(1);
+            prop_assert!(agg.update_reference(reference, timestamp));
+            let action = agg.check_reference_rebalance().expect("upper bound crosses 1110");
+            prop_assert_eq!(action.add.as_slice(), &[far]);
+            prop_assert!(action.remove.is_empty());
+            agg.apply_rebalance(&action, timestamp);
+            prop_assert!(agg.active_ids().contains(&far));
+            prop_assert_eq!(agg.last_atm_strike, Some(Price::from("1010")));
+        }
     }
 
     #[rstest]
@@ -988,6 +1211,129 @@ mod tests {
         assert!(result);
         assert_eq!(agg.instruments().len(), 3);
         assert!(agg.active_ids().contains(&new_id));
+    }
+
+    #[rstest]
+    fn test_observations_from_different_contracts_do_not_mix() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let alias_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let strike = Price::from("50000");
+        let quote = make_quote(call_id, "100.00", "101.00");
+
+        let greeks = OptionGreeks {
+            instrument_id: call_id,
+            greeks: OptionGreekValues {
+                delta: 0.4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let trade = TradeTick::new(
+            alias_id,
+            Price::from("102.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("alias"),
+            2.into(),
+            3.into(),
+        );
+
+        assert!(agg.add_instrument(alias_id, strike, OptionKind::Call));
+        agg.update_quote(&quote);
+        agg.update_greeks(&greeks);
+        assert!(agg.update_trade(&trade));
+        agg.update_greeks(&greeks);
+
+        let slice = agg.snapshot(trade.ts_init);
+        let entry = slice.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, None);
+        assert_eq!(entry.trade, Some(trade));
+        assert_eq!(entry.greeks, None);
+
+        let alias_quote = make_quote(alias_id, "102.00", "103.00");
+        agg.update_quote(&quote);
+
+        let stale = TradeTick {
+            price: Price::from("98.00"),
+            ts_event: 1.into(),
+            ..trade
+        };
+
+        assert!(!agg.update_trade(&stale));
+
+        let slice = agg.snapshot(trade.ts_init);
+        let entry = slice.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(quote));
+        assert_eq!(entry.trade, None);
+        assert_eq!(entry.greeks, Some(greeks));
+
+        agg.update_quote(&alias_quote);
+        let slice = agg.snapshot(trade.ts_init);
+        let entry = slice.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(alias_quote));
+        assert_eq!(entry.trade, Some(trade));
+        assert_eq!(entry.greeks, None);
+
+        assert!(agg.remove_instrument(&alias_id));
+        let slice = agg.snapshot(trade.ts_init);
+        let entry = slice.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(quote));
+        assert_eq!(entry.trade, None);
+        assert_eq!(entry.greeks, Some(greeks));
+
+        assert!(agg.add_instrument(alias_id, strike, OptionKind::Call));
+        agg.update_quote(&alias_quote);
+        let slice = agg.snapshot(trade.ts_init);
+        let entry = slice.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(alias_quote));
+        assert_eq!(entry.trade, None);
+        assert_eq!(entry.greeks, None);
+    }
+
+    #[rstest]
+    fn test_explicit_delta_fallback_moves_with_unchanged_discovery_membership() {
+        let strikes: Vec<_> = (45_000..=55_000)
+            .step_by(1_000)
+            .map(|strike| Price::from(strike.to_string()))
+            .collect();
+
+        let instruments: HashMap<_, _> = strikes
+            .iter()
+            .map(|&strike| {
+                let id = InstrumentId::from(format!("BTC-20240101-{strike}-C.DERIBIT"));
+                (id, (strike, OptionKind::Call))
+            })
+            .collect();
+
+        let mut tracker = AtmTracker::new();
+        tracker.set_initial_price(strikes[0]);
+
+        let mut agg = OptionChainAggregator::new(
+            make_series_id(),
+            StrikeRange::Delta {
+                target: 0.3,
+                tolerance: 0.05,
+            },
+            tracker,
+            instruments.clone(),
+        );
+
+        for id in instruments.into_keys() {
+            agg.update_quote(&make_quote(id, "100.00", "101.00"));
+        }
+
+        assert_eq!(agg.snapshot(1.into()).strikes(), strikes[..6]);
+
+        assert!(agg.update_reference(strikes[10], 2.into()));
+        let action = agg.check_reference_rebalance().unwrap();
+        agg.apply_rebalance(&action, 2.into());
+        let slice = agg.snapshot(2.into());
+
+        assert!(action.add.is_empty());
+        assert!(action.remove.is_empty());
+        assert_eq!(slice.atm_strike, Some(strikes[10]));
+        assert_eq!(slice.strikes(), strikes[5..]);
     }
 
     #[rstest]
@@ -1401,6 +1747,50 @@ mod tests {
         let _ = agg.remove_instrument(&call_id);
         assert_eq!(agg.call_buffer_len(), 1); // buffer preserved
         assert!(agg.instruments().contains_key(&sibling_id));
+    }
+
+    #[rstest]
+    fn test_relisted_contract_clears_retained_quote_and_greeks() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let strike = Price::from("50000");
+        let quote = make_quote(call_id, "100.00", "101.00");
+
+        let greeks = OptionGreeks {
+            instrument_id: call_id,
+            underlying_price: Some(50_000.0),
+            ..Default::default()
+        };
+
+        let trade = TradeTick::new(
+            call_id,
+            Price::from("99.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("relisted"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        agg.update_quote(&quote);
+        agg.update_greeks(&greeks);
+        assert!(agg.remove_instrument(&call_id));
+
+        let retired = agg.snapshot(1.into());
+        let entry = retired.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(quote));
+        assert_eq!(entry.greeks, Some(greeks));
+        assert_eq!(entry.trade, None);
+
+        assert!(agg.add_instrument(call_id, strike, OptionKind::Call));
+        assert!(agg.update_trade(&trade));
+
+        let relisted = agg.snapshot(trade.ts_init);
+        let entry = relisted.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, None);
+        assert_eq!(entry.greeks, None);
+        assert_eq!(entry.trade, Some(trade));
     }
 
     #[rstest]

@@ -15,7 +15,6 @@
 
 //! Pure builder functions that convert Nautilus execution commands into Kraken WS param structs.
 
-use jiff::tz::Offset;
 use nautilus_common::messages::execution::{CancelOrder, ModifyOrder, SubmitOrder};
 use nautilus_core::{nanos::UnixNanos, string::secret::SecretString};
 use nautilus_model::{
@@ -105,7 +104,6 @@ pub fn build_add_order_params(
     );
 
     let limit_price = order.price().map(|p| p.as_decimal());
-
     let trigger = if is_conditional {
         let trigger_ref = match order.trigger_type() {
             Some(TriggerType::IndexPrice) => KrakenSpotTrigger::Index,
@@ -114,6 +112,7 @@ pub fn build_add_order_params(
                 "Unsupported trigger type for Kraken Spot WS: {other:?} (only LastPrice and IndexPrice supported)",
             ),
         };
+
         order.trigger_price().map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
@@ -153,12 +152,15 @@ pub fn build_add_order_params(
 /// Formats a [`UnixNanos`] timestamp as an RFC3339 string suitable for the Kraken
 /// WebSocket v2 `expire_time` field.
 ///
+/// Kraken takes the field to the second and rejects a `+00:00` offset, so the string drops any
+/// fraction of a second and ends in `Z`.
+///
 /// `UnixNanos` is a `u64` whose maximum value (`~1.8e19` ns) corresponds to
 /// year 2554, within Jiff's representable range.
 pub(crate) fn format_expire_time(expire_time: UnixNanos) -> String {
     expire_time
         .to_datetime_utc()
-        .display_with_offset(Offset::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 
@@ -230,6 +232,7 @@ pub(crate) fn compute_ws_time_in_force(
             expire_time.ok_or_else(|| {
                 anyhow::anyhow!("GTD time in force requires expire_time parameter")
             })?;
+
             Ok(Some(KrakenTimeInForce::GoodTilDate))
         }
         _ => anyhow::bail!("Unsupported time in force: {time_in_force:?}"),
@@ -264,9 +267,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_format_expire_time_rfc3339() {
-        let ts = UnixNanos::from(1_767_225_599_000_000_000_u64);
-        assert_eq!(format_expire_time(ts), "2025-12-31T23:59:59+00:00");
+    #[case::whole_second(1_767_323_045_000_000_000)]
+    #[case::fraction_dropped(1_767_323_045_999_999_999)]
+    fn test_format_expire_time_rfc3339(#[case] expire_time: u64) {
+        assert_eq!(
+            format_expire_time(UnixNanos::from(expire_time)),
+            "2026-01-02T03:04:05Z"
+        );
     }
 
     #[rstest]

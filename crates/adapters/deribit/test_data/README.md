@@ -1,0 +1,20 @@
+# Deribit Fixture Provenance
+
+## Funding rate history
+
+`http_get_funding_rate_history.json` captures the 2026-12-23 Deribit Testnet response to
+`public/get_funding_rate_history`. It contains five `BTC-PERPETUAL` observations from 2026-12-16 UTC.
+The one-hour and eight-hour rates differ in each row. The response includes both ordinary decimal
+and scientific notation.
+
+## Extra JSON-RPC fields
+
+Public and private trade, combo-leg, and order-response fixtures include synthetic extra fields.
+Parser tests verify that the adapter uses the standard order and trade IDs, timestamps in
+milliseconds, and exact financial values. An empty `label` maps to an absent Nautilus client order ID.
+
+## Account currencies
+
+Instrument definitions supply the currency codes, and account summaries supply balances and margins by
+currency. The available-currency list from [`private/get_currencies`](https://docs.deribit.com/api-reference/account-management/private-get_currencies.md)
+is outside both load paths.

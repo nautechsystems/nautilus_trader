@@ -48,19 +48,10 @@ cancelledOrders = "cancelledOrders"
 cancelled_by_user = "cancelled_by_user"
 orders_cancelled = "orders_cancelled"
 
-# BitMEX and Bybit wire fields
-prev_realised_pnl = "prev_realised_pnl"
-prev_unrealised_pnl = "prev_unrealised_pnl"
-realised_cost = "realised_cost"
-realised_gross_pnl = "realised_gross_pnl"
-realised_tax = "realised_tax"
+# Bybit wire fields
 realised_pnl = "realised_pnl"
-unrealised_cost = "unrealised_cost"
-unrealised_gross_pnl = "unrealised_gross_pnl"
-unrealised_tax = "unrealised_tax"
 unrealised_pnl = "unrealised_pnl"
 unrealised_pnl_pcnt = "unrealised_pnl_pcnt"
-unrealised_roe_pcnt = "unrealised_roe_pcnt"
 unrealised_profit = "unrealised_profit"
 cum_realised_pnl = "cum_realised_pnl"
 cur_realised_pnl = "cur_realised_pnl"
@@ -68,9 +59,7 @@ unrealisedPnl = "unrealisedPnl"
 cumRealisedPnl = "cumRealisedPnl"
 curRealisedPnl = "curRealisedPnl"
 
-# Existing public BitMEX configuration and module names
-canceller = "canceller"
-canceller_pool_size = "canceller_pool_size"
+# Proxy configuration names used in stub generator tests
 canceller_proxy_urls = "canceller_proxy_urls"
 has_canceller_proxy_urls = "has_canceller_proxy_urls"
 

@@ -49,7 +49,6 @@ use nautilus_core::{
         CorrectnessError, CorrectnessResult, check_equal_u8, check_positive_decimal,
         check_predicate_true,
     },
-    string::parsing::min_increment_precision_from_str,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -387,13 +386,11 @@ pub trait Instrument: Any + Send {
     fn ts_init(&self) -> UnixNanos;
 
     fn min_price_increment_precision(&self) -> u8 {
-        // TODO: Optimize by storing min price increment precision (without trailing zeros)
-        min_increment_precision_from_str(&self.price_increment().to_string())
+        self.price_increment().min_increment_precision()
     }
 
     fn min_size_increment_precision(&self) -> u8 {
-        // TODO: Optimize by storing min size increment precision (without trailing zeros)
-        min_increment_precision_from_str(&self.size_increment().to_string())
+        self.size_increment().min_increment_precision()
     }
 
     /// # Errors
@@ -935,21 +932,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Price::new(0.5, 1), 1)] // 0.5 -> precision 1
-    #[case(Price::new(0.50, 2), 1)] // 0.50 -> precision 1 (trailing zero ignored)
-    #[case(Price::new(0.500, 3), 1)] // 0.500 -> precision 1
-    #[case(Price::new(0.01, 2), 2)] // 0.01 -> precision 2
-    #[case(Price::new(0.010, 3), 2)] // 0.010 -> precision 2
-    #[case(Price::new(0.25, 2), 2)] // 0.25 -> precision 2
-    #[case(Price::new(1.0, 1), 1)] // 1.0 -> precision 1
-    #[case(Price::new(1.00, 2), 2)] // 1.00 -> precision 2 (all zeros)
-    #[case(Price::new(100.0, 0), 0)] // 100 -> precision 0
-    #[case(Price::new(0.001, 3), 3)] // 0.001 -> precision 3
-    fn test_min_increment_precision(#[case] price: Price, #[case] expected: u8) {
-        assert_eq!(
-            nautilus_core::string::parsing::min_increment_precision_from_str(&price.to_string()),
-            expected
-        );
+    #[case(Price::from("0.5"), 1)]
+    #[case(Price::from("0.50"), 1)]
+    #[case(Price::from("0.500"), 1)]
+    #[case(Price::from("0.01"), 2)]
+    #[case(Price::from("0.010"), 2)]
+    #[case(Price::from("0.25"), 2)]
+    #[case(Price::from("1.0"), 1)]
+    #[case(Price::from("1.00"), 2)]
+    #[case(Price::from("100"), 0)]
+    #[case(Price::from("0.001"), 3)]
+    #[case(Price::from("-1.250"), 2)]
+    #[case(Price { precision: 2, ..Price::from("0.501") }, 1)]
+    #[case(ERROR_PRICE, 0)]
+    fn test_min_price_increment_precision(
+        mut audusd_sim: CurrencyPair,
+        #[case] price: Price,
+        #[case] expected: u8,
+    ) {
+        audusd_sim.price_increment = price;
+
+        assert_eq!(audusd_sim.min_price_increment_precision(), expected);
+    }
+
+    #[rstest]
+    #[case(Quantity::from("0.02500"), 3)]
+    #[case(Quantity::from("1.0000"), 4)]
+    #[case(Quantity::from("0.000"), 3)]
+    #[case(Quantity::from("100"), 0)]
+    #[case(Quantity { precision: 2, ..Quantity::from("0.501") }, 1)]
+    fn test_min_size_increment_precision(
+        mut audusd_sim: CurrencyPair,
+        #[case] size: Quantity,
+        #[case] expected: u8,
+    ) {
+        audusd_sim.size_increment = size;
+
+        assert_eq!(audusd_sim.min_size_increment_precision(), expected);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_min_increment_precision_with_native_scale(mut audusd_sim: CurrencyPair) {
+        audusd_sim.price_increment =
+            Price::from_wei(alloy_primitives::U256::from(123_450_000_000_000_000_u64));
+        audusd_sim.size_increment =
+            Quantity::from_wei(alloy_primitives::U256::from(1_002_000_000_000_000_000_u64));
+
+        assert_eq!(audusd_sim.min_price_increment_precision(), 5);
+        assert_eq!(audusd_sim.min_size_increment_precision(), 3);
     }
 
     #[rstest]

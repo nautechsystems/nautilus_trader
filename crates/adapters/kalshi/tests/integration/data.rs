@@ -56,189 +56,300 @@ use serde_json::Value;
 use crate::data_peer::Peer;
 
 #[tokio::test]
-async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
-    tokio::time::timeout(Duration::from_secs(12), async {
+async fn silent_websocket_disconnects_data_client() {
+    tokio::time::timeout(Duration::from_secs(40), async {
         let mut peer = Peer::new().await;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let ids = ids();
+        let id = ids()[0];
         let mut client = KalshiDataClient::new(
             *KALSHI_CLIENT_ID,
             peer.config.clone(),
-            ids.clone(),
+            vec![id],
             sender.into(),
         )
         .unwrap();
-        client.subscribe_quotes(quotes(ids[0])).unwrap();
-        client.subscribe_quotes(quotes(ids[0])).unwrap();
-        client
-            .subscribe_trades(trades(ids[0]).with_instrument_ids(ids.clone()))
-            .unwrap();
-
+        client.subscribe_trades(trades(id)).unwrap();
         client.connect().await.unwrap();
         assert!(client.is_connected());
-        client.connect().await.unwrap();
-        assert_eq!(peer.requests.load(Ordering::SeqCst), 12);
+        assert_eq!(definition(&mut events).await.id, id);
 
-        for id in &ids {
-            assert_eq!(definition(&mut events).await.id, *id);
-        }
+        let first = peer.command().await;
+        let second = peer.command().await;
+        let mut channels = [
+            first["params"]["channels"][0].as_str().unwrap(),
+            second["params"]["channels"][0].as_str().unwrap(),
+        ];
+        channels.sort_unstable();
+        assert_eq!(channels, ["market_lifecycle_v2", "trade"]);
 
-        let mut channels = Vec::new();
-
-        for _ in 0..3 {
-            let command = peer.command().await;
-            assert_eq!(command["cmd"], "subscribe");
-            let channel = command["params"]["channels"][0]
-                .as_str()
-                .unwrap()
-                .to_owned();
-
-            if channel != "market_lifecycle_v2" {
-                assert_eq!(
-                    command["params"]["market_tickers"],
-                    serde_json::json!([ids[0].symbol.as_str(), ids[1].symbol.as_str()])
-                );
-            }
-
-            channels.push(channel);
-        }
-
-        channels.sort();
-        assert_eq!(channels, vec!["market_lifecycle_v2", "ticker", "trade"]);
-
-        peer.emit("ticker", ids[0], false);
-
-        let DataEvent::Data(Data::Quote(tick)) = events.recv().await.unwrap() else {
-            panic!("expected quote");
-        };
-
-        assert_eq!(tick.instrument_id, ids[0]);
-        assert_eq!(tick.bid_price.as_decimal(), "0.123456".parse().unwrap());
-        assert_eq!(tick.ask_price.as_decimal(), "0.789123".parse().unwrap());
-        assert_eq!(tick.bid_size.as_decimal(), "3.25".parse().unwrap());
-        assert_eq!(tick.ask_size.as_decimal(), "6.75".parse().unwrap());
-        assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_789_000_000));
-        assert!(tick.ts_init > UnixNanos::from(1));
-        peer.emit("ticker", ids[1], false);
-        peer.emit("trade", ids[0], true);
-        peer.emit("trade", ids[1], false);
-
-        let DataEvent::Data(Data::Trade(tick)) = events.recv().await.unwrap() else {
-            panic!("expected requested trade");
-        };
-
-        assert_eq!(tick.instrument_id, ids[1]);
-        assert_eq!(tick.size.as_decimal(), "7.25".parse().unwrap());
-        assert!(events.try_recv().is_err());
-
-        client.subscribe_quotes(quotes(ids[1])).unwrap();
-        peer.emit("ticker", ids[1], false);
-
-        let DataEvent::Data(Data::Quote(tick)) = events.recv().await.unwrap() else {
-            panic!("expected quote for later demand");
-        };
-
-        assert_eq!(tick.instrument_id, ids[1]);
-        assert!(peer.commands.try_recv().is_err());
-
-        let unsubscribe = UnsubscribeQuotes::new(
-            ids[0],
-            Some(*KALSHI_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::from(4),
-            None,
-            None,
+        peer.confirm.store(false, Ordering::SeqCst);
+        tokio::time::pause();
+        let silence = tokio::time::Instant::now();
+        tokio::time::sleep_until(silence + Duration::from_secs(29)).await;
+        assert!(
+            client.is_connected(),
+            "Disconnected before the receive timeout"
         );
+        tokio::time::sleep_until(silence + Duration::from_secs(31)).await;
+        assert!(
+            client.is_disconnected(),
+            "Data client stayed connected to a silent peer after 31 seconds"
+        );
+        tokio::time::resume();
 
-        client.unsubscribe_quotes(&unsubscribe).unwrap();
-        peer.emit("ticker", ids[0], false);
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            DataEvent::Data(Data::Quote(_))
-        ));
-        assert!(peer.commands.try_recv().is_err());
-        client.unsubscribe_quotes(&unsubscribe).unwrap();
-        peer.emit("ticker", ids[1], false);
+        let mut replayed = [peer.command().await, peer.command().await];
+        replayed.sort_by_key(|command| command["params"]["channels"][0].to_string());
+        let mut initial = [first, second];
+        initial.sort_by_key(|command| command["params"]["channels"][0].to_string());
+        for (command, original) in replayed.iter().zip(&initial) {
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"], original["params"]);
+            assert_ne!(command["id"], original["id"]);
+        }
 
-        let DataEvent::Data(Data::Quote(tick)) = events.recv().await.unwrap() else {
-            panic!("expected remaining market demand");
+        let ack = |command: &Value, sid: u64| {
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "subscribed", "id": command["id"],
+                        "msg": {"channel": command["params"]["channels"][0], "sid": sid},
+                    }),
+                ))
+                .unwrap();
+        };
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let mut trade = fixtures["trade"].clone();
+        trade["market_ticker"] = id.symbol.as_str().into();
+        let send_trade = |trade: &Value, seq: u64| {
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "trade", "sid": 22, "seq": seq, "msg": trade,
+                    }),
+                ))
+                .unwrap();
+        };
+        let mut next_trade = async || {
+            loop {
+                if let DataEvent::Data(Data::Trade(tick)) = events.recv().await.unwrap() {
+                    break tick;
+                }
+            }
         };
 
-        assert_eq!(tick.instrument_id, ids[1]);
-        assert!(peer.commands.try_recv().is_err());
-        client
-            .unsubscribe_quotes(&UnsubscribeQuotes::new(
-                ids[1],
-                Some(*KALSHI_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::from(5),
-                None,
-                None,
-            ))
-            .unwrap();
-        assert_eq!(peer.command().await["cmd"], "unsubscribe");
-        client.subscribe_quotes(quotes(ids[0])).unwrap();
-        assert_eq!(peer.command().await["cmd"], "subscribe");
-        peer.emit("ticker", ids[0], false);
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            DataEvent::Data(Data::Quote(_))
-        ));
-
-        peer.revision.store(1, Ordering::SeqCst);
-        peer.early.store(true, Ordering::SeqCst);
-        client.stop().unwrap();
-        client.connect().await.unwrap();
-
-        for _ in 0..3 {
-            assert_eq!(peer.command().await["cmd"], "subscribe");
-        }
-
-        for id in &ids {
-            let instrument = definition(&mut events).await;
-            assert_eq!(instrument.id, *id);
-            assert_eq!(instrument.description.unwrap().as_str(), "revision-1");
-        }
-
-        assert!(matches!(events.recv().await.unwrap(), DataEvent::Data(_)));
-        peer.emit("trade", ids[0], false);
-        assert!(matches!(
-            events.recv().await.unwrap(),
-            DataEvent::Data(Data::Trade(_))
-        ));
-        client.stop().unwrap();
-        client.stop().unwrap();
+        ack(&replayed[1], 22);
+        let mut first_trade = trade.clone();
+        first_trade["trade_id"] = "trade-before-lifecycle-ack".into();
+        send_trade(&first_trade, 1);
+        let first_tick = next_trade().await;
+        assert_eq!(first_tick.instrument_id, id);
+        assert_eq!(first_tick.trade_id.as_str(), "trade-before-lifecycle-ack");
+        assert_eq!(first_tick.size.as_decimal(), "7.25".parse().unwrap());
+        assert_eq!(
+            first_tick.ts_event,
+            UnixNanos::from(1_700_000_123_456_000_000)
+        );
         assert!(client.is_disconnected());
+
+        ack(&replayed[0], 21);
+        send_trade(&trade, 2);
+        let tick = next_trade().await;
+        assert!(client.is_connected());
+        assert_eq!(tick.instrument_id, id);
+        assert_eq!(tick.trade_id.as_str(), trade["trade_id"].as_str().unwrap());
+        assert_eq!(tick.size.as_decimal(), "7.25".parse().unwrap());
+        assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_456_000_000));
         client.disconnect().await.unwrap();
-        client.connect().await.unwrap();
-
-        for id in &ids {
-            assert_eq!(definition(&mut events).await.id, *id);
-        }
-
-        for _ in 0..3 {
-            assert_eq!(peer.command().await["cmd"], "subscribe");
-        }
-
-        client.reset().unwrap();
-        client.disconnect().await.unwrap();
-        client.connect().await.unwrap();
-
-        while let Ok(command) = peer.commands.try_recv() {
-            if command["cmd"] == "subscribe" {
-                assert_eq!(command["params"]["channels"][0], "market_lifecycle_v2");
-            }
-        }
-
-        client.dispose().unwrap();
-        client.disconnect().await.unwrap();
-        assert!(client.connect().await.is_err());
-        assert!(client.subscribe_quotes(quotes(ids[0])).is_err());
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
+    let mut peer = Peer::new().await;
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let ids = ids();
+    let mut client = KalshiDataClient::new(
+        *KALSHI_CLIENT_ID,
+        peer.config.clone(),
+        ids.clone(),
+        sender.into(),
+    )
+    .unwrap();
+    client.subscribe_quotes(quotes(ids[0])).unwrap();
+    client.subscribe_quotes(quotes(ids[0])).unwrap();
+    client
+        .subscribe_trades(trades(ids[0]).with_instrument_ids(ids.clone()))
+        .unwrap();
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    client.connect().await.unwrap();
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 12);
+
+    for id in &ids {
+        assert_eq!(definition(&mut events).await.id, *id);
+    }
+
+    let mut channels = Vec::new();
+
+    for _ in 0..3 {
+        let command = peer.command().await;
+        assert_eq!(command["cmd"], "subscribe");
+        let channel = command["params"]["channels"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        if channel != "market_lifecycle_v2" {
+            assert_eq!(
+                command["params"]["market_tickers"],
+                serde_json::json!([ids[0].symbol.as_str(), ids[1].symbol.as_str()])
+            );
+        }
+
+        channels.push(channel);
+    }
+
+    channels.sort();
+    assert_eq!(channels, vec!["market_lifecycle_v2", "ticker", "trade"]);
+
+    peer.emit("ticker", ids[0], false);
+
+    let DataEvent::Data(Data::Quote(tick)) = next_data_event(&mut events).await else {
+        panic!("expected quote");
+    };
+
+    assert_eq!(tick.instrument_id, ids[0]);
+    assert_eq!(tick.bid_price.as_decimal(), "0.123456".parse().unwrap());
+    assert_eq!(tick.ask_price.as_decimal(), "0.789123".parse().unwrap());
+    assert_eq!(tick.bid_size.as_decimal(), "3.25".parse().unwrap());
+    assert_eq!(tick.ask_size.as_decimal(), "6.75".parse().unwrap());
+    assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_789_000_000));
+    assert!(tick.ts_init > UnixNanos::from(1));
+    peer.emit("ticker", ids[1], false);
+    peer.emit("trade", ids[0], true);
+    peer.emit("trade", ids[1], false);
+
+    let DataEvent::Data(Data::Trade(tick)) = next_data_event(&mut events).await else {
+        panic!("expected requested trade");
+    };
+
+    assert_eq!(tick.instrument_id, ids[1]);
+    assert_eq!(tick.size.as_decimal(), "7.25".parse().unwrap());
+    assert!(events.try_recv().is_err());
+
+    client.subscribe_quotes(quotes(ids[1])).unwrap();
+    peer.emit("ticker", ids[1], false);
+
+    let DataEvent::Data(Data::Quote(tick)) = next_data_event(&mut events).await else {
+        panic!("expected quote for later demand");
+    };
+
+    assert_eq!(tick.instrument_id, ids[1]);
+    assert!(peer.commands.try_recv().is_err());
+
+    let unsubscribe = UnsubscribeQuotes::new(
+        ids[0],
+        Some(*KALSHI_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::from(4),
+        None,
+        None,
+    );
+
+    client.unsubscribe_quotes(&unsubscribe).unwrap();
+    peer.emit("ticker", ids[0], false);
+    assert!(matches!(
+        next_data_event(&mut events).await,
+        DataEvent::Data(Data::Quote(_))
+    ));
+    assert!(peer.commands.try_recv().is_err());
+    client.unsubscribe_quotes(&unsubscribe).unwrap();
+    peer.emit("ticker", ids[1], false);
+
+    let DataEvent::Data(Data::Quote(tick)) = next_data_event(&mut events).await else {
+        panic!("expected remaining market demand");
+    };
+
+    assert_eq!(tick.instrument_id, ids[1]);
+    assert!(peer.commands.try_recv().is_err());
+    client
+        .unsubscribe_quotes(&UnsubscribeQuotes::new(
+            ids[1],
+            Some(*KALSHI_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::from(5),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(peer.command().await["cmd"], "unsubscribe");
+    client.subscribe_quotes(quotes(ids[0])).unwrap();
+    assert_eq!(peer.command().await["cmd"], "subscribe");
+    peer.emit("ticker", ids[0], false);
+    assert!(matches!(
+        next_data_event(&mut events).await,
+        DataEvent::Data(Data::Quote(_))
+    ));
+
+    peer.revision.store(1, Ordering::SeqCst);
+    peer.early.store(true, Ordering::SeqCst);
+    client.stop().unwrap();
+    client.connect().await.unwrap();
+
+    for _ in 0..3 {
+        assert_eq!(peer.command().await["cmd"], "subscribe");
+    }
+
+    for id in &ids {
+        let instrument = definition(&mut events).await;
+        assert_eq!(instrument.id, *id);
+        assert_eq!(instrument.description.unwrap().as_str(), "revision-1");
+    }
+
+    assert!(matches!(
+        next_data_event(&mut events).await,
+        DataEvent::Data(_)
+    ));
+    peer.emit("trade", ids[0], false);
+    assert!(matches!(
+        next_data_event(&mut events).await,
+        DataEvent::Data(Data::Trade(_))
+    ));
+    client.stop().unwrap();
+    client.stop().unwrap();
+    assert!(client.is_disconnected());
+    client.disconnect().await.unwrap();
+    client.connect().await.unwrap();
+
+    for id in &ids {
+        assert_eq!(definition(&mut events).await.id, *id);
+    }
+
+    for _ in 0..3 {
+        assert_eq!(peer.command().await["cmd"], "subscribe");
+    }
+
+    client.reset().unwrap();
+    client.disconnect().await.unwrap();
+    client.connect().await.unwrap();
+
+    let command = peer.command().await;
+    assert_eq!(command["cmd"], "subscribe");
+    assert_eq!(command["params"]["channels"][0], "market_lifecycle_v2");
+    assert!(peer.commands.try_recv().is_err());
+
+    client.dispose().unwrap();
+    client.disconnect().await.unwrap();
+    assert!(client.connect().await.is_err());
+    assert!(client.subscribe_quotes(quotes(ids[0])).is_err());
 }
 
 #[tokio::test]
@@ -661,8 +772,17 @@ fn trades(id: InstrumentId) -> SubscribeTrades {
     )
 }
 
+async fn next_data_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> DataEvent {
+    tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("Timed out waiting for a Kalshi data event")
+        .expect("Kalshi data event channel closed")
+}
+
 async fn definition(events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> BinaryOption {
-    let DataEvent::Data(Data::Instrument(instrument)) = events.recv().await.unwrap() else {
+    let DataEvent::Data(Data::Instrument(instrument)) = next_data_event(events).await else {
         panic!("expected bootstrap definition before streaming");
     };
 
@@ -1539,6 +1659,118 @@ async fn lifecycle_notifications_filter_global_markets_and_preserve_newer_stream
         }
 
         client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::same_sid(Some(("event_finalized", 5)), 0)]
+#[case::contiguous(Some(("market_lifecycle_v2", 5)), 0)]
+#[case::genuine_gap(None, 1)]
+#[case::wrong_channel_sid(Some(("event_finalized", 6)), 1)]
+#[tokio::test]
+async fn event_finalized_preserves_lifecycle_sequence(
+    #[case] middle: Option<(&str, u64)>,
+    #[case] expected_refreshes: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut peer = Peer::new().await;
+        peer.confirm.store(false, Ordering::SeqCst);
+        let id = ids()[0];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(id)).unwrap();
+
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+
+            for _ in 0..2 {
+                let command = tokio::select! {
+                    result = &mut connect => panic!("connected before subscription acknowledgments: {result:?}"),
+                    command = peer.command() => command,
+                };
+                let channel = command["params"]["channels"][0].as_str().unwrap();
+                let sid = match channel {
+                    "market_lifecycle_v2" => 5,
+                    "ticker" => 6,
+                    _ => panic!("unexpected subscription: {command}"),
+                };
+                let acknowledgment = serde_json::json!({
+                    "type": "subscribed", "id": command["id"],
+                    "msg": {"channel": channel, "sid": sid},
+                });
+                peer.actions.send(("raw".into(), acknowledgment)).unwrap();
+            }
+            connect.await.unwrap();
+        }
+
+        assert_eq!(definition(&mut events).await.id, id);
+        while events.try_recv().is_ok() {}
+        let baseline = peer.request_paths.lock().unwrap().len();
+
+        let seed = serde_json::json!({
+            "type": "market_lifecycle_v2", "sid": 5, "seq": 10,
+            "msg": {
+                "market_ticker": "KXBTCD-26MAY2018-T10000",
+                "event_type": "settled", "settled_ts": 1_669_149_841,
+            },
+        });
+        let next = serde_json::json!({
+            "type": "market_lifecycle_v2", "sid": 5, "seq": 12,
+            "msg": {"market_ticker": "KXBTCD-27MAY2018-T10000", "event_type": "activated"},
+        });
+        peer.actions.send(("raw".into(), seed)).unwrap();
+
+        if let Some((kind, sid)) = middle {
+            let frame = if kind == "event_finalized" {
+                let mut frame: Value =
+                    serde_json::from_str(include_str!("../../test_data/event_finalized.json"))
+                        .unwrap();
+                frame["sid"] = sid.into();
+                frame
+            } else {
+                let mut frame = next.clone();
+                frame["seq"] = 11.into();
+                frame
+            };
+            peer.actions.send(("raw".into(), frame)).unwrap();
+        }
+        peer.actions.send(("raw".into(), next)).unwrap();
+
+        let frames: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let ticker = serde_json::json!({
+            "type": "ticker", "sid": 6, "seq": 1, "msg": frames["ticker"],
+        });
+        peer.actions.send(("raw".into(), ticker)).unwrap();
+        loop {
+            match events.recv().await.unwrap() {
+                DataEvent::Data(Data::Quote(quote)) => {
+                    assert_eq!(quote.instrument_id, id);
+                    break;
+                }
+                DataEvent::Data(Data::Instrument(_)) => {}
+                event => panic!("unexpected event before quote: {event:?}"),
+            }
+        }
+
+        // The REST request can arrive after the quote because recovery runs asynchronously
+        let _ = tokio::time::timeout(Duration::from_secs(1), peer.wait_requests(baseline + 1)).await;
+        let market_path = format!("/trade-api/v2/markets/{}", id.symbol);
+        let refreshes = peer.request_paths.lock().unwrap()[baseline..]
+            .iter()
+            .filter(|path| path.as_str() == market_path)
+            .count();
+        client.disconnect().await.unwrap();
+        assert_eq!(refreshes, expected_refreshes, "lifecycle recovery refreshes");
     })
     .await
     .unwrap();

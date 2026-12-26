@@ -57,7 +57,7 @@ mod serial_tests {
     use nautilus_model::{
         accounts::{AccountAny, CashAccount},
         data::{
-            CustomData, DataType, InstrumentClose, QuoteTick,
+            Bar, BarType, CustomData, DataType, InstrumentClose, QuoteTick,
             greeks::{GreeksData, OptionGreekValues, YieldCurve},
             stubs::{quote_ethusdt_binance, stub_bar, stub_trade_ethusdt_buy},
         },
@@ -107,7 +107,10 @@ mod serial_tests {
     use tokio::process::Command;
     use ustr::Ustr;
 
-    use crate::position_reopen::{ReplayMode, check_netting_position_reopen};
+    use crate::{
+        order_list_restart::check_order_lists_restored_with_unused_ids,
+        position_reopen::{ReplayMode, check_netting_position_reopen},
+    };
 
     const POSTGRES_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -4254,9 +4257,17 @@ mod serial_tests {
         pg_cache.add_currency(&instrument.quote_currency()).unwrap();
         pg_cache.add_instrument(&instrument).unwrap();
 
-        // Add bar
-        let bar = stub_bar();
-        pg_cache.add_bar(&bar).unwrap();
+        let bars = ["LAST", "MARK", "INDEX"].map(|source| Bar {
+            bar_type: BarType::from(
+                format!("{}-1-MINUTE-{source}-EXTERNAL", instrument.id()).as_str(),
+            ),
+            ..stub_bar()
+        });
+
+        for bar in &bars {
+            pg_cache.add_bar(bar).unwrap();
+        }
+
         wait_until_async(
             || async {
                 pg_cache
@@ -4264,14 +4275,15 @@ mod serial_tests {
                     .await
                     .unwrap()
                     .is_some()
-                    && !pg_cache.load_bars(&instrument.id()).unwrap().is_empty()
+                    && pg_cache.load_bars(&instrument.id()).unwrap().len() == bars.len()
             },
             Duration::from_secs(5),
         )
         .await;
-        let bars = pg_cache.load_bars(&instrument.id()).unwrap();
-        assert_eq!(bars.len(), 1);
-        assert_eq!(bars[0], bar);
+
+        let mut loaded = pg_cache.load_bars(&instrument.id()).unwrap();
+        loaded.sort_by_key(|bar| bar.bar_type);
+        assert_eq!(loaded, bars);
 
         reset_test_database(&pg_cache).await;
         pg_cache.close().unwrap();
@@ -4952,6 +4964,23 @@ mod serial_tests {
         );
         cache.flush_db().unwrap();
         cache.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_order_lists_survive_cache_restart() {
+        let trader_id = TraderId::from(format!("lists-{}", UUID4::new()));
+        let adapter = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let mut restarted = Box::pin(check_order_lists_restored_with_unused_ids(
+            Box::new(adapter),
+            &PostgresCacheConfig::default(),
+            CacheConfig::default(),
+            trader_id,
+        ))
+        .await;
+        restarted.flush().unwrap();
+        restarted.close().unwrap();
     }
 
     #[rstest]

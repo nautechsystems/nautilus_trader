@@ -17,6 +17,7 @@
 
 use std::{
     collections::HashMap,
+    future::pending,
     net::SocketAddr,
     sync::{
         Arc,
@@ -1507,11 +1508,7 @@ async fn test_request_timeout_short() {
             "/v4/time",
             get(move || async move {
                 handler_entered_clone.store(true, Ordering::SeqCst);
-                tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                Json(json!({
-                    "iso": "2024-01-01T00:00:00.000Z",
-                    "epoch": 1_704_067_200_000_i64
-                }))
+                pending::<Json<Value>>().await
             }),
         )
         .route(
@@ -1547,9 +1544,9 @@ async fn test_request_timeout_short() {
     )
     .unwrap();
 
-    let start = std::time::Instant::now();
-    let result = client.get_time().await;
-    let duration = start.elapsed();
+    let result = tokio::time::timeout(Duration::from_secs(5), client.get_time())
+        .await
+        .expect("The request should return an operation timeout");
 
     let expected = RetryError::OperationTimeout { timeout_ms: 1_000 }.to_string();
     assert!(
@@ -1562,10 +1559,6 @@ async fn test_request_timeout_short() {
     assert!(
         handler_entered.load(Ordering::SeqCst),
         "Slow route was never entered"
-    );
-    assert!(
-        duration < Duration::from_secs(5),
-        "Should timeout before server response, took {duration:?}"
     );
 }
 
@@ -1926,8 +1919,6 @@ async fn start_pagination_test_server() -> Result<SocketAddr, anyhow::Error> {
         axum::serve(listener, app).await.unwrap();
     });
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
     Ok(addr)
 }
 
@@ -2039,7 +2030,6 @@ async fn test_empty_orders_response() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     let base_url = format!("http://{addr}");
     let client =
@@ -2062,7 +2052,6 @@ async fn test_empty_fills_response() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     let base_url = format!("http://{addr}");
     let client =
@@ -2088,7 +2077,6 @@ async fn test_empty_candles_response() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     let base_url = format!("http://{addr}");
     let client = DydxHttpClient::new(Some(base_url), 60, None, DydxNetwork::Mainnet, None).unwrap();

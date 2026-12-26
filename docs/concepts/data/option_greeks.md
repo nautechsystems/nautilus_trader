@@ -16,12 +16,12 @@ catalog.
 | `ask_iv`           | `Option<f64>`       | `float \| None`    | `None`           | Ask implied volatility.                    |
 | `underlying_price` | `Option<f64>`       | `float \| None`    | `None`           | Underlying price used for the calculation. |
 | `open_interest`    | `Option<f64>`       | `float \| None`    | `None`           | Open interest when published.              |
-| `ts_event`         | `UnixNanos`         | `int`              | Required         | Event timestamp in nanoseconds.            |
-| `ts_init`          | `UnixNanos`         | `int`              | Required         | Initialization timestamp in nanoseconds.   |
+| `ts_event`         | `UnixNanos`         | `int`              | `0` in Python    | Event timestamp in nanoseconds.            |
+| `ts_init`          | `UnixNanos`         | `int`              | `0` in Python    | Initialization timestamp in nanoseconds.   |
 
 ## Behavior
 
-- `OptionGreeks` dereferences to its core `OptionGreekValues` on the Rust surface.
+- In Rust, `OptionGreeks` requires both timestamps and dereferences to its core `OptionGreekValues`.
 - The Python constructor accepts `delta`, `gamma`, `vega`, `theta`, and optional `rho`
   as separate float arguments.
 - Option chain subscriptions use `underlying_price` and deltas to resolve ATM and

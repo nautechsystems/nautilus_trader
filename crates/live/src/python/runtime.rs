@@ -69,7 +69,7 @@ struct RuntimeState {
     worker: Option<Py<PyAny>>,
     client_active: Option<Py<PyAny>>,
     accepting: bool,
-    connected: bool,
+    session_established: bool,
     disposed: bool,
 }
 
@@ -120,7 +120,7 @@ impl ClientRuntime {
 
     #[getter]
     fn connected(&self) -> bool {
-        self.state.lock().connected
+        self.state.lock().session_established
     }
 
     #[getter]
@@ -318,6 +318,7 @@ impl ClientRuntime {
         };
 
         self.discard_commands(py)?;
+
         for task in tasks {
             if task.call_method0(py, "done")?.extract::<bool>(py)? {
                 self.completed(py, task.bind(py))?;
@@ -359,6 +360,7 @@ impl ClientRuntime {
         let py = slf.py();
         let validation = (|| {
             slf.get().check_bound(py)?;
+
             if !slf.get().state.lock().accepting {
                 return Err(slf.get().shutting_down());
             }
@@ -721,6 +723,7 @@ impl RuntimeOperation {
                     };
 
                     runtime.discard_commands(py)?;
+
                     if let Some(worker) = worker {
                         runtime.cancel_task(worker.bind(py))?;
                     }
@@ -806,7 +809,7 @@ impl RuntimeOperation {
                     )));
                 }
 
-                state.connected = true;
+                state.session_established = true;
                 self.phase = Phase::Done;
                 Ok((true, py.None()))
             }
@@ -851,7 +854,7 @@ impl RuntimeOperation {
                     return Err(e);
                 }
 
-                runtime.state.lock().connected = false;
+                runtime.state.lock().session_established = false;
                 self.phase = Phase::Done;
                 Ok((true, py.None()))
             }

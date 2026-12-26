@@ -55,7 +55,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     let product_type = PRODUCT_TYPE;
-
     let (symbols, subscribe_bars): (&[&str], bool) = match product_type {
         KrakenProductType::Spot => (SPOT_SYMBOLS, true),
         KrakenProductType::Futures => (FUTURES_SYMBOLS, false),

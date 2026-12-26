@@ -81,6 +81,47 @@ def test_parse_iso_to_ns_is_exact(value: str, expected: int) -> None:
     assert providers._parse_iso_to_ns(value) == expected
 
 
+@pytest.mark.parametrize(
+    ("timestamp", "expected_ns"),
+    [
+        pytest.param("20240115 235959123", 1_705_381_199_123_000_000, id="winter-rollover"),
+        pytest.param("20240715 120000456", 1_721_062_800_456_000_000, id="summer-no-dst"),
+    ],
+)
+def test_quotes_from_histdata_csv_uses_fixed_est(
+    tmp_path: Path,
+    timestamp: str,
+    expected_ns: int,
+) -> None:
+    """
+    Test HistData keeps the same UTC offset across daylight saving transitions.
+    """
+    path = tmp_path / "ticks.csv"
+    path.write_text(f"{timestamp},1.08452,1.08465,0\n", encoding="utf-8")
+    instrument = TestInstrumentProvider.default_fx_ccy("EUR/USD")
+
+    (quote,) = TestDataProvider.quotes_from_histdata_csv(instrument, path)
+
+    assert quote.instrument_id == instrument.id
+    assert quote.bid_price == Price.from_str("1.08452")
+    assert quote.ask_price == Price.from_str("1.08465")
+    assert quote.bid_size == Quantity.from_int(1_000_000)
+    assert quote.ask_size == Quantity.from_int(1_000_000)
+    assert quote.ts_event == expected_ns
+    assert quote.ts_init == expected_ns
+
+
+def test_quotes_from_histdata_csv_empty_file(tmp_path: Path) -> None:
+    """
+    Test an empty HistData file returns no quotes.
+    """
+    path = tmp_path / "ticks.csv"
+    path.touch()
+    instrument = TestInstrumentProvider.default_fx_ccy("EUR/USD")
+
+    assert TestDataProvider.quotes_from_histdata_csv(instrument, path) == []
+
+
 def _load_all_csv_loaders() -> dict[str, object]:
     audusd = TestInstrumentProvider.default_fx_ccy("AUD/USD")
     gbpusd = TestInstrumentProvider.default_fx_ccy("GBP/USD")

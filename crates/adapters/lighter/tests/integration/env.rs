@@ -16,10 +16,7 @@
 use std::{ffi::OsStr, process::Command};
 
 use nautilus_common::live::runner::replace_data_event_sender;
-use nautilus_model::identifiers::ClientId;
-use rstest::rstest;
-
-use crate::{
+use nautilus_lighter::{
     common::{
         credential::Credential,
         enums::{LighterDeployment, LighterEnvironment},
@@ -27,6 +24,8 @@ use crate::{
     config::{LighterDataClientConfig, LighterExecutionClientConfig},
     data::LighterDataClient,
 };
+use nautilus_model::identifiers::ClientId;
+use rstest::rstest;
 
 const PRIVATE_KEY_HEX: &str =
     "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001";
@@ -176,9 +175,9 @@ const ENV_PRESENT_ALT: [Option<&str>; 12] = [
     Some("67890"),
 ];
 
-const CREDENTIAL_ENV_CHILD: &str = "tests::credential_environment_child";
-const CREDENTIAL_ENV_RESTORE_CHILD: &str = "tests::credential_environment_restore_child";
-const CREDENTIAL_ENV_RESTORE_LEAF: &str = "tests::credential_environment_restore_leaf";
+const CREDENTIAL_ENV_CHILD: &str = "env::credential_environment_child";
+const CREDENTIAL_ENV_RESTORE_CHILD: &str = "env::credential_environment_restore_child";
+const CREDENTIAL_ENV_RESTORE_LEAF: &str = "env::credential_environment_restore_leaf";
 
 #[rstest]
 fn credential_environment_cases_are_isolated() {

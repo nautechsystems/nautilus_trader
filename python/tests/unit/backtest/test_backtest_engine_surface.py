@@ -94,6 +94,7 @@ from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
 from nautilus_trader.trading import OrderBookImbalanceConfig
+from nautilus_trader.trading import Strategy
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ConfiguredIdProbeStrategy
@@ -1233,6 +1234,124 @@ def test_importable_strategy_processes_bars_trades_and_reference_data() -> None:
     assert result.total_positions >= 1
     assert result.summary["positions.open"] == "0"
     engine.dispose()
+
+
+@pytest.mark.parametrize("book_type", [BookType.L1_MBP, BookType.L2_MBP])
+def test_replay_keeps_reference_bars_separate_from_cached_updates(book_type: BookType) -> None:
+    """
+    Replay different price sources independently at the same timestamp.
+    """
+    instrument = TestInstrumentProvider.audusd_sim()
+
+    sources = (
+        (PriceType.LAST, "0.70000", "100"),
+        (PriceType.MARK, "0.70010", "0"),
+        (PriceType.INDEX, "0.70020", "0"),
+    )
+
+    if book_type == BookType.L2_MBP:
+        sources = sources[-1:]
+
+    bars = []
+    stamp = 1_600_000_010_000_000_000
+
+    for source, close, volume in sources:
+        bar_type = BarType(
+            instrument.id,
+            BarSpecification(1, BarAggregation.MINUTE, source),
+            AggregationSource.EXTERNAL,
+        )
+
+        price = Price.from_str(close)
+        bars.append(
+            Bar(bar_type, price, price, price, price, Quantity.from_str(volume), stamp, stamp),
+        )
+
+    engine = BacktestEngine(BacktestEngineConfig())
+    engine.add_venue(
+        venue=instrument.id.venue,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("100000 USD")],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        book_type=book_type,
+        bar_execution=True,
+    )
+    engine.add_instrument(instrument)
+    engine.add_data(
+        [*bars, IndexPriceUpdate(instrument.id, Price.from_str("0.70030"), stamp + 1, stamp + 1)],
+    )
+    engine.run()
+    for bar in bars:
+        assert engine.cache.bar(bar.bar_type) == bar
+    assert engine.cache.price(instrument.id, PriceType.INDEX) == Price.from_str("0.70030")
+    assert engine.cache.index_price(instrument.id).value == Price.from_str("0.70030")
+    engine.dispose()
+
+
+@pytest.mark.parametrize("shutdown_on_error", [False, True], ids=["continue", "shutdown"])
+def test_strategy_callback_shutdown_reason(shutdown_on_error: bool) -> None:
+    """
+    Report the callback traceback on shutdown with logging bypassed.
+    """
+    instrument = TestInstrumentProvider.audusd_sim()
+
+    bar_type = BarType(
+        instrument.id,
+        BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST),
+        AggregationSource.EXTERNAL,
+    )
+
+    bars = _audusd_bars(instrument, bar_type, count=6)
+    seen = []
+
+    class RaisingStrategy(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_bars(bar_type)
+
+        def on_bar(self, bar: Bar) -> None:
+            seen.append(bar.ts_init)
+            if bar.ts_init == bars[2].ts_init:
+                raise RuntimeError("strategy hook failed")
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            shutdown_on_error=shutdown_on_error,
+        ),
+    )
+
+    try:
+        engine.add_venue(
+            venue=instrument.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(1_000_000.0, USD)],
+            base_currency=USD,
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(instrument)
+        strategy = RaisingStrategy()
+        engine.add_strategy(strategy)
+        engine.add_data(bars)
+        engine.run()
+
+        result = engine.get_result()
+        expected_bars = bars[:3] if shutdown_on_error else bars
+        assert seen == [bar.ts_init for bar in expected_bars]
+        assert result.iterations == len(expected_bars)
+        if shutdown_on_error:
+            reason = result.summary["shutdown.reason"]
+            assert "Python on_bar failed:\nTraceback (most recent call last):" in reason
+            assert reason.rstrip().endswith("RuntimeError: strategy hook failed")
+        else:
+            assert "shutdown.reason" not in result.summary
+
+        engine.reset()
+        assert "shutdown.reason" not in engine.get_result().summary
+    finally:
+        engine.dispose()
 
 
 def test_importable_strategy_reruns_after_reset_and_report_generation() -> None:

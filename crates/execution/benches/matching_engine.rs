@@ -717,7 +717,7 @@ fn bench_reduce_only_contingencies(c: &mut Criterion) {
             "2.000",
             1,
             0,
-            1,
+            2,
         ),
     ] {
         for bracket_count in [1, 16] {
@@ -1132,6 +1132,12 @@ fn assert_contingent_positions(
         expected_quantity
     };
 
+    let entry_status = if closed {
+        OrderStatus::Canceled
+    } else {
+        OrderStatus::PartiallyFilled
+    };
+
     let (entry_filled, exits) = match (refilling, closed) {
         (true, _) => (
             Quantity::from("4.000"),
@@ -1175,7 +1181,7 @@ fn assert_contingent_positions(
 
     assert_eq!(
         scenario.state.engine.get_open_orders().len(),
-        scenario.order_ids.len() * if closed { 1 } else { 3 }
+        scenario.order_ids.len() * if closed { 0 } else { 3 }
     );
     assert_eq!(
         cache.positions_total_count(None, None, None, None, None),
@@ -1188,7 +1194,7 @@ fn assert_contingent_positions(
 
     for &[entry_id, sl_id, tp_id] in &scenario.order_ids {
         let entry = cache.order(&entry_id).unwrap();
-        assert_eq!(entry.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(entry.status(), entry_status);
         assert_eq!(entry.quantity(), Quantity::from("10.000"));
         assert_eq!(entry.filled_qty(), entry_filled);
         assert_eq!(

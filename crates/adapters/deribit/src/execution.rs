@@ -21,7 +21,10 @@ use std::{
     io,
     num::NonZeroU64,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,8 +49,8 @@ use nautilus_common::{
         },
     },
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
-    runner::try_get_time_event_sender,
-    timer::TimeEventCallback,
+    runner::{TimeEventMessage, TimeEventSender, try_get_time_event_sender},
+    timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -70,6 +73,7 @@ use nautilus_model::{
     },
     types::{AccountBalance, MarginBalance, Quantity},
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::{
@@ -85,9 +89,10 @@ use crate::{
     },
     websocket::{
         auth::DERIBIT_EXECUTION_SESSION_NAME,
-        client::DeribitWebSocketClient,
-        error::DeribitWsError,
+        client::{DeribitWebSocketClient, PrivateSubmitEpoch, order_command},
+        error::{DeribitWsError, DeribitWsResult},
         failure::{REASON_NOT_STARTED, classify_deribit_command_failure, terminal_reason},
+        handler::HandlerCommand,
         messages::{DeribitEditParams, DeribitOrderParams, NautilusWsMessage},
         parse::parse_user_order_msg,
     },
@@ -140,6 +145,7 @@ impl DeribitExecutionClient {
             .proxy_url
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
+
         let http_client = if config.has_api_credentials() {
             DeribitHttpClient::new_with_env(
                 api_key.clone(),
@@ -184,6 +190,7 @@ impl DeribitExecutionClient {
         ws_client.set_account_id(core.account_id);
 
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -267,6 +274,7 @@ impl DeribitExecutionClient {
         if let Err(e) = self.ws_client.close().await {
             errors.push(format!("WebSocket shutdown failed: {e}"));
         }
+
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
 
@@ -277,7 +285,8 @@ impl DeribitExecutionClient {
         if let Err(e) = pending_result {
             errors.push(e.to_string());
         }
-        self.core.set_disconnected();
+
+        self.core.clear_session_established();
 
         if errors.is_empty() {
             Ok(())
@@ -289,18 +298,11 @@ impl DeribitExecutionClient {
     // An open session keeps its socket. A dropped subscription reloads on that
     // socket instead of opening another.
     async fn await_repeated_connect(&mut self) -> anyhow::Result<bool> {
-        if !(self.core.is_connected()
+        if !(self.core.session_established()
             && self.pending_tasks.is_open()
             && self.session_tasks.is_open())
         {
             return Ok(false);
-        }
-
-        if !self.ws_client.is_active() {
-            self.ws_client
-                .await_transport_active()
-                .await
-                .context("WebSocket failed to become active")?;
         }
 
         let account_missing = self.core.cache().account(&self.core.account_id).is_none();
@@ -320,7 +322,7 @@ impl DeribitExecutionClient {
             self.load_account_instruments(false).await;
         }
 
-        self.ws_client.await_private_session().await?;
+        self.ws_client.await_session_ready().await?;
 
         Ok(true)
     }
@@ -382,6 +384,7 @@ impl DeribitExecutionClient {
                                 For custom expiry times, use managed GTD with emulation_trigger"
                             );
                         }
+
                         "good_til_day"
                     }
                     other => {
@@ -449,18 +452,49 @@ impl DeribitExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
 
-        let future = async move {
-            if let Err(e) = ws_client
-                .submit_order(
-                    order_side,
-                    params,
+        let command = order_command(
+            order_side,
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+        );
+
+        let dispatch = if order.is_reduce_only() {
+            match ws_client.private_submit_epoch(None) {
+                Ok(PrivateSubmitEpoch::Authenticated(epoch)) => {
+                    Ok(SubmitDispatch::Immediate(command, Some(epoch)))
+                }
+                Ok(PrivateSubmitEpoch::Pending(epoch)) => DeferredSubmit::new(
+                    self.core.clone(),
                     client_order_id,
-                    trader_id,
-                    strategy_id,
-                    instrument_id,
+                    ws_client.clone(),
+                    epoch,
+                    command,
+                    clock.get_time_ns(),
                 )
-                .await
-            {
+                .map(|submit| SubmitDispatch::Deferred { epoch, submit }),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(SubmitDispatch::Immediate(command, None))
+        };
+
+        let future = async move {
+            let result = async {
+                match dispatch? {
+                    SubmitDispatch::Immediate(command, epoch) => {
+                        ws_client.send_order_command(command, epoch)
+                    }
+                    SubmitDispatch::Deferred { epoch, submit } => {
+                        submit.await_dispatch(&ws_client, epoch).await
+                    }
+                }
+            }
+            .await;
+
+            if let Err(e) = result {
                 emit_if_not_sent(&e, client_order_id, "Submit order", |reason| {
                     emitter.emit_order_rejected_event(
                         strategy_id,
@@ -498,6 +532,7 @@ impl DeribitExecutionClient {
 
         self.session_tasks.spawn(async move {
             pin_mut!(stream);
+
             while let Some(message) = stream.next().await {
                 dispatch_ws_message(message, &emitter);
             }
@@ -638,6 +673,7 @@ impl DeribitExecutionClient {
         refresh_engine_definitions: bool,
     ) -> bool {
         self.account_instrument_ids.borrow_mut().insert(id);
+
         if let Some(instrument) = self.http_client.get_instrument(&id.symbol.inner()) {
             self.publish_missing_account_instrument(sender, instrument);
             return false;
@@ -871,7 +907,7 @@ impl DeribitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeribitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established() && self.ws_client.is_session_ready()
     }
 
     fn client_id(&self) -> ClientId {
@@ -944,7 +980,7 @@ impl ExecutionClient for DeribitExecutionClient {
         self.stop_delivery_timer();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.abort_session_tasks();
         self.abort_pending_tasks();
         log::info!("Stopped: client_id={}", self.core.client_id);
@@ -953,7 +989,7 @@ impl ExecutionClient for DeribitExecutionClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         // A live private stream still needs definitions to decode order and fill updates
-        if self.core.is_disconnected() {
+        if !self.core.session_established() {
             self.clear_execution_instruments();
         }
 
@@ -989,6 +1025,7 @@ impl ExecutionClient for DeribitExecutionClient {
                     .await
                     .context("failed to close stale Deribit WebSocket")?;
             }
+
             self.await_session_tasks().await?;
             self.session_tasks
                 .start_generation()
@@ -1065,11 +1102,10 @@ impl ExecutionClient for DeribitExecutionClient {
             }
 
             log::debug!("Subscribed to user order, trade, and portfolio updates");
-            self.ws_client.await_private_session().await?;
-
             // Spawn stream handler to dispatch WebSocket messages to the execution engine
             let stream = self.ws_client.stream()?;
             self.spawn_stream_handler(stream)?;
+            self.ws_client.await_session_ready().await?;
             self.start_delivery_timer()?;
 
             Ok::<(), anyhow::Error>(())
@@ -1082,10 +1118,11 @@ impl ExecutionClient for DeribitExecutionClient {
                     "Deribit execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
@@ -1253,6 +1290,7 @@ impl ExecutionClient for DeribitExecutionClient {
             self.http_client.request_order_status_reports_in_scope(
                 self.core.account_id,
                 None,
+                None,
                 start,
                 None,
                 false,
@@ -1275,6 +1313,13 @@ impl ExecutionClient for DeribitExecutionClient {
         let historical_incomplete = order_read.historical_incomplete()
             || fill_read.historical_incomplete()
             || position_read.historical_incomplete();
+
+        if start.is_none()
+            && let Some(e) = order_read.historical_parse_error
+        {
+            return Err(e);
+        }
+
         let order_reports = order_read.reports;
         let fill_reports = fill_read.reports;
         let mut position_reports = position_read.reports;
@@ -1952,20 +1997,24 @@ async fn collect_order_status_report(
 
         parse_user_order_msg(&order, &instrument, account_id, ts_init)?
     } else if let Some(client_order_id) = &cmd.client_order_id {
-        let reports = http_client
+        let read = http_client
             .request_order_status_reports_in_scope(
                 account_id,
                 cmd.instrument_id,
+                Some(*client_order_id),
                 None,
                 None,
                 false, // Search all orders, not just open
                 scope,
             )
-            .await?
-            .reports;
+            .await?;
+
+        if let Some(e) = read.historical_parse_error {
+            return Err(e);
+        }
 
         // Bulk reports can omit orders outside the cached products or venue history window
-        reports
+        read.reports
             .into_iter()
             .find(|report| report.client_order_id == Some(*client_order_id))
             .context("order lookup by client order ID was inconclusive")?
@@ -2003,6 +2052,7 @@ async fn collect_order_status_reports(
         .request_order_status_reports_in_scope(
             account_id,
             cmd.instrument_id,
+            None,
             cmd.start,
             cmd.end,
             cmd.open_only,
@@ -2113,6 +2163,7 @@ async fn collect_option_deliveries(
 
     for option in options.iter().filter(|option| option.expiration_ns <= now) {
         let instrument_id = option.id();
+
         match http_client.request_option_delivery(option).await {
             Ok(Some(delivery)) => deliveries.push(delivery),
             Ok(None) => log::warn!("Option delivery evidence unavailable for {instrument_id}"),
@@ -2155,6 +2206,7 @@ fn add_flat_reports_without_position(
     }
 
     missing.sort();
+
     if missing.is_empty() {
         return;
     }
@@ -2233,12 +2285,14 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
         }
         NautilusWsMessage::OrderStatusReports(reports) => {
             log::debug!("Processing {} order status report(s)", reports.len());
+
             for report in reports {
                 emitter.send_order_status_report(report);
             }
         }
         NautilusWsMessage::FillReports(reports) => {
             log::debug!("Processing {} fill report(s)", reports.len());
+
             for report in reports {
                 emitter.send_fill_report(report);
             }
@@ -2294,6 +2348,127 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
         | NautilusWsMessage::Raw(_) => {
             // Data messages are handled by the data client, not execution
             log::trace!("Ignoring data message in execution client");
+        }
+    }
+}
+
+enum SubmitDispatch {
+    Immediate(HandlerCommand, Option<u64>),
+    Deferred { epoch: u64, submit: DeferredSubmit },
+}
+
+struct PendingSubmit {
+    command: HandlerCommand,
+    acknowledge: tokio::sync::oneshot::Sender<DeribitWsResult<()>>,
+}
+
+struct DeferredSubmit {
+    runner: Arc<dyn TimeEventSender>,
+    event: TimeEventMessage,
+    pending: Weak<Mutex<Option<PendingSubmit>>>,
+    result: tokio::sync::oneshot::Receiver<DeribitWsResult<()>>,
+}
+
+impl DeferredSubmit {
+    fn new(
+        core: ExecutionClientCore,
+        client_order_id: ClientOrderId,
+        ws_client: DeribitWebSocketClient,
+        epoch: u64,
+        command: HandlerCommand,
+        now: UnixNanos,
+    ) -> DeribitWsResult<Self> {
+        let runner = try_get_time_event_sender().ok_or_else(|| {
+            DeribitWsError::Authentication(
+                "Private WebSocket re-authentication requires an active runner".to_string(),
+            )
+        })?;
+
+        let (acknowledge, result) = tokio::sync::oneshot::channel();
+
+        let dispatch_pending = Arc::new(Mutex::new(Some(PendingSubmit {
+            command,
+            acknowledge,
+        })));
+
+        let pending = Arc::downgrade(&dispatch_pending);
+        let cancel = ws_client.cancellation_token().clone();
+        let dispatch_cancel = cancel.clone();
+
+        let dispatch_callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            // Cancellation and the runner compete for ownership of the unsent command.
+            let mut pending = dispatch_pending.lock();
+
+            if let Some(PendingSubmit {
+                command,
+                acknowledge,
+            }) = pending.take()
+            {
+                let result = if dispatch_cancel.is_cancelled() {
+                    Err(DeribitWsError::CanceledBeforeSend)
+                } else if core
+                    .cache()
+                    .order(&client_order_id)
+                    .is_some_and(|order| !order.is_closed())
+                {
+                    ws_client.send_order_command(command, Some(epoch))
+                } else {
+                    Ok(())
+                };
+
+                let _ = acknowledge.send(result);
+            }
+        }));
+
+        let dispatch_event = TimeEventMessage::new(
+            TimeEvent::new("deribit-order-dispatch".into(), UUID4::new(), now, now),
+            dispatch_callback,
+        );
+
+        // The deadline can pass between the runner checking the timer and receiving this event,
+        // so wait for another runner turn after authentication.
+        let dispatch_runner = Arc::clone(&runner);
+        // A local callback must not hold another local callback's lease during registry purge.
+        let dispatch_event = Mutex::new(Some(dispatch_event));
+        let callback = TimeEventCallback::from(move |_| {
+            if let Some(event) = dispatch_event.lock().take()
+                && !cancel.is_cancelled()
+            {
+                dispatch_runner.send(event);
+            }
+        });
+
+        let event = TimeEventMessage::new(
+            TimeEvent::new("deribit-order-authenticated".into(), UUID4::new(), now, now),
+            callback,
+        );
+
+        Ok(Self {
+            runner,
+            event,
+            pending,
+            result,
+        })
+    }
+
+    async fn await_dispatch(
+        mut self,
+        ws_client: &DeribitWebSocketClient,
+        epoch: u64,
+    ) -> DeribitWsResult<()> {
+        ws_client.await_reauthentication(epoch).await?;
+        self.runner.send(self.event);
+        tokio::select! {
+            biased;
+            () = ws_client.cancellation_token().cancelled() => {
+                if let Some(pending) = self.pending.upgrade()
+                    && pending.lock().take().is_some()
+                {
+                    return Err(DeribitWsError::CanceledBeforeSend);
+                }
+                self.result.await.map_err(|_| DeribitWsError::CanceledBeforeSend)?
+            }
+            result = &mut self.result => result.map_err(|_| DeribitWsError::AdmissionClosed)?,
         }
     }
 }
@@ -2401,6 +2576,7 @@ mod tests {
             execution::{CancelOrder, ExecutionReport, ModifyOrder},
         },
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
+        runner::set_time_event_sender,
     };
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, TriggerType},
@@ -2955,6 +3131,7 @@ mod tests {
     ) {
         let trader_id = TraderId::from("TRADER-001");
         let account_id = AccountId::from("DERIBIT-001");
+
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             trader_id,
@@ -2962,6 +3139,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(tx);
         (emitter, rx)
@@ -3014,6 +3192,7 @@ mod tests {
                 None,
                 None,
             );
+
             let error = deny_modify_command(&emitter, clock, &command, "not sent", Some(&order))
                 .unwrap_err();
             assert_eq!(error.to_string(), "not sent");
@@ -3030,11 +3209,11 @@ mod tests {
                 None,
                 None,
             );
+
             deny_cancel_command(&emitter, clock, &command, Some(&order), "not sent");
         }
 
         let event = rx.try_recv().unwrap();
-
         let (trader, strategy, instrument, client, venue, account, reason, cause) = match event {
             ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) if modify => (
                 event.trader_id,
@@ -3100,6 +3279,7 @@ mod tests {
     fn dispatch_tracked_fill_uses_order_event_path() {
         let (emitter, mut rx) = dispatch_test_rig();
         let report = fill_report();
+
         let filled = OrderFilled::new(
             TraderId::from("TRADER-001"),
             StrategyId::from("S-001"),
@@ -3535,6 +3715,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(2),
             );
+
             cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::Denied(denied))
@@ -3588,6 +3769,137 @@ mod tests {
             assert_eq!(event.ts_event, event.ts_init);
             assert_eq!(event.causation_id, None);
         }
+    }
+
+    #[derive(Debug)]
+    struct DispatchEvents(tokio::sync::mpsc::UnboundedSender<TimeEventMessage>);
+
+    impl TimeEventSender for DispatchEvents {
+        fn send(&self, message: TimeEventMessage) {
+            self.0.send(message).unwrap();
+        }
+    }
+
+    #[rstest]
+    fn abandoned_deferred_submit_drops_cache_on_runner_thread() {
+        std::thread::spawn(|| {
+            let (client, orders, cache) = submission_test_rig(TimeInForce::Gtc);
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_time_event_sender(Arc::new(DispatchEvents(send)));
+            let cache_owners = Rc::strong_count(&cache);
+            let DeferredSubmit {
+                event,
+                pending,
+                mut result,
+                ..
+            } = deferred_test_submit(client, &orders[0], orders[0].client_order_id());
+
+            std::thread::spawn(move || drop(event)).join().unwrap();
+
+            assert_eq!(Rc::strong_count(&cache), cache_owners);
+
+            let next = TimeEventMessage::new(
+                TimeEvent::new(
+                    "reclaim-abandoned-dispatch".into(),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                ),
+                TimeEventCallback::RustLocal(Rc::new(|_| {})),
+            );
+
+            assert_eq!(Rc::strong_count(&cache), cache_owners - 1);
+            assert!(pending.upgrade().is_none());
+            assert!(matches!(
+                result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(
+                events.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+            drop(next);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::open_order(true, false, Err("Not connected"))]
+    #[case::no_cached_order(false, false, Ok(()))]
+    #[case::canceled_after_authentication(
+        true,
+        true,
+        Err("Order command canceled before transmission")
+    )]
+    fn deferred_submit_requires_a_second_runner_dispatch(
+        #[case] order_cached: bool,
+        #[case] cancel_before_dispatch: bool,
+        #[case] expected: Result<(), &'static str>,
+    ) {
+        std::thread::spawn(move || {
+            let (client, orders, _) = submission_test_rig(TimeInForce::Gtc);
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_time_event_sender(Arc::new(DispatchEvents(send)));
+            let cancel = client.ws_client.cancellation_token().clone();
+
+            let order_id = if order_cached {
+                orders[0].client_order_id()
+            } else {
+                ClientOrderId::from("unknown")
+            };
+
+            let DeferredSubmit {
+                event, mut result, ..
+            } = deferred_test_submit(client, &orders[0], order_id);
+
+            assert!(event.dispatch());
+            assert!(matches!(
+                result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+
+            if cancel_before_dispatch {
+                cancel.cancel();
+            }
+
+            assert!(events.try_recv().unwrap().dispatch());
+            assert_eq!(
+                result.try_recv().unwrap().map_err(|e| e.to_string()),
+                expected.map_err(str::to_string)
+            );
+            assert_eq!(
+                events.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn deferred_test_submit(
+        client: DeribitExecutionClient,
+        order: &OrderAny,
+        client_order_id: ClientOrderId,
+    ) -> DeferredSubmit {
+        let params = client.build_order_params(order).unwrap();
+        let command = order_command(
+            order.order_side(),
+            params,
+            client_order_id,
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+        );
+        DeferredSubmit::new(
+            client.core,
+            client_order_id,
+            client.ws_client,
+            1,
+            command,
+            UnixNanos::default(),
+        )
+        .unwrap()
     }
 
     fn submission_test_rig(
@@ -3663,6 +3975,7 @@ mod tests {
                 orders.iter().map(Order::client_order_id).collect(),
                 UnixNanos::default(),
             );
+
             client.submit_order_list(SubmitOrderList::new(
                 first.trader_id(),
                 Some(client.client_id()),

@@ -22,7 +22,7 @@ use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::{Account, MarginAccount},
-    data::{Bar, BarType},
+    data::BarType,
     enums::{AggregationSource, OptionPremiumStyle, PositionSide, PriceType},
     identifiers::{AccountId, InstrumentId},
     instruments::Instrument,
@@ -460,14 +460,6 @@ fn liquidation_price(
 
     // Bars closing together rank in the fallback order above, then mid, then the opposite quote
     // side, then by bar type, so the choice never depends on cache iteration order.
-    let bar_rank = |bar: &Bar| match bar.bar_type.spec().price_type {
-        PriceType::Mark => 0,
-        bar_price_type if bar_price_type == price_type => 1,
-        PriceType::Last => 2,
-        PriceType::Mid => 3,
-        PriceType::Bid | PriceType::Ask => 4,
-    };
-
     // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
     let bar_close = || {
         // Index once per currency valuation, before any liquidation callbacks can change the cache
@@ -476,10 +468,23 @@ fn liquidation_price(
             .get(instrument_id)
             .into_iter()
             .flatten()
-            .filter_map(|bar_type| market_data.bar(bar_type))
-            .filter(|bar| is_valid(&bar.close))
-            .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
-            .map(|bar| bar.close)
+            .filter_map(|bar_type| {
+                let rank = match bar_type.spec().price_type {
+                    PriceType::Index => return None,
+                    PriceType::Mark => 0,
+                    bar_price_type if bar_price_type == price_type => 1,
+                    PriceType::Last => 2,
+                    PriceType::Mid => 3,
+                    PriceType::Bid | PriceType::Ask => 4,
+                };
+
+                market_data
+                    .bar(bar_type)
+                    .filter(|bar| is_valid(&bar.close))
+                    .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, close)| close)
     };
 
     cache
@@ -512,7 +517,7 @@ fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> 
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        data::{BarSpecification, InstrumentClose, MarkPriceUpdate, QuoteTick, TradeTick},
+        data::{Bar, BarSpecification, InstrumentClose, MarkPriceUpdate, QuoteTick, TradeTick},
         enums::{AggressorSide, BarAggregation, InstrumentCloseType, OrderSide, OrderType},
         events::account::stubs::margin_account_state,
         identifiers::TradeId,
@@ -649,6 +654,49 @@ mod tests {
         });
 
         assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("90.00000"))]
+    fn test_liquidation_ignores_index_bar(#[case] eligible_close: Option<&str>) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let id = instrument.id();
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+
+        let mut add = |source, value, ts| {
+            let bar_type = BarType::new(
+                id,
+                BarSpecification::new(1, BarAggregation::Minute, source),
+                AggregationSource::External,
+            );
+
+            let price = Price::from(value);
+            cache
+                .add_bar(Bar::new(
+                    bar_type,
+                    price,
+                    price,
+                    price,
+                    price,
+                    Quantity::from(0),
+                    ts,
+                    ts,
+                ))
+                .unwrap();
+        };
+
+        if let Some(close) = eligible_close {
+            add(PriceType::Mark, close, 1.into());
+        }
+
+        add(PriceType::Index, "10.00000", 2.into());
+
+        assert_eq!(
+            liquidation_price(&cache, &cache, &id, PositionSide::Long, &mut None),
+            eligible_close.map(Price::from),
+        );
     }
 
     #[rstest]

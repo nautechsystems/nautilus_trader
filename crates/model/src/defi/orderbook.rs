@@ -211,12 +211,17 @@ fn scaled_quantity_raw(qty: Quantity, precision: u8) -> QuantityRaw {
 }
 
 fn scaled_level_size_raw(level: &BookLevel, precision: u8) -> QuantityRaw {
-    level
-        .iter()
-        .try_fold(0_u128, |total, order| {
-            total.checked_add(scaled_quantity_raw(order.size, precision))
-        })
+    scaled_level_size_raw_checked(level, precision)
         .expect("Overflow occurred when summing scaled order book size")
+}
+
+pub(crate) fn scaled_level_size_raw_checked(
+    level: &BookLevel,
+    precision: u8,
+) -> Option<QuantityRaw> {
+    level.iter().try_fold(0_u128, |total, order| {
+        total.checked_add(scaled_quantity_raw(order.size, precision))
+    })
 }
 
 fn exposure_raw_as_f64(exposure: Quantity, precision: u8) -> f64 {

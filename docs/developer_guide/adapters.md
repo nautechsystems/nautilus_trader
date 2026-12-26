@@ -52,13 +52,14 @@ that proves conformance.
 
 ### Runtime and client lifecycle
 
-| Rule                                                  | Applies to                 |
-| ----------------------------------------------------- | -------------------------- |
-| [Connection lifecycle](#connection-lifecycle-connect) | Data and execution clients |
-| [Data events and request freshness](#data-client)     | Data clients               |
-| [Backpressure](#backpressure)                         | Every adapter              |
-| [Task management](#task-management)                   | Every adapter              |
-| [Deterministic simulation](#deterministic-simulation) | Maintained adapters        |
+| Rule                                                            | Applies to                 |
+| --------------------------------------------------------------- | -------------------------- |
+| [Connection lifecycle](#connection-lifecycle-connect)           | Data and execution clients |
+| [Data events and request freshness](#data-client)               | Data clients               |
+| [Instrument definition updates](#instrument-definition-updates) | Data and execution clients |
+| [Backpressure](#backpressure)                                   | Every adapter              |
+| [Task management](#task-management)                             | Every adapter              |
+| [Deterministic simulation](#deterministic-simulation)           | Maintained adapters        |
 
 ### Execution and reconciliation
 
@@ -78,17 +79,18 @@ that proves conformance.
 
 ### Transport and streaming
 
-| Rule                                                                            | Applies to                       |
-| ------------------------------------------------------------------------------- | -------------------------------- |
-| [Request flow](#request-flow)                                                   | HTTP clients                     |
-| [Request signing and authentication](#request-signing-and-authentication)       | HTTP and WebSocket request paths |
-| [Error handling and retry logic](#error-handling-and-retry-logic)               | HTTP and WebSocket request paths |
-| [Rate limiting](#rate-limiting)                                                 | HTTP and WebSocket clients       |
-| [Handler initialization handshake](#handler-initialization-handshake-setclient) | WebSocket clients                |
-| [Authentication](#authentication)                                               | WebSocket clients                |
-| [Subscription management](#subscription-management)                             | WebSocket clients                |
-| [Message routing](#message-routing)                                             | WebSocket clients                |
-| [Reconnection and shutdown](#reconnection-and-shutdown)                         | WebSocket clients                |
+| Rule                                                                            | Applies to                           |
+| ------------------------------------------------------------------------------- | ------------------------------------ |
+| [Request flow](#request-flow)                                                   | HTTP clients                         |
+| [Request signing and authentication](#request-signing-and-authentication)       | HTTP and WebSocket request paths     |
+| [Error handling and retry logic](#error-handling-and-retry-logic)               | HTTP and WebSocket request paths     |
+| [Rate limiting](#rate-limiting)                                                 | HTTP and WebSocket clients           |
+| [Handler initialization handshake](#handler-initialization-handshake-setclient) | WebSocket clients                    |
+| [Authentication](#authentication)                                               | WebSocket clients                    |
+| [Subscription management](#subscription-management)                             | WebSocket clients                    |
+| [Message routing](#message-routing)                                             | WebSocket clients                    |
+| [Reconnection and shutdown](#reconnection-and-shutdown)                         | WebSocket clients                    |
+| [Order book recovery](#order-book-recovery-ownership)                           | Clients that synchronize order books |
 
 The [data testing specification](spec_data_testing.md) and
 [execution testing specification](spec_exec_testing.md) hold the scenarios that prove these
@@ -107,26 +109,27 @@ through a venue API:
 - [Blockchain](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/blockchain/src/execution/client.rs) executes on-chain behind
   the `defi` feature.
 
-Deterministic simulation is mandatory for maintained adapters. Each maintained adapter must satisfy the
-[adapter DST contract](../concepts/dst.md#adapter-dst-contract) or carry a venue-scoped migration record that tracks the gap. OKX is the reference implementation.
-[Deterministic simulation](#deterministic-simulation) defines the seams, gates, and the bar for new adapters.
+Deterministic simulation is mandatory for maintained adapters. [Deterministic simulation](#deterministic-simulation)
+defines the contract, seams, gates, and the bar for new adapters.
 
-| Target                     | Shared piece                                                                                                                                                                                                             | Contract                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| Command outcome evidence   | [`CommandFailure`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/failure.rs)                                                                                                  | [Naming the evidence classes](#naming-the-evidence-classes)                   |
-| Order identity and context | [`OrderIdentity` and `OrderContext`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/context.rs)                                                                                | [Tracked and external updates](#tracked-and-external-execution-updates)       |
-| Replay deduplication       | [`FifoCache` and `FifoCacheMap`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/fifo.rs)                                                                                         | [Event ordering and deduplication](#event-ordering-and-deduplication)         |
-| Order denial reasons       | [`OrderDeniedReason`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/events/order/denied_reason.rs)                                                                                     | [Diagnostics and reasons](#separate-diagnostics-from-strategy-facing-reasons) |
-| Task lifecycle             | [`TaskGroup`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/task.rs) and [`TaskHandles`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/task.rs) | [Task management](#task-management)                                           |
-| Ingestion precision        | [Domain numeric types](rust.md#domain-numeric-types)                                                                                                                                                                     | [Venue payload modeling](#modeling-venue-payloads)                            |
-| HTTP transport             | [`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs)                                                                                                         | [Request flow](#request-flow)                                                 |
-| Authentication state       | [`AuthTracker`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/auth.rs)                                                                                                     | [Authentication](#authentication)                                             |
-| Subscription identity      | [`SubscriptionState`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/subscription.rs)                                                                                       | [Subscription management](#subscription-management)                           |
-| Reconnect requests         | [`request_reconnect`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/client.rs)                                                                                             | [Reconnection and shutdown](#reconnection-and-shutdown)                       |
-| Retry machinery            | [`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs)                                                                                                             | [Error handling and retry logic](#error-handling-and-retry-logic)             |
-| Inferred fill commission   | [`ExecutionClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/execution.rs)                                                                                               | [Commission failure handling](#commission-failure-handling)                   |
-| Time, tasks, and runtime   | [`nautilus_common::live::dst`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/dst.rs)                                                                                             | [Deterministic simulation](#deterministic-simulation)                         |
-| Wall-clock reads           | [`duration_since_unix_epoch`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/core/src/time.rs)                                                                                                    | [Deterministic simulation](#deterministic-simulation)                         |
+| Target                     | Shared piece                                                                                                                              | Contract                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Command outcome evidence   | [`CommandFailure`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/failure.rs)                   | [Naming the evidence classes](#naming-the-evidence-classes)                   |
+| Order identity and context | [`OrderIdentity` and `OrderContext`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/context.rs) | [Tracked and external updates](#tracked-and-external-execution-updates)       |
+| Replay deduplication       | [`FifoCache` and `FifoCacheMap`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/fifo.rs)          | [Event ordering and deduplication](#event-ordering-and-deduplication)         |
+| Order denial reasons       | [`OrderDeniedReason`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/events/order/denied_reason.rs)      | [Diagnostics and reasons](#separate-diagnostics-from-strategy-facing-reasons) |
+| Task lifecycle             | [`TaskGroup`, `TaskSlot`, and `SharedTaskSlot`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/task.rs)   | [Task management](#task-management)                                           |
+| Ingestion precision        | [Domain numeric types](rust.md#domain-numeric-types)                                                                                      | [Venue payload modeling](#modeling-venue-payloads)                            |
+| HTTP transport             | [`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs)                          | [Request flow](#request-flow)                                                 |
+| Authentication state       | [`AuthTracker`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/auth.rs)                      | [Authentication](#authentication)                                             |
+| Subscription identity      | [`SubscriptionState`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/subscription.rs)        | [Subscription management](#subscription-management)                           |
+| Reconnect requests         | [`request_reconnect`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/client.rs)              | [Reconnection and shutdown](#reconnection-and-shutdown)                       |
+| Data request completion    | [`DataRequestFailed`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/messages/data/mod.rs)              | [Request completion](#request-completion)                                     |
+| Order book recovery        | [`nautilus_live::book`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/book/mod.rs)                       | [Order book recovery](#order-book-recovery-ownership)                         |
+| Retry machinery            | [`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs)                              | [Error handling and retry logic](#error-handling-and-retry-logic)             |
+| Inferred fill commission   | [`ExecutionClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/execution.rs)                | [Commission failure handling](#commission-failure-handling)                   |
+| Time, tasks, and runtime   | [`nautilus_common::live::dst`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/dst.rs)              | [Deterministic simulation](#deterministic-simulation)                         |
+| Wall-clock reads           | [`duration_since_unix_epoch`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/core/src/time.rs)                     | [Deterministic simulation](#deterministic-simulation)                         |
 
 A venue can transmit a discrete value as an IEEE-754 field, rather than a decimal string or JSON number. For
 this case, document the exception at the parsing boundary. Keep `f64` inside that boundary.
@@ -149,8 +152,8 @@ behavioral gates:
 - **Seams**: The `nautilus_common::live::dst` facade supplies time, tasks, runtime, and signals. The
   `nautilus_core::time` seam supplies wall-clock access. `nautilus-network` supplies simulated HTTP and
   WebSocket transport. The baseline table above lists the shared subscription, reconnect, and retry machinery.
-- **Static gates**: `check-dst-conventions` covers every DST-path production file (`ADAPTER_PATHS`
-  in `.pre-commit-hooks/check_dst_conventions.sh`), and the nightly `dst-smoke` gate runs the
+- **Static gates**: For adapters, `check-dst-conventions` checks only the audited production files listed in
+  `ADAPTER_PATHS` in `.pre-commit-hooks/check_dst_conventions.sh`. The nightly `dst-smoke` gate runs the
   simulation Clippy and test legs.
 - **Behavioral gates**: `crates/adapters/okx/tests/integration/dst.rs` pins exact subscribe bytes and exact
   per-operation wire fields against controlled local peers. Complete wire-to-domain fresh-process comparison
@@ -161,7 +164,7 @@ records the audited slice.
 
 A new adapter proves the contract from its first transport:
 
-1. Add the gates for each DST-path file when you add the file.
+1. Add each DST-path file to `ADAPTER_PATHS` when you add the file.
 1. Drive each endpoint from configuration to a local peer.
 1. Pin the wire bytes before you expand the slice.
 
@@ -176,6 +179,7 @@ concerns:
 crates/adapters/<adapter>/
 ├── Cargo.toml
 ├── src/
+│   ├── book/                # When order books need synchronization and recovery
 │   ├── common/              # Shared credentials, enums, models, parsing, symbols, and URLs
 │   ├── http/                # Typed requests, responses, signing hooks, and transport client
 │   │   ├── client.rs
@@ -197,7 +201,9 @@ crates/adapters/<adapter>/
 │   ├── python/              # PyO3 projection
 │   ├── signing/             # When authentication or transaction signing is a subsystem
 │   └── lib.rs
-├── tests/                   # Public Rust boundary tests
+├── tests/
+│   ├── integration/         # Public Rust boundary tests
+│   └── stress/              # Live order book stress harness
 ├── test_data/               # Canonical venue payloads and protocol vectors
 ├── benches/                 # When confirmed hot paths warrant benchmarks
 │   ├── common/              # Shared benchmark fixtures
@@ -224,14 +230,24 @@ docs/integrations/<adapter>.md              # User-facing integration guide
 Only `Cargo.toml` and `src/lib.rs` are universal crate boundaries. Add the other modules when the
 adapter needs them:
 
+- Put order book synchronization and recovery under `book/`.
 - Put symbols, credentials, URLs, shared enums, and shared parsing under `common/`.
-- Put transport models, typed requests, signing, and HTTP clients under `http/`.
-- Put frames, messages, subscription state, routing, and WebSocket clients under `websocket/`.
+- Put transport models, typed requests, signing, and HTTP clients under `http/`. Define venue request and
+  response bodies in `models.rs` and query parameters in `query.rs`.
+- Put frames, messages, subscription state, routing, and WebSocket clients under `websocket/`. Define venue
+  frames and messages in `messages.rs`.
 - Implement live data and execution traits in `data.rs` and `execution.rs`. If the venue exposes materially
   different protocols, use product submodules as an alternative.
 - Keep PyO3 projection code under `python/`.
 - Organize integration tests by public boundary or product. Do not force all adapters into the
   same filenames.
+
+Define venue wire types in these modules regardless of visibility, and import them into clients, handlers,
+and parsers. Put wire models shared across transports under `common/`. Product submodules keep the same
+split. For other protocols, such as raw TCP streams, define wire types in a dedicated module beside the client
+that uses them. A partial struct that only probes a payload may stay local to the function that uses it.
+
+Keep adapter-internal types, such as handler commands and dispatch state, in the module that owns them.
 
 Product-specific splits are legitimate when product families have different protocols. A shared
 client can also span distinct endpoints when request and state semantics remain common. Match the
@@ -284,17 +300,19 @@ documentation phase. Omit phases and steps that do not apply to the adapter.
 
 ### Phase 1: Build the protocol core
 
-| Step | Component             | Work                                                                                                                            |
-| ---- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| 1.1  | HTTP error types      | Model transport, HTTP status, venue, parsing, and validation failures. Classify retryability when supported.                    |
-| 1.2  | HTTP client           | Implement endpoint resolution and typed requests, plus credentials, signing, rate limits, retries, and pagination as needed.    |
-| 1.3  | HTTP API models       | Define typed requests and responses, commonly under `http/` or its product-specific modules.                                    |
-| 1.4  | HTTP parsing          | Convert venue responses to domain types at deterministic boundaries in `http/parse.rs` or `common/parse.rs`.                    |
-| 1.5  | WebSocket error types | Model connection, protocol, and parsing failures, plus authentication and command failures when applicable.                     |
-| 1.6  | WebSocket client      | Implement lifecycle and shutdown, plus authentication, heartbeat, subscription state, and reconnection when applicable.         |
-| 1.7  | WebSocket messages    | Define frames and messages under `websocket/` or product-specific modules. Include acknowledgements and venue errors as needed. |
-| 1.8  | WebSocket parsing     | Decode each frame once, convert domain events, and route data or execution messages by typed identity.                          |
-| 1.9  | Protocol tests        | Prove fixtures, canonical requests, applicable signing vectors, lifecycle, and raw exchanges with mock peers.                   |
+| Step | Component             | Work                                                                                                                         |
+| ---- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 1.1  | HTTP error types      | Model transport, HTTP status, venue, parsing, and validation failures. Classify retryability when supported.                 |
+| 1.2  | HTTP client           | Implement endpoint resolution and typed requests, plus credentials, signing, rate limits, retries, and pagination as needed. |
+| 1.3  | HTTP API models       | Define typed requests and responses.                                                                                         |
+| 1.4  | HTTP parsing          | Convert venue responses to domain types at deterministic boundaries in `http/parse.rs` or `common/parse.rs`.                 |
+| 1.5  | WebSocket error types | Model connection, protocol, and parsing failures, plus authentication and command failures when applicable.                  |
+| 1.6  | WebSocket client      | Implement lifecycle and shutdown, plus authentication, heartbeat, subscription state, and reconnection when applicable.      |
+| 1.7  | WebSocket messages    | Define frames and messages. Include acknowledgements and venue errors as needed.                                             |
+| 1.8  | WebSocket parsing     | Decode each frame once, convert domain events, and route data or execution messages by typed identity.                       |
+| 1.9  | Protocol tests        | Prove fixtures, canonical requests, applicable signing vectors, lifecycle, and raw exchanges with mock peers.                |
+
+Place the types from steps 1.3 and 1.7 as described in [Structure of an adapter](#structure-of-an-adapter).
 
 **Exit**: The crate compiles, protocol fixtures parse, applicable signing vectors pass, and mock or
 controlled requests complete any required authentication and exchange raw venue messages.
@@ -431,6 +449,9 @@ Adapter configs then add only venue semantics:
   - A field cannot use a redacting type.
   - The type needs more restrictive output.
 - Keep Python config projection thin. It converts types and delegates to the Rust config.
+- Reuse the established field name and unit when a setting applies: `transport_backend`, `http_timeout_secs`,
+  `max_retries`, `retry_delay_initial_ms`, `retry_delay_max_ms`, and `update_instruments_interval_mins`.
+  Document the value that disables an optional operation, because it differs between adapters.
 
 Centralize default HTTP and WebSocket endpoint resolution so one environment selection cannot mix
 live and test endpoints. Keep explicit URL overrides only where custom gateways, mock servers, or
@@ -657,9 +678,10 @@ Model the wire format, not an imagined stable subset:
   identity, and `ts_init`. Keep live client state outside parsers.
 - Treat missing, null, and empty values according to the venue schema. Do not collapse them into one
   fallback when they carry different meanings.
-- Use the venue timestamp for `ts_event` when the payload supplies one. Assign `ts_init` from the adapter
-  clock when it receives or constructs the event. Use receipt time as event time only when the venue has no
-  authoritative timestamp. Test that fallback.
+- Use the venue timestamp for `ts_event` when the payload supplies one. Use receipt time as event time
+  only when the venue has no authoritative timestamp. Test that fallback.
+- Assign `ts_init` from the adapter clock when the adapter receives or constructs the event. For
+  historical market data rows, follow [Historical market data timestamps](#historical-market-data-timestamps).
 
 Avoid permissive fallbacks that silently turn a new venue value into an existing semantic value.
 Stable error handling is part of the parser contract.
@@ -746,6 +768,13 @@ Each factory consumes its corresponding client config directly. Do not add a sep
 The live node passes its `LiveNodeConfig.trader_id` to execution factories, while venue-specific values such
 as `account_id` belong on the execution client config.
 
+Two trait methods control routing beyond a client's own venue:
+
+- `DataClient::allows_implicit_default_routing`: a data client with no venue can become the engine's default
+  route automatically. Return `false` to prevent that. A node can still select the client with `routing.default`.
+- `ExecutionClient::handles_order_venue`: accepts only the client's own venue by default. Override it when the
+  client venue names a routing provider rather than the instrument's exchange.
+
 Within a Python module, order client-family `add_class` registrations alphabetically by exported
 type name so the data and execution families remain grouped.
 
@@ -791,30 +820,61 @@ Treat each lifecycle method as a contract:
 | ------------ | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | `start`      | Install local event plumbing and start client-owned background work.                                         | Local event paths exist before any task can publish.                               |
 | `connect`    | Establish transports, authenticate, load required definitions or account state, and start stream processing. | Public commands can use the transport, and required bootstrap state is observable. |
-| `disconnect` | Stop new network work and close transports.                                                                  | The client no longer sends or receives venue traffic.                              |
+| `disconnect` | Stop network work, close owned transports, release shared handles, and finish session tasks.                 | The client has ended its session and released its resources.                       |
 | `stop`       | End client-owned work using an idempotent path.                                                              | Repeated teardown is safe.                                                         |
 | `reset`      | Clear reconnectable caches, counters, cancellation state, and stale in-flight state.                         | A later start or connection does not inherit invalid session state.                |
 | `dispose`    | Release background tasks, threads, and external handles.                                                     | No client-owned resource remains active.                                           |
 
-Do not report connected until public commands can use the transport and required engine-side state
-is observable. Reconciliation and strategy startup treat **connected as a readiness signal**:
+#### Session ownership and readiness
+
+Name the client-owned session flag `session_established`. Execution clients that use
+`ExecutionClientCore` read it with `session_established()` and update it with
+`set_session_established()` and `clear_session_established()`. The flag records successful session
+startup and stays set while the client retains the session, including during a transient reconnect.
+Name a flag that tracks current stream activity after the stream, such as `stream_active`.
+
+Reconciliation and strategy startup use `DataClient::is_connected()` and
+`ExecutionClient::is_connected()` as readiness signals. Live clients may report `true` only after
+establishing a session and must report `false` after a successful `disconnect()`.
+
+Adapters should base readiness on the transports the configured client needs. A transport-aware
+check reports `false` while a required transport is down, reconnecting, or awaiting authentication.
+A required transport pool must be nonempty, and every required member must be active.
+
+Before `connect()` returns successfully, make the required bootstrap state observable:
 
 - An execution client that emits initial account state asynchronously waits until the engine cache
-  contains the account before calling `set_connected`.
+  contains the account.
 - Apply the same readiness rule to required instrument or stream bootstrap state.
 - When transport connection completes before the socket becomes active, use a bounded
   `wait_until_active` step before subscribing or reporting readiness.
 
-If a background task clears a readiness flag when it stops, order startup so a later write cannot
-restore that flag for a stopped session. A startup acknowledgment describes the session at the time
-it was sent. Before returning success, check that the same session still owns live resources and
-that its transport and required bootstrap state are ready.
+If a background task clears `session_established` or a stream activity flag on exit, order startup
+so a later write cannot restore the flag for a stopped session. A startup acknowledgment describes
+the session at the time it was sent. Before returning success, check that the same session still
+owns live resources and that its transport and required bootstrap state are ready.
 
-Apply the same readiness checks to repeated `connect()` calls. If the current session is recovering,
-wait for it within the connection deadline or return an error.
+Guard repeated `connect()` calls with session ownership and task-group state where applicable.
+Reuse an established session. If it is recovering, wait for readiness within the connection deadline
+or return an error. A client can report `false` from `is_connected()` while it still owns resources.
+Await a successful `disconnect()` to confirm teardown. Shared connections can stay open for other
+clients. Return an error if teardown fails.
 
 If connection fails after some resources start, clean up those resources. Leave the state consistent for retry
 or disposal.
+
+Check repeated `connect()`, transient reconnect, and completed teardown when updating an adapter's
+readiness checks.
+
+#### Current adapter behavior
+
+Many adapters still report session ownership through `is_connected()`. Binance Spot execution can
+return `true` while its private stream resubscribes and order submissions fail. The Python client
+bridge reports completion of the connection hook. Databento reports the client session state.
+For Databento to report per-feed readiness, it needs to track the required datasets.
+
+During recovery, Bybit data can return successfully from a repeated `connect()` while
+`is_connected()` still reports `false` for the reused session.
 
 #### Execution event sender setup
 
@@ -889,6 +949,8 @@ enters the engine:
 | `DataEvent::Data(Data::InstrumentStatus(_))` | Trading or availability status changes.                        | Emit meaningful transitions rather than unchanged polling snapshots.                |
 | `DataEvent::Data`                            | All typed data, including the payloads listed above and below. | Complete parsing and event boundary construction before emission.                   |
 | `DataEvent::Response`                        | Results for current or historical data requests.               | Preserve request correlation, parameters, filters, and freshness semantics.         |
+| `DataEvent::ResponseEnvelope`                | Split responses, or results with explicit source completion.   | Mark only the final envelope as completed.                                          |
+| `DataEvent::RequestFailed`                   | Accepted requests that fail or are cancelled.                  | Preserve the request ID, the reason, and any usable partial response.               |
 | `DataEvent::Data(Data::FundingRate(_))`      | Funding rate updates for derivatives.                          | Preserve the venue's effective or event time and instrument identity.               |
 | `DataEvent::Data(Data::OptionGreeks(_))`     | Venue-provided option greeks.                                  | Preserve the source instrument and distinguish venue values from local calculation. |
 | `DataEvent::DeFi`                            | Feature-gated decentralized finance data.                      | Emit only when the adapter and build expose the shared `defi` feature.              |
@@ -907,6 +969,82 @@ If a venue exposes instrument status only as a polled snapshot, compare it with 
 Emit only the changes, not all the statuses again. Treat an instrument removed from the snapshot according to
 the venue contract. Map removal to `NotAvailableForTrading` only when disappearance means the instrument is
 unavailable. Update the full private cache even when emissions are filtered to active subscriptions.
+
+When a subscription command for several instruments or bar types fails after the client accepted some of them,
+return `SubscriptionError` with exactly the accepted members. The engine records those members as subscribed.
+Acceptance means that the client took on the subscription, not that the venue acknowledged it.
+
+#### Request completion
+
+Complete every accepted request exactly once, with its original request ID. Until then, the requester and any
+request group or pipeline that depends on the request keep waiting.
+
+| Outcome                                     | Required action                                                                    |
+| ------------------------------------------- | ---------------------------------------------------------------------------------- |
+| The request method refuses the request      | Return `Err`. The data engine completes the request as failed, so emit no failure. |
+| The provider confirms that no rows match    | Emit a successful response with an empty collection.                               |
+| A requested single item does not exist      | Emit `DataEvent::RequestFailed`. A single-item response cannot be empty.           |
+| Accepted work fails                         | Emit `DataEvent::RequestFailed`. Include any usable partial `DataResponse`.        |
+| A client filter excludes the requested item | Emit `DataEvent::RequestFailed` with the reason.                                   |
+| Shutdown cancels accepted work              | Emit `DataEvent::RequestFailed` for each open request while the receiver is open.  |
+
+Logging an error does not complete a request. Never report a failure as an empty response, because the requester
+cannot distinguish it from a range with no data.
+
+**Use one completion point.** Make the request future return `anyhow::Result<DataResponse>`, and convert that
+result to an event in one place. The request code can then use `?`, and no error path can log and return without
+completing the request. Hyperliquid's
+[`spawn_request`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/hyperliquid/src/data.rs)
+is the reference implementation:
+
+```rust
+let tasks = self.pending_tasks.spawner()?;
+let cancelled = tasks.cancellation_token();
+let sender = self.data_sender.clone();
+
+tasks.spawn(async move {
+    let result = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => Err(anyhow::anyhow!("{description} cancelled")),
+        result = request => result,
+    };
+
+    let event = match result {
+        Ok(response) => DataEvent::Response(response),
+        Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+            request_id,
+            reason: format!("{e:#}"),
+            response: None,
+        }),
+    };
+
+    if let Err(e) = sender.send(event) {
+        log::error!("Failed to complete {description} {request_id}: {e}");
+    }
+})?;
+```
+
+Set `response` when the request collected usable rows before it failed.
+
+**Choose the event, not the envelope.** The data engine wraps `Response` and `RequestFailed` in a completed
+`DataResponseEnvelope` for the requester. Emit `DataEvent::ResponseEnvelope` directly only to split a response or
+to certify source coverage. A plain `Response` completes the request without certifying coverage, and catalog
+write-back requires a completed `ResponseEnvelope`. See [Data catalog](../concepts/data/catalog.md).
+
+#### Historical market data timestamps
+
+Set each historical row's `ts_init` to when the row becomes available on the replay timeline.
+
+- Preserve the original receive time when the source records it.
+- For trades without recorded receive time, use the venue event time.
+- For completed candles without recorded receive time, use the exact close boundary. A candle's
+  `ts_event` can still label its open. For example, a Deribit one-minute candle that opens at
+  `08:30:00` has a `ts_init` of `08:31:00`.
+
+Assign the response's `ts_init` from the adapter clock when constructing the response.
+
+Test that a request made after the historical window delivers rows within the bounds in ascending
+`ts_init` order. Include the aggregation result when the adapter supports historical aggregation.
 
 ### Instrument definition updates
 
@@ -987,7 +1125,9 @@ recovery at a time, so repeated gap reports cannot start competing recoveries. A
 where a monitor checks it, or the book keeps an owner that never acts. Stale-feed reports cover
 every book that no running recovery owns.
 
-- OKX, Polymarket, Binance, Hyperliquid, Bybit, AX Exchange, and Coinbase keep a `BookSync` per book.
+- OKX, Polymarket, Binance, Hyperliquid, Bybit, AX Exchange, Coinbase, CoinAPI, Kalshi, and Kraken keep a
+  `BookSync` per book.
+- Deribit keeps a `BookSync` per exact wire channel.
 - Derive keeps a `BookSync` per exact wire channel, shared by delta and depth consumers with matching arguments.
 - Betfair keeps a `BookSync` per market, since it images whole markets.
 - Lighter keeps a `BookRecoveryState` per book inside its handler-owned tracker.
@@ -1047,7 +1187,11 @@ A confirmed write alone never establishes a usable book. Coordinate replacement 
 this order:
 
 1. Close `SnapshotGate` before replacement.
-1. Open the gate after the intended connection confirms the subscription write.
+1. Open the gate at the point that suits the [recovery family](#venue-rules-and-shared-decisions):
+   - Push: after the intended connection confirms the write that requests the snapshot. This is the subscription
+     write, or the snapshot request when recovery keeps the active subscription. Betfair opens it earlier, as
+     its venue rule states.
+   - Pull: after the REST snapshot is validated against the buffered diffs.
 1. Accept the snapshot under the same ownership boundary that starts recovery, then replace all
    levels, including for an empty snapshot.
 
@@ -1062,14 +1206,17 @@ snapshot parsing. The shared types describe the result of validation and monitor
   gap diagnostics.
 - `BookSyncSignal`: a stale feed or missing snapshot for one book.
 
+Venue rules determine how each adapter replaces a book and which snapshots it accepts:
+
 - **Lighter**: retains subscription generations and control-ack/typed-snapshot correlation.
 - **OKX**: retains its documented
   [acknowledgement-correlation limits](../integrations/okx.md#snapshot-correlation-limitation).
 - **Hyperliquid**: accepts every `l2Book` frame as a snapshot. With stale stream recovery enabled,
   its stream health monitor starts recovery for a stale delta book.
 - **Betfair**: carries one market subscription per connection, so a replacement re-images every market.
-  Recoveries join a pending image request rather than writing competing subscriptions. Reconnects resume
-  synced books from the subscription's clocks.
+  Recoveries join a pending image request rather than writing competing subscriptions. The gate opens once the
+  replacement write is queued, or at once when a recovery joins a pending request. Reconnects resume synced
+  books from the subscription's clocks.
 - **AX Exchange**: accepts every L2 and L3 frame as a snapshot and keeps books across client reconnects,
   since its WebSocket client replays subscriptions on connect.
 - **Coinbase**: checks one connection-wide `sequence_num` per envelope, so a gap marks every subscribed
@@ -1093,7 +1240,8 @@ snapshot parsing. The shared types describe the result of validation and monitor
 Adapters fall into two recovery families, which determine the oracle a stress harness can use:
 
 - Push (OKX, Polymarket, Lighter, Hyperliquid, Bybit, Betfair, AX Exchange, Derive, Deribit, Kraken,
-  Coinbase): a replacement resubscribes, and the venue stream delivers the snapshot.
+  Coinbase, CoinAPI, Kalshi): the venue stream delivers the snapshot. A replacement resubscribes, except on
+  Kalshi, where it requests a snapshot on the active subscription.
 - Pull (Binance): diff streams stay subscribed. A replacement fetches a REST snapshot, and the
   adapter accepts it only when the buffered diffs continue from its `lastUpdateId` without a gap.
 
@@ -1191,8 +1339,40 @@ Thus, a mass status with only open orders loses fills for closed orders that the
 Examples include orders placed outside the node or before a restart without a persisted cache.
 
 If the venue has no queryable order record, build a `FILLED` order report from its fills. Examples include
-venues without closed-order history, block-trade fills, and settlement fills. Withhold the fills instead when
+venues without closed-order history, block-trade fills, and settlement fills that are not
+[native settlement receipts](#settlement-and-delivery-evidence). Withhold the fills instead when
 applying them would misstate a position, for example when they miss balance changes made without a trade.
+
+When an open order that the cache does not hold has several venue order IDs, for example after replacements, return
+its ID history from `ExecutionClient::venue_order_ids`. Startup reconciliation then treats the reports as one order.
+Leave out orders that are cached or whose venue order IDs are already indexed. The trait documentation defines
+what each history must prove.
+
+#### Settlement and delivery evidence
+
+Settlement covers either every account that holds the instrument or one account. Never invent an order to carry
+it. See [Settlement at contract expiration](../concepts/positions.md#settlement-at-contract-expiration).
+
+When the venue's resolution alone is enough to settle a binary option for every holder, emit an `InstrumentClose`
+of type `ContractExpired` from it. Polymarket uses this form. If the engine accepts the venue's native settlement
+receipts, as it does for Hyperliquid, report those instead: they supply the settled quantity and commission,
+which a close lacks.
+
+For one account, report settlement from the account evidence that the venue supplies. Never infer it from an
+absent position or a public settlement price alone. The execution engine accepts account evidence only for the
+venues and instruments named here, so another venue needs engine support first:
+
+- **Native settlement receipt**: Set `FillReport.is_settlement` when one receipt settles the account's entire
+  position in the instrument. `ExecutionMassStatus::add_fill_reports` separates these receipts from order
+  fills, so they need no order evidence. The engine accepts them for Hyperliquid binary options.
+- **Option delivery**: Attach `OptionDelivery` values with `ExecutionMassStatus::set_option_deliveries`. Each
+  value carries the contract-expiration close and the signed quantity that the venue delivered for the
+  account. The engine accepts them for cached Deribit crypto options when the close's `ts_event` equals the
+  option's expiration.
+
+When the venue closes expiring positions itself, as the sandbox does with expiration fills, return `true` from
+`ExecutionClient::settles_contract_expirations`. The execution engine then does not apply `InstrumentClose`
+settlement for that venue.
 
 #### Position report entry averages
 
@@ -1296,6 +1476,20 @@ Distinguish absence from failure in that probe:
 A failed lookup returned as `Ok(None)` can reject or cancel an order that is live at the venue in full-history
 mode. The trait default returns `Ok(None)` after logging that the handler is not implemented. Implement this
 method to support missing-order recovery; a working `query_order` handler alone does not provide it.
+
+Return `false` from `ExecutionClient::supports_order_status_query` for each instrument whose orders this method
+cannot look up. Periodic open-order checks then skip missing-order retries and targeted queries for the orders
+that the client owns on that instrument. The node still requests bulk reports.
+
+#### Venue-specific tolerances
+
+Keep the defaults of these `ExecutionClient` methods unless venue semantics require an override:
+
+- `position_reconciliation_tolerance`: the largest absolute position difference that reconciliation accepts.
+  The default is `0.00000001`.
+- `allows_reconciliation_overfill`: whether reconciliation can raise an order's quantity so that a fill
+  applies. The default is `false`. Return `true` only for an order and fill that venue evidence proves valid,
+  and do not change client state in the override.
 
 #### Shared reconciliation changes
 
@@ -1495,9 +1689,10 @@ instrument would withhold every other record it returned, so record incompletene
 - Emit an explicit flat report only when coverage proves the venue has no position. Do not omit the
   row and expect the engine to infer flat.
 
-`reconciliation_instrument_ids` filters reports after the execution engine receives them, so it
-cannot prevent a resolution failure inside an adapter. Keep the adapter's scope in its instrument
-provider configuration.
+The execution manager filters reports by `reconciliation_instrument_ids` after receiving them.
+At startup, the node also passes the list to `ExecutionClient::generate_startup_mass_status`.
+Adapters can apply the scope during report collection. An empty list includes all instruments.
+Use the instrument provider configuration to control which instruments the adapter loads.
 
 #### Load account instruments during connect
 
@@ -1718,6 +1913,11 @@ Return `true` from `ExecutionClientFactory::requires_order_retention_on_command_
 requirement. If any configured execution client requires retention, `LiveNode` rejects a node
 configured with `ResolveLocally` before creating clients.
 
+To retain only one client's unacknowledged orders, return `true` from
+`ExecutionClient::retain_unresolved_submissions` instead. The node then retains that client's orders after
+recovery exhaustion, even when it is configured with `ResolveLocally`. If an order has no known client ID, the
+node matches it by account.
+
 In the integration guide, explain why local closure is unsafe and how later venue evidence can resolve
 the order. See [Lighter outcome recovery](../integrations/lighter.md#outcome-recovery).
 
@@ -1754,7 +1954,7 @@ Keep this axis separate from `is_retryable`. Retryability answers whether to sen
 answers whether the venue may already have acted on the first attempt. An error can be both, either, or
 neither, and collapsing them is what makes an unknown outcome look like a rejection.
 
-Two conditions are easy to misfile:
+Three conditions are easy to misfile:
 
 - An HTTP 5xx without definitive command evidence is ambiguous. It proves only that the command was not
   confirmed. It does not prove that the venue did not apply the command. A gateway 5xx does not prove that the
@@ -1762,6 +1962,8 @@ Two conditions are easy to misfile:
 - A response parse failure is ambiguous, while a request encoding failure is `NotSent`. Both may
   surface as one serialization error variant, so classify by which side of the write boundary
   the failure occurred on.
+- An HTTP 429 is ambiguous unless venue-specific evidence proves that the venue did not apply the command. A
+  retry hint states when to send again. It does not prove that a repeat is safe.
 
 ### Separate diagnostics from strategy-facing reasons
 
@@ -2017,18 +2219,21 @@ The status column uses these definitions:
   is not retried.
 - **Unsafe**: An order command or another state change can be applied twice.
 
-| Adapter      | Retry gate                                      | Order commands                                                                                                   | Status         | Notes                                                                                                                          |
-| ------------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Architect AX | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                       | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
-| Binance      | Method allowlist: `GET`.                        | Sent once.                                                                                                       | Over-restricts |                                                                                                                                |
-| Betfair      | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                          | Conforms       |                                                                                                                                |
-| Bybit        | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                       | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
-| Coinbase     | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                       | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
-| Derive       | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
-| Hyperliquid  | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
-| Kraken spot  | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
-| Lighter      | Order and referral writes are sent once.        | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
-| OKX          | Path exemptions. Other `POST` requests retry.   | Submits, amendments, algo cancels, and spread cancels send once. Regular execution order commands use WebSocket. | Unsafe         | Regular HTTP cancels still retry via `cancel-batch-orders`.                                                                    |
+| Adapter        | Retry gate                                      | Order commands                                                                                                   | Status         | Notes                                                                                                                          |
+| -------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Architect AX   | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                       | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
+| Binance        | Method allowlist: `GET`.                        | Sent once.                                                                                                       | Over-restricts |                                                                                                                                |
+| Betfair        | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                          | Conforms       |                                                                                                                                |
+| Bybit          | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                       | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
+| Coinbase       | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                       | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
+| Deribit        | JSON-RPC method: order methods do not retry.    | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| Derive         | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
+| Hyperliquid    | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| Kalshi         | Only operations classified as reads retry.      | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| Kraken Futures | Most `GET` requests retry. `POST` does not.     | Sent once.                                                                                                       | Over-restricts | Fill and order-event history `GET` requests and the read-only `/orders/status` `POST` are sent once.                           |
+| Kraken spot    | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
+| Lighter        | Order and referral writes are sent once.        | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| OKX            | Path exemptions. Other `POST` paths can retry.  | One adapter attempt per HTTP order command. The execution client sends regular order commands via its WebSocket. | Conforms       | Regular HTTP single, batch, and cancel-all use `cancel-batch-orders`.                                                          |
 
 ### Rate limiting
 
@@ -2226,7 +2431,20 @@ Reconnection must restore protocol state, not only the socket:
 - Preserve in-flight execution state needed to correlate late responses or reconciliation.
 
 Support both WebSocket control frames and venue text heartbeats when applicable. Let the shared client handle
-protocol control frames. Keep application heartbeat messages in the venue handler.
+protocol control frames. Handle application heartbeat messages in the venue handler.
+
+#### Silent peers and stopped feeds
+
+In handler mode, `WebSocketConfig` has two timeouts that trigger a reconnect:
+
+| Setting                  | Detects                               | Refreshed by                                            | When unset                                                       |
+| ------------------------ | ------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------- |
+| `heartbeat_timeout_secs` | A peer that sends nothing.            | Any inbound frame, including Ping and Pong.             | Three heartbeat intervals, or disabled when no heartbeat is set. |
+| `idle_timeout_ms`        | A live connection that sends no data. | Text and Binary frames only, including text heartbeats. | Disabled.                                                        |
+
+Prefer `heartbeat_timeout_secs`. Set `idle_timeout_ms` only when the venue guarantees periodic data. Otherwise,
+a quiet market causes reconnects. Stream mode ignores both settings, so the stream owner must detect a dead
+connection.
 
 #### Reconnect ownership
 
@@ -2289,9 +2507,6 @@ explicit ambiguous outcome. Do not let transport shutdown silently reclassify th
 
 ### Task storage and observation
 
-[`TaskHandles`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/task.rs) stores unit task handles without setting
-spawn, cancellation, generation, or join policy. Use it inside a component that defines those rules.
-
 [`TaskGroup`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/task.rs) supplies the shared live-client policy for unit-output
 session and command tasks. Use `TaskGroup::spawn_named` when client state must observe a grouped
 task's logical name, instance identity, or terminal state. Its `TaskRef` is read-only: the group
@@ -2302,10 +2517,13 @@ explicitly singular.
 was admitted and has not reached a terminal state. A task may finish before `spawn_named` returns. Neither
 state proves that the user future received its first poll.
 
-The same task module's `finish_task` function applies the bounded policy to an explicitly singular
-handle without erasing a typed result. For another explicit ownership pattern, spawn through
-`nautilus_common::live::get_runtime().spawn()` as described in
-[Async code](rust.md#async-code), then retain or locally await the returned handle.
+For an explicitly singular task, store the handle in a `TaskSlot`, or in a `SharedTaskSlot` when cloned clients
+share the task. Drain a `TaskSlot` with `finish_task` and a `SharedTaskSlot` with `SharedTaskSlot::finish`. Both
+apply the bounded policy without erasing a typed result. Use `TaskGroupGuard` to close task groups and roll back
+when startup fails.
+
+For another explicit ownership pattern, spawn through `nautilus_common::live::get_runtime().spawn()` as
+described in [Async code](rust.md#async-code), then retain or locally await the returned handle.
 
 ### Spawn through a task group
 
@@ -2317,10 +2535,11 @@ concurrent shutdown either owns the task or rejects its admission.
 The [Tokio usage hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_tokio_usage.sh) rejects `tokio::spawn` in
 adapter production code and requires fully qualified Tokio spawn, time, and sync paths.
 
-Keep the synchronous boundary small:
+Keep the synchronous boundary small. This example suits commands whose failure needs only a log. A data request
+must also [complete on failure](#request-completion):
 
 ```rust
-fn spawn_request<F>(&self, description: &'static str, future: F)
+fn spawn_command<F>(&self, description: &'static str, future: F)
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
@@ -2468,6 +2687,10 @@ read and the await cannot be missed. When no suitable signal exists, use
 [`wait_until_async`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/testing.rs). A short sleep is valid when the time window
 itself is under test, but it should not mask a missing synchronization point.
 
+When a test pauses the Tokio clock around real loopback I/O, wrap the I/O in
+`nautilus_testkit::clock::with_clock_hold`. Otherwise, Tokio can advance the paused clock and expire a timeout
+while the I/O is pending. Wait for an observable event, then advance the clock explicitly.
+
 ### Functional and integration testing
 
 Exercise each public boundary with both successful and adverse protocol evidence:
@@ -2487,6 +2710,7 @@ report.
 Data tests cover each advertised request and subscription, plus:
 
 - Instrument identity, precision, and freshness.
+- Exactly one completion per request after success, an empty result, failure, and shutdown.
 - Snapshot and incremental order-book boundaries.
 - Multiple symbols or product families sharing a connection.
 - Acknowledgement, rejection, unsubscribe, reconnect, and resubscribe behavior.

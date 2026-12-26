@@ -35,12 +35,20 @@ Bar execution applies only when:
 - The venue has `bar_execution=True`.
 - The venue uses `BookType.L1_MBP`.
 - The bar has an external aggregation source.
+- The bar's price type is `LAST`, `BID`, `ASK`, or `MID`.
 
 Internally aggregated bars and bars sent to L2 or L3 venues still reach subscribed strategies. These bars do
 not update the matching engine's book or trigger matching.
 
+`INDEX` bars and index price updates reach strategies as reference data. They cannot select an execution
+bar type, change the executable book, or fill resting orders.
+
+Implicit unrealized PnL, portfolio valuation, and liquidation prices exclude `INDEX` bar closes.
+For explicit index valuation, read an index price from the cache and pass it to
+`portfolio.unrealized_pnl(instrument_id, price=price)`.
+
 :::warning[Time bars required for bar execution]
-For L1 venues with `bar_execution=True`, `BacktestEngine.run()` raises `RuntimeError` if a non-`MARK`
+For L1 venues with `bar_execution=True`, `BacktestEngine.run()` raises `RuntimeError` if an executable
 external bar uses a non-time aggregation, such as `TICK`, `VOLUME`, or `VALUE`.
 Set `bar_execution=False` to use these bars without bar-based fills.
 
@@ -107,6 +115,36 @@ engine.add_venue(
 )
 ```
 
+## Replay LAST bars as trades
+
+Use `Bar::to_trade_ticks` in Rust or `Bar.to_trade_ticks` in Python to replay LAST bars as
+synthetic trades. Subscribed strategies receive the ticks, and `GreeksCalculator` can use the
+cached LAST price when a midpoint is unavailable.
+
+For a tick-only run, use an `L1_MBP` venue. Use bars whose price and volume precisions match the
+instrument's `price_precision` and `size_precision`. The size increment must use the bar volume's
+precision.
+
+After registering the instrument with the backtest engine, convert its bars in replay order.
+
+```python
+ticks = [tick for bar in bars for tick in bar.to_trade_ticks(instrument.size_increment)]
+if ticks:
+    engine.add_data(ticks)
+```
+
+- The converter uses a fixed open, high, low, close order regardless of `bar_adaptive_high_low_ordering`.
+  Low volumes can omit earlier prices. The final tick carries the close when at least one size
+  increment fits. Only bars that emit ticks refresh the cached LAST price.
+- The ticks keep both bar timestamps. Follow the [bar timestamp convention](#bar-timestamp-convention)
+  and preserve the returned tick order. To avoid duplicate trade IDs within an instrument, use one
+  source bar stream per instrument with unique `(ts_event, ts_init)` pairs.
+
+The ticks have `NO_AGGRESSOR` and, with `trade_execution=True`, can fill resting orders on either
+side. Set `trade_execution=False` to skip ordinary trade-driven matching. Accepted ticks still
+update the L1 book. Adding the source bars as execution data can apply the same price moves and
+volume twice. See [trade-based execution](trade-execution.md) for venue behavior.
+
 ## Order submission timing
 
 Bar N's OHLC sequence runs before `on_bar(N)`. Without a latency model, an order submitted from
@@ -154,21 +192,10 @@ latency normally causes settlement against a later book state, not the next open
 
 ## Internal bar aggregation timing
 
-When the data engine aggregates time bars from ticks, a timer closes each bar at the interval
-boundary. Data with the exact same timestamp may otherwise be processed after that close timer.
+Backtests assign ticks to time bars by `ts_init`. At the scheduled close, `LEFT_OPEN` includes
+the tick in the closing bar. `RIGHT_OPEN` assigns it to the next bar. Eligible tick-fed
+`RIGHT_OPEN` bars close before replay delivers data at the scheduled close.
 
-Set `time_bars_build_delay` in `DataEngineConfig` to delay the timer:
-
-```python
-from nautilus_trader.config import BacktestEngineConfig
-from nautilus_trader.config import DataEngineConfig
-
-config = BacktestEngineConfig(
-    data_engine=DataEngineConfig(
-        time_bars_build_delay=1,
-    ),
-)
-```
-
-The value is in microseconds. A small delay, such as one microsecond, lets boundary data arrive
-before the bar closes. It affects **only internally aggregated bars**.
+In `DataEngineConfig`, `time_bars_build_delay` shifts the scheduled boundaries of internally
+aggregated time bars by the specified number of microseconds. For composite bars and streaming
+batches, see [boundary ticks and callback order](../data/index.md#boundary-ticks-and-callback-order).

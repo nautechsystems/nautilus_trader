@@ -147,8 +147,8 @@ pub struct KrakenWsAddOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<KrakenTimeInForce>,
     /// Expiration timestamp for `GoodTilDate` orders. Required by Kraken whenever
-    /// `time_in_force = GTD`. Accepts an RFC3339 timestamp (`"2026-12-31T23:59:59Z"`)
-    /// or a relative duration (`"+30s"`, `"+1h"`, `"+2D"`).
+    /// `time_in_force = GTD`. An RFC3339 timestamp in whole seconds with a `Z` suffix
+    /// (`"2026-12-31T23:59:59Z"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
     /// Client-assigned order ID.
@@ -257,7 +257,8 @@ pub struct KrakenWsBatchAddOrder {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<KrakenTimeInForce>,
     /// Expiration timestamp for `GoodTilDate` legs. Required by Kraken whenever
-    /// `time_in_force = GTD`. RFC3339 timestamp or relative duration string.
+    /// `time_in_force = GTD`. An RFC3339 timestamp in whole seconds with a `Z` suffix
+    /// (`"2026-12-31T23:59:59Z"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
     /// Whether the order must be a passive post-only order.
@@ -729,6 +730,7 @@ mod tests {
             snap_orders: Some(true),
             snap_trades: Some(true),
         };
+
         let cancel = KrakenWsCancelOrderParams {
             token: SecretString::from("cancel-token-value"),
             order_id: Some(vec!["ORDER-1".to_string()]),
@@ -780,6 +782,7 @@ mod tests {
         let KrakenWsResponse::Subscribe(sub) = response else {
             panic!("Expected Subscribe response");
         };
+
         assert!(!sub.success);
         assert_eq!(sub.req_id, Some(7));
         assert_eq!(sub.symbol, Some(Ustr::from("BOGUS/NOPE")));
@@ -794,7 +797,6 @@ mod tests {
     fn test_parse_pong() {
         let data = load_test_data("ws_pong.json");
         let response: KrakenWsResponse = serde_json::from_str(&data).expect("Failed to parse pong");
-
         match response {
             KrakenWsResponse::Pong(pong) => {
                 assert_eq!(pong.req_id, Some(42));
@@ -859,9 +861,11 @@ mod tests {
     fn test_execution_frame_decodes_partial_triggers() {
         let messages: Vec<KrakenWsRawMessage> =
             serde_json::from_str(&load_test_data("ws_executions_external_orders.json")).unwrap();
+
         let execution = |index: usize| -> KrakenWsExecutionData {
             serde_json::from_str(messages[index].data[0].get()).unwrap()
         };
+
         let fields = |triggers: KrakenWsExecutionTriggers| {
             (triggers.reference, triggers.price, triggers.price_type)
         };
@@ -1123,7 +1127,7 @@ mod tests {
             token: SecretString::from("TKN"),
             limit_price: Some(dec!(30000.0)),
             time_in_force: Some(KrakenTimeInForce::GoodTilDate),
-            expire_time: Some("2026-12-31T23:59:59+00:00".to_string()),
+            expire_time: Some("2026-12-31T23:59:59Z".to_string()),
             cl_ord_id: None,
             post_only: None,
             reduce_only: None,
@@ -1131,12 +1135,13 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");
 
         assert_eq!(value["time_in_force"], "GTD");
-        assert_eq!(value["expire_time"], "2026-12-31T23:59:59+00:00");
+        assert_eq!(value["expire_time"], "2026-12-31T23:59:59Z");
     }
 
     #[rstest]
@@ -1157,6 +1162,7 @@ mod tests {
             trigger: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");
@@ -1183,6 +1189,7 @@ mod tests {
                 price_type: None,
             }),
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&order).expect("serialize")).expect("json");
 
@@ -1217,6 +1224,7 @@ mod tests {
             leverage: None,
             trigger: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&order).expect("serialize")).expect("json");
 
@@ -1256,6 +1264,7 @@ mod tests {
             leverage: None,
             conditional: None,
         };
+
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&params).expect("serialize"))
                 .expect("json");

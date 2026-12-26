@@ -22,11 +22,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use nautilus_common::{
-    live::dispatch::DispatchMessage,
-    messages::{DataEvent, ExecutionEvent, data::DataCommand},
-    runner::{SystemChannel, TimeEventMessage, TradingCommandMessage},
-};
+use nautilus_common::runner::SystemChannel;
 
 /// Primitive metrics for one `LiveNode::run` dispatch channel after startup.
 #[non_exhaustive]
@@ -423,31 +419,11 @@ impl RunnerMetrics {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunnerChannelQueueDepths {
-    time_events: usize,
-    exec_events: usize,
-    exec_commands: usize,
-    data_events: usize,
-    data_commands: usize,
-}
-
-impl RunnerChannelQueueDepths {
-    pub(crate) fn from_receivers(
-        time_events: &tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<TimeEventMessage>>,
-        exec_events: &tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<ExecutionEvent>>,
-        exec_commands: &tokio::sync::mpsc::UnboundedReceiver<
-            DispatchMessage<TradingCommandMessage>,
-        >,
-        data_events: &tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataEvent>>,
-        data_commands: &tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataCommand>>,
-    ) -> Self {
-        Self {
-            time_events: time_events.len(),
-            exec_events: exec_events.len(),
-            exec_commands: exec_commands.len(),
-            data_events: data_events.len(),
-            data_commands: data_commands.len(),
-        }
-    }
+    pub(super) time_events: usize,
+    pub(super) exec_events: usize,
+    pub(super) exec_commands: usize,
+    pub(super) data_events: usize,
+    pub(super) data_commands: usize,
 }
 
 #[derive(Debug, Default)]
@@ -503,25 +479,8 @@ fn saturating_fetch_add(atomic: &AtomicU64, value: u64) {
 mod tests {
     use std::time::Duration;
 
-    use nautilus_common::{
-        live::dispatch::DispatchMessage,
-        messages::{
-            data::{SubscribeCommand, subscribe::SubscribeInstruments},
-            execution::{QueryAccount, TradingCommand},
-            system::{QueueCondition, QueueState},
-        },
-        msgbus::MessagingSwitchboard,
-        timer::{TimeEvent, TimeEventCallback},
-    };
-    use nautilus_core::{UUID4, UnixNanos};
-    use nautilus_model::{
-        enums::AccountType,
-        events::account::state::AccountState,
-        identifiers::{AccountId, TraderId, Venue},
-        instruments::{InstrumentAny, stubs::crypto_perpetual_ethusdt},
-    };
+    use nautilus_common::messages::system::{QueueCondition, QueueState};
     use rstest::rstest;
-    use ustr::Ustr;
 
     use super::{
         super::queue::{QueueMonitor, QueueMonitorConfig, QueueStateTransition},
@@ -948,66 +907,6 @@ mod tests {
         assert_eq!(metrics.snapshot(), RunnerMetricsSnapshot::default());
     }
 
-    #[rstest]
-    fn test_runner_metrics_queue_depths_use_receiver_lengths() {
-        let (time_tx, time_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<TimeEventMessage>>();
-        let (exec_evt_tx, exec_evt_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<ExecutionEvent>>();
-        let (exec_cmd_tx, exec_cmd_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<TradingCommandMessage>>();
-        let (data_evt_tx, data_evt_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<DataEvent>>();
-        let (data_cmd_tx, data_cmd_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<DataCommand>>();
-        let metrics = RunnerMetrics::default();
-
-        time_tx.send(stub_time_event_handler().into()).unwrap();
-
-        for _ in 0..2 {
-            exec_evt_tx.send((stub_exec_event()).into()).unwrap();
-        }
-
-        for _ in 0..3 {
-            exec_cmd_tx
-                .send(
-                    TradingCommandMessage::new(
-                        MessagingSwitchboard::exec_engine_execute(),
-                        stub_trading_command(),
-                    )
-                    .into(),
-                )
-                .unwrap();
-        }
-
-        for _ in 0..4 {
-            data_evt_tx.send((stub_data_event()).into()).unwrap();
-        }
-
-        for _ in 0..5 {
-            data_cmd_tx.send(stub_data_command().into()).unwrap();
-        }
-
-        metrics.publish_queue_depths(
-            RunnerChannelQueueDepths::from_receivers(
-                &time_rx,
-                &exec_evt_rx,
-                &exec_cmd_rx,
-                &data_evt_rx,
-                &data_cmd_rx,
-            ),
-            Duration::from_nanos(25),
-        );
-        let snapshot = metrics.snapshot();
-
-        assert_eq!(snapshot.time_events.queue_depth, 1);
-        assert_eq!(snapshot.exec_events.queue_depth, 2);
-        assert_eq!(snapshot.exec_commands.queue_depth, 3);
-        assert_eq!(snapshot.data_events.queue_depth, 4);
-        assert_eq!(snapshot.data_commands.queue_depth, 5);
-        assert_eq!(snapshot.elapsed_ns, 25);
-    }
-
     fn runner_snapshot(
         dispatched: [u64; 5],
         dispatch_busy_ns: [u64; 5],
@@ -1109,58 +1008,5 @@ mod tests {
             snapshot.data_events.last_dispatch_at_ns,
             snapshot.data_commands.last_dispatch_at_ns,
         ]
-    }
-
-    fn stub_time_event_handler() -> TimeEventMessage {
-        TimeEventMessage::new(
-            TimeEvent::new(
-                Ustr::from("test-timer"),
-                UUID4::new(),
-                UnixNanos::default(),
-                UnixNanos::default(),
-            ),
-            TimeEventCallback::from(|_| {}),
-        )
-    }
-
-    fn stub_exec_event() -> ExecutionEvent {
-        ExecutionEvent::Account(AccountState::new(
-            AccountId::from("TEST-001"),
-            AccountType::Cash,
-            vec![],
-            vec![],
-            true,
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        ))
-    }
-
-    fn stub_trading_command() -> TradingCommand {
-        TradingCommand::QueryAccount(QueryAccount::new(
-            TraderId::from("TESTER-001"),
-            None,
-            AccountId::from("TEST-001"),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-    }
-
-    fn stub_data_event() -> DataEvent {
-        DataEvent::Data(InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt()).into())
-    }
-
-    fn stub_data_command() -> DataCommand {
-        DataCommand::Subscribe(SubscribeCommand::Instruments(SubscribeInstruments::new(
-            None,
-            Venue::from("TEST"),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )))
     }
 }

@@ -139,6 +139,7 @@ impl KrakenFuturesExecutionClient {
         config.validate()?;
 
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -272,6 +273,7 @@ impl KrakenFuturesExecutionClient {
                 .context("failed to start Kraken Futures execution command task generation")?;
             self.cancellation_token = self.session_tasks.cancellation_token();
         }
+
         Ok(())
     }
 
@@ -281,7 +283,7 @@ impl KrakenFuturesExecutionClient {
         let ws_result = self.ws.close().await;
         self.session_tasks.begin_shutdown();
         let tasks_result = self.finish_tasks().await;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         tasks_result?;
         Ok(ws_result?)
     }
@@ -367,6 +369,7 @@ impl KrakenFuturesExecutionClient {
                     }
                 },
             }
+
             Ok(())
         });
     }
@@ -408,6 +411,7 @@ impl KrakenFuturesExecutionClient {
                     command_id,
                 );
             }
+
             Ok(())
         });
     }
@@ -540,7 +544,6 @@ impl KrakenFuturesExecutionClient {
 
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-
         if self.core.cache().account(&account_id).is_some() {
             log::info!("Account {account_id} registered");
             return Ok(());
@@ -549,7 +552,6 @@ impl KrakenFuturesExecutionClient {
         let start = Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
-
         loop {
             tokio::time::sleep(interval).await;
 
@@ -629,6 +631,7 @@ impl KrakenFuturesExecutionClient {
                     }
                 },
             }
+
             Ok(())
         });
     }
@@ -672,7 +675,7 @@ impl KrakenFuturesExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KrakenFuturesExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -743,7 +746,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.ws.begin_shutdown();
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Stopped: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -751,7 +754,9 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
+        if self.core.session_established()
+            && self.session_tasks.is_open()
+            && self.pending_tasks.is_open()
         {
             return Ok(());
         }
@@ -811,6 +816,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     account_state.balances.len()
                 );
             }
+
             self.emitter.send_account_state(account_state);
             self.await_account_registered(30.0).await?;
 
@@ -833,10 +839,11 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     "Kraken Futures execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -881,6 +888,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     .iter()
                     .any(|withheld| withheld.venue_order_id == report.venue_order_id)
             });
+
         let mut stray_rows = queried.has_stray_report(&self.core.cache(), &reports);
 
         if let Some(mut report) = matched {
@@ -893,7 +901,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     .request_fill_reports(account_id, Some(report.instrument_id), None, None)
                     .await;
                 let page = fills.as_deref().unwrap_or_default();
-
                 if let Err(covered) = price_from_fills(&mut report, cached.as_ref(), page) {
                     fills?;
                     anyhow::bail!(
@@ -918,6 +925,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     queried.client_order_id,
                 );
             }
+
             return absent_unless_unread(
                 &coverage,
                 cmd.venue_order_id,
@@ -1027,6 +1035,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     Vec::new()
                 }
             };
+
             let cache = self.core.cache();
             reports.retain_mut(|report| {
                 if !is_unpriced_terminal_report(report) {
@@ -1034,7 +1043,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                 }
 
                 let cached = cached_order_for_report(&cache, report);
-
                 match price_from_fills(report, cached.as_ref(), &fills) {
                     Ok(()) => true,
                     Err(covered) => {
@@ -1071,6 +1079,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                         report.venue_order_id,
                     );
                 }
+
                 !withhold
             });
 
@@ -1139,12 +1148,14 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         log::debug!("Generating mass status: lookback_mins={lookback_mins:?}");
 
         let ts_init = self.clock.get_time_ns();
+
         // Saturating arithmetic: an unclamped lookback must not overflow, and a cutoff before the
         // epoch must not panic converting into `UnixNanos`.
         let lookback_start = lookback_mins.map(|mins| {
             let nanos = mins.saturating_mul(60).saturating_mul(1_000_000_000);
             ts_init.saturating_sub(DurationNanos::new(nanos))
         });
+
         let start = lookback_start.map(Timestamp::from);
         let account_id = self.core.account_id;
 
@@ -1176,6 +1187,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             }
             Err(e) => return Err(e),
         };
+
         // Captured before the orders-status extension is merged in, so the safeguard below applies
         // to the venue read alone and leaves the extension to its own rule.
         let mut from_venue_read: HashSet<VenueOrderId> = order_reports
@@ -1206,6 +1218,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                 );
                 extension_withheld = true;
             }
+
             !withhold
         });
 
@@ -1249,6 +1262,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         // the venue order ID does not index yet, which the engine applies it to.
         let mut withheld = false;
         let mut withheld_fills: HashSet<VenueOrderId> = HashSet::new();
+
         {
             let cache = self.core.cache();
             order_reports.retain_mut(|report| {
@@ -1259,7 +1273,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                 }
 
                 let cached = cached_order_for_report(&cache, report);
-
                 match price_from_fills(report, cached.as_ref(), &fill_reports) {
                     Ok(()) => true,
                     Err(covered) => {
@@ -1279,12 +1292,15 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                         if cached.is_none() {
                             withheld_fills.insert(report.venue_order_id);
                         }
+
                         false
                     }
                 }
             });
         }
+
         fill_reports.retain(|fill| !withheld_fills.contains(&fill.venue_order_id));
+
         {
             let cache = self.core.cache();
             let mut dropped: HashMap<VenueOrderId, usize> = HashMap::new();
@@ -1297,10 +1313,10 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     && !order_reports
                         .iter()
                         .any(|report| report.venue_order_id == fill.venue_order_id);
-
                 if drop {
                     *dropped.entry(fill.venue_order_id).or_default() += 1;
                 }
+
                 !drop
             });
 
@@ -1311,6 +1327,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                 );
             }
         }
+
         let orders_complete = orders_complete && !withheld;
 
         let position_reports = self
@@ -1337,6 +1354,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                 .iter()
                 .map(|report| report.instrument_id)
                 .collect();
+
             let netted: HashSet<VenueOrderId> = {
                 let cache = self.core.cache();
                 order_reports
@@ -1349,6 +1367,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     .map(|report| report.venue_order_id)
                     .collect()
             };
+
             let candidates: HashMap<VenueOrderId, InstrumentId> = order_reports
                 .iter()
                 .filter(|report| {
@@ -1375,8 +1394,10 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     OrderSide::Buy => qty,
                     OrderSide::Sell => -qty,
                 };
+
                 *net.entry(fill.instrument_id).or_default() += signed;
             }
+
             net.retain(|instrument_id, net| {
                 !net.is_zero() && candidates.values().any(|id| id == instrument_id)
             });
@@ -1391,6 +1412,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                          {net}, so reconciliation would open a position; marking the set incomplete",
                     );
                 }
+
                 let withheld_flat: HashSet<VenueOrderId> = candidates
                     .iter()
                     .filter(|(_, instrument_id)| net.contains_key(instrument_id))
@@ -1411,11 +1433,13 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             ts_init,
             None,
         );
+
         {
             let cache = self.core.cache();
             name_reports_by_cached_order(&cache, &mut order_reports);
             name_fills_by_cached_order(&cache, &mut fill_reports);
         }
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
@@ -1476,12 +1500,14 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     if let Some(client_order_id) = cached_client_order_id {
                         report.client_order_id = Some(client_order_id);
                     }
+
                     emitter.send_order_status_report(report);
                 }
                 None => log::warn!(
                     "No open order {venue_order_id} found for {instrument_id}; no report emitted"
                 ),
             }
+
             Ok(())
         });
 
@@ -1512,6 +1538,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             for order in orders.iter().filter(|order| !order.is_closed()) {
                 self.emitter.emit_order_denied(order, &reason.to_string());
             }
+
             return Ok(());
         }
 
@@ -1606,6 +1633,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     }
                 }
             }
+
             Ok(())
         });
 
@@ -1630,7 +1658,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
             let http = self.http.clone();
             let symbol = instrument_id.symbol.to_string();
-
             self.spawn_task("cancel_all_orders", async move {
                 match http.inner.cancel_all_orders(Some(symbol)).await {
                     Ok(response) => {
@@ -1655,6 +1682,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                         }
                     },
                 }
+
                 Ok(())
             });
 
@@ -1709,7 +1737,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
-
         self.spawn_task("cancel_all_orders_by_side", async move {
             batch_cancel_orders_for_futures(&http, &emitter, clock, &cancels).await;
             Ok(())
@@ -1729,7 +1756,6 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let cancels = cmd.cancels;
-
         self.spawn_task("batch_cancel_orders", async move {
             batch_cancel_orders_for_futures(&http, &emitter, clock, &cancels).await;
             Ok(())
@@ -1856,6 +1882,7 @@ async fn batch_cancel_orders_for_futures(
                     "Batch cancel failed without per-order results, awaiting reconciliation: {reason}"
                 );
             }
+
             continue;
         }
 
@@ -1950,6 +1977,7 @@ fn batch_cancel_item_for_futures(
         })?;
 
     let cli_ord_id = cancel.client_order_id.to_string();
+
     let item = if let Some(venue_order_id) = cancel.venue_order_id {
         KrakenFuturesBatchCancelItem::from_order_id(venue_order_id.to_string())
     } else {
@@ -2355,6 +2383,7 @@ impl QueriedOrder {
         let mut candidates = reports
             .iter()
             .filter(|report| self.echoes_report(cache, report));
+
         let Some(first) = candidates.next() else {
             return Ok(None);
         };
@@ -2471,9 +2500,9 @@ fn fold_window_into_venue_read(
             let Some(&position) = positions.get(&copy.venue_order_id) else {
                 return Some(copy);
             };
+
             let report = &mut venue_read[position];
             report.client_order_id = copy.client_order_id;
-
             if !report.order_status.is_closed() && supersedes(&copy, report) {
                 report.order_status = copy.order_status;
                 report.quantity = copy.quantity;
@@ -2484,6 +2513,7 @@ fn fold_window_into_venue_read(
                 report.ts_last = copy.ts_last;
                 window_stated.insert(copy.venue_order_id);
             }
+
             None
         })
         .collect();
@@ -2571,6 +2601,7 @@ fn attribute_orders_status_reports(
         {
             return Err("several reports carry its client order ID");
         }
+
         let order = held
             .get(echoed.as_str())
             .ok_or("no order queried by client order ID holds its client order ID")?
@@ -2694,9 +2725,11 @@ fn price_from_fills(
         .iter()
         .filter(|fill| fill.venue_order_id == report.venue_order_id)
         .collect();
+
     let total = |fills: &mut dyn Iterator<Item = &&FillReport>| {
         fills.fold((Decimal::ZERO, Decimal::ZERO), |(qty, notional), fill| {
             let fill_qty = fill.last_qty.as_decimal();
+
             (
                 qty + fill_qty,
                 notional + fill_qty * fill.last_px.as_decimal(),
@@ -2705,7 +2738,6 @@ fn price_from_fills(
     };
 
     let (page_qty, page_notional) = total(&mut order_fills.iter());
-
     if !target.is_zero() && page_qty == target {
         report.avg_px = Some(page_notional / target);
         return Ok(());
@@ -2714,6 +2746,7 @@ fn price_from_fills(
     let Some(order) = cached else {
         return Err(page_qty);
     };
+
     let recorded: HashSet<TradeId> = order.trade_ids().into_iter().copied().collect();
     let (new_qty, new_notional) = total(
         &mut order_fills
@@ -2722,7 +2755,6 @@ fn price_from_fills(
     );
     let cached_qty = order.filled_qty().as_decimal();
     let covered = cached_qty + new_qty;
-
     if !target.is_zero() && covered == target {
         let cached_notional = order.avg_px().unwrap_or(Decimal::ZERO) * cached_qty;
         report.avg_px = Some((cached_notional + new_notional) / target);
@@ -2761,6 +2793,7 @@ fn synthesize_filled_order_status_report(
             }) {
                 return None;
             }
+
             matched
         }
     };
@@ -2776,6 +2809,7 @@ fn synthesize_filled_order_status_report(
     let total_filled = matched
         .iter()
         .fold(Decimal::ZERO, |acc, fill| acc + fill.last_qty.as_decimal());
+
     if total_filled < order.quantity().as_decimal() {
         return None;
     }
@@ -2783,11 +2817,13 @@ fn synthesize_filled_order_status_report(
     let total_notional = matched.iter().fold(Decimal::ZERO, |acc, fill| {
         acc + fill.last_qty.as_decimal() * fill.last_px.as_decimal()
     });
+
     let avg_px = if total_filled.is_zero() {
         None
     } else {
         Some(total_notional / total_filled)
     };
+
     let venue_order_id = venue_order_id.unwrap_or(first_fill.venue_order_id);
 
     let mut report = OrderStatusReport::new(
@@ -2806,6 +2842,7 @@ fn synthesize_filled_order_status_report(
         last_fill.ts_init,
         None,
     );
+
     report.order_list_id = order.order_list_id();
     report.venue_position_id = matched.iter().rev().find_map(|fill| fill.venue_position_id);
     report.linked_order_ids = order
@@ -2905,6 +2942,7 @@ mod tests {
     fn test_batch_cancel_item_for_futures_missing_cached_instrument_returns_canonical_error() {
         let http = KrakenFuturesHttpClient::default();
         let instrument_id = InstrumentId::from(TEST_INSTRUMENT_ID);
+
         let cancel = CancelOrder::new(
             TraderId::from("TESTER-001"),
             None,
@@ -2919,7 +2957,6 @@ mod tests {
         );
 
         let result = batch_cancel_item_for_futures(&http, &cancel);
-
         match result {
             Err(CommandFailure::NotSent(reason)) => {
                 assert_eq!(
@@ -3065,6 +3102,7 @@ mod tests {
             .build();
         let cmd = make_cmd(Some(long_client_order_id), None);
         let quantity = format!("{}", 100 / fills.len());
+
         let fills: Vec<FillReport> = fills
             .iter()
             .enumerate()
@@ -3074,6 +3112,7 @@ mod tests {
                 } else {
                     long_client_order_id
                 };
+
                 make_fill(
                     venue_order_id,
                     Some(echoed),

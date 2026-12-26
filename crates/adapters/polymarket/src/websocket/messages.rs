@@ -358,17 +358,21 @@ pub enum MarketWsMessage {
     BestBidAsk(PolymarketBestBidAsk),
 }
 
-struct PayloadMapAccess<A> {
+struct PayloadMapAccess<'a, A> {
     inner: A,
+    expected: Option<(&'a str, &'a mut bool)>,
 }
 
-impl<A> PayloadMapAccess<A> {
+impl<A> PayloadMapAccess<'_, A> {
     const fn new(inner: A) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            expected: None,
+        }
     }
 }
 
-impl<'de, A> MapAccess<'de> for PayloadMapAccess<A>
+impl<'de, A> MapAccess<'de> for PayloadMapAccess<'_, A>
 where
     A: MapAccess<'de>,
 {
@@ -378,16 +382,26 @@ where
     where
         K: DeserializeSeed<'de>,
     {
-        let Some(key) = self.inner.next_key::<&'de str>()? else {
-            return Ok(None);
-        };
+        while let Some(key) = self.inner.next_key::<&'de str>()? {
+            if key == "event_type" {
+                match self.expected.as_mut() {
+                    Some((expected, seen)) if !**seen => {
+                        if self.inner.next_value::<&'de str>()? != *expected {
+                            return Err(serde::de::Error::custom("event_type mismatch"));
+                        }
+                        **seen = true;
+                        continue;
+                    }
+                    _ => return Err(serde::de::Error::duplicate_field("event_type")),
+                }
+            }
 
-        if key == "event_type" {
-            return Err(serde::de::Error::duplicate_field("event_type"));
+            return seed
+                .deserialize(BorrowedStrDeserializer::new(key))
+                .map(Some);
         }
 
-        seed.deserialize(BorrowedStrDeserializer::new(key))
-            .map(Some)
+        Ok(None)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
@@ -402,64 +416,55 @@ where
     }
 }
 
-struct MarketWsMessageVisitor;
+struct MarketWsMessageVisitor<'a> {
+    tag: MarketWsEventTag,
+    expected: &'a str,
+}
 
-impl<'de> Visitor<'de> for MarketWsMessageVisitor {
+impl<'de> Visitor<'de> for MarketWsMessageVisitor<'_> {
     type Value = MarketWsMessage;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a Polymarket market-channel message with event_type first")
+        formatter.write_str("a Polymarket market-channel message")
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let Some(key) = map.next_key::<&str>()? else {
-            return Err(serde::de::Error::custom("expected event_type field"));
-        };
+        let mut seen = false;
+        let remaining = MapAccessDeserializer::new(PayloadMapAccess {
+            inner: map,
+            expected: Some((self.expected, &mut seen)),
+        });
 
-        if key != "event_type" {
-            return Err(serde::de::Error::custom(
-                "event_type was not the first field",
-            ));
-        }
-
-        let event_type = map.next_value::<&str>()?;
-        let remaining = MapAccessDeserializer::new(PayloadMapAccess::new(map));
-        match event_type {
-            "book" => PolymarketBookSnapshot::deserialize(remaining).map(Self::Value::Book),
-            "price_change" => {
+        match self.tag {
+            MarketWsEventTag::Book => {
+                PolymarketBookSnapshot::deserialize(remaining).map(Self::Value::Book)
+            }
+            MarketWsEventTag::PriceChange => {
                 PolymarketQuotes::deserialize(remaining).map(Self::Value::PriceChange)
             }
-            "last_trade_price" => {
+            MarketWsEventTag::LastTradePrice => {
                 PolymarketTrade::deserialize(remaining).map(Self::Value::LastTradePrice)
             }
-            "tick_size_change" => {
+            MarketWsEventTag::TickSizeChange => {
                 PolymarketTickSizeChange::deserialize(remaining).map(Self::Value::TickSizeChange)
             }
-            "new_market" => PolymarketNewMarket::deserialize(remaining)
+            MarketWsEventTag::NewMarket => PolymarketNewMarket::deserialize(remaining)
                 .map(Box::new)
                 .map(Self::Value::NewMarket),
-            "market_resolved" => {
+            MarketWsEventTag::MarketResolved => {
                 PolymarketMarketResolved::deserialize(remaining).map(Self::Value::MarketResolved)
             }
-            "best_bid_ask" => {
+            MarketWsEventTag::BestBidAsk => {
                 PolymarketBestBidAsk::deserialize(remaining).map(Self::Value::BestBidAsk)
             }
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &[
-                    "book",
-                    "price_change",
-                    "last_trade_price",
-                    "tick_size_change",
-                    "new_market",
-                    "market_resolved",
-                    "best_bid_ask",
-                ],
-            )),
         }
+        .and_then(|message| {
+            seen.then_some(message)
+                .ok_or_else(|| serde::de::Error::missing_field("event_type"))
+        })
     }
 }
 
@@ -470,40 +475,23 @@ impl MarketWsMessage {
     ///
     /// Returns an error if `text` is not a valid market message.
     pub fn parse(text: &str) -> serde_json::Result<Self> {
-        let mut deserializer = serde_json::Deserializer::from_str(text);
-        serde::Deserializer::deserialize_map(&mut deserializer, MarketWsMessageVisitor)
-            .and_then(|message| {
-                deserializer.end()?;
-                Ok(message)
-            })
-            .or_else(|_| Self::parse_reordered(text))
-            .or_else(|_| serde_json::from_str(text))
+        Self::parse_single_pass(text).map_or_else(|| serde_json::from_str(text), Ok)
     }
 
-    fn parse_reordered(text: &str) -> serde_json::Result<Self> {
-        let tag = serde_json::from_str::<MarketWsTag>(text)?;
-        match tag.event_type {
-            MarketWsEventTag::Book => serde_json::from_str(text).map(Self::Book),
-            MarketWsEventTag::PriceChange => serde_json::from_str(text).map(Self::PriceChange),
-            MarketWsEventTag::LastTradePrice => {
-                serde_json::from_str(text).map(Self::LastTradePrice)
-            }
-            MarketWsEventTag::TickSizeChange => {
-                serde_json::from_str(text).map(Self::TickSizeChange)
-            }
-            MarketWsEventTag::NewMarket => serde_json::from_str(text)
-                .map(Box::new)
-                .map(Self::NewMarket),
-            MarketWsEventTag::MarketResolved => {
-                serde_json::from_str(text).map(Self::MarketResolved)
-            }
-            MarketWsEventTag::BestBidAsk => serde_json::from_str(text).map(Self::BestBidAsk),
-        }
+    fn parse_single_pass(text: &str) -> Option<Self> {
+        let (tag, expected) = peek_event_type(text)?;
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        let message = serde::Deserializer::deserialize_map(
+            &mut deserializer,
+            MarketWsMessageVisitor { tag, expected },
+        )
+        .ok()?;
+        deserializer.end().ok()?;
+        Some(message)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 enum MarketWsEventTag {
     Book,
     PriceChange,
@@ -514,9 +502,30 @@ enum MarketWsEventTag {
     BestBidAsk,
 }
 
-#[derive(Deserialize)]
-struct MarketWsTag {
-    event_type: MarketWsEventTag,
+fn peek_event_type(text: &str) -> Option<(MarketWsEventTag, &str)> {
+    const NEEDLE: &str = "\"event_type\"";
+    let body = text.trim_ascii_start().strip_prefix('{')?;
+    let after_key = body.trim_ascii_start().strip_prefix(NEEDLE).or_else(|| {
+        let pos = body.rfind(NEEDLE)?;
+        Some(&body[pos + NEEDLE.len()..])
+    })?;
+    let rest = after_key
+        .trim_ascii_start()
+        .strip_prefix(':')?
+        .trim_ascii_start()
+        .strip_prefix('"')?;
+    let raw = &rest[..rest.find('"')?];
+    let tag = match raw {
+        "book" => MarketWsEventTag::Book,
+        "price_change" => MarketWsEventTag::PriceChange,
+        "last_trade_price" => MarketWsEventTag::LastTradePrice,
+        "tick_size_change" => MarketWsEventTag::TickSizeChange,
+        "new_market" => MarketWsEventTag::NewMarket,
+        "market_resolved" => MarketWsEventTag::MarketResolved,
+        "best_bid_ask" => MarketWsEventTag::BestBidAsk,
+        _ => return None,
+    };
+    Some((tag, raw))
 }
 
 /// An envelope for tagged WebSocket user channel messages.
@@ -1000,6 +1009,7 @@ mod tests {
 
     #[rstest]
     #[case("ws_market_book_msg.json")]
+    #[case("ws_book_snapshot_captured.json")]
     #[case("ws_market_price_change_msg.json")]
     #[case("ws_market_last_trade_msg.json")]
     #[case("ws_market_tick_size_msg.json")]
@@ -1014,41 +1024,89 @@ mod tests {
         let actual = MarketWsMessage::parse(&text).expect("market fixture should parse");
 
         assert_eq!(actual, expected);
+        assert_eq!(
+            MarketWsMessage::parse_single_pass(&text).as_ref(),
+            Some(&expected)
+        );
     }
 
     #[rstest]
-    fn test_market_ws_message_parse_with_reordered_event_type() {
-        let expected: MarketWsMessage = load("ws_market_book_msg.json");
-        let mut value: serde_json::Value = load("ws_market_book_msg.json");
+    #[case("ws_market_book_msg.json")]
+    #[case("ws_market_price_change_msg.json")]
+    fn test_market_ws_message_parse_with_reordered_event_type(#[case] filename: &str) {
+        let expected: MarketWsMessage = load(filename);
+        let mut value: serde_json::Value = load(filename);
         let object = value
             .as_object_mut()
             .expect("market fixture should be an object");
         let event_type = object
             .remove("event_type")
             .expect("market fixture should contain event_type");
-        object.insert("event_type".to_string(), event_type);
-        let text = serde_json::to_string(&value).expect("market fixture should serialize");
+        let mut text = serde_json::to_string(&value).expect("market fixture should serialize");
+        let event_type = serde_json::to_string(&event_type).expect("event_type should serialize");
+        text.pop();
+        text.push_str(&format!(r#","event_type":{event_type}}}"#));
 
         assert!(!text.starts_with(r#"{"event_type":"#));
         assert_eq!(
             MarketWsMessage::parse(&text).expect("reordered market fixture should parse"),
             expected
         );
+        assert_eq!(
+            MarketWsMessage::parse_single_pass(&text).as_ref(),
+            Some(&expected)
+        );
     }
 
     #[rstest]
-    fn test_market_ws_message_parse_rejects_duplicate_event_type() {
-        let text = load_text("ws_market_book_msg.json").replacen(
+    #[case::first_dup(
+        load_text("ws_market_book_msg.json").replacen(
             r#""event_type": "book","#,
             r#""event_type": "book", "event_type": "book","#,
             1,
-        );
-        let expected = serde_json::from_str::<MarketWsMessage>(&text)
-            .expect_err("derived parser should reject a duplicate event_type");
-        let actual = MarketWsMessage::parse(&text)
-            .expect_err("optimized parser should reject a duplicate event_type");
+        ),
+        Some("book"),
+        false
+    )]
+    #[case::reordered_dup(
+        load_text("ws_book_snapshot_captured.json")
+            .replacen(r#""event_type": "book""#, r#""event_type": "book", "event_type": "book""#, 1),
+        Some("book"),
+        false
+    )]
+    #[case::missing_tag_with_nested_hint(
+        load_text("ws_quotes.json")
+            .replacen(r#""0xhash001""#, r#""0xhash001", "event_type": "price_change""#, 1),
+        Some("price_change"),
+        false
+    )]
+    #[case::non_object_array(r#"[{"event_type": "book"}]"#.to_string(), None, false)]
+    #[case::unknown_tag(r#"{"event_type": "settlement_preview"}"#.to_string(), None, false)]
+    #[case::escaped_tag(
+        load_text("ws_market_price_change_msg.json")
+            .replacen(r#""event_type""#, r#""event_\u0074ype""#, 1),
+        None,
+        true
+    )]
+    #[case::nested_hint_mismatch(
+        load_text("ws_market_new_market_msg.json")
+            .replacen(r#""rebate_rate": "0.15""#, r#""rebate_rate": "0.15", "event_type": "book""#, 1),
+        Some("book"),
+        true
+    )]
+    fn test_market_ws_message_parse_fallback_parity(
+        #[case] text: String,
+        #[case] hint: Option<&str>,
+        #[case] expect_ok: bool,
+    ) {
+        assert_eq!(peek_event_type(&text).map(|(_, raw)| raw), hint);
+        assert!(MarketWsMessage::parse_single_pass(&text).is_none());
 
-        assert_eq!(actual.to_string(), expected.to_string());
+        let expected = serde_json::from_str::<MarketWsMessage>(&text).map_err(|e| e.to_string());
+        let actual = MarketWsMessage::parse(&text).map_err(|e| e.to_string());
+
+        assert_eq!(actual.is_ok(), expect_ok);
+        assert_eq!(actual, expected);
     }
 
     #[rstest]

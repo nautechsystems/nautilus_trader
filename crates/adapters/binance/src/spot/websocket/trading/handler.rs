@@ -35,7 +35,7 @@ use std::{
 };
 
 use ahash::AHashMap;
-use nautilus_network::{RECONNECTED, websocket::WebSocketClient};
+use nautilus_network::{RECONNECTED, error::SendError, websocket::WebSocketClient};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
@@ -59,6 +59,43 @@ use crate::{
         },
     },
 };
+
+#[derive(Debug, thiserror::Error)]
+enum RequestSendError {
+    #[error(transparent)]
+    Preparation(#[from] BinanceWsApiError),
+    #[error("Failed to send request: {0}")]
+    Transport(#[from] SendError),
+}
+
+impl RequestSendError {
+    fn into_message(self, request_id: String) -> BinanceSpotWsTradingMessage {
+        let msg = self.to_string();
+
+        match self {
+            Self::Transport(SendError::WriteTimeout | SendError::BrokenPipe(_)) => {
+                BinanceSpotWsTradingMessage::RequestFailed { request_id, msg }
+            }
+            Self::Preparation(_)
+            | Self::Transport(
+                SendError::InvalidInput(_)
+                | SendError::BufferFull
+                | SendError::Closed
+                | SendError::Timeout
+                | SendError::ConnectionChanged,
+            ) => BinanceSpotWsTradingMessage::RequestNotSent { request_id, msg },
+        }
+    }
+}
+
+impl From<RequestSendError> for BinanceWsApiError {
+    fn from(error: RequestSendError) -> Self {
+        match error {
+            RequestSendError::Preparation(error) => error,
+            RequestSendError::Transport(_) => Self::ConnectionError(error.to_string()),
+        }
+    }
+}
 
 /// Binance Spot WebSocket API handler.
 ///
@@ -146,20 +183,14 @@ impl BinanceSpotWsTradingHandler {
                             if let Err(e) = self.handle_place_order(id.clone(), params).await {
                                 log::debug!("Failed to handle place order command: {e}");
                                 self.pending_requests.remove(&id);
-                                self.emit(BinanceSpotWsTradingMessage::RequestFailed {
-                                    request_id: id,
-                                    msg: e.to_string(),
-                                });
+                                self.emit(e.into_message(id));
                             }
                         }
                         BinanceSpotWsTradingCommand::CancelOrder { id, params } => {
                             if let Err(e) = self.handle_cancel_order(id.clone(), params).await {
                                 log::debug!("Failed to handle cancel order command: {e}");
                                 self.pending_requests.remove(&id);
-                                self.emit(BinanceSpotWsTradingMessage::RequestFailed {
-                                    request_id: id,
-                                    msg: e.to_string(),
-                                });
+                                self.emit(e.into_message(id));
                             }
                         }
                         BinanceSpotWsTradingCommand::CancelReplaceOrder { id, params } => {
@@ -254,7 +285,7 @@ impl BinanceSpotWsTradingHandler {
         &mut self,
         id: String,
         params: crate::spot::http::query::NewOrderParams,
-    ) -> BinanceWsApiResult<()> {
+    ) -> Result<(), RequestSendError> {
         let params_json = serde_json::to_value(&params)
             .map_err(|e| BinanceWsApiError::ClientError(e.to_string()))?;
         let signed_params = self.sign_params(params_json)?;
@@ -269,7 +300,7 @@ impl BinanceSpotWsTradingHandler {
         &mut self,
         id: String,
         params: crate::spot::http::query::CancelOrderParams,
-    ) -> BinanceWsApiResult<()> {
+    ) -> Result<(), RequestSendError> {
         let params_json = serde_json::to_value(&params)
             .map_err(|e| BinanceWsApiError::ClientError(e.to_string()))?;
         let signed_params = self.sign_params(params_json)?;
@@ -295,7 +326,7 @@ impl BinanceSpotWsTradingHandler {
             id.clone(),
             BinanceSpotWsTradingRequestMeta::CancelReplaceOrder,
         );
-        self.send_request(request).await
+        self.send_request(request).await.map_err(Into::into)
     }
 
     async fn handle_cancel_all_orders(
@@ -310,7 +341,7 @@ impl BinanceSpotWsTradingHandler {
             BinanceSpotWsTradingRequest::new(&id, method::OPEN_ORDERS_CANCEL_ALL, signed_params);
         self.pending_requests
             .insert(id.clone(), BinanceSpotWsTradingRequestMeta::CancelAllOrders);
-        self.send_request(request).await
+        self.send_request(request).await.map_err(Into::into)
     }
 
     async fn handle_session_logon(&mut self) -> BinanceWsApiResult<()> {
@@ -321,7 +352,7 @@ impl BinanceSpotWsTradingHandler {
         let request = BinanceSpotWsTradingRequest::new(&id, method::SESSION_LOGON, signed_params);
         self.pending_requests
             .insert(id, BinanceSpotWsTradingRequestMeta::SessionLogon);
-        self.send_request(request).await
+        self.send_request(request).await.map_err(Into::into)
     }
 
     async fn handle_subscribe_user_data(&mut self) -> BinanceWsApiResult<()> {
@@ -333,7 +364,7 @@ impl BinanceSpotWsTradingHandler {
         );
         self.pending_requests
             .insert(id, BinanceSpotWsTradingRequestMeta::SubscribeUserData);
-        self.send_request(request).await
+        self.send_request(request).await.map_err(Into::into)
     }
 
     fn next_request_id(&self) -> String {
@@ -379,7 +410,7 @@ impl BinanceSpotWsTradingHandler {
     async fn send_request(
         &mut self,
         request: BinanceSpotWsTradingRequest,
-    ) -> BinanceWsApiResult<()> {
+    ) -> Result<(), RequestSendError> {
         let client = self.inner.as_mut().ok_or_else(|| {
             BinanceWsApiError::ConnectionError("WebSocket not connected".to_string())
         })?;
@@ -395,15 +426,18 @@ impl BinanceSpotWsTradingHandler {
 
         let keys = Some(BINANCE_WS_RATE_LIMIT_KEY_ORDER.as_slice());
 
-        let is_session_setup = matches!(
-            self.pending_requests.get(&request.id),
-            Some(
-                BinanceSpotWsTradingRequestMeta::SessionLogon
-                    | BinanceSpotWsTradingRequestMeta::SubscribeUserData
-            )
-        );
+        let connection_bound = request.method.as_str() == method::ORDER_PLACE
+            || (request.method.as_str() == method::ORDER_CANCEL
+                && request.params.get("newClientOrderId").is_some())
+            || matches!(
+                self.pending_requests.get(&request.id),
+                Some(
+                    BinanceSpotWsTradingRequestMeta::SessionLogon
+                        | BinanceSpotWsTradingRequestMeta::SubscribeUserData
+                )
+            );
 
-        let result = if is_session_setup {
+        let result = if connection_bound {
             client
                 .send_text_on_connection(json, keys, client.connection_epoch())
                 .await
@@ -411,11 +445,7 @@ impl BinanceSpotWsTradingHandler {
             client.send_text(json, keys).await
         };
 
-        result.map_err(|e| {
-            BinanceWsApiError::ConnectionError(format!("Failed to send request: {e}"))
-        })?;
-
-        Ok(())
+        result.map_err(Into::into)
     }
 
     fn handle_message(&mut self, msg: Message) {
@@ -998,6 +1028,27 @@ mod tests {
         self_trade_prevention_mode::SelfTradePreventionMode,
     };
 
+    #[rstest]
+    #[case::connection_changed(SendError::ConnectionChanged, true)]
+    #[case::write_timeout(SendError::WriteTimeout, false)]
+    fn test_place_send_failure_reports_delivery_outcome(
+        #[case] error: SendError,
+        #[case] not_sent: bool,
+    ) {
+        let msg = format!("Failed to send request: {error}");
+        let outcome = RequestSendError::Transport(error).into_message("order-1".into());
+        let (request_id, reason) = match (not_sent, outcome) {
+            (true, BinanceSpotWsTradingMessage::RequestNotSent { request_id, msg })
+            | (false, BinanceSpotWsTradingMessage::RequestFailed { request_id, msg }) => {
+                (request_id, msg)
+            }
+            (_, outcome) => panic!("Unexpected send outcome: {outcome:?}"),
+        };
+
+        assert_eq!(request_id, "order-1");
+        assert_eq!(reason, msg);
+    }
+
     #[tokio::test]
     async fn test_authentication_with_full_replay_buffer() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1020,6 +1071,11 @@ mod tests {
             assert_eq!(subscribe["method"], "userDataStream.subscribe");
             assert_eq!(subscribe["id"], "ws-1001");
             assert_eq!(subscribe["params"], serde_json::json!({}));
+            let cancel = replacement.next().await.unwrap().unwrap();
+            let cancel: serde_json::Value =
+                serde_json::from_str(cancel.to_text().unwrap()).unwrap();
+            assert_eq!(cancel["method"], method::ORDER_CANCEL);
+            assert_eq!(cancel["params"]["newClientOrderId"], "MR-test");
             assert_eq!(
                 replacement.next().await.unwrap().unwrap(),
                 Message::text("held")
@@ -1080,6 +1136,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let mut cancel = crate::spot::http::query::CancelOrderParams::by_order_id("BTCUSDT", 12345);
+        cancel.new_client_order_id = Some("MR-test".into());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handler.handle_cancel_order("test-replacement-cancel".into(), cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         tracker.succeed();
         tokio::time::timeout(Duration::from_secs(5), replayed_rx)
             .await

@@ -127,6 +127,7 @@ fn test_account_event_publishes_after_portfolio_application(#[case] account_type
         );
 
         expected.push((event.event_id, history_len));
+
         if account_id == "SIM-001" {
             expected_scoped.push(event.event_id);
         }

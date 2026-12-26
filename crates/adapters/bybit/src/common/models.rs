@@ -64,6 +64,37 @@ pub struct LinearPriceFilter {
     pub tick_size: String,
 }
 
+/// Price filter for options, including the order price bands when supplied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionPriceFilter {
+    /// Scalar price limits and increment.
+    #[serde(flatten)]
+    pub scalar: LinearPriceFilter,
+    /// Price bands that override the scalar increment when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_size_step: Option<Vec<OptionPriceStep>>,
+}
+
+/// Option order price band `(min, max]` with an empty maximum for an unbounded band.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionPriceStep<S = String> {
+    pub min: S,
+    pub max: S,
+    pub tick_size: S,
+}
+
+impl OptionPriceStep {
+    pub(crate) fn as_borrowed(&self) -> OptionPriceStep<&str> {
+        OptionPriceStep {
+            min: &self.min,
+            max: &self.max,
+            tick_size: &self.tick_size,
+        }
+    }
+}
+
 /// Price filter for spot instruments (only tick size is provided).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

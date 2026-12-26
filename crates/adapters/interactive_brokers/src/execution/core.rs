@@ -151,8 +151,8 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) ib_account: Ustr,
     /// Instrument provider.
     pub(super) instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
-    /// Connection state.
-    pub(super) is_connected: Arc<AtomicBool>,
+    /// Session flag shared with the client's background tasks.
+    pub(super) session_established: Arc<AtomicBool>,
     /// IB API client (shared per `host/port/client_id` when both data and execution connect).
     pub(super) ib_client: Option<SharedClientHandle>,
     instrument_subscription: Option<InstrumentSubscription>,
@@ -469,7 +469,10 @@ impl Debug for InteractiveBrokersExecutionClient {
             .field("core", &self.core)
             .field("config", &self.config)
             .field("instrument_provider", &self.instrument_provider)
-            .field("is_connected", &self.is_connected.load(Ordering::Relaxed))
+            .field(
+                "session_established",
+                &self.session_established.load(Ordering::Relaxed),
+            )
             .field("ib_client", &self.ib_client.is_some())
             .finish_non_exhaustive()
     }
@@ -504,7 +507,7 @@ impl InteractiveBrokersExecutionClient {
             config,
             ib_account,
             instrument_provider,
-            is_connected: Arc::new(AtomicBool::new(false)),
+            session_established: Arc::new(AtomicBool::new(false)),
             ib_client: None,
             instrument_subscription: None,
             pending_tasks,
@@ -966,8 +969,8 @@ impl InteractiveBrokersExecutionClient {
     fn begin_task_shutdown(&self) {
         self.pending_tasks.begin_shutdown();
         self.session_tasks.begin_shutdown();
-        self.is_connected.store(false, Ordering::Release);
-        self.core.set_disconnected();
+        self.session_established.store(false, Ordering::Release);
+        self.core.clear_session_established();
     }
 
     async fn finish_tasks(&self) -> anyhow::Result<()> {
@@ -1002,8 +1005,8 @@ impl InteractiveBrokersExecutionClient {
         self.begin_task_shutdown();
         self.ib_client = None;
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Release);
-        self.core.set_disconnected();
+        self.session_established.store(false, Ordering::Release);
+        self.core.clear_session_established();
         tasks_result
     }
 
@@ -1035,7 +1038,7 @@ impl InteractiveBrokersExecutionClient {
 #[async_trait::async_trait(?Send)]
 impl ExecutionClient for InteractiveBrokersExecutionClient {
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn client_id(&self) -> ClientId {
@@ -1193,7 +1196,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.is_connected.load(Ordering::Relaxed)
+        if self.session_established.load(Ordering::Relaxed)
             && self.session_tasks.is_open()
             && self.pending_tasks.is_open()
         {
@@ -1393,8 +1396,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
-        self.core.set_connected();
+        self.session_established.store(true, Ordering::Relaxed);
+        self.core.set_session_established();
         setup_guard.disarm();
 
         tracing::info!("Connected Interactive Brokers execution client");
@@ -1402,7 +1405,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if !self.is_connected.load(Ordering::Relaxed)
+        if !self.session_established.load(Ordering::Relaxed)
             && self.ib_client.is_none()
             && self.session_tasks.is_open()
             && self.session_tasks.is_empty()
@@ -2515,7 +2518,7 @@ impl InteractiveBrokersExecutionClient {
     }
 
     fn is_ready_for_order_request(&self) -> bool {
-        if !self.is_connected.load(Ordering::Relaxed) {
+        if !self.session_established.load(Ordering::Relaxed) {
             return false;
         }
 

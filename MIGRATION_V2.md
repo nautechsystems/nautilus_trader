@@ -1149,6 +1149,20 @@ signature change does not add test-clock support to those adapters.
 Custom Rust cache database adapters used with live orders must implement the batch `index_order_clients`
 operation. The default trait implementation rejects non-empty claims.
 
+### Execution client sessions
+
+Replace these `ExecutionClientCore` calls in custom Rust execution clients:
+
+| Previous call             | Replacement                        |
+| ------------------------- | ---------------------------------- |
+| `core.is_connected()`     | `core.session_established()`       |
+| `core.is_disconnected()`  | `!core.session_established()`      |
+| `core.set_connected()`    | `core.set_session_established()`   |
+| `core.set_disconnected()` | `core.clear_session_established()` |
+
+The session flag can stay set while a transport reconnects. `ExecutionClient::is_connected()` reports
+readiness according to the client's implementation.
+
 ### Execution report tasks
 
 For Rust report-task callers, replace `task.result.await` with `(task.finish)()` on the core thread.

@@ -1,0 +1,156 @@
+[
+  {
+    "channel": "openOrders",
+    "data": {
+      "dex": "xyz",
+      "user": "0x000000000000000000000000000000000000000a",
+      "orders": [
+        {
+          "coin": "xyz:NVDA",
+          "side": "A",
+          "limitPx": "222.31",
+          "sz": "0.078",
+          "oid": 1234,
+          "timestamp": 1700000000000,
+          "triggerCondition": "N/A",
+          "isTrigger": false,
+          "triggerPx": "0.0",
+          "children": [],
+          "isPositionTpsl": false,
+          "reduceOnly": true,
+          "orderType": "Limit",
+          "origSz": "0.078",
+          "tif": "Gtc",
+          "cloid": null
+        }
+      ]
+    }
+  },
+  {
+    "channel": "openOrders",
+    "data": {
+      "dex": "KNETIQ",
+      "user": "0x000000000000000000000000000000000000000a",
+      "orders": []
+    }
+  },
+  {
+    "channel": "allDexsClearinghouseState",
+    "data": {
+      "user": "0x000000000000000000000000000000000000000a",
+      "clearinghouseStates": [
+        [
+          "",
+          {
+            "marginSummary": {
+              "accountValue": "242.319777",
+              "totalNtlPos": "946.67185",
+              "totalRawUsd": "1010.688267",
+              "totalMarginUsed": "237.34902"
+            },
+            "crossMarginSummary": {
+              "accountValue": "228.808654",
+              "totalNtlPos": "896.08707",
+              "totalRawUsd": "946.592364",
+              "totalMarginUsed": "223.837897"
+            },
+            "crossMaintenanceMarginUsed": "111.601433",
+            "withdrawable": "2.546444",
+            "assetPositions": [
+              {
+                "type": "oneWay",
+                "position": {
+                  "coin": "BTC",
+                  "szi": "-0.00054",
+                  "leverage": {
+                    "type": "cross",
+                    "value": 20
+                  },
+                  "entryPx": "44272.1",
+                  "positionValue": "25.401006",
+                  "unrealizedPnl": "-1.494031",
+                  "returnOnEquity": "-1.249870383",
+                  "liquidationPx": "1165008.0274348422",
+                  "marginUsed": "1.27005",
+                  "maxLeverage": 40,
+                  "cumFunding": {
+                    "allTime": "0.042134",
+                    "sinceOpen": "-0.012569",
+                    "sinceChange": "-0.011815"
+                  }
+                }
+              }
+            ],
+            "time": 1700000001000
+          }
+        ],
+        [
+          "KNETIQ",
+          {
+            "marginSummary": {
+              "accountValue": "0.0",
+              "totalNtlPos": "0.0",
+              "totalRawUsd": "0.0",
+              "totalMarginUsed": "0.0"
+            },
+            "crossMarginSummary": {
+              "accountValue": "0.0",
+              "totalNtlPos": "0.0",
+              "totalRawUsd": "0.0",
+              "totalMarginUsed": "0.0"
+            },
+            "crossMaintenanceMarginUsed": "0.0",
+            "withdrawable": "0.0",
+            "assetPositions": [],
+            "time": 1700000001000
+          }
+        ],
+        [
+          "xyz",
+          {
+            "marginSummary": {
+              "accountValue": "26.330456",
+              "totalNtlPos": "439.11515",
+              "totalRawUsd": "-240.478094",
+              "totalMarginUsed": "26.263422"
+            },
+            "crossMarginSummary": {
+              "accountValue": "26.330456",
+              "totalNtlPos": "439.11515",
+              "totalRawUsd": "-240.478094",
+              "totalMarginUsed": "26.263422"
+            },
+            "crossMaintenanceMarginUsed": "13.131711",
+            "withdrawable": "0.067034",
+            "assetPositions": [
+              {
+                "type": "oneWay",
+                "position": {
+                  "coin": "xyz:NVDA",
+                  "szi": "1.655",
+                  "leverage": {
+                    "type": "cross",
+                    "value": 20
+                  },
+                  "entryPx": "213.089",
+                  "positionValue": "352.96185",
+                  "unrealizedPnl": "0.29811",
+                  "returnOnEquity": "0.0169061894",
+                  "liquidationPx": null,
+                  "marginUsed": "17.648092",
+                  "maxLeverage": 20,
+                  "cumFunding": {
+                    "allTime": "0.0",
+                    "sinceOpen": "0.0",
+                    "sinceChange": "0.0"
+                  }
+                }
+              }
+            ],
+            "time": 1700000001000
+          }
+        ]
+      ]
+    }
+  }
+]

@@ -87,7 +87,8 @@ pub use greeks::{
 pub use index::IndexPriceUpdate;
 pub use mark::MarkPriceUpdate;
 pub use option_chain::{
-    OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange, StrikeSearchProfile,
+    OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks, OptionStrikeData,
+    StrikeRange, StrikeSearchProfile,
 };
 pub use order::{BookOrder, NULL_ORDER};
 pub use quote::QuoteTick;

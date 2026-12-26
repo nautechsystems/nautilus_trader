@@ -53,7 +53,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
     enums::{
         AggregationSource, BarAggregation, BookType, MarketStatusAction, OrderSide, OrderType,
-        TimeInForce,
+        PriceType, TimeInForce,
     },
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
@@ -110,9 +110,9 @@ use crate::{
             BinanceEnvironment, BinanceOrderStatus, BinanceProductType, BinanceRateLimitInterval,
             BinanceRateLimitType, BinanceSelfTradePreventionMode, BinanceSide, BinanceTimeInForce,
         },
-        http::BinanceHttpBackoff,
+        http::{BinanceHttpBackoff, BinanceHttpRateLimitKeys},
         http_weights::request_weight_spot,
-        instruments::BinanceInstrumentSelector,
+        instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
             get_currency, parse_fill_report_sbe, parse_klines_to_binance_bars,
@@ -842,14 +842,15 @@ impl BinanceRawSpotHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight = request_weight_spot(method, path, query);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
-        if use_orders {
-            keys.extend(self.order_rate_keys.iter().map(|key| Ustr::from(key)));
-        }
 
-        keys
+        BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            u32::from(use_orders),
+        )
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinanceSpotHttpResult<T> {
@@ -1642,7 +1643,7 @@ impl BinanceRawSpotHttpClient {
         }
     }
 
-    async fn query_order_exact(
+    pub(in crate::spot) async fn query_order_exact(
         &self,
         symbol: &str,
         order_id: Option<i64>,
@@ -1705,7 +1706,7 @@ impl BinanceRawSpotHttpClient {
             .await
     }
 
-    async fn all_orders_with_cursor(
+    pub(in crate::spot) async fn all_orders_with_cursor(
         &self,
         symbol: &str,
         order_id: Option<i64>,
@@ -1794,8 +1795,8 @@ impl BinanceRawSpotHttpClient {
             strategy_id: None,
             strategy_type: None,
         };
-        let bytes = self.post_order("order", Some(&params)).await?;
-        self.decode_new_order_response(&bytes)
+
+        self.place_order(&params).await
     }
 
     /// Creates a new order with full parameter support.
@@ -1838,7 +1839,15 @@ impl BinanceRawSpotHttpClient {
             strategy_id: None,
             strategy_type: None,
         };
-        let bytes = self.post_order("order", Some(&params)).await?;
+
+        self.place_order(&params).await
+    }
+
+    pub(crate) async fn place_order(
+        &self,
+        params: &NewOrderParams,
+    ) -> BinanceSpotHttpResult<BinanceNewOrderResponse> {
+        let bytes = self.post_order("order", Some(params)).await?;
         self.decode_new_order_response(&bytes)
     }
 
@@ -1995,7 +2004,19 @@ impl BinanceRawSpotHttpClient {
         };
 
         let resolved_client_id = self.resolve_cancel_order(&mut params).await?;
-        let bytes = self.delete_order("order", Some(&params)).await?;
+        self.cancel_order_with_params(&params, resolved_client_id.as_deref())
+            .await
+    }
+
+    pub(in crate::spot) async fn cancel_order_with_params(
+        &self,
+        params: &CancelOrderParams,
+        resolved_client_id: Option<&str>,
+    ) -> BinanceSpotHttpResult<(
+        BinanceCancelOrderResponse,
+        Option<BinanceCancelOrderListResponse>,
+    )> {
+        let bytes = self.delete_order("order", Some(params)).await?;
         let response = if self.json_responses {
             let response = serde_json::from_slice(&bytes)
                 .map_err(|e| BinanceSpotHttpError::JsonError(e.to_string()))?;
@@ -2007,8 +2028,7 @@ impl BinanceRawSpotHttpClient {
         match response {
             BinanceCancelOpenOrdersResponse::Order(response) => Ok((response, None)),
             BinanceCancelOpenOrdersResponse::OrderList(response) => {
-                let child =
-                    canceled_list_child(&response, &params, resolved_client_id.as_deref())?.clone();
+                let child = canceled_list_child(&response, params, resolved_client_id)?.clone();
                 Ok((child, Some(response)))
             }
         }
@@ -2054,7 +2074,7 @@ impl BinanceRawSpotHttpClient {
         Ok(resolved_client_id)
     }
 
-    fn for_command(&self, use_order_quota: bool) -> Self {
+    pub(in crate::spot) fn for_command(&self, use_order_quota: bool) -> Self {
         Self {
             command_order_quota: Some(use_order_quota),
             ..self.clone()
@@ -2129,7 +2149,7 @@ impl BinanceRawSpotHttpClient {
             .as_ref()
             .ok_or(BinanceSpotHttpError::MissingCredentials)?;
 
-        let keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY)];
+        let keys = BinanceHttpRateLimitKeys::new(BINANCE_GLOBAL_RATE_KEY, 1, &[], 0);
 
         if !self
             .backoff
@@ -2516,7 +2536,7 @@ fn spot_cancel_order_or_list_from_json(
     }
 }
 
-fn canceled_list_child<'a>(
+pub(in crate::spot) fn canceled_list_child<'a>(
     response: &'a BinanceCancelOrderListResponse,
     params: &CancelOrderParams,
     resolved_client_id: Option<&str>,
@@ -3117,6 +3137,56 @@ impl BinanceSpotHttpClient {
             .map(|(instruments, _)| instruments)
     }
 
+    pub(crate) async fn fetch_instrument(
+        &self,
+        config: &BinanceInstrumentProviderConfig,
+        us: bool,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let selector = BinanceInstrumentSelector::new(config, BinanceProductType::Spot)?;
+        let ts_init = self.generate_ts_init();
+        let raw_symbol = instrument_id.symbol.as_str();
+
+        let instrument = if us {
+            let info = self.inner.exchange_info_json().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_json_with_fees(&symbol, ts_init, ts_init)?
+        } else {
+            let info = self.exchange_info().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_sbe_with_fees(&symbol, ts_init, ts_init)?
+        };
+
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "Parsed Binance Spot instrument {} does not match requested ID {instrument_id}",
+            instrument.id()
+        );
+        Ok(instrument)
+    }
+
     async fn load_instruments(
         &self,
         config: &BinanceInstrumentProviderConfig,
@@ -3264,6 +3334,14 @@ impl BinanceSpotHttpClient {
         }
     }
 
+    pub(crate) fn cache_requested_instrument(&self, instrument: &InstrumentAny) {
+        self.cache_instruments_from_request(
+            std::slice::from_ref(instrument),
+            instrument.ts_init(),
+            false,
+        );
+    }
+
     /// Requests recent trades for an instrument.
     ///
     /// # Errors
@@ -3354,6 +3432,12 @@ impl BinanceSpotHttpClient {
         );
 
         let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "Binance Spot trade klines do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         let interval = match spec.aggregation {
             BarAggregation::Second if step == 1 => "1s".to_string(),
@@ -3570,10 +3654,6 @@ impl BinanceSpotHttpClient {
             "Either venue_order_id or client_order_id must be provided"
         );
 
-        let symbol = instrument_id.symbol.inner();
-        let instrument = self.instrument_from_cache(symbol)?;
-        let ts_init = self.generate_ts_init();
-
         let order_id = venue_order_id
             .map(|id| id.inner().parse::<i64>())
             .transpose()
@@ -3582,11 +3662,50 @@ impl BinanceSpotHttpClient {
         let client_id_str =
             client_order_id.map(|id| encode_broker_id(&id, BINANCE_NAUTILUS_SPOT_BROKER_ID));
 
-        let order = match self
-            .inner
-            .query_order(symbol.as_str(), order_id, client_id_str.as_deref())
+        self.request_order_status_by_ids(
+            account_id,
+            instrument_id,
+            order_id,
+            client_id_str.as_deref(),
+            false,
+        )
+        .await
+    }
+
+    pub(in crate::spot) async fn request_order_status_by_wire_id(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        wire_id: &str,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        self.request_order_status_by_ids(account_id, instrument_id, None, Some(wire_id), true)
             .await
-        {
+            .map(|report| report.map(|(report, _)| report))
+    }
+
+    async fn request_order_status_by_ids(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        order_id: Option<i64>,
+        client_order_id: Option<&str>,
+        exact_client_order_id: bool,
+    ) -> anyhow::Result<Option<(OrderStatusReport, Option<i64>)>> {
+        let symbol = instrument_id.symbol.inner();
+        let instrument = self.instrument_from_cache(symbol)?;
+        let ts_init = self.generate_ts_init();
+
+        let result = if exact_client_order_id {
+            self.inner
+                .query_order_exact(symbol.as_str(), order_id, client_order_id)
+                .await
+        } else {
+            self.inner
+                .query_order(symbol.as_str(), order_id, client_order_id)
+                .await
+        };
+
+        let order = match result {
             Ok(order) => order,
             Err(e) if Self::is_no_such_order_error(&e) => {
                 log::debug!("Binance Spot order not found: instrument_id={instrument_id}");
@@ -3599,6 +3718,10 @@ impl BinanceSpotHttpClient {
             order.symbol == symbol.as_str(),
             "Order status symbol mismatch"
         );
+        anyhow::ensure!(
+            !exact_client_order_id || client_order_id == Some(order.client_order_id.as_str()),
+            "Order status client order ID mismatch"
+        );
 
         parse_order_status_report_sbe(
             &order,
@@ -3610,7 +3733,7 @@ impl BinanceSpotHttpClient {
         .map(|report| Some((report, order.order_list_id)))
     }
 
-    const fn is_no_such_order_error(error: &BinanceSpotHttpError) -> bool {
+    pub(in crate::spot) const fn is_no_such_order_error(error: &BinanceSpotHttpError) -> bool {
         matches!(
             error,
             BinanceSpotHttpError::BinanceError { code, .. } if *code == BINANCE_NO_SUCH_ORDER_CODE
@@ -4113,10 +4236,10 @@ impl BinanceSpotHttpClient {
         venue_order_id: Option<VenueOrderId>,
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<VenueOrderId> {
-        let (order_id, _) = self
+        let (response, _) = self
             .cancel_order_responses(instrument_id, venue_order_id, client_order_id)
             .await?;
-        Ok(order_id)
+        Ok(VenueOrderId::new(response.order_id.to_string()))
     }
 
     pub(crate) async fn cancel_order_responses(
@@ -4124,7 +4247,10 @@ impl BinanceSpotHttpClient {
         instrument_id: InstrumentId,
         venue_order_id: Option<VenueOrderId>,
         client_order_id: Option<ClientOrderId>,
-    ) -> anyhow::Result<(VenueOrderId, Option<BinanceCancelOrderListResponse>)> {
+    ) -> anyhow::Result<(
+        BinanceCancelOrderResponse,
+        Option<BinanceCancelOrderListResponse>,
+    )> {
         let symbol = instrument_id.symbol.inner();
 
         let order_id = match venue_order_id {
@@ -4154,7 +4280,7 @@ impl BinanceSpotHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        Ok((VenueOrderId::new(response.order_id.to_string()), order_list))
+        Ok((response, order_list))
     }
 
     /// Cancels multiple orders in a single batch request.
@@ -4280,6 +4406,38 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client = BinanceSpotHttpClient::new(
+            BinanceEnvironment::Live,
+            nautilus_core::time::get_atomic_clock_realtime(),
+            None,
+            None,
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTCUSDT.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Binance Spot trade klines do not support {price_type} bars")
+        );
+    }
     use crate::spot::http::models::BinancePriceLevel;
 
     #[rstest]

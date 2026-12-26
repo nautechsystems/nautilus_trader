@@ -553,11 +553,11 @@ def test_managed_strategy_on_stop_error_propagates_after_finalization(
     assert engine.backtest_end == end_time
 
 
-def test_end_delivers_signal_from_diagnostics_to_managed_strategy(
+def test_end_completes_managed_stop_before_diagnostics(
     queued_signal_backtest: tuple[BacktestEngine, InstrumentId],
 ) -> None:
     """
-    Deliver the diagnostic signal while the strategy waits for its managed stop.
+    Deliver signals during the managed exit and skip them after the strategy stops.
     """
     engine, _ = queued_signal_backtest
     trace = []
@@ -565,6 +565,13 @@ def test_end_delivers_signal_from_diagnostics_to_managed_strategy(
     class Recorder(Strategy):
         def on_start(self) -> None:
             self.subscribe_signal("diagnostics")
+
+        def on_market_exit(self) -> None:
+            self.publish_signal("diagnostics", "exiting")
+            trace.append("exit published")
+
+        def on_stop(self) -> None:
+            trace.append("stopped")
 
         def on_signal(self, signal: Signal) -> None:
             trace.append(signal.value)
@@ -576,19 +583,16 @@ def test_end_delivers_signal_from_diagnostics_to_managed_strategy(
             pass
 
         def log_diagnostics(self) -> None:
-            strategy.publish_signal("diagnostics", "delivered")
+            strategy.publish_signal("diagnostics", "after stop")
             trace.append("publish returned")
 
     _add_module_venue(engine, Publisher())
     engine.add_strategy(strategy)
     engine.run(streaming=True)
-    try:
-        engine.end()
-    finally:
-        # Retire the strategy whose managed stop is still pending
-        strategy.fault()
+    engine.end()
 
-    assert trace == ["publish returned", "delivered"]
+    assert strategy.is_stopped()
+    assert trace == ["exit published", "exiting", "stopped", "publish returned"]
 
 
 def _add_module_venue(engine: BacktestEngine, module: SimulationModule) -> None:

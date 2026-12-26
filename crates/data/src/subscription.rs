@@ -141,6 +141,12 @@ where
         self.entries.contains_key(key)
     }
 
+    pub(crate) fn contains_acquisition(&self, key: &K, acquisition_id: UUID4) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.acquisitions.contains(&acquisition_id))
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &ActiveSubscription<T>)> {
         self.entries.iter()
     }

@@ -46,6 +46,7 @@ use nautilus_common::{
         UnsubscribeTrades, ensure_routable_bar_types, ensure_routable_instrument_ids,
     },
 };
+use nautilus_core::UUID4;
 #[cfg(feature = "defi")]
 use nautilus_model::defi::Blockchain;
 use nautilus_model::{
@@ -413,6 +414,25 @@ impl DataClientAdapter {
             self.subscriptions_pool_liquidity_updates.clear();
             self.subscriptions_pool_fee_collects.clear();
             self.subscriptions_pool_flash.clear();
+        }
+    }
+
+    pub(crate) fn has_subscription_acquisition(&self, cmd: &SubscribeCommand) -> bool {
+        self.subscriptions_active
+            .contains_acquisition(&SubscriptionKey::from_subscribe(cmd), cmd.command_id())
+    }
+
+    pub(crate) fn execute_unsubscribe_acquisition(
+        &mut self,
+        cmd: &UnsubscribeCommand,
+        acquisition_id: UUID4,
+    ) {
+        let key = SubscriptionKey::from_unsubscribe(cmd);
+        if self
+            .subscriptions_active
+            .contains_acquisition(&key, acquisition_id)
+        {
+            self.execute_unsubscribe(cmd);
         }
     }
 

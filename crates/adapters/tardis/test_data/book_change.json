@@ -1,7 +1,7 @@
 {
   "type": "book_change",
-  "symbol": "XBTUSD",
-  "exchange": "bitmex",
+  "symbol": "BTC-PERPETUAL",
+  "exchange": "deribit",
   "isSnapshot": false,
   "bids": [],
   "asks": [

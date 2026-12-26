@@ -129,6 +129,7 @@ pub struct FutureProductDetails {
     pub group_description: String,
     pub contract_expiry_timezone: String,
     pub group_short_description: String,
+    #[serde(deserialize_with = "deserialize_risk_managed_by_or_unknown")]
     pub risk_managed_by: CoinbaseRiskManagedBy,
     pub contract_expiry_type: CoinbaseContractExpiryType,
     #[serde(default)]
@@ -167,6 +168,16 @@ pub struct PerpetualDetails {
     pub funding_rate: String,
     #[serde(default)]
     pub funding_time: Option<String>,
+}
+
+fn deserialize_risk_managed_by_or_unknown<'de, D>(
+    deserializer: D,
+) -> Result<CoinbaseRiskManagedBy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(value.parse().unwrap_or(CoinbaseRiskManagedBy::Unknown))
 }
 
 /// Response wrapper for candles.
@@ -604,6 +615,7 @@ mod tests {
 
     use rstest::rstest;
     use rust_decimal::Decimal;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::common::{consts::ORDER_CONFIG_LIMIT_GTC, testing::load_test_fixture};
@@ -642,6 +654,59 @@ mod tests {
             CoinbaseProductType::Future
         );
         assert!(response.products[0].fcm_trading_session_details.is_some());
+    }
+
+    #[rstest]
+    fn test_deserialize_products_with_unknown_metadata() {
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut payload: Value = serde_json::from_str(&fixture).unwrap();
+        let product = &mut payload["products"][0];
+        product["product_venue"] = json!("NEW_VENUE");
+        let session = &mut product["fcm_trading_session_details"];
+        session["session_state"] = json!("FCM_TRADING_SESSION_STATE_CLOSE");
+        session["closed_reason"] = json!("FCM_TRADING_SESSION_CLOSED_REASON_REGULAR_MARKET_CLOSE");
+        let details = &mut product["future_product_details"];
+        details["risk_managed_by"] = json!("MANAGED_BY_NEW_OWNER");
+        details["futures_asset_type"] = json!("FUTURES_ASSET_TYPE_INDICES");
+
+        let response: ProductsResponse = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(response.products.len(), 2);
+        let product = &response.products[0];
+        assert_eq!(product.product_id, "BIP-20DEC30-CDE");
+        assert_eq!(product.product_venue, Some(CoinbaseProductVenue::Other));
+        let session = product.fcm_trading_session_details.as_ref().unwrap();
+        assert_eq!(
+            session.session_state,
+            CoinbaseFcmTradingSessionState::Unknown
+        );
+        assert_eq!(
+            session.closed_reason,
+            CoinbaseFcmTradingSessionClosedReason::Other
+        );
+        let details = product.future_product_details.as_ref().unwrap();
+        assert_eq!(details.risk_managed_by, CoinbaseRiskManagedBy::Unknown);
+        assert_eq!(
+            details.futures_asset_type,
+            Some(CoinbaseFuturesAssetType::Other)
+        );
+        assert_eq!(response.products[1].product_id, "BIT-24APR26-CDE");
+    }
+
+    #[rstest]
+    fn test_deserialize_products_rejects_unknown_contract_expiry_type() {
+        let fixture = load_test_fixture("http_products_future.json");
+        let mut payload: Value = serde_json::from_str(&fixture).unwrap();
+        payload["products"][0]["future_product_details"]["contract_expiry_type"] =
+            json!("NEW_CONTRACT_EXPIRY_TYPE");
+
+        let error = serde_json::from_value::<ProductsResponse>(payload).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("unknown variant `NEW_CONTRACT_EXPIRY_TYPE`")
+        );
     }
 
     #[rstest]
@@ -868,6 +933,14 @@ mod tests {
         assert!(!details.contract_code.is_empty());
         assert!(!details.contract_size.is_empty());
         assert_eq!(details.risk_managed_by, CoinbaseRiskManagedBy::ManagedByFcm);
+        assert_eq!(
+            details.futures_asset_type,
+            Some(CoinbaseFuturesAssetType::Crypto)
+        );
+        assert_eq!(
+            details.contract_expiry_type,
+            CoinbaseContractExpiryType::Expiring
+        );
     }
 
     #[rstest]

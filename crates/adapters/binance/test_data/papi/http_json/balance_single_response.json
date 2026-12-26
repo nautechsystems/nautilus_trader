@@ -6,7 +6,7 @@
   "crossMarginInterest": "",
   "crossMarginLocked": "2",
   "umWalletBalance": "",
-  "umUnrealizedPNL": "",
+  "umUnrealizedPNL": null,
   "cmWalletBalance": "0",
   "cmUnrealizedPNL": "0",
   "updateTime": 1700000000789,

@@ -26,16 +26,16 @@ use nautilus_common::{
     clock::Clock,
     messages::data::{
         SubscribeCommand, SubscribeInstrumentStatus, SubscribeOptionChain, SubscribeOptionGreeks,
-        SubscribeQuotes, UnsubscribeCommand,
+        SubscribeQuotes, SubscribeTrades, UnsubscribeCommand,
     },
     msgbus::{self, TypedHandler, switchboard},
     timer::{TimeEvent, TimeEventCallback},
 };
-use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, correctness::FAILED};
+use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, WeakCell, correctness::FAILED};
 use nautilus_model::{
     data::{
-        QuoteTick,
-        option_chain::{OptionGreeks, StrikeRange},
+        QuoteTick, TradeTick,
+        option_chain::{OptionChainLegSource, OptionGreeks, StrikeRange},
     },
     enums::{GreeksConvention, OptionKind},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Venue},
@@ -47,6 +47,7 @@ use ustr::Ustr;
 use super::{
     AtmTracker, OptionChainAggregator, RebalanceAction,
     handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher},
+    reference::ReferenceSubscription,
 };
 use crate::{
     client::DataClientAdapter,
@@ -55,9 +56,9 @@ use crate::{
 
 /// Manages one option series subscription.
 ///
-/// A subscription that needs an ATM price can defer strike selection until the
-/// first price arrives. In raw mode, quotes and Greeks for active instruments
-/// trigger publication. In timed mode, the subscription timer triggers publication.
+/// A subscription that needs an ATM price defers strike selection until the
+/// first price arrives. Raw mode publishes on accepted leg observations and
+/// changes to an explicit ATM reference. Timed mode publishes on the timer.
 ///
 /// The data engine processes deferred subscription and expiry commands outside
 /// the manager's callbacks. It reuses handler and timer slots after a subscription
@@ -67,8 +68,11 @@ pub struct OptionChainManager {
     aggregator: OptionChainAggregator,
     owner_id: UUID4,
     slot: usize,
-    quote_handlers: Vec<TypedHandler<QuoteTick>>,
-    greeks_handlers: Vec<TypedHandler<OptionGreeks>>,
+    quote_handler: Option<TypedHandler<QuoteTick>>,
+    trade_handler: Option<TypedHandler<TradeTick>>,
+    greeks_handler: Option<TypedHandler<OptionGreeks>>,
+    reference: Option<ReferenceSubscription>,
+    leg_source: OptionChainLegSource,
     timer_name: Option<Ustr>,
     msgbus_priority: u32,
     bootstrapped: bool,
@@ -125,7 +129,7 @@ impl OptionChainManager {
         // Fixed ranges never wait for ATM, even before their first matching listing
         let bootstrapped = matches!(cmd.strike_range, StrikeRange::Fixed(_))
             || !active_instrument_ids.is_empty()
-            || all_instrument_ids.is_empty();
+            || (cmd.atm_reference.is_none() && all_instrument_ids.is_empty());
 
         let raw_mode = cmd.snapshot_interval_ms.is_none();
 
@@ -133,8 +137,11 @@ impl OptionChainManager {
             aggregator,
             owner_id,
             slot,
-            quote_handlers: Vec::new(),
-            greeks_handlers: Vec::new(),
+            quote_handler: None,
+            trade_handler: None,
+            greeks_handler: None,
+            reference: None,
+            leg_source: cmd.leg_source,
             timer_name: None,
             msgbus_priority,
             bootstrapped,
@@ -148,37 +155,48 @@ impl OptionChainManager {
         };
         let manager_rc = Rc::new(RefCell::new(manager));
 
-        // Register msgbus handlers for initial active set only
-        let (quote_handlers, _quote_handler) = Self::register_quote_handlers(
-            &manager_rc,
-            &active_instrument_ids,
-            series_id,
-            slot,
-            msgbus_priority,
-        );
-        let greeks_handlers = Self::register_greeks_handlers(
-            &manager_rc,
-            &active_instrument_ids,
-            series_id,
-            slot,
-            msgbus_priority,
-        );
-
-        // Forward wire-level subscriptions for the active set.
-        // When ATM is unknown, active set is empty - deferred until bootstrap.
-        manager_rc
-            .borrow()
-            .forward_client_subscriptions(client, &active_instrument_ids);
-
-        let timer_name = cmd
-            .snapshot_interval_ms
-            .map(|ms| Self::setup_timer(&manager_rc, series_id, slot, ms, clock));
-
         {
-            let mut mgr = manager_rc.borrow_mut();
-            mgr.quote_handlers = quote_handlers;
-            mgr.greeks_handlers = greeks_handlers;
-            mgr.timer_name = timer_name;
+            let mut manager = manager_rc.borrow_mut();
+            if cmd.leg_source != OptionChainLegSource::Trades {
+                manager.quote_handler = Some(TypedHandler::new(OptionChainQuoteHandler::new(
+                    &manager_rc,
+                    series_id,
+                    slot,
+                )));
+            }
+
+            if cmd.leg_source != OptionChainLegSource::Quotes {
+                let weak = WeakCell::from(Rc::downgrade(&manager_rc));
+                manager.trade_handler = Some(TypedHandler::from_with_id(
+                    format!("OptionChainTradeHandler({series_id},{slot})"),
+                    move |trade| {
+                        if let Some(manager) = weak.upgrade() {
+                            manager.borrow_mut().handle_trade(trade);
+                        }
+                    },
+                ));
+            }
+
+            manager.greeks_handler = Some(TypedHandler::new(OptionChainGreeksHandler::new(
+                &manager_rc,
+                series_id,
+                slot,
+            )));
+            manager.reference = cmd.atm_reference.map(|source| {
+                ReferenceSubscription::new(
+                    source,
+                    &manager_rc,
+                    Ustr::from(&format!("OptionChainReference({series_id},{slot})")),
+                    msgbus_priority,
+                    clock.borrow().timestamp_ns(),
+                )
+            });
+
+            manager.register_handlers_for_instruments_bulk(&active_instrument_ids);
+            manager.forward_client_subscriptions(client, &active_instrument_ids);
+            manager.timer_name = cmd
+                .snapshot_interval_ms
+                .map(|ms| Self::setup_timer(&manager_rc, series_id, slot, ms, clock));
         }
 
         let mode_str = match cmd.snapshot_interval_ms {
@@ -196,58 +214,6 @@ impl OptionChainManager {
 
     pub(crate) const fn slot(&self) -> usize {
         self.slot
-    }
-
-    /// Registers quote handlers on the msgbus for each instrument.
-    ///
-    /// Always stores the handler prototype as the first element so that
-    /// `register_handlers_for_instrument` can clone it during deferred bootstrap.
-    fn register_quote_handlers(
-        manager_rc: &Rc<RefCell<Self>>,
-        instrument_ids: &[InstrumentId],
-        series_id: OptionSeriesId,
-        slot: usize,
-        priority: u32,
-    ) -> (Vec<TypedHandler<QuoteTick>>, TypedHandler<QuoteTick>) {
-        let quote_handler =
-            TypedHandler::new(OptionChainQuoteHandler::new(manager_rc, series_id, slot));
-
-        // Always store prototype as first element for bootstrap cloning
-        let mut handlers = Vec::with_capacity(instrument_ids.len() + 1);
-        handlers.push(quote_handler.clone());
-
-        for instrument_id in instrument_ids {
-            let topic = switchboard::get_quotes_topic(*instrument_id);
-            msgbus::subscribe_quotes(topic.into(), quote_handler.clone(), Some(priority));
-            handlers.push(quote_handler.clone());
-        }
-        (handlers, quote_handler)
-    }
-
-    /// Registers greeks handlers on the msgbus for each instrument.
-    ///
-    /// Always stores the handler prototype as the first element so that
-    /// `register_handlers_for_instrument` can clone it during deferred bootstrap.
-    fn register_greeks_handlers(
-        manager_rc: &Rc<RefCell<Self>>,
-        instrument_ids: &[InstrumentId],
-        series_id: OptionSeriesId,
-        slot: usize,
-        priority: u32,
-    ) -> Vec<TypedHandler<OptionGreeks>> {
-        let greeks_handler =
-            TypedHandler::new(OptionChainGreeksHandler::new(manager_rc, series_id, slot));
-
-        // Always store prototype as first element for bootstrap cloning
-        let mut handlers = Vec::with_capacity(instrument_ids.len() + 1);
-        handlers.push(greeks_handler.clone());
-
-        for instrument_id in instrument_ids {
-            let topic = switchboard::get_option_greeks_topic(*instrument_id);
-            msgbus::subscribe_option_greeks(topic.into(), greeks_handler.clone(), Some(priority));
-            handlers.push(greeks_handler.clone());
-        }
-        handlers
     }
 
     /// Forwards subscribe commands to the data client for all instruments.
@@ -339,6 +305,32 @@ impl OptionChainManager {
         self.client_id
     }
 
+    pub(crate) const fn has_reference(&self) -> bool {
+        self.reference.is_some()
+    }
+
+    pub(crate) fn reference_command(&mut self) -> Option<&mut Option<SubscribeCommand>> {
+        self.reference
+            .as_mut()
+            .map(|reference| &mut reference.command)
+    }
+
+    pub(crate) fn unregister_reference_handler(&mut self) {
+        if let Some(reference) = &mut self.reference {
+            reference.unregister_handler();
+        }
+    }
+
+    pub(crate) fn uses_client(&self, client_id: ClientId) -> bool {
+        self.client_id == Some(client_id)
+            || self
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.command.as_ref())
+                .and_then(SubscribeCommand::client_id)
+                == Some(&client_id)
+    }
+
     pub(crate) const fn greeks_feed_params(&self) -> Option<&Params> {
         self.greeks_feed_params.as_ref()
     }
@@ -354,23 +346,16 @@ impl OptionChainManager {
 
     /// Tears down this manager: unregisters all msgbus handlers and cancels the timer.
     pub fn teardown(&mut self, clock: &Rc<RefCell<dyn Clock>>) {
-        // Unsubscribe from all currently active instruments
-        let instrument_ids = self.aggregator.instrument_ids();
-
-        // Unregister quote handlers
-        if let Some(handler) = self.quote_handlers.first() {
-            for instrument_id in &instrument_ids {
-                let topic = switchboard::get_quotes_topic(*instrument_id);
-                msgbus::unsubscribe_quotes(topic.into(), handler);
-            }
+        for instrument_id in self.aggregator.instrument_ids() {
+            self.unregister_handlers_for_instrument(instrument_id);
         }
 
-        // Unregister greeks handlers
-        if let Some(handler) = self.greeks_handlers.first() {
-            for instrument_id in &instrument_ids {
-                let topic = switchboard::get_option_greeks_topic(*instrument_id);
-                msgbus::unsubscribe_option_greeks(topic.into(), handler);
-            }
+        if let Some(reference) = self.reference.take()
+            && let Some(command) = reference.unsubscribe(clock.borrow().timestamp_ns())
+        {
+            self.deferred_cmd_queue
+                .borrow_mut()
+                .push_back(DeferredCommand::Unsubscribe(command));
         }
 
         // Cancel timer
@@ -381,8 +366,9 @@ impl OptionChainManager {
             }
         }
 
-        self.quote_handlers.clear();
-        self.greeks_handlers.clear();
+        self.quote_handler = None;
+        self.trade_handler = None;
+        self.greeks_handler = None;
     }
 
     /// Routes incoming Greeks in the selected convention to the aggregator.
@@ -404,7 +390,9 @@ impl OptionChainManager {
             return;
         }
 
-        if let Err(e) = self.aggregator.try_update_atm_from_greeks(greeks) {
+        if self.reference.is_none()
+            && let Err(e) = self.aggregator.try_update_atm_from_greeks(greeks)
+        {
             log::warn!(
                 "Dropping greeks for {}: invalid forward price: {e}",
                 greeks.instrument_id,
@@ -436,16 +424,7 @@ impl OptionChainManager {
         }
 
         if was_active {
-            // Unregister msgbus handlers for this instrument
-            if let Some(qh) = self.quote_handlers.first() {
-                let topic = switchboard::get_quotes_topic(*instrument_id);
-                msgbus::unsubscribe_quotes(topic.into(), qh);
-            }
-
-            if let Some(gh) = self.greeks_handlers.first() {
-                let topic = switchboard::get_option_greeks_topic(*instrument_id);
-                msgbus::unsubscribe_option_greeks(topic.into(), gh);
-            }
+            self.unregister_handlers_for_instrument(*instrument_id);
         }
 
         self.rebalance_after_catalog_change();
@@ -463,10 +442,7 @@ impl OptionChainManager {
         self.aggregator.is_catalog_empty()
     }
 
-    /// Routes an incoming quote tick to the aggregator, then bootstraps if ready.
-    ///
-    /// This handles both option instrument quotes (aggregator) and ATM source quotes
-    /// (the aggregator's ATM tracker handles filtering internally).
+    /// Accumulates an option quote and publishes the slice in raw mode.
     pub fn handle_quote(&mut self, quote: &QuoteTick) {
         if self.aggregator.is_expired(quote.ts_event) {
             log::warn!(
@@ -486,6 +462,53 @@ impl OptionChainManager {
             && self.aggregator.active_ids().contains(&quote.instrument_id)
         {
             self.publish_slice(quote.ts_event);
+        }
+    }
+
+    fn handle_trade(&mut self, trade: &TradeTick) {
+        let available_at = trade.ts_event.max(trade.ts_init);
+        if self.aggregator.is_expired(available_at) {
+            self.defer_market_data_expiry(trade.instrument_id);
+            return;
+        }
+
+        if self.aggregator.update_trade(trade) && self.raw_mode {
+            self.publish_slice(available_at);
+        }
+    }
+
+    pub(super) fn handle_reference(
+        &mut self,
+        price: Price,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) {
+        let available_at = ts_event.max(ts_init);
+        if self.aggregator.is_expired(available_at) {
+            self.deferred_cmd_queue
+                .borrow_mut()
+                .push_back(DeferredCommand::ExpireSeries(self.aggregator.series_id()));
+            return;
+        }
+
+        let Some(reference) = &mut self.reference else {
+            return;
+        };
+
+        if !reference.accept(price, ts_event, ts_init) {
+            return;
+        }
+
+        let changed = self.aggregator.update_reference(price, ts_event);
+
+        if !self.bootstrapped {
+            self.maybe_bootstrap();
+        } else if changed && let Some(action) = self.aggregator.check_reference_rebalance() {
+            self.apply_rebalance(&action, available_at);
+        }
+
+        if self.raw_mode && changed {
+            self.publish_slice(available_at);
         }
     }
 
@@ -555,9 +578,15 @@ impl OptionChainManager {
 
         if self.aggregator.is_delta() {
             self.rebalance_after_catalog_change();
-        } else if self.aggregator.active_ids().contains(&instrument_id) {
-            self.register_handlers_for_instrument(instrument_id);
-            self.forward_client_subscriptions(client, &[instrument_id]);
+        } else {
+            if self.aggregator.active_ids().contains(&instrument_id) {
+                self.register_handlers_for_instrument(instrument_id);
+                self.forward_client_subscriptions(client, &[instrument_id]);
+            }
+
+            if self.reference.is_some() {
+                self.rebalance_after_catalog_change();
+            }
         }
 
         log::info!(
@@ -570,14 +599,38 @@ impl OptionChainManager {
     }
 
     fn register_handlers_for_instrument(&self, instrument_id: InstrumentId) {
-        if let Some(qh) = self.quote_handlers.first().cloned() {
+        let priority = Some(self.msgbus_priority);
+
+        if let Some(handler) = &self.quote_handler {
             let topic = switchboard::get_quotes_topic(instrument_id);
-            msgbus::subscribe_quotes(topic.into(), qh, Some(self.msgbus_priority));
+            msgbus::subscribe_quotes(topic.into(), handler.clone(), priority);
         }
 
-        if let Some(gh) = self.greeks_handlers.first().cloned() {
+        if let Some(handler) = &self.trade_handler {
+            let topic = switchboard::get_trades_topic(instrument_id);
+            msgbus::subscribe_trades(topic.into(), handler.clone(), priority);
+        }
+
+        if let Some(handler) = &self.greeks_handler {
             let topic = switchboard::get_option_greeks_topic(instrument_id);
-            msgbus::subscribe_option_greeks(topic.into(), gh, Some(self.msgbus_priority));
+            msgbus::subscribe_option_greeks(topic.into(), handler.clone(), priority);
+        }
+    }
+
+    fn unregister_handlers_for_instrument(&self, instrument_id: InstrumentId) {
+        if let Some(handler) = &self.quote_handler {
+            let topic = switchboard::get_quotes_topic(instrument_id);
+            msgbus::unsubscribe_quotes(topic.into(), handler);
+        }
+
+        if let Some(handler) = &self.trade_handler {
+            let topic = switchboard::get_trades_topic(instrument_id);
+            msgbus::unsubscribe_trades(topic.into(), handler);
+        }
+
+        if let Some(handler) = &self.greeks_handler {
+            let topic = switchboard::get_option_greeks_topic(instrument_id);
+            msgbus::unsubscribe_option_greeks(topic.into(), handler);
         }
     }
 
@@ -615,16 +668,29 @@ impl OptionChainManager {
             let ts_init = self.clock.borrow().timestamp_ns();
 
             [
-                SubscribeCommand::Quotes(SubscribeQuotes::new(
-                    instrument_id,
-                    Some(client_id),
-                    venue,
-                    UUID4::new(),
-                    ts_init,
-                    None,
-                    self.params.clone(),
-                )),
-                SubscribeCommand::OptionGreeks(SubscribeOptionGreeks::new(
+                (self.leg_source != OptionChainLegSource::Trades).then(|| {
+                    SubscribeCommand::Quotes(SubscribeQuotes::new(
+                        instrument_id,
+                        Some(client_id),
+                        venue,
+                        UUID4::new(),
+                        ts_init,
+                        None,
+                        self.params.clone(),
+                    ))
+                }),
+                (self.leg_source != OptionChainLegSource::Quotes).then(|| {
+                    SubscribeCommand::Trades(SubscribeTrades::new(
+                        instrument_id,
+                        Some(client_id),
+                        venue,
+                        UUID4::new(),
+                        ts_init,
+                        None,
+                        self.params.clone(),
+                    ))
+                }),
+                Some(SubscribeCommand::OptionGreeks(SubscribeOptionGreeks::new(
                     instrument_id,
                     Some(client_id),
                     venue,
@@ -632,17 +698,21 @@ impl OptionChainManager {
                     ts_init,
                     None,
                     self.greeks_feed_params.clone(),
-                )),
-                SubscribeCommand::InstrumentStatus(SubscribeInstrumentStatus::new(
-                    instrument_id,
-                    Some(client_id),
-                    venue,
-                    UUID4::new(),
-                    ts_init,
-                    None,
-                    self.params.clone(),
+                ))),
+                Some(SubscribeCommand::InstrumentStatus(
+                    SubscribeInstrumentStatus::new(
+                        instrument_id,
+                        Some(client_id),
+                        venue,
+                        UUID4::new(),
+                        ts_init,
+                        None,
+                        self.params.clone(),
+                    ),
                 )),
             ]
+            .into_iter()
+            .flatten()
         })
     }
 
@@ -657,28 +727,24 @@ impl OptionChainManager {
 
     fn rebalance_after_catalog_change(&mut self) {
         let now_ns = self.clock.borrow().timestamp_ns();
-        if !self.aggregator.is_expired(now_ns)
-            && let Some(action) = self.aggregator.check_delta_catalog_rebalance()
-        {
+        if self.aggregator.is_expired(now_ns) {
+            return;
+        }
+
+        let action = if self.reference.is_some() {
+            self.aggregator.check_reference_rebalance()
+        } else {
+            self.aggregator.check_delta_catalog_rebalance()
+        };
+
+        if let Some(action) = action {
             self.apply_rebalance(&action, now_ns);
         }
     }
 
     fn apply_rebalance(&mut self, action: &RebalanceAction, now_ns: UnixNanos) {
-        // Unsubscribe removed instruments from msgbus
-        if let Some(qh) = self.quote_handlers.first() {
-            for id in &action.remove {
-                msgbus::unsubscribe_quotes(switchboard::get_quotes_topic(*id).into(), qh);
-            }
-        }
-
-        if let Some(gh) = self.greeks_handlers.first() {
-            for id in &action.remove {
-                msgbus::unsubscribe_option_greeks(
-                    switchboard::get_option_greeks_topic(*id).into(),
-                    gh,
-                );
-            }
+        for &id in &action.remove {
+            self.unregister_handlers_for_instrument(id);
         }
 
         self.register_handlers_for_instruments_bulk(&action.add);
@@ -716,13 +782,16 @@ impl OptionChainManager {
         }
 
         let ts_init = self.clock.borrow().timestamp_ns();
-        let rebalance_time = if self.aggregator.is_delta() {
-            ts_init
-        } else {
-            trigger_time
-        };
 
-        self.maybe_rebalance(rebalance_time);
+        if self.reference.is_none() {
+            let rebalance_time = if self.aggregator.is_delta() {
+                ts_init
+            } else {
+                trigger_time
+            };
+
+            self.maybe_rebalance(rebalance_time);
+        }
 
         let series_id = self.aggregator.series_id();
         let slice = self.aggregator.snapshot(ts_init);
@@ -822,8 +891,11 @@ mod tests {
             aggregator,
             owner_id: UUID4::new(),
             slot: 0,
-            quote_handlers: Vec::new(),
-            greeks_handlers: Vec::new(),
+            quote_handler: None,
+            trade_handler: None,
+            greeks_handler: None,
+            reference: None,
+            leg_source: OptionChainLegSource::Quotes,
             timer_name: None,
             msgbus_priority: 0,
             bootstrapped: true,
@@ -868,7 +940,7 @@ mod tests {
         let (mut manager, _queue) = make_manager();
         // Should not panic - no handlers to unregister
         manager.teardown(&clock);
-        assert!(manager.quote_handlers.is_empty());
+        assert!(manager.quote_handler.is_none());
     }
 
     fn make_option_chain_manager() -> (OptionChainManager, DeferredCommandQueue) {
@@ -902,8 +974,11 @@ mod tests {
             aggregator,
             owner_id: UUID4::new(),
             slot: 0,
-            quote_handlers: Vec::new(),
-            greeks_handlers: Vec::new(),
+            quote_handler: None,
+            trade_handler: None,
+            greeks_handler: None,
+            reference: None,
+            leg_source: OptionChainLegSource::Quotes,
             timer_name: None,
             msgbus_priority: 0,
             bootstrapped: false,
@@ -1190,8 +1265,11 @@ mod tests {
             aggregator,
             owner_id: UUID4::new(),
             slot: 0,
-            quote_handlers: Vec::new(),
-            greeks_handlers: Vec::new(),
+            quote_handler: None,
+            trade_handler: None,
+            greeks_handler: None,
+            reference: None,
+            leg_source: OptionChainLegSource::Quotes,
             timer_name: None,
             msgbus_priority: 0,
             bootstrapped: true,

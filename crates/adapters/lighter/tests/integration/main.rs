@@ -14,6 +14,8 @@
 // -------------------------------------------------------------------------------------------------
 
 mod data_client;
+mod env;
+mod exec_client;
 mod http;
 mod python;
 mod websocket;

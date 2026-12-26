@@ -3240,6 +3240,222 @@ fn test_synthetic_trade_subscription_publishes_from_component_trades(
 }
 
 #[rstest]
+#[case("BTC-USD.SIM - ETH-USD.SIM", "46.00", "51.00")]
+#[case("BTC-USD.SIM / ETH-USD.SIM", "1.85", "2.02")]
+#[case("x = BTC-USD.SIM - ETH-USD.SIM; x ^ 2", "2116.00", "2601.00")]
+#[case("min(BTC-USD.SIM, 103) - max(ETH-USD.SIM, 51)", "46.00", "50.00")]
+#[case("if(BTC-USD.SIM == 100 && ETH-USD.SIM == 54, 1, 9)", "1.00", "9.00")]
+#[case("BTC-USD.SIM - BTC-USD.SIM", "0.00", "0.00")]
+fn test_synthetic_quote_bounds(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[case] formula: &str,
+    #[case] bid: &str,
+    #[case] ask: &str,
+) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (mut synthetic, a, b) = synthetic_index();
+    let id = synthetic.id;
+    synthetic.change_formula(formula).unwrap();
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    let topic = switchboard::get_quotes_topic(id);
+    msgbus::subscribe_quotes(topic.into(), handler, None);
+    engine.execute(subscribe_synthetic_quotes_cmd(id));
+
+    engine.process_data(Data::Quote(quote_tick(a, "100", "101", 1)));
+    engine.process_data(Data::Quote(quote_tick(b, "50", "54", 2)));
+
+    let quotes = saver.get_messages();
+    assert_eq!(quotes.len(), 1);
+    assert_eq!(quotes[0].bid_price, Price::from(bid));
+    assert_eq!(quotes[0].ask_price, Price::from(ask));
+}
+
+#[rstest]
+#[case::formula(false)]
+#[case::components(true)]
+fn test_synthetic_subscriptions_use_updated_definition(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[case] replace_component: bool,
+) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (mut synthetic, a, b) = synthetic_index();
+    let id = synthetic.id;
+    cache.borrow_mut().add_synthetic(synthetic.clone()).unwrap();
+    let (handler, quotes) = get_typed_message_saving_handler::<QuoteTick>(None);
+    let topic = switchboard::get_quotes_topic(id);
+    msgbus::subscribe_quotes(topic.into(), handler, None);
+    let (handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
+    let topic = switchboard::get_trades_topic(id);
+    msgbus::subscribe_trades(topic.into(), handler, None);
+    engine.execute(subscribe_synthetic_quotes_cmd(id));
+    engine.execute(subscribe_synthetic_trades_cmd(id));
+    engine.process_data(Data::Quote(quote_tick(a, "100", "102", 1)));
+    engine.process_data(Data::Trade(trade_tick(a, "101", "A", 1)));
+
+    let next = if replace_component {
+        let c = InstrumentId::from("LTC-USD.SIM");
+        synthetic = synthetic_index_with_components("BTC-ETH-INDEX", a, c);
+        c
+    } else {
+        synthetic
+            .change_formula("BTC-USD.SIM + ETH-USD.SIM")
+            .unwrap();
+        b
+    };
+
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+    engine.process_data(Data::Quote(quote_tick(next, "50", "54", 2)));
+    engine.process_data(Data::Trade(trade_tick(next, "53", "B", 2)));
+    if replace_component {
+        engine.process_data(Data::Quote(quote_tick(b, "60", "62", 3)));
+        engine.process_data(Data::Trade(trade_tick(b, "61", "C", 3)));
+    }
+
+    let quotes = quotes.get_messages();
+    let trades = trades.get_messages();
+
+    let (bid, ask, last) = if replace_component {
+        ("75.00", "78.00", "77.00")
+    } else {
+        ("150.00", "156.00", "154.00")
+    };
+
+    assert_eq!(quotes.len(), 1);
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(2));
+    assert_eq!(quotes[0].bid_price, Price::from(bid));
+    assert_eq!(quotes[0].ask_price, Price::from(ask));
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].ts_event, UnixNanos::from(2));
+    assert_eq!(trades[0].price, Price::from(last));
+}
+
+#[rstest]
+fn test_synthetic_feeds_preserve_subscription_order_after_update(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (first, a, b) = synthetic_index();
+    let second = synthetic_index_with_components("SECOND", a, b);
+    let first_id = first.id;
+    let second_id = second.id;
+    cache.borrow_mut().add_synthetic(first).unwrap();
+    cache.borrow_mut().add_synthetic(second).unwrap();
+    let (quote_handler, quotes) = get_typed_message_saving_handler::<QuoteTick>(None);
+    let (trade_handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
+
+    for id in [first_id, second_id] {
+        let topic = switchboard::get_quotes_topic(id);
+        msgbus::subscribe_quotes(topic.into(), quote_handler.clone(), None);
+        let topic = switchboard::get_trades_topic(id);
+        msgbus::subscribe_trades(topic.into(), trade_handler.clone(), None);
+    }
+
+    engine.execute(subscribe_synthetic_quotes_cmd(second_id));
+    engine.execute(subscribe_synthetic_trades_cmd(first_id));
+    engine.process_data(Data::Quote(quote_tick(a, "100", "102", 1)));
+    engine.process_data(Data::Trade(trade_tick(a, "101", "A", 1)));
+
+    engine.execute(subscribe_synthetic_quotes_cmd(first_id));
+    engine.execute(subscribe_synthetic_trades_cmd(second_id));
+    engine.process_data(Data::Quote(quote_tick(b, "50", "54", 2)));
+    engine.process_data(Data::Trade(trade_tick(b, "53", "B", 2)));
+
+    let c = InstrumentId::from("SOL-USD.SIM");
+    let updated = synthetic_index_with_components("SECOND", a, c);
+    cache.borrow_mut().add_synthetic(updated).unwrap();
+    engine.process_data(Data::Quote(quote_tick(c, "60", "62", 3)));
+    engine.process_data(Data::Trade(trade_tick(c, "61", "C", 3)));
+    engine.process_data(Data::Quote(quote_tick(a, "110", "112", 4)));
+    engine.process_data(Data::Trade(trade_tick(a, "111", "D", 4)));
+
+    let quote_ids: Vec<_> = quotes
+        .get_messages()
+        .iter()
+        .map(|q| q.instrument_id)
+        .collect();
+    let trade_ids: Vec<_> = trades
+        .get_messages()
+        .iter()
+        .map(|t| t.instrument_id)
+        .collect();
+    assert_eq!(
+        quote_ids,
+        [second_id, first_id, second_id, second_id, first_id]
+    );
+    assert_eq!(
+        trade_ids,
+        [first_id, second_id, second_id, first_id, second_id]
+    );
+}
+
+#[rstest]
+fn test_synthetic_feeds_use_replacement_during_publication(stub_msgbus: Rc<RefCell<MessageBus>>) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (first, a, b) = synthetic_index();
+    let mut second = synthetic_index_with_components("SECOND", a, b);
+    let first_id = first.id;
+    let second_id = second.id;
+    cache.borrow_mut().add_synthetic(first).unwrap();
+    cache.borrow_mut().add_synthetic(second.clone()).unwrap();
+
+    for id in [first_id, second_id] {
+        engine.execute(subscribe_synthetic_quotes_cmd(id));
+        engine.execute(subscribe_synthetic_trades_cmd(id));
+    }
+
+    second.change_formula(&format!("{a} + {b}")).unwrap();
+    let trade_cache = Rc::clone(&cache);
+    let update_formula = TypedHandler::from(move |_: &TradeTick| {
+        trade_cache
+            .borrow_mut()
+            .add_synthetic(second.clone())
+            .unwrap();
+    });
+
+    let c = InstrumentId::from("SOL-USD.SIM");
+    let update_components = TypedHandler::from(move |_: &QuoteTick| {
+        let replacement = synthetic_index_with_components("SECOND", a, c);
+        cache.borrow_mut().add_synthetic(replacement).unwrap();
+    });
+
+    let (quote_handler, quotes) = get_typed_message_saving_handler::<QuoteTick>(None);
+    let (trade_handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
+    let topic = switchboard::get_trades_topic(first_id);
+    msgbus::subscribe_trades(topic.into(), update_formula, None);
+    let topic = switchboard::get_quotes_topic(first_id);
+    msgbus::subscribe_quotes(topic.into(), update_components, None);
+    let topic = switchboard::get_trades_topic(second_id);
+    msgbus::subscribe_trades(topic.into(), trade_handler, None);
+    let topic = switchboard::get_quotes_topic(second_id);
+    msgbus::subscribe_quotes(topic.into(), quote_handler, None);
+
+    engine.process_data(Data::Trade(trade_tick(a, "101", "A", 1)));
+    engine.process_data(Data::Trade(trade_tick(b, "53", "B", 2)));
+    engine.process_data(Data::Quote(quote_tick(a, "100", "102", 3)));
+    engine.process_data(Data::Quote(quote_tick(c, "60", "62", 4)));
+    engine.process_data(Data::Quote(quote_tick(b, "50", "54", 5)));
+    engine.process_data(Data::Quote(quote_tick(c, "62", "64", 6)));
+
+    let trades = trades.get_messages();
+    let quotes = quotes.get_messages();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].price, Price::from("154.00"));
+    assert_eq!(quotes.len(), 1);
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(6));
+    assert_eq!(quotes[0].bid_price, Price::from("81.00"));
+    assert_eq!(quotes[0].ask_price, Price::from("83.00"));
+}
+
+#[rstest]
 fn test_duplicate_synthetic_quote_subscription_publishes_once(
     stub_msgbus: Rc<RefCell<MessageBus>>,
 ) {

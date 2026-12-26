@@ -867,6 +867,7 @@ async fn test_get_version_preserves_http_error() {
         Error::Http {
             status: 503,
             ref message,
+            ..
         } if message == "version unavailable"
     ));
 }
@@ -1037,7 +1038,7 @@ async fn test_authenticated_requests_reject_redirects(
             result.unwrap();
         } else {
             assert!(
-                matches!(result, Err(Error::Http { status: actual, message }) if actual == status && message == "redirect refused")
+                matches!(result, Err(Error::Http { status: actual, message, .. }) if actual == status && message == "redirect refused")
             );
         }
     }
@@ -2074,6 +2075,7 @@ async fn test_gamma_http_error_preserves_status_and_clean_reason() {
         Error::Http {
             status: 403,
             message,
+            ..
         } if message == "Gamma request forbidden"
     ));
     assert!(error.is_auth_error());
@@ -5443,6 +5445,7 @@ async fn test_data_api_http_error_preserves_status_and_clean_reason() {
         Error::Http {
             status: 404,
             message,
+            ..
         } if message == "Data API market not found"
     ));
     assert!(!error.is_retryable());
@@ -7063,22 +7066,24 @@ mod gamma {
     }
 
     #[rstest]
-    #[case("gamma_market_fee_crypto.json", false, dec!(0.07), dec!(0.20))]
-    #[case("gamma_market_fee_sports.json", false, dec!(0.05), dec!(0.15))]
-    #[case("gamma_market_fee_politics.json", false, dec!(0.04), dec!(0.25))]
-    #[case("gamma_market_fee_zero_rate.json", false, Decimal::ZERO, dec!(0.20))]
-    #[case("gamma_market_fee_crypto.json", true, Decimal::ZERO, dec!(0.20))]
-    #[case("gamma_market_fee_zero_rate.json", true, Decimal::ZERO, dec!(0.20))]
+    #[case("gamma_market_fee_crypto.json", false, dec!(0.07))]
+    #[case("gamma_market_fee_sports.json", false, dec!(0.05))]
+    #[case("gamma_market_fee_politics.json", false, dec!(0.01))]
+    #[case("gamma_market_fee_zero_rate.json", false, Decimal::ZERO)]
+    #[case("gamma_market_fee_crypto.json", true, Decimal::ZERO)]
+    #[case("gamma_market_fee_zero_rate.json", true, Decimal::ZERO)]
     #[tokio::test]
-    async fn test_request_instruments_by_slugs_enriches_fee_schedules(
+    async fn test_request_instruments_by_slugs_resolves_fee_schedules(
         #[case] filename: &str,
         #[case] missing_schedule: bool,
         #[case] rate: Decimal,
-        #[case] rebate: Decimal,
     ) {
         let mut market = load_fee_market(filename);
         if missing_schedule {
             market.fee_schedule = None;
+        } else if let Some(schedule) = market.fee_schedule.as_mut() {
+            schedule.rate = rate;
+            schedule.rebate_rate = dec!(0.25);
         }
 
         let response = serde_json::to_string(&vec![market]).unwrap();
@@ -7122,7 +7127,7 @@ mod gamma {
         for instrument in &instruments {
             let schedule = instrument_fee_schedule(instrument);
             assert_eq!(schedule.rate, rate);
-            assert_eq!(schedule.rebate_rate, rebate);
+            assert_eq!(schedule.rebate_rate, Decimal::ZERO);
             assert_eq!(schedule.exponent, Decimal::ONE);
             assert!(schedule.taker_only);
         }

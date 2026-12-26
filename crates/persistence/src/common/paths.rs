@@ -25,7 +25,10 @@
 //! so parsing behaves identically on every platform. Call sites must use these
 //! helpers instead of splitting raw paths on `/`.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf, Prefix},
+};
 
 use nautilus_common::enums::Environment;
 use nautilus_model::data::NautilusDataType;
@@ -173,11 +176,18 @@ pub fn make_sql_safe_identifier(identifier: &str) -> String {
 /// Returns an error if the path is relative and the current working directory cannot be
 /// resolved.
 pub fn normalize_path_to_uri(path: &str) -> anyhow::Result<String> {
+    normalize_path_to_uri_with(path, path_to_file_uri)
+}
+
+fn normalize_path_to_uri_with(
+    path: &str,
+    absolute_path_to_uri: fn(&str) -> String,
+) -> anyhow::Result<String> {
     if path.contains("://") {
         // Already a URI - return as-is
         Ok(path.to_string())
     } else if is_absolute_path(path) {
-        Ok(path_to_file_uri(path))
+        Ok(absolute_path_to_uri(path))
     } else {
         // Relative path - make it absolute first
         let current_dir = std::env::current_dir().map_err(|e| {
@@ -185,7 +195,7 @@ pub fn normalize_path_to_uri(path: &str) -> anyhow::Result<String> {
         })?;
 
         let absolute_path = current_dir.join(path);
-        Ok(path_to_file_uri(&absolute_path.to_string_lossy()))
+        Ok(absolute_path_to_uri(&absolute_path.to_string_lossy()))
     }
 }
 
@@ -198,12 +208,78 @@ pub fn normalize_path_to_uri(path: &str) -> anyhow::Result<String> {
 /// Returns an error if `path` is not a local path or `file://` URI, or if a relative path cannot
 /// be resolved against the current directory.
 pub(crate) fn local_writer_directory(path: &str) -> anyhow::Result<PathBuf> {
-    let uri = normalize_path_to_uri(path)?;
+    let uri = local_writer_uri(path)?;
+
+    let native = if cfg!(windows)
+        && let Some(unc) = uri.strip_prefix("file:////")
+        && !is_windows_drive_path(unc.trim_start_matches('/'))
+    {
+        format!(r"\\{}", unc.replace('/', "\\"))
+    } else {
+        file_uri_to_native_path(&uri)
+    };
+
+    let directory = PathBuf::from(&native);
+    if cfg!(windows) && strip_unc_prefix(&native).is_some() {
+        let valid_prefix = match directory.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                    !host.is_empty() && !share.is_empty()
+                }
+                Prefix::Verbatim(name) => !name.is_empty() && !name.eq_ignore_ascii_case("UNC"),
+                _ => true,
+            },
+            _ => false,
+        };
+
+        anyhow::ensure!(
+            valid_prefix,
+            "Windows UNC writer paths require a server and share"
+        );
+    }
+
+    Ok(directory)
+}
+
+pub(crate) fn local_writer_uri(path: &str) -> anyhow::Result<String> {
+    let uri = normalize_path_to_uri_with(path, |path| {
+        if cfg!(windows)
+            && let Some(unc) = strip_unc_prefix(path)
+        {
+            // Keep the network prefix in the URI path so legacy file://host/path stays relative
+            return format!("file:////{}", normalize_path_separators(unc));
+        }
+
+        path_to_file_uri(path)
+    })?;
+
     anyhow::ensure!(
         uri.starts_with("file://"),
         "Streaming writers append to local files, writer path must be local, was {path}"
     );
-    Ok(PathBuf::from(file_uri_to_native_path(&uri)))
+
+    Ok(uri)
+}
+
+fn strip_unc_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix(['/', '\\'])?.strip_prefix(['/', '\\'])
+}
+
+pub(crate) fn validate_writer_storage_directory(directory: &Path) -> anyhow::Result<()> {
+    // The object store's file URL decoder drops the localhost authority and expects a drive
+    if let Some(Component::Prefix(prefix)) = directory.components().next()
+        && matches!(
+            prefix.kind(),
+            Prefix::UNC(host, _) | Prefix::VerbatimUNC(host, _)
+                if host.eq_ignore_ascii_case("localhost")
+        )
+    {
+        anyhow::bail!(
+            "Windows localhost UNC paths are unsupported for writer storage; use the local disk path"
+        );
+    }
+
+    Ok(())
 }
 
 /// Creates the directory a local path or `file://` URI names, including missing parents.
@@ -541,6 +617,68 @@ mod tests {
         assert_eq!(
             normalize_path_to_uri("https://example.com/path").unwrap(),
             "https://example.com/path"
+        );
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case::unc_path(r"\\server\share\live\run-1", r"\\server\share\live\run-1")]
+    #[case::unc_uri("file:////server/share/live/run-1", r"\\server\share\live\run-1")]
+    #[case::unc_slashes("//server/share/live/run-1", r"\\server\share\live\run-1")]
+    #[case::unc_mixed_prefix(r"/\server\share\live\run-1", r"\\server\share\live\run-1")]
+    #[case::unc_mixed_prefix_reversed(r"\/server\share\live\run-1", r"\\server\share\live\run-1")]
+    #[case::drive_path(r"C:\data\live\run-1", r"C:\data\live\run-1")]
+    #[case::drive_uri("file:///C:/data/live/run-1", r"C:\data\live\run-1")]
+    #[case::drive_uri_extra_slash("file:////C:/data/live/run-1", r"C:\data\live\run-1")]
+    #[case::relative_uri("file://./live/run-1", r".\live\run-1")]
+    #[case::parent_uri("file://../live/run-1", r"..\live\run-1")]
+    #[case::relative_run("file://stream/./live/run-1", r"stream\.\live\run-1")]
+    #[case::relative_root("file://stream/", r"stream\")]
+    #[case::legacy_uri("file://reports/stream/live/run-1", r"reports\stream\live\run-1")]
+    #[case::legacy_drive_root_uri(
+        r"file:///\reports\stream\live\run-1",
+        r"\reports\stream\live\run-1"
+    )]
+    #[case::legacy_localhost_uri(
+        "file://localhost/share/live/run-1",
+        r"localhost\share\live\run-1"
+    )]
+    fn local_writer_directory_preserves_windows_roots(#[case] path: &str, #[case] expected: &str) {
+        let directory = local_writer_directory(path).unwrap();
+
+        assert_eq!(directory.to_str(), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case::native(r"\\server\share\live\run-1", "file:////server/share/live/run-1")]
+    #[case::explicit_uri("file:////server/share/live/run-1", "file:////server/share/live/run-1")]
+    #[case::legacy_uri("file://reports/stream/live/run-1", "file://reports/stream/live/run-1")]
+    fn local_writer_uri_preserves_windows_path_meaning(#[case] path: &str, #[case] expected: &str) {
+        assert_eq!(local_writer_uri(path).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case::native(r"\\localhost")]
+    #[case::explicit_uri("file:////localhost")]
+    #[case::explicit_uri_trailing_separator("file:////localhost/")]
+    #[case::native_uri(r"file://\\localhost")]
+    #[case::verbatim(r"\\?\UNC\localhost")]
+    #[case::bare_native(r"\\")]
+    #[case::bare_forward_slashes("//")]
+    #[case::bare_uri("file:////")]
+    #[case::bare_verbatim(r"\\?\")]
+    #[case::bare_verbatim_unc(r"\\?\UNC")]
+    #[case::bare_verbatim_uri("file:////?/UNC")]
+    #[case::over_slashed_native(r"\\\server\share")]
+    #[case::over_slashed_uri("file://///server/share")]
+    fn local_writer_directory_rejects_incomplete_unc(#[case] path: &str) {
+        let error = local_writer_directory(path).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Windows UNC writer paths require a server and share",
         );
     }
 

@@ -19,13 +19,13 @@
 //! 1. Market Data (bars/klines) - chronological ordering, multi-page fetching
 //! 2. Execution Endpoints - orders, trade history, positions with cursor pagination
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
     extract::{Query, State},
     response::Json,
-    routing::get,
+    routing::{MethodRouter, get},
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_bybit::{
@@ -41,13 +41,14 @@ use nautilus_bybit::{
 };
 use nautilus_model::{
     data::{BarSpecification, BarType},
-    enums::{AggregationSource, BarAggregation, PriceType},
-    identifiers::{AccountId, InstrumentId, Symbol},
+    enums::{AggregationSource, BarAggregation, OrderStatus, PriceType},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
     instruments::Instrument,
+    types::Quantity,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 
 // Generate mock kline data with timestamps
 fn generate_kline(timestamp_ms: i64, open: &str, high: &str, low: &str, close: &str) -> Value {
@@ -734,6 +735,294 @@ fn stall_page(rows: &[Value], next_cursor: &str) -> Json<Value> {
         "retExtInfo": {},
         "time": 1_789_221_005_855_i64
     }))
+}
+
+async fn order_history_client(
+    realtime: MethodRouter,
+    history: MethodRouter,
+) -> (BybitHttpClient, JoinHandle<()>) {
+    let app = Router::new()
+        .route("/v5/market/instruments-info", get(mock_instruments_info))
+        .route("/v5/order/realtime", realtime)
+        .route("/v5/order/history", history);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (cursor_stall_client(addr).await, server)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_history_pages_ordinary_and_terminal_orders() {
+    let end = Timestamp::now();
+    let start = end - SignedDuration::from_hours(1);
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&queries);
+    let mut active = stall_order_row("active");
+    active["orderStatus"] = json!("New");
+    let active = stall_page(&[active], "");
+    let realtime = get(move || std::future::ready(active.clone()));
+
+    let history = get(move |Query(params): Query<HashMap<String, String>>| {
+        let recorded = Arc::clone(&recorded);
+
+        async move {
+            assert_eq!(params.get("category").map(String::as_str), Some("linear"));
+            assert_eq!(params.get("symbol").map(String::as_str), Some("ETHUSDT"));
+            assert_eq!(params.get("limit").map(String::as_str), Some("50"));
+            assert_eq!(params.get("settleCoin"), None);
+            assert_eq!(
+                params.get("startTime"),
+                Some(&start.as_millisecond().to_string())
+            );
+            assert_eq!(
+                params.get("endTime"),
+                Some(&end.as_millisecond().to_string())
+            );
+            let status = params.get("orderStatus").cloned();
+            let filter = params.get("orderFilter").cloned();
+            let cursor = params.get("cursor").cloned();
+            recorded
+                .lock()
+                .await
+                .push((status.clone(), filter.clone(), cursor.clone()));
+
+            let mut page = match (status.as_deref(), filter.as_deref(), cursor.as_deref()) {
+                (None, None, None) => {
+                    let mut filled = stall_order_row("filled");
+                    filled["orderStatus"] = json!("Filled");
+                    filled["cumExecQty"] = json!("0.010");
+                    filled["avgPrice"] = json!("3930.41");
+                    stall_page(&[filled, stall_order_row("active")], "ordinary-2")
+                }
+                (None, None, Some("ordinary-2")) => {
+                    let mut partial = stall_order_row("partial-cancel");
+                    partial["qty"] = json!("0.02");
+                    partial["cumExecQty"] = json!("0.01");
+                    partial["avgPrice"] = json!("3930.41");
+                    stall_page(&[partial], "")
+                }
+                (None, Some("StopOrder"), None) => empty_page(),
+                (Some("Cancelled,Rejected,Deactivated"), None, None) => {
+                    stall_page(&[stall_order_row("canceled")], "terminal-2")
+                }
+                (Some("Cancelled,Rejected,Deactivated"), None, Some("terminal-2")) => {
+                    let mut rejected = stall_order_row("rejected");
+                    rejected["orderStatus"] = json!("Rejected");
+                    stall_page(&[stall_order_row("canceled"), rejected], "")
+                }
+                (Some("Cancelled,Rejected,Deactivated"), Some("StopOrder"), None) => {
+                    let mut deactivated = stall_order_row("deactivated");
+                    deactivated["orderStatus"] = json!("Deactivated");
+                    stall_page(&[deactivated], "")
+                }
+                query => panic!("Unexpected order history query {query:?}"),
+            };
+
+            for row in page.0["result"]["list"].as_array_mut().unwrap() {
+                row["createdTime"] = json!(start.as_millisecond().to_string());
+                row["updatedTime"] = json!(end.as_millisecond().to_string());
+            }
+
+            page
+        }
+    });
+
+    let (client, server) = order_history_client(realtime, history).await;
+    let reports = client
+        .request_order_status_reports(
+            AccountId::from("BYBIT-UNIFIED"),
+            BybitProductType::Linear,
+            Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
+            false,
+            Some(start),
+            Some(end),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let terminal = Some("Cancelled,Rejected,Deactivated".to_owned());
+    let stop = Some("StopOrder".to_owned());
+    assert_eq!(
+        *queries.lock().await,
+        vec![
+            (None, None, None),
+            (None, None, Some("ordinary-2".to_owned())),
+            (None, stop.clone(), None),
+            (terminal.clone(), None, None),
+            (terminal.clone(), None, Some("terminal-2".to_owned())),
+            (terminal, stop, None),
+        ],
+    );
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| (
+                report.venue_order_id.as_str(),
+                report.order_status,
+                report.filled_qty,
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("active", OrderStatus::Accepted, Quantity::from("0.00")),
+            ("filled", OrderStatus::Filled, Quantity::from("0.01")),
+            (
+                "partial-cancel",
+                OrderStatus::Canceled,
+                Quantity::from("0.01")
+            ),
+            ("canceled", OrderStatus::Canceled, Quantity::from("0.00")),
+            ("rejected", OrderStatus::Rejected, Quantity::from("0.00")),
+            ("deactivated", OrderStatus::Canceled, Quantity::from("0.00")),
+        ],
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_order_history_limit_spans_ordinary_and_terminal_orders() {
+    let mut active = stall_order_row("active");
+    active["orderStatus"] = json!("New");
+    let active = stall_page(&[active], "");
+
+    let realtime = get(move |Query(params): Query<HashMap<String, String>>| {
+        let page = if params.contains_key("orderFilter") {
+            empty_page()
+        } else {
+            active.clone()
+        };
+
+        std::future::ready(page)
+    });
+
+    let mut filled = stall_order_row("filled");
+    filled["orderStatus"] = json!("Filled");
+    filled["cumExecQty"] = json!("0.010");
+    filled["avgPrice"] = json!("3930.41");
+    let ordinary = stall_page(&[filled], "");
+    let terminal = stall_page(&[stall_order_row("canceled")], "terminal-2");
+
+    let history = get(move |Query(params): Query<HashMap<String, String>>| {
+        let filter = params.get("orderFilter").map(String::as_str);
+        let status = params.get("orderStatus").map(String::as_str);
+        let limit = params.get("limit").map(String::as_str);
+        let cursor = params.get("cursor").map(String::as_str);
+        let page = match (filter, status, limit, cursor) {
+            (None, None, Some("2"), None) => ordinary.clone(),
+            (Some("StopOrder"), None, Some("1"), None) => empty_page(),
+            (None, Some("Cancelled,Rejected,Deactivated"), Some("1"), None) => terminal.clone(),
+            query => panic!("Unexpected order history query {query:?}"),
+        };
+
+        std::future::ready(page)
+    });
+
+    let (client, server) = order_history_client(realtime, history).await;
+    let reports = client
+        .request_order_status_reports(
+            AccountId::from("BYBIT-UNIFIED"),
+            BybitProductType::Linear,
+            Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
+            false,
+            None,
+            None,
+            Some(3),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| (report.venue_order_id.as_str(), report.order_status))
+            .collect::<Vec<_>>(),
+        vec![
+            ("active", OrderStatus::Accepted),
+            ("filled", OrderStatus::Filled),
+            ("canceled", OrderStatus::Canceled),
+        ],
+    );
+    server.abort();
+}
+
+#[rstest]
+#[case::found("target", true, false)]
+#[case::absent("absent", false, false)]
+#[case::failed_terminal_page("absent", false, true)]
+#[tokio::test]
+async fn test_query_order_pages_terminal_history(
+    #[case] order_id: &str,
+    #[case] found: bool,
+    #[case] fail_second_page: bool,
+) {
+    let order_id = order_id.to_owned();
+    let requested = order_id.clone();
+    let history = get(move |Query(params): Query<HashMap<String, String>>| {
+        let requested = requested.clone();
+
+        async move {
+            assert_eq!(params.get("orderId"), Some(&requested));
+            assert_eq!(params.get("orderLinkId"), None);
+
+            match (
+                params.get("orderStatus").map(String::as_str),
+                params.get("orderFilter").map(String::as_str),
+                params.get("cursor").map(String::as_str),
+            ) {
+                (None, _, None) | (Some("Cancelled,Rejected,Deactivated"), None, None) => {
+                    empty_page()
+                }
+                (Some("Cancelled,Rejected,Deactivated"), Some("StopOrder"), None) => {
+                    stall_page(&[], "terminal-2")
+                }
+                (Some("Cancelled,Rejected,Deactivated"), Some("StopOrder"), Some("terminal-2"))
+                    if fail_second_page =>
+                {
+                    Json(json!({"retCode": 10001, "retMsg": "terminal page failed", "result": {}}))
+                }
+                (Some("Cancelled,Rejected,Deactivated"), Some("StopOrder"), Some("terminal-2"))
+                    if found =>
+                {
+                    stall_page(&[stall_order_row("target")], "")
+                }
+                (Some("Cancelled,Rejected,Deactivated"), Some("StopOrder"), Some("terminal-2")) => {
+                    empty_page()
+                }
+                query => panic!("Unexpected order history query {query:?}"),
+            }
+        }
+    });
+
+    let (client, server) =
+        order_history_client(get(|| std::future::ready(empty_page())), history).await;
+    let result = client
+        .query_order(
+            AccountId::from("BYBIT-UNIFIED"),
+            BybitProductType::Linear,
+            InstrumentId::from("ETHUSDT-LINEAR.BYBIT"),
+            Some(ClientOrderId::from("client-target")),
+            Some(VenueOrderId::from(order_id)),
+        )
+        .await;
+
+    if fail_second_page {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Bybit error 10001: terminal page failed")
+        );
+    } else {
+        assert_eq!(
+            result
+                .unwrap()
+                .map(|report| (report.venue_order_id, report.order_status)),
+            found.then(|| (VenueOrderId::from("target"), OrderStatus::Canceled)),
+        );
+    }
+
+    server.abort();
 }
 
 fn empty_page() -> Json<Value> {

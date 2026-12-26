@@ -193,7 +193,7 @@ impl PolymarketExecutionClient {
             max_delay_ms: config.retry_delay_max_ms,
             backoff_factor: 2.0,
             jitter_ms: 1_000,
-            operation_timeout_ms: Some(config.http_timeout_secs * 1_000),
+            operation_timeout_ms: None,
             immediate_first: false,
             max_elapsed_ms: Some(180_000),
         };
@@ -353,7 +353,7 @@ impl PolymarketExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for PolymarketExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
             && !self.settlement.client_faulted()
             && (!self.config.heartbeat_enabled
                 || self
@@ -383,6 +383,10 @@ impl ExecutionClient for PolymarketExecutionClient {
 
     fn position_reconciliation_tolerance(&self) -> Decimal {
         crate::common::consts::POSITION_RECONCILIATION_TOLERANCE
+    }
+
+    fn requires_authoritative_fills(&self) -> bool {
+        true
     }
 
     fn allows_reconciliation_overfill(&self, order: &OrderAny, report: &FillReport) -> bool {

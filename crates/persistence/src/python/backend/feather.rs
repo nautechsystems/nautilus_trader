@@ -49,8 +49,11 @@ use pyo3::{exceptions::PyIOError, prelude::*};
 
 use crate::{
     common::{
-        paths::{environment_from_directory, local_writer_directory, normalize_path_separators},
-        storage::{StorageBackend, create_storage_backend_from_path},
+        paths::{
+            environment_from_directory, local_writer_directory, normalize_path_separators,
+            validate_writer_storage_directory,
+        },
+        storage::{StorageBackend, create_writer_storage},
     },
     config::RotationConfig,
     python::{
@@ -58,7 +61,7 @@ use crate::{
         config::PyRotationConfig,
     },
     writer::{
-        factory::{WriterConnectConfig, replace_existing_writer_data},
+        factory::{WriterConnectConfig, replace_existing_writer_storage_data},
         feather::{FeatherWriter, WriterClock, recover_partial_feather_files},
         run::RunStatus,
         subscription::StreamingSinkSubscription,
@@ -132,20 +135,23 @@ impl PyStreamingFeatherWriter {
     ) -> PyResult<Self> {
         let directory =
             local_writer_directory(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        validate_writer_storage_directory(&directory)
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
         let rotation_config = rotation_config
             .map_or(RotationConfig::NoRotation, Into::into)
             .to_writer_rotation_config()
             .map_err(to_pyvalue_err)?;
 
         if replace {
-            replace_existing_writer_data(&WriterConnectConfig::new(path.clone(), None)).map_err(
-                |e| PyIOError::new_err(format!("Failed to replace existing files: {e}")),
-            )?;
+            replace_existing_writer_storage_data(&WriterConnectConfig::new(path.clone(), None))
+                .map_err(|e| {
+                    PyIOError::new_err(format!("Failed to replace existing files: {e}"))
+                })?;
         }
 
         recover_partial_feather_files(&directory);
 
-        let storage = create_storage_backend_from_path(&path, None)
+        let storage = create_writer_storage(&path)
             .map_err(|e| PyIOError::new_err(format!("Failed to create storage backend: {e}")))?;
 
         let run_manifest = if let Some((environment, instance_id)) =

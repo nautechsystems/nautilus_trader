@@ -49,6 +49,7 @@ impl<'de> Deserialize<'de> for RawDecimal {
         } else {
             s.to_string()
         };
+
         let value: Decimal = raw_decimal.parse().map_err(serde::de::Error::custom)?;
         Ok(Self {
             value,

@@ -41,7 +41,7 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeribitUpdateInterval {
-    /// Raw updates - immediate delivery of each event.
+    /// Raw notifications may combine several changes, depending on the channel.
     /// Requires authentication.
     #[strum(serialize = "raw", serialize = "Raw")]
     Raw,

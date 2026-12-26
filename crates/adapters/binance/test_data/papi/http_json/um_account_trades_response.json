@@ -1,0 +1,34 @@
+[
+  {
+    "symbol": "ETHUSDT",
+    "id": 9007199254740993,
+    "orderId": 9007199254740997,
+    "side": "BUY",
+    "price": "3184.000000000000000008",
+    "qty": "0.125",
+    "realizedPnl": "-2.304000000000000007",
+    "quoteQty": "398.000000000000000001",
+    "commission": "0.000000000000002041",
+    "commissionAsset": "USDT",
+    "time": 1753214567812,
+    "buyer": true,
+    "maker": false,
+    "positionSide": "SHORT"
+  },
+  {
+    "symbol": "ETHUSDT",
+    "id": 9007199254741003,
+    "orderId": 9007199254741011,
+    "side": "SELL",
+    "price": "3128.25",
+    "qty": "0.047",
+    "realizedPnl": "1.1738",
+    "quoteQty": "147.02775",
+    "commission": "0",
+    "commissionAsset": "BNB",
+    "time": 1753214569013,
+    "buyer": false,
+    "maker": true,
+    "positionSide": "LONG"
+  }
+]

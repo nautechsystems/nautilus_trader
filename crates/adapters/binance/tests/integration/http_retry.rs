@@ -498,6 +498,7 @@ impl RawClient {
                         side: BinanceSide::Buy,
                         quantity: "1".into(),
                         price: "100".into(),
+                        reduce_only: None,
                         recv_window: None,
                     })
                     .await

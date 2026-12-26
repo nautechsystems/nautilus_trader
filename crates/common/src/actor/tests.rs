@@ -38,7 +38,7 @@ use nautilus_model::{
         close::InstrumentClose,
         custom::CustomDataTrait,
         greeks::OptionGreekValues,
-        option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
+        option_chain::{OptionChainLegSource, OptionChainSlice, OptionGreeks, StrikeRange},
         stubs::*,
     },
     enums::{
@@ -2001,6 +2001,8 @@ fn test_subscription_facade_sends_exact_command_matrix(
             strike_range.clone(),
             snapshot_interval_ms,
             Some(client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(params.clone()),
         )
         .unwrap();
@@ -2858,6 +2860,8 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             },
             Some(1_009),
             Some(chain_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             Some(chain_params),
         )
         .unwrap();
@@ -3370,6 +3374,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             first_range.clone(),
             Some(1_000),
             Some(first_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -3379,6 +3385,8 @@ fn test_option_chain_duplicate_subscription_keeps_first_identity(
             second_range,
             Some(2_000),
             Some(second_client_id),
+            OptionChainLegSource::Quotes,
+            None,
             None,
         )
         .unwrap();
@@ -5219,7 +5227,15 @@ fn test_subscribe_and_receive_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -5578,7 +5594,15 @@ fn test_unsubscribe_option_chain(
     };
 
     actor
-        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            None,
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     let slice = OptionChainSlice {
@@ -6873,7 +6897,15 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
     actor.subscribe_funding_rates(instrument_id, None, None);
     actor.subscribe_option_greeks(instrument_id, None, None);
     actor
-        .subscribe_option_chain(series_id, strike_range, Some(250), None, None)
+        .subscribe_option_chain(
+            series_id,
+            strike_range,
+            Some(250),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap();
 
     #[cfg(feature = "defi")]
@@ -9488,6 +9520,8 @@ fn test_option_chain_zero_interval_has_no_side_effects(
                 },
                 Some(750),
                 Some(client_id),
+                OptionChainLegSource::Quotes,
+                None,
                 Some(params.clone()),
             )
             .unwrap();
@@ -9496,7 +9530,15 @@ fn test_option_chain_zero_interval_has_no_side_effects(
     }
 
     let error = actor
-        .subscribe_option_chain(series_id, StrikeRange::Fixed(vec![]), Some(0), None, None)
+        .subscribe_option_chain(
+            series_id,
+            StrikeRange::Fixed(vec![]),
+            Some(0),
+            None,
+            OptionChainLegSource::Quotes,
+            None,
+            None,
+        )
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -9536,6 +9578,8 @@ enum Warmup {
     Live(u64),
     History(Vec<u64>),
     Response(bool, Option<String>),
+    Running(bool),
+    OnBarEnd(u64),
 }
 
 type WarmupLog = Rc<RefCell<Vec<Warmup>>>;
@@ -9553,6 +9597,14 @@ struct BarWarmupActor {
     publish_on_history: Option<(BarType, u64)>,
     // Publishes the second minute's bar of the same bar type from `on_bar` for the first minute
     republish: Option<(u64, u64)>,
+    // Records `is_running` after each response
+    record_running: bool,
+    // Requests a group of this request from `on_bar`, then records the end of `on_bar`
+    group_on_bar: Option<UUID4>,
+    // Unsubscribes this bar type from `on_bar`, before any group it requests
+    unsubscribe_on_bar: Option<BarType>,
+    // Releases subscriptions from `on_bar`, then completes a new warmup that held this minute's bar
+    rewarm_on_bar: Option<u64>,
 }
 
 nautilus_actor!(BarWarmupActor);
@@ -9567,6 +9619,28 @@ impl DataActor for BarWarmupActor {
             && warmup_minute(bar.ts_event) == after
         {
             publish_warmup_bar(bar.bar_type, minute);
+        }
+
+        if let Some(bar_type) = self.unsubscribe_on_bar.take() {
+            self.unsubscribe_bars(bar_type, None, None);
+        }
+
+        if let Some(request_id) = self.group_on_bar.take() {
+            self.request_group(vec![request_id], None)?;
+            self.log
+                .borrow_mut()
+                .push(Warmup::OnBarEnd(warmup_minute(bar.ts_event)));
+        }
+
+        if let Some(minute) = self.rewarm_on_bar.take() {
+            self.release_subscriptions();
+            self.subscribe_bars(bar.bar_type, None, None);
+            let params = update_subscriptions_params(true);
+            let request_id =
+                self.request_bars(bar.bar_type, None, None, None, None, Some(params))?;
+            publish_warmup_bar(bar.bar_type, minute);
+            let envelope = DataResponseEnvelope::terminal(request_id, None);
+            self.handle_response(&envelope);
         }
         Ok(())
     }
@@ -9587,6 +9661,12 @@ impl DataActor for BarWarmupActor {
             response.completed(),
             response.failure_reason().map(str::to_owned),
         ));
+
+        if self.record_running {
+            self.log
+                .borrow_mut()
+                .push(Warmup::Running(self.is_running()));
+        }
 
         let unsubscribe = self.unsubscribe_on_response.take();
         if let Some(request_id) = self.respond_on_completion.take() {
@@ -9734,6 +9814,10 @@ fn start_bar_warmup_actor(bar_types: &[BarType]) -> (Ustr, WarmupLog) {
         respond_on_completion: None,
         publish_on_history: None,
         republish: None,
+        record_running: false,
+        group_on_bar: None,
+        unsubscribe_on_bar: None,
+        rewarm_on_bar: None,
     };
     actor.register(trader_id(), clock(), cache()).unwrap();
     let indicator = Rc::new(BarWarmupIndicator { log: log.clone() });
@@ -10143,6 +10227,201 @@ fn test_update_subscriptions_bar_lifecycle_transition_skips_hook_for_held_bars(
         live(5),
     ]
     .concat();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_notifies_after_held_bars(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id)
+        .request_group(vec![child], None)
+        .unwrap();
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), live(4), completed(None)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_from_last_replayed_bar_notifies_after_it(
+    #[values(false, true)] queued: bool,
+    #[values(false, true)] unsubscribes: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.request_group(vec![child], None).unwrap();
+    actor.group_on_bar = Some(child);
+    actor.unsubscribe_on_bar = unsubscribes.then_some(bar_type);
+    drop(actor);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [
+            completed(None),
+            live(4),
+            vec![Warmup::OnBarEnd(4)],
+            completed(None),
+            completed(None),
+        ]
+        .concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_unsubscribe_from_replayed_bar_keeps_later_replay() {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, other_bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_on_bar = Some(bar_type);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    publish_warmup_bar(bar_type, 5);
+    publish_warmup_bar(other_bar_type, 6);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+    let drained = super::drain_callbacks(64);
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), completed(None), live(4), live(6)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_new_warmup_from_replayed_bar_keeps_its_bars() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).rewarm_on_bar = Some(5);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    let drained = super::drain_callbacks(64);
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
+    assert_eq!(
+        *log.borrow(),
+        [completed(None), live(4), completed(None), live(5)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_group_after_restart_sees_running_actor(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    publish_warmup_bar(bar_type, 4);
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.request_group(vec![child], None).unwrap();
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    actor.record_running = true;
+    drop(actor);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+    let drained = queued.then(|| super::drain_callbacks(64));
+    drop(queued_delivery);
+
+    assert!(drained.is_none_or(|drained| drained == Ok(false)));
+    assert_eq!(
+        *log.borrow(),
+        [
+            Warmup::Response(true, None),
+            Warmup::Running(true),
+            Warmup::Indicator(4),
+            Warmup::Response(true, None),
+            Warmup::Running(true),
+        ]
+    );
+}
+
+#[rstest]
+#[case::made_ready_ahead_of_replay(
+    "ready_ahead",
+    [completed(None), completed(None), live(4), completed(None)].concat()
+)]
+#[case::registered_while_replay_pending(
+    "registered",
+    [completed(None), live(4), completed(None)].concat()
+)]
+#[case::replay_cancelled_by_unsubscribe(
+    "cancelled",
+    [completed(None), completed(None)].concat()
+)]
+fn test_update_subscriptions_bar_queued_group_waits_for_replay(
+    #[case] scenario: &str,
+    #[case] expected: Vec<Warmup>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let child = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+    publish_warmup_bar(bar_type, 4);
+
+    let drained = match scenario {
+        "ready_ahead" => {
+            let other = request_warmup_bars(&actor_id, other_bar_type, false);
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child, other], None)
+                .unwrap();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+            super::drain_callbacks(64)
+        }
+        "registered" => {
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(super::drain_callbacks(1), Ok(true));
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child], None)
+                .unwrap();
+            super::drain_callbacks(64)
+        }
+        "cancelled" => {
+            get_actor_unchecked::<BarWarmupActor>(&actor_id)
+                .request_group(vec![child], None)
+                .unwrap();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            assert_eq!(super::drain_callbacks(1), Ok(true));
+            get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_bars(bar_type, None, None);
+            super::drain_callbacks(64)
+        }
+        _ => unreachable!(),
+    };
+    drop(queued_delivery);
+
+    assert_eq!(drained, Ok(false));
     assert_eq!(*log.borrow(), expected);
 }
 

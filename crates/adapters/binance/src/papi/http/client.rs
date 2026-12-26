@@ -28,7 +28,7 @@ use std::{
 
 use ahash::AHashMap;
 use jiff::Timestamp;
-use nautilus_core::datetime::SECONDS_IN_DAY;
+use nautilus_core::{datetime::SECONDS_IN_DAY, string::secret::SecretString};
 use nautilus_network::{
     http::{
         HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
@@ -37,7 +37,7 @@ use nautilus_network::{
     retry::{RetryError, RetryManager},
 };
 use parking_lot::Mutex;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ustr::Ustr;
 
 use super::error::{BinancePapiHttpError, BinancePapiHttpResult};
@@ -48,14 +48,15 @@ use crate::common::{
     },
     credential::SigningCredential,
     enums::{BinanceEnvironment, BinanceRateLimitInterval, BinanceRateLimitType},
-    http::{BinanceHttpBackoff, BinanceHttpEndpointScope, sha256},
-    http_weights::{papi_route, request_weight_papi},
+    http::{BinanceHttpBackoff, BinanceHttpEndpointScope, BinanceHttpRateLimitKeys, sha256},
+    http_weights::{papi_creates_download, papi_route, request_weight_papi},
     models::BinanceErrorResponse,
     urls::get_papi_base_url,
 };
 
 const BINANCE_GLOBAL_RATE_KEY: &str = "binance:global";
 const BINANCE_ORDERS_RATE_KEY: &str = "binance:orders";
+const LISTEN_KEY_PATH: &str = "listenKey";
 
 type BinancePapiLimiter = RateLimiter<Ustr, MonotonicClock>;
 type BinancePapiRateLimiter = Arc<BinancePapiLimiter>;
@@ -82,6 +83,12 @@ static BINANCE_PAPI_REQUEST_LIMITERS: LazyLock<
 static BINANCE_PAPI_ORDER_LIMITERS: LazyLock<
     Mutex<AHashMap<BinancePapiOrderScope, Weak<BinancePapiLimiter>>>,
 > = LazyLock::new(|| Mutex::new(AHashMap::new()));
+
+#[derive(Deserialize)]
+struct ListenKeyResponse {
+    #[serde(rename = "listenKey")]
+    listen_key: SecretString,
+}
 
 struct PapiRateLimitConfig {
     request_quota: Quota,
@@ -288,7 +295,47 @@ impl BinanceRawPapiHttpClient {
         limiter
     }
 
+    pub(crate) async fn create_listen_key(&self) -> BinancePapiHttpResult<SecretString> {
+        let response = self.request_listen_key(Method::POST).await?;
+
+        let response =
+            serde_json::from_slice::<ListenKeyResponse>(&response.body).map_err(|_| {
+                BinancePapiHttpError::JsonError("Invalid PAPI listen key response".into())
+            })?;
+
+        if matches!(response.listen_key.expose_secret(), "" | "." | "..") {
+            return Err(BinancePapiHttpError::ValidationError(
+                "Invalid PAPI listen key".into(),
+            ));
+        }
+
+        Ok(response.listen_key)
+    }
+
+    pub(crate) async fn keepalive_listen_key(&self) -> BinancePapiHttpResult<()> {
+        self.request_listen_key(Method::PUT).await.map(drop)
+    }
+
+    pub(crate) async fn close_listen_key(&self) -> BinancePapiHttpResult<()> {
+        self.request_listen_key(Method::DELETE).await.map(drop)
+    }
+
+    async fn request_listen_key(&self, method: Method) -> BinancePapiHttpResult<HttpResponse> {
+        if !self.has_credentials() {
+            return Err(BinancePapiHttpError::MissingCredentials);
+        }
+
+        self.request_response(method, LISTEN_KEY_PATH, None::<&()>, false, false)
+            .await
+    }
+
     /// Performs a GET request and deserializes the response body.
+    ///
+    /// The PAPI client does not retry requests that create history download jobs. Download link
+    /// lookups can retry on transient failures.
+    ///
+    /// If creation has an unknown outcome, Binance may already have created the job and counted
+    /// it toward the monthly download limit.
     ///
     /// # Errors
     ///
@@ -330,7 +377,7 @@ impl BinanceRawPapiHttpClient {
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        self.request_once(Method::POST, path, params, signed, use_order_quota, None)
+        self.request_once(Method::POST, path, params, signed, use_order_quota)
             .await
     }
 
@@ -389,18 +436,18 @@ impl BinanceRawPapiHttpClient {
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let operation =
-            || self.request_once(method.clone(), path, params, signed, use_order_quota, None);
+        let operation = || self.request_once(method.clone(), path, params, signed, use_order_quota);
 
         if method != Method::GET {
             return operation().await;
         }
 
+        let retry_safe = !papi_creates_download(path);
         self.retry_manager
             .invocation(
                 path,
                 operation,
-                |e| e.is_retryable(),
+                |e| retry_safe && e.is_retryable(),
                 |e| match e {
                     RetryError::Canceled => {
                         BinancePapiHttpError::Canceled("HTTP requests canceled".to_string())
@@ -428,12 +475,26 @@ impl BinanceRawPapiHttpClient {
         params: Option<&P>,
         signed: bool,
         use_order_quota: bool,
-        body: Option<Vec<u8>>,
     ) -> BinancePapiHttpResult<T>
     where
         P: Serialize + ?Sized,
         T: DeserializeOwned,
     {
+        let response = self
+            .request_response(method, path, params, signed, use_order_quota)
+            .await?;
+        serde_json::from_slice::<T>(&response.body)
+            .map_err(|e| BinancePapiHttpError::JsonError(e.to_string()))
+    }
+
+    async fn request_response<P: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        params: Option<&P>,
+        signed: bool,
+        use_order_quota: bool,
+    ) -> BinancePapiHttpResult<HttpResponse> {
         let mut query = params
             .map(serde_urlencoded::to_string)
             .transpose()
@@ -491,7 +552,7 @@ impl BinanceRawPapiHttpClient {
                 url,
                 None::<&HashMap<String, Vec<String>>>,
                 Some(headers),
-                body,
+                None,
                 None,
                 None,
             )
@@ -501,8 +562,7 @@ impl BinanceRawPapiHttpClient {
             return self.parse_error_response(&response);
         }
 
-        serde_json::from_slice::<T>(&response.body)
-            .map_err(|e| BinancePapiHttpError::JsonError(e.to_string()))
+        Ok(response)
     }
 
     fn build_url(&self, path: &str, query: &str) -> String {
@@ -529,27 +589,25 @@ impl BinanceRawPapiHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight = request_weight_papi(method, path, query);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
 
-        if use_orders {
-            // The venue counts one OCO placement as two orders against the order rate limit.
-            // <https://developers.binance.com/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#margin-account-new-oco>
-            let order_cost = if *method == Method::POST && papi_route(path) == "margin/order/oco" {
-                2
-            } else {
-                1
-            };
+        // The venue counts one OCO placement as two orders against the order rate limit.
+        // <https://developers.binance.com/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#margin-account-new-oco>
+        let orders = if !use_orders {
+            0
+        } else if *method == Method::POST && papi_route(path) == "margin/order/oco" {
+            2
+        } else {
+            1
+        };
 
-            keys.extend(
-                self.order_rate_keys
-                    .iter()
-                    .flat_map(|key| std::iter::repeat_n(Ustr::from(key), order_cost)),
-            );
-        }
-
-        keys
+        BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            orders,
+        )
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinancePapiHttpResult<T> {
@@ -650,8 +708,8 @@ impl BinanceRawPapiHttpClient {
         headers
     }
 
-    /// Percent-encodes a string for use in URL query parameters.
-    fn percent_encode(input: &str) -> String {
+    /// Percent-encodes a URL component.
+    pub(in crate::papi) fn percent_encode(input: &str) -> String {
         let mut result = String::with_capacity(input.len() * 3);
         for byte in input.bytes() {
             match byte {
@@ -796,7 +854,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_signed_get_captures_exact_request() {
+    async fn test_listen_key_requests_use_api_key_without_query() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let app = Router::new().route(
+            "/papi/v1/listenKey",
+            any(move |request: axum::extract::Request| {
+                let tx = tx.clone();
+
+                async move {
+                    let method = request.method().clone();
+                    let key = request.headers()[BINANCE_API_KEY_HEADER].clone();
+                    let query = request.uri().query().map(String::from);
+                    tx.send((method.clone(), key, query)).unwrap();
+
+                    match method {
+                        AxumMethod::POST => {
+                            axum::Json(json!({"listenKey": "test-stream"})).into_response()
+                        }
+                        AxumMethod::PUT => axum::Json(json!({})).into_response(),
+                        AxumMethod::DELETE => axum::http::StatusCode::OK.into_response(),
+                        _ => unreachable!(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = new_client(&url, Some(5000)).await;
+
+        let key = client.create_listen_key().await.unwrap();
+        client.keepalive_listen_key().await.unwrap();
+        client.close_listen_key().await.unwrap();
+        server.abort();
+
+        assert_eq!(key.expose_secret(), "test-stream");
+        assert_eq!(format!("{key:?}"), "<redacted>");
+
+        for expected in [AxumMethod::POST, AxumMethod::PUT, AxumMethod::DELETE] {
+            let (method, key, query) = rx.try_recv().unwrap();
+            assert_eq!(method, expected);
+            assert_eq!(key, "papi-test-key");
+            assert_eq!(query, None);
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case("/papi/v1/balance", "asset=BTC")]
+    #[case(
+        "/papi/v1/cm/order/asyn",
+        "startTime=1623319461670&endTime=1641782889000"
+    )]
+    #[case("/papi/v1/cm/order/asyn/id", "downloadId=545923594199212032")]
+    #[tokio::test]
+    async fn test_signed_get_captures_exact_request(#[case] path: &str, #[case] params: &str) {
         let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let app = Router::new().fallback(any(
@@ -831,10 +947,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = new_client(&url, Some(5_000)).await;
-        let params = json!({"asset": "BTC"});
-        let result: Result<serde_json::Value, _> = client
-            .get("/papi/v1/balance", Some(&params), true, false)
-            .await;
+        let pairs: Vec<(&str, &str)> = params
+            .split('&')
+            .map(|pair| pair.split_once('=').unwrap())
+            .collect();
+        let result: Result<serde_json::Value, _> =
+            client.get(path, Some(&pairs), true, false).await;
 
         server.abort();
 
@@ -844,28 +962,21 @@ mod tests {
         let request = &requests[0];
 
         assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/papi/v1/balance");
+        assert_eq!(request.path, path);
         assert_eq!(request.api_key_header.as_deref(), Some("papi-test-key"));
 
         // Signed query: params, timestamp, recvWindow, signature; the signature must sign
         // everything before it.
-        let parts: Vec<&str> = request.query.split('&').collect();
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "asset=BTC");
-        assert!(parts[1].starts_with("timestamp="));
-        assert_eq!(parts[2], "recvWindow=5000");
-        assert!(parts[3].starts_with("signature="));
-
-        let signed = request
-            .query
-            .split("&signature=")
-            .next()
+        let (signed, signature) = request.query.split_once("&signature=").unwrap();
+        let timestamp = signed
+            .strip_prefix(params)
             .unwrap()
-            .to_string();
-        assert_eq!(
-            parts[3].trim_start_matches("signature="),
-            hmac_signature(&signed)
-        );
+            .strip_prefix("&timestamp=")
+            .unwrap()
+            .strip_suffix("&recvWindow=5000")
+            .unwrap();
+        timestamp.parse::<u64>().unwrap();
+        assert_eq!(signature, hmac_signature(signed));
     }
 
     #[tokio::test]
@@ -1224,8 +1335,16 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case("/papi/v1/balance", None)]
+    #[case("/papi/v1/cm/order/asyn/id", Some("545923594199212032"))]
+    #[case("/cm/trade/asyn/id", Some("545923594199212032"))]
+    #[case("cm/income/asyn/id", Some("545923594199212032"))]
     #[tokio::test]
-    async fn test_get_retries_after_venue_throttle() {
+    async fn test_get_retries_after_venue_throttle(
+        #[case] path: &str,
+        #[case] download_id: Option<&str>,
+    ) {
         let requests = Arc::new(AtomicUsize::new(0));
         let captured = requests.clone();
         let app = Router::new().fallback(any(move || {
@@ -1253,19 +1372,112 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = new_client(&url, None).await;
-        let result: Result<serde_json::Value, _> = client
-            .get::<serde_json::Value, _>(
-                "/papi/v1/balance",
-                None::<&serde_json::Value>,
-                true,
-                false,
-            )
-            .await;
+        let params = download_id.map(|id| [("downloadId", id)]);
+        let result: Result<serde_json::Value, _> =
+            client.get(path, params.as_ref(), true, false).await;
 
         server.abort();
 
         result.unwrap();
         assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[rstest]
+    #[case("/papi/v1/cm/order/asyn", "/papi/v1/cm/order/asyn")]
+    #[case("/cm/trade/asyn", "/papi/v1/cm/trade/asyn")]
+    #[case("cm/income/asyn", "/papi/v1/cm/income/asyn")]
+    #[case("/papi/v1/um/order/asyn", "/papi/v1/um/order/asyn")]
+    #[case("/um/trade/asyn", "/papi/v1/um/trade/asyn")]
+    #[case("um/income/asyn", "/papi/v1/um/income/asyn")]
+    #[tokio::test]
+    async fn test_download_creation_is_sent_once_after_unknown_outcome(
+        #[case] path: &str,
+        #[case] expected_path: &str,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(any(move |uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                let mut captured = captured.lock().unwrap();
+                captured.push(uri.path().to_string());
+
+                if captured.len() == 1 {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"code": -1007, "msg": "Execution status unknown"})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"downloadId": "546975389218332672"})),
+                    )
+                        .into_response()
+                }
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = new_client(&url, None).await;
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let result: Result<serde_json::Value, _> =
+            client.get(path, Some(&params), true, false).await;
+
+        server.abort();
+
+        assert_eq!(requests.lock().unwrap().as_slice(), [expected_path]);
+
+        match result {
+            Err(BinancePapiHttpError::BinanceError {
+                code,
+                status,
+                message,
+                retry_after,
+            }) => {
+                assert_eq!(code, -1007);
+                assert_eq!(status, 503);
+                assert_eq!(message, "Execution status unknown");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected BinanceError, was {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_download_creation_deadline_includes_ip_backoff() {
+        let client = new_client("http://127.0.0.1:1", None).await;
+        client
+            .backoff
+            .observe(429, Some(-1003), Some(Duration::from_secs(60)));
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let result: Result<serde_json::Value, _> = tokio::time::timeout(
+            Duration::from_secs(31),
+            client.get("/cm/order/asyn", Some(&params), true, false),
+        )
+        .await
+        .expect("request deadline should expire before the IP backoff");
+
+        match result {
+            Err(BinancePapiHttpError::Timeout(message)) => {
+                assert_eq!(message, "Request exceeded 30000ms");
+            }
+            other => panic!("expected Timeout, was {other:?}"),
+        }
     }
 
     #[rstest]
@@ -1452,11 +1664,102 @@ mod tests {
         .unwrap();
 
         let read = client.rate_limit_keys(&Method::GET, "/papi/v1/um/income/asyn", "", false);
-        assert_eq!(read.len(), 1_500);
+        assert_eq!(read.pacing.len(), 1_500);
 
         let order = client.rate_limit_keys(&Method::POST, "/papi/v1/um/order", "", true);
-        assert_eq!(order.len(), 2);
-        assert!(order[1].as_str().starts_with("binance:orders"));
+        assert_eq!(order.pacing.len(), 2);
+        assert!(order.pacing[1].as_str().starts_with("binance:orders"));
+    }
+
+    #[rstest]
+    #[case("cm/algo/algoOrder", "algoId=2146760", 1)]
+    #[case("cm/algo/openAlgoOrders", "symbol=BTCUSD_PERP", 1)]
+    #[case("cm/algo/openAlgoOrders", "algoType=CONDITIONAL", 40)]
+    #[case("cm/algo/allAlgoOrders", "symbol=BTCUSD_PERP", 5)]
+    fn test_rate_limit_keys_cm_algo_queries(
+        #[values("", "/papi/v1/")] prefix: &str,
+        #[case] route: &str,
+        #[case] query: &str,
+        #[case] weight: usize,
+    ) {
+        let client = BinanceRawPapiHttpClient::new(
+            BinanceEnvironment::Live,
+            None,
+            None,
+            Some("http://127.0.0.1:9999".to_string()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let path = format!("{prefix}{route}");
+        let keys = client.rate_limit_keys(&Method::GET, &path, query, false);
+        assert_eq!(
+            keys.pacing,
+            vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_download_creation_requires_full_ip_weight_before_dispatch() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(any(move |uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                captured.lock().unwrap().push(uri.path().to_string());
+                axum::Json(json!({"downloadId": "545923594199212032"}))
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let _limiter = BinanceRawPapiHttpClient::request_rate_limiter(
+            BinancePapiRequestScope {
+                endpoint: BinanceHttpEndpointScope::Custom {
+                    environment: BinanceEnvironment::Live,
+                    base_url: url.clone(),
+                },
+                proxy_url_digest: None,
+            },
+            Quota::per_minute(NonZeroU32::new(1_000).unwrap()),
+        );
+
+        let client = new_client(&url, None).await;
+
+        let params = [
+            ("startTime", 1_623_319_461_670_i64),
+            ("endTime", 1_641_782_889_000),
+        ];
+
+        let creation: Result<serde_json::Value, _> = client
+            .get("/cm/order/asyn", Some(&params), true, false)
+            .await;
+        let params = [("downloadId", "545923594199212032")];
+        let lookup: serde_json::Value = client
+            .get("cm/order/asyn/id", Some(&params), true, false)
+            .await
+            .unwrap();
+
+        server.abort();
+
+        match creation {
+            Err(BinancePapiHttpError::ValidationError(message)) => assert_eq!(
+                message,
+                "HTTP error occurred: Rate limit reservation weight 1500 exceeds burst capacity 1000"
+            ),
+            other => panic!("expected ValidationError, was {other:?}"),
+        }
+
+        assert_eq!(lookup, json!({"downloadId": "545923594199212032"}));
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            ["/papi/v1/cm/order/asyn/id"]
+        );
     }
 
     #[rstest]
@@ -1537,8 +1840,8 @@ mod tests {
         let oco = client.rate_limit_keys(&Method::POST, "/papi/v1/margin/order/oco", "", true);
 
         // One OCO placement consumes two order-count units against the venue limit.
-        assert_eq!(order.len(), 2);
-        assert_eq!(oco.len(), 3);
+        assert_eq!(order.pacing.len(), 2);
+        assert_eq!(oco.pacing.len(), 3);
     }
 
     #[rstest]

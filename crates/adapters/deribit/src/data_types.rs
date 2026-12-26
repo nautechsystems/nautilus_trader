@@ -245,6 +245,7 @@ mod tests {
             quote_currency: Some("USD".to_string()),
             creation_timestamp: 1_710_000_000_000,
         };
+
         let ts = UnixNanos::from(42_u64);
         let summary = DeribitBookSummary::from_raw(raw, ts);
 

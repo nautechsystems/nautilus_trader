@@ -376,7 +376,7 @@ impl PolymarketDataClient {
         self.tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
         self.polybolt_feed.begin_shutdown();
-        self.is_connected
+        self.session_established
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.clear_position_event_subscription();
     }
@@ -386,7 +386,7 @@ impl PolymarketDataClient {
         self.tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
         self.polybolt_feed.begin_shutdown();
-        self.is_connected
+        self.session_established
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_pending = true;
         self.reload_instruments = true;
@@ -509,7 +509,7 @@ impl PolymarketDataClient {
 
         setup_guard.disarm();
         self.resume_resolution_subscriptions();
-        self.is_connected
+        self.session_established
             .store(true, std::sync::atomic::Ordering::Relaxed);
         log::info!("Connected Polymarket data client");
 
@@ -582,7 +582,7 @@ impl PolymarketDataClient {
                 self.reset_pending = false;
             }
 
-            self.is_connected
+            self.session_established
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             log::info!("Disconnected Polymarket data client");
         }

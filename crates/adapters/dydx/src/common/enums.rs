@@ -19,7 +19,7 @@ use nautilus_model::{
     data::BarSpecification,
     enums::{
         BarAggregation, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, OrderType,
-        PositionSide,
+        PositionSide, PriceType,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -671,8 +671,14 @@ impl DydxCandleResolution {
     ///
     /// # Errors
     ///
-    /// Returns an error if the step/aggregation combination is not supported.
+    /// Returns an error if the price type is `MARK` or `INDEX`, or if the interval is unsupported.
     pub fn from_bar_spec(spec: &BarSpecification) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "dYdX trade candles do not support {} bars",
+            spec.price_type
+        );
+
         match spec.step.get() {
             1 => match spec.aggregation {
                 BarAggregation::Minute => Ok(Self::OneMinute),
@@ -759,6 +765,19 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(PriceType::Mark)]
+    #[case(PriceType::Index)]
+    fn test_candle_resolution_rejects_reference_candles(#[case] price_type: PriceType) {
+        let spec = BarSpecification::new(1, BarAggregation::Minute, price_type);
+        let error = DydxCandleResolution::from_bar_spec(&spec).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("dYdX trade candles do not support {price_type} bars")
+        );
+    }
 
     #[rstest]
     fn test_reference_enums_tolerate_unmodeled_values() {

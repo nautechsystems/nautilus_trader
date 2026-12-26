@@ -63,12 +63,12 @@ use nautilus_model::{
 use nautilus_okx::{
     common::{
         consts::{OKX_CLIENT_ID, OKX_VENUE, resolve_book_depth},
-        enums::{OKXEnvironment, OKXInstrumentType},
+        enums::{OKXContractType, OKXEnvironment, OKXInstrumentType},
     },
     config::OKXDataClientConfig,
     data::OKXDataClient,
 };
-use nautilus_testkit::events::{collect_data_events_until_response, drain_data_events};
+use nautilus_testkit::events::collect_data_events_until_response;
 use rstest::rstest;
 use serde_json::{Value, json};
 use ustr::Ustr;
@@ -116,6 +116,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = instruments_state.clone();
                 async move {
                     state.instrument_queries.lock().await.push(params);
+
                     if state.fail_instruments {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -149,6 +150,7 @@ fn create_router(state: TestServerState) -> Router {
                 let state = rpi_book_state.clone();
                 async move {
                     state.rpi_book_queries.lock().await.push(params);
+
                     if state.fail_rpi_book {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
@@ -201,6 +203,7 @@ fn candles_route() -> axum::routing::MethodRouter {
         let limit = params
             .get("limit")
             .map_or(100, |v| v.parse::<usize>().unwrap());
+
         let data: Vec<Value> = (0..1_440)
             .rev()
             .map(|index| first_ms + index * 60_000)
@@ -213,6 +216,7 @@ fn candles_route() -> axum::routing::MethodRouter {
                 candle
             })
             .collect();
+
         Json(json!({"code": "0", "msg": "", "data": data}))
     })
 }
@@ -270,13 +274,28 @@ fn create_test_data_client(
     OKXDataClient,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
+    create_test_data_client_with_config(
+        addr,
+        OKXDataClientConfig {
+            load_spreads,
+            ..OKXDataClientConfig::default()
+        },
+    )
+}
+
+fn create_test_data_client_with_config(
+    addr: SocketAddr,
+    config: OKXDataClientConfig,
+) -> (
+    OKXDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(tx);
 
     let base_url = format!("http://{addr}");
+
     let config = OKXDataClientConfig {
-        instrument_types: vec![OKXInstrumentType::Spot],
-        load_spreads,
         base_url_http: Some(base_url),
         base_url_ws_public: Some(format!("ws://{addr}/ws/public")),
         base_url_ws_business: Some(format!("ws://{addr}/ws/business")),
@@ -285,7 +304,7 @@ fn create_test_data_client(
         max_retries: 0,
         retry_delay_initial_ms: 1,
         retry_delay_max_ms: 1,
-        ..OKXDataClientConfig::default()
+        ..config
     };
 
     let client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("OKX data client");
@@ -296,7 +315,6 @@ fn create_test_data_client(
 async fn test_failed_connect_tears_down_public_websocket_before_retry() {
     let (addr, ws_state) = start_data_session_failure_server().await;
     let (mut client, _rx) = create_test_data_client(addr, true);
-
     for attempt in 1..=2 {
         let error = client.connect().await.unwrap_err();
         assert!(
@@ -451,10 +469,13 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
         .iter()
         .find(|instrument| instrument.id() == InstrumentId::from("BTC-USD.OKX"))
         .expect("BTC-USD instrument");
+
     let InstrumentAny::CurrencyPair(rpi_pair) = rpi_instrument else {
         panic!("expected BTC-USD currency pair");
     };
+
     let rpi_info = rpi_pair.info.as_ref().expect("RPI spacing info");
+
     let spread_ids = response
         .data
         .iter()
@@ -463,6 +484,7 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
             _ => None,
         })
         .collect::<Vec<_>>();
+
     let instrument_queries = state.instrument_queries.lock().await;
     let spread_queries = state.spread_queries.lock().await;
 
@@ -498,6 +520,7 @@ async fn test_request_instruments_fails_with_the_rows_when_spread_endpoint_fails
         fail_spreads: true,
         ..TestServerState::default()
     };
+
     let addr = start_test_server(state.clone()).await;
     let (client, mut rx) = create_test_data_client(addr, true);
 
@@ -671,22 +694,72 @@ async fn test_request_instrument_returns_spread_when_enabled() {
 }
 
 #[rstest]
+#[case::spread(
+    "BTC-USDT_BTC-USDT-SWAP.OKX",
+    OKXInstrumentType::Spot,
+    None,
+    "Instrument BTC-USDT_BTC-USDT-SWAP.OKX is a spread but load_spreads is false"
+)]
+#[case::product_type(
+    "BTC-USD-SWAP.OKX",
+    OKXInstrumentType::Spot,
+    None,
+    "Instrument BTC-USD-SWAP.OKX type Swap not in configured types [Spot]"
+)]
+#[case::contract_type(
+    "BTC-USD-SWAP.OKX",
+    OKXInstrumentType::Swap,
+    Some(OKXContractType::Linear),
+    "Instrument BTC-USD-SWAP.OKX filtered out by contract_types config"
+)]
 #[tokio::test]
-async fn test_request_instrument_emits_no_spread_when_disabled() {
-    let state = TestServerState::default();
+async fn test_request_instrument_filter_completes_the_request(
+    #[case] instrument_id: &str,
+    #[case] instrument_type: OKXInstrumentType,
+    #[case] contract_type: Option<OKXContractType>,
+    #[case] reason: &str,
+) {
+    let state = TestServerState {
+        instrument_response: Some(load_test_data("http_get_instruments_swap.json")),
+        ..TestServerState::default()
+    };
+
     let addr = start_test_server(state.clone()).await;
-    let (client, mut rx) = create_test_data_client(addr, false);
 
-    client
-        .request_instrument(request_instrument("BTC-USDT_BTC-USDT-SWAP.OKX"))
-        .expect("request_instrument");
+    let config = OKXDataClientConfig {
+        instrument_types: vec![instrument_type],
+        contract_types: contract_type.map(|contract_type| vec![contract_type]),
+        ..OKXDataClientConfig::default()
+    };
 
-    // This path emits no response, so retain a bounded absence window.
-    let events = drain_data_events(&mut rx, Duration::from_secs(1)).await;
-    let spread_queries = state.spread_queries.lock().await;
+    let (mut client, mut rx) = create_test_data_client_with_config(addr, config);
+    let request = request_instrument(instrument_id);
+    let request_id = request.request_id;
 
-    assert!(instrument_response(&events).is_none());
-    assert_eq!(spread_queries.len(), 1);
+    client.request_instrument(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the filtered instrument request was never completed")
+        .expect("data event channel closed");
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected instrument request failure, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, reason);
+    assert!(failure.response.is_none());
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        state.spread_queries.lock().await.len() + state.instrument_queries.lock().await.len(),
+        1
+    );
 }
 
 #[rstest]
@@ -735,6 +808,7 @@ async fn test_option_chain_reference_price_response(
         UnixNanos::from(42),
         Some(params.clone()),
     );
+
     let request_id = request.request_id;
     let clock = get_atomic_clock_realtime();
     let before_ns = clock.get_time_ns();
@@ -791,6 +865,7 @@ async fn test_rpi_request_book_snapshot_routes_to_rpi_endpoint() {
         UnixNanos::default(),
         Some(params),
     );
+
     let request_id = request.request_id;
     client
         .request_book_snapshot(request)

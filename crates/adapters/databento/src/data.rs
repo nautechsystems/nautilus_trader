@@ -191,7 +191,7 @@ impl DatabentoDataClientConfig {
 pub struct DatabentoDataClient {
     client_id: ClientId,
     config: DatabentoDataClientConfig,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     historical: DatabentoHistoricalClient,
     loader: DatabentoDataLoader,
     cmd_channels: Arc<Mutex<AHashMap<String, tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>>,
@@ -259,7 +259,7 @@ impl DatabentoDataClient {
         Ok(Self {
             client_id,
             config,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             historical,
             loader,
             cmd_channels: Arc::new(Mutex::new(AHashMap::new())),
@@ -566,7 +566,7 @@ impl DataClient for DatabentoDataClient {
         self.clear_feed_channels();
         self.cancellation_token.cancel();
         self.abort_active_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         Ok(())
     }
@@ -576,7 +576,7 @@ impl DataClient for DatabentoDataClient {
         self.send_close_to_active_feeds();
         self.clear_feed_channels();
         self.abort_active_tasks();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -599,7 +599,7 @@ impl DataClient for DatabentoDataClient {
             self.cancellation_token = self.task_handles.cancellation_token();
         }
 
-        self.is_connected.store(true, Ordering::Relaxed);
+        self.session_established.store(true, Ordering::Relaxed);
 
         log::info!("Connected");
         Ok(())
@@ -618,7 +618,7 @@ impl DataClient for DatabentoDataClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to terminate Databento tasks: {e}"));
 
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected");
         tasks_result
@@ -626,7 +626,7 @@ impl DataClient for DatabentoDataClient {
 
     /// Returns whether the client is currently connected.
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1136,6 +1136,12 @@ impl DataClient for DatabentoDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        let price_type = bar_type.spec().price_type;
+        anyhow::ensure!(
+            !matches!(price_type, PriceType::Mark | PriceType::Index),
+            "Databento OHLCV does not support {price_type} bars"
+        );
+
         let aggregation = bar_type.spec().aggregation;
         anyhow::ensure!(
             matches!(
@@ -2104,11 +2110,26 @@ mod tests {
     }
 
     #[rstest]
-    fn test_historical_bars_reject_unsupported_aggregation_before_dispatch() {
+    #[case(
+        "ESM4.GLBX-100-TICK-LAST-EXTERNAL",
+        "Unsupported bar aggregation: Tick"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-MARK-EXTERNAL",
+        "Databento OHLCV does not support MARK bars"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-INDEX-EXTERNAL",
+        "Databento OHLCV does not support INDEX bars"
+    )]
+    fn test_historical_bars_reject_unsupported_bar_type_before_dispatch(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+    ) {
         let client = test_data_client();
 
         let request = RequestBars::new(
-            BarType::from("ESM4.GLBX-100-TICK-LAST-EXTERNAL"),
+            BarType::from(bar_type),
             None,
             None,
             None,
@@ -2119,7 +2140,7 @@ mod tests {
         );
         assert_eq!(
             client.request_bars(request).unwrap_err().to_string(),
-            "Unsupported bar aggregation: Tick"
+            reason
         );
         assert!(client.task_handles.is_empty());
     }
@@ -2245,7 +2266,7 @@ mod tests {
             .task_handles
             .spawn(async { std::future::pending::<()>().await })
             .unwrap();
-        client.is_connected.store(true, Ordering::Relaxed);
+        client.session_established.store(true, Ordering::Relaxed);
 
         client.stop().unwrap();
 

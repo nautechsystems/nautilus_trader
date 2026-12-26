@@ -71,7 +71,7 @@ impl Indicator for AroonOscillator {
     }
 
     fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        let price = quote.extract_price(PriceType::Mid)?.into();
+        let price = quote.extract_price_f64(PriceType::Mid)?;
         self.update_raw(price, price);
         Ok(())
     }

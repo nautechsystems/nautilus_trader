@@ -27,6 +27,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use futures_util::stream::{SplitSink, SplitStream};
+use nautilus_core::string::secret::SecretString;
 
 use crate::{
     error::SendError,
@@ -71,6 +72,26 @@ pub type EpochPingHandler = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 /// The callback runs synchronously on the reader task before it ends. Close frames are delivered
 /// only to this callback, not to the message handler.
 pub type CloseHandler = Arc<dyn Fn(Option<CloseFrame>) -> bool + Send + Sync>;
+
+/// Supplies fresh HTTP upgrade headers immediately before each handshake write.
+///
+/// Invoked once per connection attempt after connection-quota acquisition, TCP connect, optional
+/// HTTP `CONNECT` proxy setup, and TLS setup. Returned headers override matching base headers
+/// case-insensitively for that attempt only and are never written back to
+/// [`ReconnectHeaders`](super::ReconnectHeaders).
+///
+/// Returning `Err` drops the open stream without writing upgrade bytes, fails initial connect
+/// without startup retries, and counts toward reconnect backoff and `reconnect_max_attempts` on
+/// reconnect (retrying indefinitely when `reconnect_max_attempts` is `None`). Error reasons must
+/// not contain secrets. Returning invalid, reserved, or duplicate headers fails initial connect
+/// immediately and closes the client on reconnect, failing any registered [`AuthTracker`](super::AuthTracker).
+///
+/// Implementations must be fast, non-blocking, and non-panicking. On the Tungstenite backend,
+/// upstream `tungstenite` logs the serialized upgrade request at `TRACE` level under target
+/// `tungstenite::handshake::client`; do not enable `TRACE` for `tungstenite::handshake::client`
+/// (or a broader `TRACE` sink without filtering that module) when returning secret headers.
+pub type HeaderProvider =
+    Arc<dyn Fn() -> Result<Vec<(String, SecretString)>, &'static str> + Send + Sync>;
 
 /// Creates a channel-based message handler.
 ///

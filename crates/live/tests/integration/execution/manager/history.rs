@@ -144,6 +144,7 @@ async fn test_retained_fill_projects_missing_order_without_reapplying(
     );
 
     mass_status.add_order_reports(vec![order_report]);
+
     if include_fill_report {
         mass_status.add_fill_reports(vec![fill_report]);
     }
@@ -1410,6 +1411,7 @@ async fn test_incomplete_bounded_reports_project_fills_order_only(#[case] has_fi
 
     mass_status.set_report_window(Some(cutoff), false);
     mass_status.add_order_reports(vec![order_report]);
+
     if has_fill_report {
         mass_status.add_fill_reports(vec![fill_report]);
     }
@@ -4149,6 +4151,7 @@ fn withheld_scenario_mass_status(
 ) -> ExecutionMassStatus {
     let mut mass_status = create_mass_status(order_reports, fill_reports);
     mass_status.ts_init = UnixNanos::from(CLOSING_SCENARIO_FILL_TS_2 + 1_000_000);
+
     if bounded {
         mass_status.set_report_window(
             Some(UnixNanos::from(CLOSING_SCENARIO_WINDOW_START)),
@@ -4452,6 +4455,7 @@ fn cache_oto_recovery_snapshot(
     };
 
     fill.reconciliation = true;
+
     let position = if snapshot_opened {
         Position::new(instrument, fill.clone())
     } else {
@@ -4640,6 +4644,7 @@ fn test_reconcile_fill_before_retained_netting_lifecycle(
 
     mass_status.add_order_reports(vec![old_order_report, current_order_report]);
     mass_status.add_fill_reports(vec![old_fill_report, current_fill_report]);
+
     if !bind_before_fill {
         mass_status.add_position_reports(vec![position_report]);
     }
@@ -5763,6 +5768,7 @@ async fn test_fresh_cache_replacement_chain_preserves_native_fills(
     }
 
     reports[2].ts_accepted = UnixNanos::from(100);
+
     if reverse_reports {
         reports.reverse();
     }

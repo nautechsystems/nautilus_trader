@@ -1,0 +1,38 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "user.trades.any.any.raw",
+    "data": [
+      {
+        "trade_id": "307519206",
+        "order_id": "BTC-104817402615",
+        "instrument_name": "BTC-PERPETUAL",
+        "direction": "buy",
+        "price": 46512.5,
+        "amount": 250.0,
+        "contracts": 25.0,
+        "fee": 0.00000269,
+        "fee_currency": "BTC",
+        "timestamp": 1790000542307,
+        "trade_seq": 102351723,
+        "liquidity": "T",
+        "order_type": "limit",
+        "index_price": 46508.22,
+        "mark_price": 46510.73,
+        "tick_direction": 0,
+        "state": "filled",
+        "label": "",
+        "matching_id": null,
+        "reduce_only": false,
+        "post_only": false,
+        "combo_id": "BTC-FS-25DEC26_PERP",
+        "combo_trade_id": "307519204",
+        "extra_match_id": 227797597531114513,
+        "extra_order_id": 104817392334,
+        "extra_client_order_id": "720018201",
+        "extra_timestamp_ns": 1790000542307281742
+      }
+    ]
+  }
+}
