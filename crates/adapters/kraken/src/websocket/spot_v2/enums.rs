@@ -84,6 +84,9 @@ pub enum KrakenWsChannel {
     #[serde(rename = "spread")]
     #[strum(serialize = "spread")]
     Spread,
+    #[serde(rename = "instrument")]
+    #[strum(serialize = "instrument")]
+    Instrument,
     // Private channels
     #[serde(rename = "executions")]
     #[strum(serialize = "executions")]
@@ -279,5 +282,13 @@ mod tests {
         assert_eq!(json, "\"level3\"");
         let back: KrakenWsChannel = serde_json::from_str(&json).unwrap();
         assert_eq!(back, KrakenWsChannel::Level3);
+    }
+
+    #[rstest]
+    fn test_ws_channel_instrument_serde() {
+        let json = serde_json::to_string(&KrakenWsChannel::Instrument).unwrap();
+        assert_eq!(json, "\"instrument\"");
+        let back: KrakenWsChannel = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, KrakenWsChannel::Instrument);
     }
 }

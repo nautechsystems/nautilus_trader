@@ -1500,3 +1500,51 @@ async fn test_websocket_quotes_subscription_uses_quotes_key() {
 
     client.disconnect().await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_websocket_subscribe_instruments_with_tokenized_assets() {
+    let state = Arc::new(TestServerState::default());
+    let url = start_test_server(state.clone()).await;
+
+    let config = KrakenDataClientConfig {
+        ws_public_url: Some(url),
+        ..Default::default()
+    };
+
+    let mut client =
+        KrakenSpotWebSocketClient::new(config, CancellationToken::new(), None).unwrap();
+
+    client.connect().await.unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+
+    client.subscribe_instruments(true).await.unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { !state.subscriptions.lock().await.is_empty() }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let subs = state.subscriptions.lock().await;
+    assert_eq!(subs.len(), 1);
+    let params = subs[0].get("params").expect("expected params");
+    assert_eq!(
+        params.get("channel").and_then(Value::as_str),
+        Some("instrument")
+    );
+    assert_eq!(params.get("snapshot").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        params
+            .get("include_tokenized_assets")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(client.subscriptions_contains("instrument"));
+
+    drop(subs);
+    client.disconnect().await.unwrap();
+}
