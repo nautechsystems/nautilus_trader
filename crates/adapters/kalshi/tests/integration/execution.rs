@@ -38,7 +38,7 @@ use nautilus_kalshi::{
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderAccepted, OrderCanceled, OrderEventAny},
+    events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderRejected, OrderSubmitted},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId,
     },
@@ -584,11 +584,14 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
 #[case::direct_404_venue_only_missing("direct_404_venue_only_missing", "")]
 #[case::direct_404_wrong_venue("direct_404_wrong_venue", "identity mismatch")]
 #[case::direct_404_incomplete("direct_404_incomplete", "page budget exhausted")]
+#[case::issue_377_client_only("unresolved_cross_missing", "")]
+#[case::issue_377_explicit_venue("direct_404_cross_missing", "")]
 #[tokio::test]
 async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut f = report_fixtures();
         let direct = !mode.starts_with("unresolved_");
+        let crossed = mode.ends_with("cross_missing");
         let mut replies = Vec::new();
 
         if direct {
@@ -649,16 +652,51 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
                 .await;
         });
 
-        let (client, instrument, cache) = report_client(address, direct, true);
+        let (client, instrument, cache) = report_client(address, direct && !crossed, true);
         let client_order_id = "client-a".into();
 
-        if !direct {
+        if !direct || crossed {
             cache_report_order(
                 &mut cache.borrow_mut(),
                 instrument.id,
                 client_order_id,
                 Some(client.client_id()),
             );
+        }
+
+        if crossed {
+            let mut cache = cache.borrow_mut();
+            let order = cache.order(&client_order_id).unwrap();
+            let submitted = OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                client_order_id,
+                client.account_id(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            );
+            let rejected = OrderRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                client_order_id,
+                client.account_id(),
+                "Post-only order would cross".into(),
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+                true,
+            );
+            drop(order);
+            cache
+                .update_order(&OrderEventAny::Submitted(submitted))
+                .unwrap();
+            cache
+                .update_order(&OrderEventAny::Rejected(rejected))
+                .unwrap();
         }
 
         let command = GenerateOrderStatusReport::new(
@@ -683,6 +721,20 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
         } else {
             assert_targeted_report(&result.unwrap().unwrap(), instrument.id);
         }
+
+        if crossed {
+            let cache = cache.borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert!(order.venue_order_id().is_none());
+            assert!(cache.venue_order_id(&client_order_id).is_none());
+            assert!(
+                cache
+                    .client_order_id(&VenueOrderId::from("order-a"))
+                    .is_none()
+            );
+        }
+
         assert!(!client.is_connected());
         assert!(!client.provides_bulk_position_coverage(instrument.id));
     })

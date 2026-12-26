@@ -506,6 +506,7 @@ fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
 
 // Recovery uses this reason to distinguish proven unsent submissions from venue rejections
 pub(super) const NOT_SENT_REASON: &str = "Order was not sent";
+pub(super) const POST_ONLY_CROSS_REASON: &str = "Post-only order would cross";
 pub(super) const RATE_LIMITED_REASON: &str = "rate limited (HTTP 429)";
 
 fn post_only_rejection(error: &KalshiHttpError) -> bool {
@@ -532,7 +533,7 @@ pub(super) fn post_only_error(error: &VenueError) -> bool {
 
 pub(super) fn rejection_reason(error: &KalshiHttpError) -> String {
     if post_only_rejection(error) {
-        return "Post-only order would cross".into();
+        return POST_ONLY_CROSS_REASON.into();
     }
 
     let Some((_, code)) = venue_code(error) else {
@@ -551,7 +552,7 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
         "invalid_parameters" => "Invalid parameters",
         "invalid_order_size" => "Invalid order size",
         "invalid_order_price" => "Invalid order price",
-        "post_only_cross" => "Post-only order would cross",
+        "post_only_cross" => POST_ONLY_CROSS_REASON,
         "authentication_error" => "Authentication failed",
         _ => return None,
     })

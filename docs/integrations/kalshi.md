@@ -868,8 +868,10 @@ managing an uncertain modification or cancellation again.
   and obtain order and fill state from private streams and REST reports, not response quantities.
 - **Definitive outcomes**: A proven local failure before transmission or definitive venue rejection
   emits the matching rejection or denial and releases its hold unless private evidence already
-  establishes a venue order. Only explicitly classified venue errors count as definitive; other
-  errors remain ambiguous. A post-only crossing rejection sets `due_post_only=true`.
+  establishes a venue order. A write response establishes a venue rejection only when its error is
+  explicitly classified. An in-scope private `PostOnlyCrossCancel` update can also reject a matching
+  post-only create when its identity and terms agree and there is no conflicting execution evidence.
+  This update requires no REST order row. A post-only crossing rejection sets `due_post_only=true`.
 - **Local unsent changes**: Proven unsent modifications and cancellations emit `OrderModifyDenied`
   or `OrderCancelDenied` with reason `VALIDATION_FAILED: <detail>` and the command ID in
   `causation_id`.

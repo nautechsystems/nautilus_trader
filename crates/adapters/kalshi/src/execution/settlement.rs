@@ -85,7 +85,7 @@ pub(super) struct SettlementBarrier {
     blocked: bool,
     tracked: HashSet<InstrumentId>,
     receipts: HashMap<ClientOrderId, Receipt>,
-    reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
+    reports: HashMap<TradeId, ReportedFill>,
     seals: HashMap<InstrumentId, Seal>,
 }
 
@@ -93,9 +93,17 @@ pub(super) struct SettlementBarrier {
 struct Receipt {
     start: UnixNanos,
     instrument_id: InstrumentId,
+    venue_order_id: Option<VenueOrderId>,
     trades: HashSet<TradeId>,
     filled: Quantity,
     terminal: bool,
+}
+
+#[derive(Debug)]
+struct ReportedFill {
+    instrument_id: InstrumentId,
+    venue_order_id: VenueOrderId,
+    client_order_id: Option<ClientOrderId>,
 }
 
 #[derive(Debug)]
@@ -125,16 +133,51 @@ impl SettlementBarrier {
 
     pub(super) fn receipt(&mut self, order: &OrderAny) {
         self.track(order.instrument_id());
+        let id = order.client_order_id();
+        let venue_order_id = self
+            .receipts
+            .get(&id)
+            .and_then(|receipt| receipt.venue_order_id)
+            .or_else(|| order.venue_order_id());
         self.receipts.insert(
-            order.client_order_id(),
+            id,
             Receipt {
                 start: order.ts_init(),
                 instrument_id: order.instrument_id(),
+                venue_order_id,
                 trades: order.trade_ids().into_iter().copied().collect(),
                 filled: order.filled_qty(),
                 terminal: order.is_closed(),
             },
         );
+    }
+
+    pub(super) fn has_cross_conflict(
+        &self,
+        client: Option<ClientOrderId>,
+        venue: Option<VenueOrderId>,
+    ) -> bool {
+        let has_execution =
+            |receipt: &Receipt| receipt.filled.is_positive() || !receipt.trades.is_empty();
+
+        client
+            .and_then(|id| self.receipts.get(&id))
+            .is_some_and(|receipt| {
+                has_execution(receipt)
+                    || venue
+                        .zip(receipt.venue_order_id)
+                        .is_some_and(|(actual, known)| actual != known)
+            })
+            || venue.is_some_and(|id| {
+                self.receipts.iter().any(|(&owner, receipt)| {
+                    receipt.venue_order_id == Some(id)
+                        && (has_execution(receipt) || client.is_some_and(|client| client != owner))
+                })
+            })
+            || self.reports.values().any(|report| {
+                client.is_some_and(|id| report.client_order_id == Some(id))
+                    || venue == Some(report.venue_order_id)
+            })
     }
 
     pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
@@ -252,12 +295,13 @@ impl SettlementBarrier {
             })
         });
 
-        self.reports.retain(|trade, (id, venue)| {
+        self.reports.retain(|trade, report| {
             !cache
-                .client_order_id(venue)
+                .client_order_id(&report.venue_order_id)
                 .and_then(|client| cache.order_ref(client))
                 .is_some_and(|order| {
-                    order.instrument_id() == *id && order.trade_ids().contains(&trade)
+                    order.instrument_id() == report.instrument_id
+                        && order.trade_ids().contains(&trade)
                 })
         });
 
@@ -274,7 +318,7 @@ impl SettlementBarrier {
                 && !self
                     .reports
                     .values()
-                    .any(|(instrument, _)| instrument == id)
+                    .any(|report| report.instrument_id == *id)
                 && seal.exposure == Some(net);
             if let Some(close) = cache.instrument_close(id) {
                 if close.close_price.as_decimal() != seal.value || close.ts_event != seal.timestamp
@@ -290,7 +334,7 @@ impl SettlementBarrier {
                 seal.received &= !self
                     .reports
                     .values()
-                    .any(|(instrument, _)| instrument == id);
+                    .any(|report| report.instrument_id == *id);
                 seal.released = true;
             }
         }
@@ -298,8 +342,23 @@ impl SettlementBarrier {
 
     pub(super) fn admit_fill(&mut self, fill: &FillReport) {
         self.track(fill.instrument_id);
-        self.reports
-            .insert(fill.trade_id, (fill.instrument_id, fill.venue_order_id));
+        let client_order_id = self
+            .reports
+            .get(&fill.trade_id)
+            .filter(|report| {
+                report.instrument_id == fill.instrument_id
+                    && report.venue_order_id == fill.venue_order_id
+            })
+            .and_then(|report| report.client_order_id)
+            .or(fill.client_order_id);
+        self.reports.insert(
+            fill.trade_id,
+            ReportedFill {
+                instrument_id: fill.instrument_id,
+                venue_order_id: fill.venue_order_id,
+                client_order_id,
+            },
+        );
     }
 
     pub(super) fn admit_order(&mut self, report: &OrderStatusReport) {
@@ -308,11 +367,13 @@ impl SettlementBarrier {
             let receipt = self.receipts.entry(id).or_insert(Receipt {
                 start: report.ts_accepted,
                 instrument_id: report.instrument_id,
+                venue_order_id: None,
                 trades: HashSet::new(),
                 filled: report.filled_qty,
                 terminal: false,
             });
 
+            receipt.venue_order_id.get_or_insert(report.venue_order_id);
             receipt.filled = receipt.filled.max(report.filled_qty);
         }
     }
@@ -495,6 +556,7 @@ mod tests {
             Receipt {
                 start: UnixNanos::from(1),
                 instrument_id: close.instrument_id,
+                venue_order_id: None,
                 trades: HashSet::new(),
                 filled: Quantity::from("0.01"),
                 terminal: false,
