@@ -689,9 +689,7 @@ impl CoinbaseRawHttpClient {
                 .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_orders(&query_str).await?;
-            if require_complete {
-                validate_order_page(&json)?;
-            }
+            validate_order_page(&json, require_complete)?;
 
             let response: OrdersListResponse =
                 serde_json::from_value(json).map_err(Error::Serde)?;
@@ -779,7 +777,7 @@ impl CoinbaseRawHttpClient {
                 .collect();
             let query_str = encode_query(&pairs);
             let json = self.get_fills(&query_str).await?;
-            if require_complete && json["proof_token_required"] == true {
+            if json["proof_token_required"] == true {
                 return Err(Error::decode("Coinbase fill list requires a proof token").into());
             }
 
@@ -881,12 +879,13 @@ fn fill_commission_decode_error(page: &Value) -> Option<serde_json::Error> {
         .find_map(|commission| deserialize_decimal_or_zero(commission).err())
 }
 
-fn validate_order_page(page: &Value) -> Result<()> {
+fn validate_order_page(page: &Value, require_complete: bool) -> Result<()> {
     if page["proof_token_required"] == true {
         return Err(Error::decode("Coinbase order list requires a proof token"));
     }
 
-    if page.get("has_next").is_none()
+    if require_complete
+        && page.get("has_next").is_none()
         && page["cursor"]
             .as_str()
             .is_some_and(|cursor| !cursor.is_empty())

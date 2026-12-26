@@ -546,8 +546,9 @@ The creation-time window applies only to closed orders. For open-only and time-b
 the client queries each active status separately because Coinbase rejects combined active status
 filters. An order that changes status during the scan can fall between those requests.
 
-Direct bulk reports and unbounded mass status fail when a required order request or its pagination
-fails. See [Bounded mass status](#bounded-mass-status) for how reconciliation handles partial history.
+Direct bulk reports and unbounded mass status fail if any page of a required order or fill query
+fails. The adapter rejects a page that requires a valid proof token (`proof_token_required: true`),
+even if the page is empty. See [Bounded mass status](#bounded-mass-status) for partial history.
 
 ### Spot trading limitations
 
