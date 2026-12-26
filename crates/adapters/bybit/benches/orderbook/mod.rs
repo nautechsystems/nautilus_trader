@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::hint::black_box;
+use std::{hint::black_box, sync::Arc};
 
 use criterion::{Criterion, Throughput};
 use nautilus_common::{live::dst::time::Instant, messages::DataEvent};
@@ -35,6 +35,7 @@ use super::{super::linear_instrument, MarketDataStream, TS_INIT};
 use crate::{
     common::enums::BybitProductType,
     websocket::{
+        client::BookSubscription,
         messages::{BybitWsFrame, BybitWsMessage},
         parse_bybit_ws_frame,
     },
@@ -52,8 +53,8 @@ pub(crate) fn bench_book_deltas(c: &mut Criterion) {
     let mut stream = MarketDataStream::new(linear_instrument(), BybitProductType::Linear);
     stream
         .client
-        .book_depths
-        .insert(instrument_id, DEPTH as u32);
+        .book_subscriptions
+        .insert(instrument_id, Arc::new(BookSubscription::new(DEPTH as u32)));
     stream.client.book_sync.record_subscription(
         instrument_id,
         Instant::now(),

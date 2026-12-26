@@ -222,7 +222,7 @@ impl MarketDataStream {
             &self.client.trade_subs,
             &self.client.ticker_subs,
             &self.client.quote_subs,
-            &self.client.book_depths,
+            &self.client.book_subscriptions,
             &self.client.book_sync,
             &self.ws_client,
             &self.client.option_greeks_subs,

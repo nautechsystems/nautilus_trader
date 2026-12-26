@@ -140,6 +140,21 @@ pub struct BybitWebSocketClient {
     redact_origin: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct BookSubscription {
+    pub(crate) depth: u32,
+    registered: AtomicBool,
+}
+
+impl BookSubscription {
+    pub(crate) fn new(depth: u32) -> Self {
+        Self {
+            depth,
+            registered: AtomicBool::new(false),
+        }
+    }
+}
+
 struct ConnectRollback {
     signal: Arc<AtomicBool>,
     cancellation_token: Arc<ArcSwap<CancellationToken>>,
@@ -949,6 +964,14 @@ impl BybitWebSocketClient {
 
     /// Unsubscribe from the provided topics.
     pub async fn unsubscribe(&self, topics: Vec<String>) -> BybitWsResult<()> {
+        self.unsubscribe_topics(topics, None).await
+    }
+
+    async fn unsubscribe_topics(
+        &self,
+        topics: Vec<String>,
+        book: Option<&BookSubscription>,
+    ) -> BybitWsResult<()> {
         if topics.is_empty() {
             return Ok(());
         }
@@ -960,6 +983,10 @@ impl BybitWebSocketClient {
             return Ok(());
         }
         let _guard = self.subscription_guard.lock().await;
+
+        if book.is_some_and(|book| !book.registered.swap(false, Ordering::Relaxed)) {
+            return Ok(());
+        }
 
         let cmd = {
             let mut options = self.option_subscriptions.as_ref().map(|state| state.lock());
@@ -1133,7 +1160,7 @@ impl BybitWebSocketClient {
     pub(crate) async fn subscribe_book(
         &self,
         instrument_id: InstrumentId,
-        depth: u32,
+        subscription: &BookSubscription,
         cancel: CancellationToken,
         gate: SnapshotGate,
     ) -> BybitWsResult<()> {
@@ -1141,12 +1168,19 @@ impl BybitWebSocketClient {
 
         {
             let _guard = self.subscription_guard.lock().await;
-            let topic = orderbook_topic(instrument_id, depth);
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            let topic = orderbook_topic(instrument_id, subscription.depth);
 
             let cmd = {
                 let mut options = self.option_subscriptions.as_ref().map(|state| state.lock());
+                let mut topics = self.register_subscribe(vec![topic])?;
+                subscription.registered.store(true, Ordering::Relaxed);
 
-                let Some(topic) = self.register_subscribe(vec![topic])?.pop() else {
+                let Some(topic) = topics.pop() else {
                     gate.open();
                     return Ok(());
                 };
@@ -1251,6 +1285,16 @@ impl BybitWebSocketClient {
     ) -> BybitWsResult<()> {
         let topic = orderbook_topic(instrument_id, depth);
         self.unsubscribe(vec![topic]).await
+    }
+
+    pub(crate) async fn unsubscribe_book(
+        &self,
+        instrument_id: InstrumentId,
+        subscription: &BookSubscription,
+    ) -> BybitWsResult<()> {
+        let topic = orderbook_topic(instrument_id, subscription.depth);
+        self.unsubscribe_topics(vec![topic], Some(subscription))
+            .await
     }
 
     /// Subscribes to public trade updates for a specific instrument.
@@ -2502,7 +2546,7 @@ fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use futures_util::{SinkExt, Stream, StreamExt};
     use nautilus_common::testing::wait_until_async;
     use nautilus_network::websocket::auth::AuthState;
@@ -2524,6 +2568,23 @@ mod tests {
 
     const BTC_OPTION_TICKER: &str = "tickers.BTC-26MAR27-45000-C-USDT";
     const ETH_OPTION_TICKER: &str = "tickers.ETH-26MAR27-1400-C-USDT";
+
+    pub(crate) async fn book_command_channel(
+        client: &BybitWebSocketClient,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+        SubscriptionState,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = sender;
+
+        (
+            receiver,
+            Arc::clone(&client.cmd_tx),
+            client.subscriptions.clone(),
+        )
+    }
 
     async fn connect_option_client() -> (
         BybitWebSocketClient,
@@ -2898,11 +2959,12 @@ mod tests {
         let topic = "orderbook.25.BTC-26MAR27-45000-C-USDT";
         let initial_gate = SnapshotGate::default();
         initial_gate.lock().close();
+        let book = BookSubscription::new(25);
 
         let (result, _) = tokio::join!(
             ws_client.subscribe_book(
                 instrument_id,
-                25,
+                &book,
                 CancellationToken::new(),
                 initial_gate.clone()
             ),
@@ -3218,14 +3280,71 @@ mod tests {
         assert!(client.subscriptions.add_reference(topic));
         let gate = SnapshotGate::default();
         gate.lock().close();
+        let book = BookSubscription::new(1);
 
         let result = client
-            .subscribe_book(instrument_id, 1, CancellationToken::new(), gate.clone())
+            .subscribe_book(instrument_id, &book, CancellationToken::new(), gate.clone())
             .await;
 
         assert!(result.is_ok());
         assert!(!gate.lock().is_closed());
         assert_eq!(client.subscriptions.get_reference_count(topic), 2);
+    }
+
+    #[rstest]
+    #[case::unshared(false)]
+    #[case::shared_quotes(true)]
+    #[tokio::test]
+    async fn test_cancelled_book_does_not_register_after_unsubscribe(#[case] quotes: bool) {
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+
+        let depth = if quotes { 1 } else { 50 };
+        let topic = orderbook_topic(instrument_id, depth);
+        let book = BookSubscription::new(depth);
+        let cancel = CancellationToken::new();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        let (mut commands, _, subscriptions) = book_command_channel(&client).await;
+
+        let replay = if quotes {
+            client
+                .subscribe_orderbook(instrument_id, depth)
+                .await
+                .unwrap();
+            assert!(matches!(
+                commands.try_recv().unwrap(),
+                HandlerCommand::Subscribe { .. }
+            ));
+            subscriptions.confirm_subscribe(&topic);
+            vec![topic.clone()]
+        } else {
+            Vec::new()
+        };
+
+        let guard = client.subscription_guard.lock().await;
+        let mut unsubscribe = std::pin::pin!(client.unsubscribe_book(instrument_id, &book));
+        let mut subscribe = std::pin::pin!(client.subscribe_book(
+            instrument_id,
+            &book,
+            cancel.clone(),
+            gate.clone()
+        ));
+        assert!(futures_util::poll!(&mut unsubscribe).is_pending());
+        assert!(futures_util::poll!(&mut subscribe).is_pending());
+        cancel.cancel();
+        drop(guard);
+        unsubscribe.await.unwrap();
+        subscribe.await.unwrap();
+
+        assert_eq!(
+            subscriptions.get_reference_count(&topic),
+            usize::from(quotes)
+        );
+        assert_eq!(subscriptions.all_topics(), replay);
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(gate.lock().is_closed());
+        commands.try_recv().unwrap_err();
     }
 
     #[tokio::test]
@@ -3253,9 +3372,10 @@ mod tests {
         let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
         let gate = SnapshotGate::default();
         gate.lock().close();
+        let book = BookSubscription::new(50);
 
         let error = client
-            .subscribe_book(instrument_id, 50, CancellationToken::new(), gate.clone())
+            .subscribe_book(instrument_id, &book, CancellationToken::new(), gate.clone())
             .await
             .unwrap_err();
 
