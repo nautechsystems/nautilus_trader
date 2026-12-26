@@ -40,6 +40,11 @@ Released on TBD (UTC).
 - Fixed Coinbase accepting order and fill history pages that require a proof token
 - Fixed Coinbase publishing book snapshots and updates with repeated or lower sequence numbers
 - Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
+- Fixed Hyperliquid order books resetting after accepting a snapshot on reconnect
+- Fixed Hyperliquid losing book subscriptions when unsubscribe and resubscribe overlap
+- Fixed Hyperliquid delta-only streams emitting depth snapshots after a rejected depth subscription
+- Fixed Hyperliquid leaving unsupported custom data requests pending
+- Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
 - Fixed OKX clients accepting blank credentials before authentication
@@ -50,6 +55,7 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
+- Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Standardized the location of OKX algo order acknowledgment models
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-nextest` tool to v0.9.154
@@ -79,6 +85,7 @@ Released on TBD (UTC).
 
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
 - Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
+- Clarified how Hyperliquid recovers stale depth-only streams on `l2` and `l2Book`
 - Clarified how OKX data and execution clients use `load_spreads` for discovery and order reporting
 
 ### Deprecations

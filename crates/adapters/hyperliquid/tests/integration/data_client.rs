@@ -121,6 +121,8 @@ struct TestServerState {
     info_request_count: Arc<tokio::sync::Mutex<usize>>,
     all_perp_metas_request_count: Arc<tokio::sync::Mutex<usize>>,
     last_request_type: Arc<tokio::sync::Mutex<Option<String>>>,
+    candle_snapshot: Option<Value>,
+    candle_snapshot_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     asset_context_updates: Arc<tokio::sync::Notify>,
@@ -377,33 +379,44 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             )
                 .into_response()
         }
-        "candleSnapshot" => Json(json!([
-            {
-                "t": 1_703_875_200_000_u64,
-                "T": 1_703_875_259_999_u64,
-                "s": "BTC",
-                "i": "1m",
-                "o": "98450.00",
-                "c": "98460.00",
-                "h": "98470.00",
-                "l": "98440.00",
-                "v": "100.5",
-                "n": 50
-            },
-            {
-                "t": 4_102_444_800_000_u64,
-                "T": 4_102_444_859_999_u64,
-                "s": "BTC",
-                "i": "1m",
-                "o": "98460.00",
-                "c": "98470.00",
-                "h": "98480.00",
-                "l": "98450.00",
-                "v": "200.5",
-                "n": 60
-            }
-        ]))
-        .into_response(),
+        "candleSnapshot" => {
+            state
+                .candle_snapshot_requests
+                .lock()
+                .await
+                .push(request_body);
+
+            let candles = state.candle_snapshot.unwrap_or_else(|| {
+                json!([
+                    {
+                        "t": 1_703_875_200_000_u64,
+                        "T": 1_703_875_259_999_u64,
+                        "s": "BTC",
+                        "i": "1m",
+                        "o": "98450.00",
+                        "c": "98460.00",
+                        "h": "98470.00",
+                        "l": "98440.00",
+                        "v": "100.5",
+                        "n": 50
+                    },
+                    {
+                        "t": 4_102_444_800_000_u64,
+                        "T": 4_102_444_859_999_u64,
+                        "s": "BTC",
+                        "i": "1m",
+                        "o": "98460.00",
+                        "c": "98470.00",
+                        "h": "98480.00",
+                        "l": "98450.00",
+                        "v": "200.5",
+                        "n": 60
+                    }
+                ])
+            });
+
+            Json(candles).into_response()
+        }
         "clearinghouseState" => Json(json!({
             "marginSummary": {
                 "accountValue": "10000.0",
@@ -5109,6 +5122,145 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+const BAR_WINDOW_END_MS: i64 = 1_740_000_000_000;
+const MONTHLY_CANDLE_FIXTURE: &str = "http_candle_snapshot_btc_monthly.json";
+
+#[rstest]
+#[case::weekly(
+    "1-WEEK",
+    "1w",
+    None,
+    BAR_WINDOW_END_MS,
+    1_135_200_000_000,
+    Some("http_candle_snapshot_btc_weekly.json")
+)]
+#[case::monthly(
+    "1-MONTH",
+    "1M",
+    None,
+    3_000_000_000_000,
+    408_000_000_000,
+    Some(MONTHLY_CANDLE_FIXTURE)
+)]
+#[case::weekly_saturation("1-WEEK", "1w", None, 600_000_000_000, 0, None)]
+#[case::monthly_saturation(
+    "1-MONTH",
+    "1M",
+    None,
+    BAR_WINDOW_END_MS,
+    0,
+    Some(MONTHLY_CANDLE_FIXTURE)
+)]
+#[case::explicit_bounds(
+    "1-MONTH",
+    "1M",
+    Some(1_690_000_000_000),
+    BAR_WINDOW_END_MS,
+    1_690_000_000_000,
+    Some(MONTHLY_CANDLE_FIXTURE)
+)]
+#[case::three_day(
+    "3-DAY",
+    "3d",
+    None,
+    BAR_WINDOW_END_MS,
+    1_480_800_000_000,
+    Some("http_candle_snapshot_btc_three_day.json")
+)]
+#[tokio::test]
+async fn test_data_client_request_bars_interval_window(
+    #[case] resolution: &str,
+    #[case] interval: &str,
+    #[case] start_ms: Option<i64>,
+    #[case] end_ms: i64,
+    #[case] expected_start_ms: u64,
+    #[case] fixture: Option<&str>,
+) {
+    let bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-{resolution}-LAST-EXTERNAL").as_str());
+    let candles = fixture.map_or_else(|| json!([]), load_json);
+    let expected = fixture.map(|_| {
+        let [row, _, _] = candles.as_array().unwrap().as_slice() else {
+            panic!("Expected three completed candles for the limit check");
+        };
+
+        let open = Price::from(row["o"].as_str().unwrap());
+        let high = Price::from(row["h"].as_str().unwrap());
+        let low = Price::from(row["l"].as_str().unwrap());
+        let close = Price::from(row["c"].as_str().unwrap());
+        let volume = Quantity::from(row["v"].as_str().unwrap());
+        let ts_event = UnixNanos::from_millis(row["t"].as_u64().unwrap());
+        let ts_init = UnixNanos::from_millis(row["T"].as_u64().unwrap() + 1);
+        Bar::new(bar_type, open, high, low, close, volume, ts_event, ts_init)
+    });
+
+    let state = TestServerState {
+        candle_snapshot: Some(candles),
+        ..Default::default()
+    };
+
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let request_id = UUID4::new();
+    let start = start_ms.map(|ms| Timestamp::from_millisecond(ms).unwrap());
+    let end = Timestamp::from_millisecond(end_ms).unwrap();
+
+    let request = RequestBars::new(
+        bar_type,
+        start,
+        Some(end),
+        NonZeroUsize::new(1),
+        Some(*HYPERLIQUID_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_bars(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timeout waiting for bars response")
+        .expect("channel closed");
+    client.disconnect().await.unwrap();
+
+    let expected_request = json!({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": "BTC",
+            "interval": interval,
+            "startTime": expected_start_ms,
+            "endTime": end_ms
+        }
+    });
+    assert_eq!(
+        *state.candle_snapshot_requests.lock().await,
+        [expected_request]
+    );
+
+    let DataEvent::Response(DataResponse::Bars(response)) = event else {
+        panic!("Expected Bars response, was: {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(
+        response.start,
+        start_ms.and_then(UnixNanos::from_millis_checked)
+    );
+    assert_eq!(response.end, UnixNanos::from_millis_checked(end_ms));
+
+    assert_eq!(&response.data[..], expected.as_slice());
 }
 
 #[derive(Debug, Clone, Copy)]

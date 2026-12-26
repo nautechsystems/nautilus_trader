@@ -45,8 +45,8 @@ use nautilus_core::{
 use nautilus_model::{
     data::{Bar, BarType, FundingRateUpdate},
     enums::{
-        AccountType, BarAggregation, CurrencyType, MarketStatusAction, OrderSide, OrderStatus,
-        OrderType, TimeInForce, TriggerType,
+        AccountType, CurrencyType, MarketStatusAction, OrderSide, OrderStatus, OrderType,
+        TimeInForce, TriggerType,
     },
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
@@ -4215,21 +4215,10 @@ impl HyperliquidHttpClient {
         // Hyperliquid uses millisecond timestamps
         let now = jiff::Timestamp::now();
         let end_time = end.unwrap_or(now).as_millisecond() as u64;
-        let start_time = if let Some(start) = start {
-            start.as_millisecond() as u64
-        } else {
-            // Default to 1000 bars before end_time
-            let spec = bar_type.spec();
-            let step_ms = match spec.aggregation {
-                BarAggregation::Minute => spec.step.get() as u64 * 60_000,
-                BarAggregation::Hour => spec.step.get() as u64 * 3_600_000,
-                BarAggregation::Day => spec.step.get() as u64 * 86_400_000,
-                BarAggregation::Week => spec.step.get() as u64 * 604_800_000,
-                BarAggregation::Month => spec.step.get() as u64 * 2_592_000_000,
-                _ => 60_000,
-            };
-            end_time.saturating_sub(1000 * step_ms)
-        };
+        let start_time = start.map_or_else(
+            || interval.default_start_time_ms(end_time),
+            |start| start.as_millisecond() as u64,
+        );
 
         let candles = self
             .info_candle_snapshot(coin.as_str(), interval, start_time, end_time)
