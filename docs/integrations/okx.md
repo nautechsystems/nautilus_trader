@@ -103,6 +103,14 @@ Each update first writes the data client, HTTP, and WebSocket caches. Then it pu
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
 
+The data client uses a non-empty `seriesId` supplied by the public `instruments` WebSocket channel
+for an event contract. If the field is missing or empty, the client reuses the known series from
+the cached definition for the same instrument. When the update and cached definition both include
+an `instIdCode`, the codes must match to reuse the series. With a non-empty `instrument_families`
+list, the client caches and publishes WebSocket event contract definitions only for series in the
+list. The client delivers instrument status independently of this filter, including when the series
+is unknown.
+
 For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
 ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
 client searches the configured series listings for an `EVENTS` definition with the requested ID and the

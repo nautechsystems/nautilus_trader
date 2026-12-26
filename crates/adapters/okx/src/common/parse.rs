@@ -82,6 +82,7 @@ use crate::{
 };
 
 pub(crate) const INST_ID_CODE_INFO_KEY: &str = "inst_id_code";
+pub(crate) const SERIES_ID_INFO_KEY: &str = "series_id";
 pub(crate) const TRADE_QUOTE_CCY_LIST_INFO_KEY: &str = "okx_trade_quote_ccy_list";
 
 pub(crate) fn prefer_rpi_response_fields(value: &mut serde_json::Value) {
@@ -2732,7 +2733,7 @@ fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Param
     let mut map = serde_json::Map::new();
     if let Some(series_id) = definition.series_id {
         map.insert(
-            "series_id".to_string(),
+            SERIES_ID_INFO_KEY.to_owned(),
             serde_json::Value::String(series_id.to_string()),
         );
     }

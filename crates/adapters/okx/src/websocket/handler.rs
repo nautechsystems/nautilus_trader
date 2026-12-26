@@ -1230,7 +1230,7 @@ mod tests {
             consts::OKX_WS_TOPIC_DELIMITER,
             enums::{
                 OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXBookAction, OKXBookChannel,
-                OKXChaseType, OKXRpiPermission,
+                OKXChaseType, OKXInstrumentStatus, OKXInstrumentType, OKXRpiPermission,
             },
             models::OKXChaseParams,
             testing::load_test_json,
@@ -2383,6 +2383,45 @@ mod tests {
                 assert_eq!(instruments[0].inst_id, "BTC-USDT-SWAP");
             }
             other => panic!("Expected Instruments, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_route_event_settlements_without_series() {
+        let raw = Message::Text(load_test_json("ws_instruments_events.json").into());
+        let frame = OKXWsFeedHandler::parse_raw_frame(raw, true)
+            .and_then(OKXWsInbound::into_standard)
+            .expect("public instruments frame");
+
+        let OKXWsFrame::Data { arg, data } = frame else {
+            panic!("expected instruments data, received {frame:?}");
+        };
+
+        let message = create_handler()
+            .route_data_message(arg, data)
+            .expect("instruments message");
+
+        let OKXWsMessage::Instruments(instruments) = message else {
+            panic!("expected instrument definitions, received {message:?}");
+        };
+
+        let identities: Vec<_> = instruments
+            .iter()
+            .map(|instrument| (instrument.inst_id.as_str(), instrument.inst_id_code))
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("BTC-UPDOWN-5MIN-261226-2235-2240", Some(631_644)),
+                ("ETH-UPDOWN-5MIN-261226-2235-2240", Some(631_645)),
+                ("SOL-UPDOWN-5MIN-261226-2235-2240", Some(631_646)),
+            ]
+        );
+
+        for instrument in instruments {
+            assert_eq!(instrument.inst_type, OKXInstrumentType::Events);
+            assert_eq!(instrument.state, OKXInstrumentStatus::Settling);
+            assert_eq!(instrument.series_id, None);
         }
     }
 
