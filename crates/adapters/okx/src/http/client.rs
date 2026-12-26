@@ -96,10 +96,11 @@ use super::{
         OKXDeltaHedgeCurrency, OKXEventContractEvent, OKXEventContractMarket,
         OKXEventContractSeries, OKXFeeRate, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
         OKXOptionSummary, OKXOrderAlgo, OKXOrderBookSnapshot, OKXOrderHistory,
-        OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
-        OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
-        OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
-        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
+        OKXPlaceAlgoOrderAck, OKXPlaceAlgoOrderEnvelope, OKXPlaceAlgoOrderRequest,
+        OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest, OKXPlaceOrderResponse,
+        OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory, OKXPositionTier,
+        OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread, OKXSpreadOrder,
+        OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
@@ -8086,17 +8087,6 @@ impl OKXHttpClient {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OKXPlaceAlgoOrderAck {
-    algo_id: Option<String>,
-    algo_cl_ord_id: Option<String>,
-    cl_ord_id: Option<String>,
-    s_code: Option<String>,
-    s_msg: Option<String>,
-    req_id: Option<String>,
-}
-
 impl OKXPlaceAlgoOrderAck {
     fn into_response(
         self,
@@ -8156,14 +8146,6 @@ impl OKXPlaceAlgoOrderAck {
             req_id: self.req_id,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct OKXPlaceAlgoOrderEnvelope<'a> {
-    code: String,
-    msg: String,
-    #[serde(borrow, default)]
-    data: Option<Vec<&'a RawValue>>,
 }
 
 fn decode_algo_order_ack(
