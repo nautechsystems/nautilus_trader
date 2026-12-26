@@ -5356,6 +5356,49 @@ async fn test_bar_request_failure_completes_actor() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_unsupported_custom_data() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let data_type = open_interest_data_type(instrument_id);
+
+    let request = RequestCustomData::new(
+        *HYPERLIQUID_CLIENT_ID,
+        data_type,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let requests_before = *state.info_request_count.lock().await;
+    let result = client.request_data(request);
+    client.disconnect().await.unwrap();
+
+    let error = result.expect_err("unsupported custom data request must be refused");
+    assert_eq!(
+        error.to_string(),
+        "Unsupported Hyperliquid custom data request: HyperliquidOpenInterest",
+    );
+    assert_eq!(*state.info_request_count.lock().await, requests_before);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+    ));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_public_trades() {
     let state = TestServerState::default();
     let addr = start_mock_server(state).await;
@@ -5378,6 +5421,7 @@ async fn test_data_client_request_public_trades() {
         .into(),
     );
     let data_type = DataType::new("HyperliquidPublicTrade", Some(metadata), None);
+    let request_id = UUID4::new();
     client
         .request_data(RequestCustomData::new(
             *HYPERLIQUID_CLIENT_ID,
@@ -5385,7 +5429,7 @@ async fn test_data_client_request_public_trades() {
             None,
             None,
             None,
-            UUID4::new(),
+            request_id,
             UnixNanos::default(),
             None,
         ))
@@ -5413,6 +5457,7 @@ async fn test_data_client_request_public_trades() {
         .expect("expected HyperliquidPublicTrade");
     let expected_identifier = instrument_id.to_string();
 
+    assert_eq!(response.correlation_id, request_id);
     assert_eq!(data_type.identifier(), None);
     assert_eq!(response.data_type.type_name(), data_type.type_name());
     assert_eq!(response.data_type.metadata(), data_type.metadata());

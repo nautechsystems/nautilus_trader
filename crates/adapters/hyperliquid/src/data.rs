@@ -1748,11 +1748,10 @@ impl DataClient for HyperliquidDataClient {
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != "HyperliquidPublicTrade" {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Hyperliquid custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
 
         let instrument_id = Self::custom_instrument_id(&request.data_type)?
