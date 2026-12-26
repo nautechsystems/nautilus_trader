@@ -156,8 +156,9 @@ impl OKXDataClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if selections are duplicated, blank, or conflicting, required settings
-    /// are missing, or retry delays are invalid.
+    /// Returns an error if `instrument_types` contains [`OKXInstrumentType::Any`]. Validation also
+    /// rejects duplicated, blank, or conflicting selections, missing required settings, and invalid
+    /// retry delays.
     pub fn validate(&self) -> ConfigResult<()> {
         validate_instrument_selections(
             &self.instrument_types,
@@ -391,9 +392,10 @@ impl OKXExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if selections are duplicated, blank, or conflicting, required settings
-    /// are missing, retry delays or the order request TTL are invalid, MMP cancellation
-    /// is enabled, or spot position reports use a quote currency that is not an uppercase code.
+    /// Returns an error if `instrument_types` contains [`OKXInstrumentType::Any`]. Validation also
+    /// rejects duplicated, blank, or conflicting selections, missing required settings, invalid
+    /// retry delays or order request TTL, and MMP cancellation. For spot position reports, the quote
+    /// currency must be nonempty and contain only uppercase ASCII letters or digits.
     pub fn validate(&self) -> ConfigResult<()> {
         validate_instrument_selections(
             &self.instrument_types,
@@ -490,6 +492,13 @@ fn validate_instrument_selections(
     contract_types: Option<&[OKXContractType]>,
     instrument_families: Option<&[String]>,
 ) -> ConfigResult<()> {
+    if instrument_types.contains(&OKXInstrumentType::Any) {
+        return Err(ConfigError::unsupported_value(
+            "instrument_types",
+            "ANY cannot be used for instrument discovery. Choose SPOT, MARGIN, SWAP, FUTURES, OPTION, or EVENTS",
+        ));
+    }
+
     check_unique_values("instrument_types", instrument_types)?;
 
     if let Some(values) = contract_types {

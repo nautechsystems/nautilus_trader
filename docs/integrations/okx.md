@@ -1917,8 +1917,12 @@ Algo and spread orders do not carry `expTime`.
 
 ### Instrument filters
 
-`instrument_types` selects the supported products. `instrument_families` limits option, futures, and swap
-discovery by family, and event discovery by series ID. It does not filter spot or margin instruments.
+Both client configurations reject `ANY` in `instrument_types` before discovery. The low-level Rust
+WebSocket subscription for `liquidation-warning` accepts `instType=ANY`. See
+[Liquidation and ADL event handling](#liquidation-and-adl-event-handling).
+
+`instrument_families` limits option, futures, and swap discovery by family, and event discovery by
+series ID. It does not filter spot or margin instruments.
 `OPTION` requires at least one family. A non-empty family list cannot combine `EVENTS` with options,
 futures, or swaps because series IDs and derivative families have different meanings; use separate clients.
 Family entries must be non-blank, and selection lists must not contain duplicates.

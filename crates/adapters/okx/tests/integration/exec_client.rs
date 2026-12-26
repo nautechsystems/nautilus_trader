@@ -3622,7 +3622,6 @@ fn create_test_execution_client_configured(
 #[case::option(vec![OKXInstrumentType::Option], "BTC-USD-301220-50000-C.OKX", true)]
 #[case::unconfigured(vec![OKXInstrumentType::Spot], "BTC-USDT-SWAP.OKX", false)]
 #[case::other_derivative(vec![OKXInstrumentType::Swap], "BTC-USDT-301220.OKX", false)]
-#[case::any(vec![OKXInstrumentType::Any], "BTC-USDT-SWAP.OKX", false)]
 #[case::unknown(vec![OKXInstrumentType::Swap], "UNKNOWN.OKX", false)]
 #[case::spread(vec![OKXInstrumentType::Events], "BTC-USDT-SWAP_BTC-USDT-301220.OKX", false)]
 fn test_bulk_position_coverage(
