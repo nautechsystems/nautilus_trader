@@ -3232,6 +3232,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_stream_health_recovery_hands_compact_depth_only_to_book_recovery() {
+        let warning_cooldown = Duration::from_secs(60);
+        let recovery_cooldown = Duration::from_secs(30);
+        let mut monitor =
+            MarketDataStreamHealthMonitor::new(Duration::from_secs(5), warning_cooldown)
+                .with_recovery(recovery_cooldown, 1);
+        monitor.compact_books = true;
+        let instrument_id = btc_perp_id();
+        let start = Instant::now();
+
+        monitor.subscribe(MarketDataChannel::Depth, instrument_id, start);
+
+        let events = [
+            check_at(&mut monitor, start, 35),
+            check_at(&mut monitor, start, 36),
+            check_at(&mut monitor, start, 65),
+            check_at(&mut monitor, start, 66),
+            check_at(&mut monitor, start, 96),
+        ];
+
+        let expected = |secs, stale_count, action, cooldown| {
+            vec![MarketDataStaleEvent {
+                channel: MarketDataChannel::Depth,
+                instrument_id,
+                receive_age: Duration::from_secs(secs),
+                venue_age: None,
+                stale_count,
+                action,
+                cooldown,
+                quote_is_fresh: false,
+            }]
+        };
+
+        assert_eq!(
+            events,
+            [
+                expected(35, 1, StaleStreamAction::Warn, warning_cooldown),
+                expected(36, 2, StaleStreamAction::Recover, recovery_cooldown),
+                Vec::new(),
+                expected(66, 4, StaleStreamAction::Recover, recovery_cooldown),
+                expected(96, 5, StaleStreamAction::Recover, recovery_cooldown),
+            ],
+        );
+    }
+
+    #[rstest]
     fn test_stream_health_recovery_first_breach_warns_even_past_cooldown() {
         let mut monitor =
             MarketDataStreamHealthMonitor::new(Duration::from_secs(5), Duration::from_secs(10))
