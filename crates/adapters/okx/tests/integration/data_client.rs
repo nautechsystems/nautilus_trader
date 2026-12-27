@@ -606,11 +606,14 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
     #[case] state: TestServerState,
     #[case] unparsable: &str,
     #[case] expected_ids: &[&str],
+    #[values(false, true)] bounded: bool,
 ) {
     let addr = start_test_server(state).await;
     let (client, mut rx) = create_test_data_client(addr, true);
 
-    let request = request_instruments();
+    let start = bounded.then(|| "2026-12-26T22:00:00Z".parse().unwrap());
+    let mut request = request_instruments();
+    request.start = start;
     let request_id = request.request_id;
     client
         .request_instruments(request)
@@ -622,6 +625,8 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
             if !matches!(event, DataEvent::Data(Data::Instrument(_))) {
                 break event;
             }
+
+            assert!(!bounded, "dated request published {event:?}");
         }
     })
     .await
@@ -643,6 +648,8 @@ async fn test_request_instruments_fails_with_the_rows_when_a_definition_fails_to
 
     assert_eq!(failure.request_id, request_id);
     assert!(failure.reason.contains(unparsable), "{}", failure.reason);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.start, start.map(UnixNanos::from));
     assert_eq!(ids, expected_ids);
 }
 

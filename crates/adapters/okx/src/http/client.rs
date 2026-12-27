@@ -2713,7 +2713,7 @@ impl OKXHttpClient {
         instrument_family: Option<String>,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>)> {
         let (instruments, inst_id_codes, parse_failures) = self
-            .request_instruments_with_parse_failures(instrument_type, instrument_family)
+            .request_instruments_with_parse_failures(instrument_type, instrument_family, true)
             .await?;
 
         for failure in parse_failures {
@@ -2727,6 +2727,7 @@ impl OKXHttpClient {
         &self,
         instrument_type: OKXInstrumentType,
         instrument_family: Option<String>,
+        cache_metadata: bool,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>, Vec<String>)> {
         if instrument_type == OKXInstrumentType::Option && instrument_family.is_none() {
             anyhow::bail!(
@@ -2782,17 +2783,12 @@ impl OKXHttpClient {
 
         let mut instruments: Vec<InstrumentAny> = Vec::new();
         let mut inst_id_codes: Vec<(Ustr, u64)> = Vec::new();
-        let mut trade_quote_ccy_lists: Vec<(Ustr, Vec<Ustr>)> = Vec::new();
         let mut parse_failures: Vec<String> = Vec::new();
 
         for inst in &resp {
             // Collect inst_id_code mappings for WebSocket order operations
             if let Some(code) = inst.inst_id_code {
                 inst_id_codes.push((inst.inst_id, code));
-            }
-
-            if !inst.trade_quote_ccy_list.is_empty() {
-                trade_quote_ccy_lists.push((inst.inst_id, inst.trade_quote_ccy_list.clone()));
             }
 
             // Skip pre-open instruments which have incomplete/empty field values
@@ -2815,9 +2811,16 @@ impl OKXHttpClient {
             }
         }
 
-        self.apply_trade_quote_ccy_lists(trade_quote_ccy_lists, false);
-        self.inst_id_codes
-            .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
+        if cache_metadata {
+            self.apply_trade_quote_ccy_lists(
+                resp.iter()
+                    .filter(|inst| !inst.trade_quote_ccy_list.is_empty())
+                    .map(|inst| (inst.inst_id, inst.trade_quote_ccy_list.clone())),
+                false,
+            );
+            self.inst_id_codes
+                .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
+        }
 
         Ok((instruments, inst_id_codes, parse_failures))
     }

@@ -2695,7 +2695,7 @@ impl DataClient for OKXDataClient {
 
                 if families.is_empty() {
                     match http
-                        .request_instruments_with_parse_failures(inst_type, None)
+                        .request_instruments_with_parse_failures(inst_type, None, publish)
                         .await
                     {
                         Ok((instruments, _inst_id_codes, parse_failures)) => {
@@ -2724,6 +2724,7 @@ impl DataClient for OKXDataClient {
                             .request_instruments_with_parse_failures(
                                 inst_type,
                                 Some(family.clone()),
+                                publish,
                             )
                             .await
                         {
@@ -6203,13 +6204,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::start_only(Some("2026-12-26T22:00:00Z"), None)]
-    #[case::end_only(None, Some("2026-12-26T23:00:00Z"))]
+    #[case::single_events(OKXInstrumentType::Events, false, None)]
+    #[case::single_swap(OKXInstrumentType::Swap, false, None)]
+    #[case::bulk_swap(OKXInstrumentType::Swap, true, None)]
+    #[case::bulk_swap_family(OKXInstrumentType::Swap, true, Some("BTC-USD"))]
     #[tokio::test]
     async fn bounded_instrument_request_leaves_live_caches_unchanged(
-        #[case] start: Option<&str>,
-        #[case] end: Option<&str>,
-        #[values(OKXInstrumentType::Events, OKXInstrumentType::Swap)] inst_type: OKXInstrumentType,
+        #[case] inst_type: OKXInstrumentType,
+        #[case] bulk: bool,
+        #[case] family: Option<&str>,
+        #[values((Some("2026-12-26T22:00:00Z"), None), (None, Some("2026-12-26T23:00:00Z")))]
+        bounds: (Option<&str>, Option<&str>),
         #[values(false, true)] preloaded: bool,
     ) {
         let (fixture, cached_tick, fresh_tick, lot_size, fresh_code, fresh_currencies) =
@@ -6267,6 +6272,7 @@ mod tests {
             OKXDataClientConfig {
                 base_url_http: Some(format!("http://{addr}")),
                 instrument_types: vec![inst_type],
+                instrument_families: family.map(|value| vec![value.to_string()]),
                 ..Default::default()
             },
         )
@@ -6310,20 +6316,37 @@ mod tests {
         *state.instruments_payload.lock().await = json!({"code": "0", "msg": "", "data": [fresh]});
         let request_id = UUID4::new();
         let client_id = ClientId::from("REQUEST-CLIENT");
-        let start = start.map(|value| value.parse().unwrap());
-        let end = end.map(|value| value.parse().unwrap());
+        let start = bounds.0.map(|value| value.parse().unwrap());
+        let end = bounds.1.map(|value| value.parse().unwrap());
         let params = serde_json::from_value::<Params>(json!({"label": "bounded"})).unwrap();
-        client
-            .request_instrument(RequestInstrument::new(
-                instrument_id,
-                start,
-                end,
-                Some(client_id),
-                request_id,
-                UnixNanos::default(),
-                Some(params.clone()),
-            ))
+
+        let request = |request_id, start, end, params| {
+            if bulk {
+                client.request_instruments(RequestInstruments::new(
+                    start,
+                    end,
+                    Some(client_id),
+                    None,
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+            } else {
+                client.request_instrument(RequestInstrument::new(
+                    instrument_id,
+                    start,
+                    end,
+                    Some(client_id),
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+            }
             .unwrap();
+        };
+
+        state.instrument_queries.lock().await.clear();
+        request(request_id, start, end, Some(params.clone()));
 
         let reply = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -6333,22 +6356,35 @@ mod tests {
             panic!("expected bounded response without publication, was {reply:?}");
         };
 
-        let Some(DataResponse::Instrument(response)) = envelope.response() else {
-            panic!("expected single instrument response");
+        let response = envelope.response().expect("instrument request payload");
+        let definition = match response {
+            DataResponse::Instrument(response) if !bulk => {
+                assert_eq!(response.instrument_id, instrument_id);
+                &response.data
+            }
+            DataResponse::Instruments(response) if bulk => {
+                assert_eq!(response.venue, instrument_id.venue);
+
+                let [definition] = response.data.as_slice() else {
+                    panic!("expected one instrument in the bulk response");
+                };
+
+                definition
+            }
+            _ => panic!("unexpected instrument response: {response:?}"),
         };
 
         assert!(envelope.completed());
         assert_eq!(envelope.correlation_id(), &request_id);
-        assert_eq!(response.correlation_id, request_id);
-        assert_eq!(response.client_id, client_id);
-        assert_eq!(response.instrument_id, instrument_id);
-        assert_eq!(response.start, datetime_to_unix_nanos(start));
-        assert_eq!(response.end, datetime_to_unix_nanos(end));
-        assert_eq!(response.params, Some(params));
-        assert_eq!(response.data.id(), instrument_id);
-        assert_eq!(response.data.price_increment(), Price::from(fresh_tick));
-        assert_eq!(response.data.size_increment(), Quantity::from(lot_size));
-        let info = response.data.info().unwrap();
+        assert_eq!(response.correlation_id(), &request_id);
+        assert_eq!(response.client_id(), &client_id);
+        assert_eq!(response.start(), datetime_to_unix_nanos(start));
+        assert_eq!(response.end(), datetime_to_unix_nanos(end));
+        assert_eq!(response.params(), Some(&params));
+        assert_eq!(definition.id(), instrument_id);
+        assert_eq!(definition.price_increment(), Price::from(fresh_tick));
+        assert_eq!(definition.size_increment(), Quantity::from(lot_size));
+        let info = definition.info().unwrap();
         assert_eq!(info.get_u64("inst_id_code"), Some(fresh_code));
         assert_eq!(
             info.get("okx_trade_quote_ccy_list"),
@@ -6362,24 +6398,25 @@ mod tests {
             tokio::sync::mpsc::error::TryRecvError::Empty,
         );
         assert_instrument_request_caches(&client, instrument_id, cached_before);
-        assert_eq!(client.http_client.inst_id_code(&symbol), code_before);
         assert_eq!(
-            client.http_client.trade_quote_ccy_list(&symbol),
-            currencies_before,
+            (
+                client.http_client.inst_id_code(&symbol),
+                client.http_client.trade_quote_ccy_list(&symbol),
+            ),
+            (code_before, currencies_before),
         );
 
+        if bulk {
+            let mut expected_query = HashMap::from([("instType".to_string(), "SWAP".to_string())]);
+            if let Some(family) = family {
+                expected_query.insert("instFamily".to_string(), family.to_string());
+            }
+
+            assert_eq!(&*state.instrument_queries.lock().await, &[expected_query]);
+        }
+
         let live_id = UUID4::new();
-        client
-            .request_instrument(RequestInstrument::new(
-                instrument_id,
-                None,
-                None,
-                Some(client_id),
-                live_id,
-                UnixNanos::default(),
-                None,
-            ))
-            .unwrap();
+        request(live_id, None, None, None);
 
         let (publication, reply) = tokio::time::timeout(Duration::from_secs(2), async {
             (receiver.recv().await, receiver.recv().await)
@@ -6395,18 +6432,31 @@ mod tests {
             panic!("expected live response, was {reply:?}");
         };
 
-        let Some(DataResponse::Instrument(live_response)) = envelope.response() else {
-            panic!("expected single instrument response");
+        let live_response = envelope
+            .response()
+            .expect("live instrument request payload");
+
+        let live_definition = match live_response {
+            DataResponse::Instrument(response) if !bulk => &response.data,
+            DataResponse::Instruments(response) if bulk => {
+                let [definition] = response.data.as_slice() else {
+                    panic!("expected one instrument in the live bulk response");
+                };
+
+                definition
+            }
+            _ => panic!("unexpected live instrument response: {live_response:?}"),
         };
 
         assert!(envelope.completed());
         assert_eq!(envelope.correlation_id(), &live_id);
-        assert_eq!(live_response.correlation_id, live_id);
-        assert_eq!((live_response.start, live_response.end), (None, None));
-        assert!(live_response.data.same_definition(&response.data));
-        assert!(published.same_definition(&live_response.data));
-        assert_eq!(published.ts_init(), live_response.data.ts_init());
-        assert_instrument_request_caches(&client, instrument_id, Some(&live_response.data));
+        assert_eq!(live_response.correlation_id(), &live_id);
+        assert_eq!(live_response.client_id(), &client_id);
+        assert_eq!((live_response.start(), live_response.end()), (None, None));
+        assert!(live_definition.same_definition(definition));
+        assert!(published.same_definition(live_definition));
+        assert_eq!(published.ts_init(), live_definition.ts_init());
+        assert_instrument_request_caches(&client, instrument_id, Some(live_definition));
 
         client.http_client.cache_instrument(cached);
         assert_eq!(client.http_client.inst_id_code(&symbol), Some(fresh_code));
