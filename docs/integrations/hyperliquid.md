@@ -845,9 +845,9 @@ Bootstrap, periodic refresh, and instrument requests apply the filters after fet
 Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
 for an excluded instrument returns a failed completion.
 
-When refreshed metadata stops matching, the client omits the instrument from subscription replay
-and removes it from the all-dex context feed. Existing subscriptions retain their parsing context.
-A filter exclusion does not signal a venue removal.
+When refreshed metadata stops matching, the client stops publishing the instrument's definition and status
+and removes it from the all-dex context feed. Existing WebSocket subscriptions retain their parsing context
+and replay when the socket reconnects. A filter exclusion does not signal a venue removal.
 
 Include instruments with open orders or positions covered by startup reconciliation. An unresolved
 report can prevent startup. See [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
@@ -2332,7 +2332,7 @@ origin, and proxy route match.
 
 | Limit             | Maximum      | Applies to                                                       |
 | ----------------- | -----------: | ---------------------------------------------------------------- |
-| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
+| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, and heartbeats.           |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
 | Connections       |           10 | Simultaneous connections.                                        |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
@@ -2343,7 +2343,8 @@ origin, and proxy route match.
 
 Automatic reconnects retain the logical connection slot and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
-or terminal handler exit releases the corresponding subscription reservations.
+or terminal handler exit releases the corresponding subscription reservations. A reconnect also
+releases the reservations of topics that replay skips: unconfirmed unsubscribes and expired outcomes.
 
 #### Post deadlines and retries
 
