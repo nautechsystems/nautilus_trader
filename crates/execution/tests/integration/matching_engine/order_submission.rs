@@ -382,6 +382,301 @@ fn test_oto_exit_rejection_exception_requires_rejected_same_parent_sibling(
     }
 }
 
+#[rstest]
+#[case::sell(OrderSide::Sell, "1500.00")]
+#[case::buy(OrderSide::Buy, "1501.00")]
+fn test_amendment_that_fills_order_cancels_linked_order_once(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] side: OrderSide,
+    #[case] marketable_price: &str,
+    #[values(ContingencyType::Oco, ContingencyType::Ouo)] contingency: ContingencyType,
+    #[values(false, true)] deferred: bool,
+) {
+    let (mut engine, _cache, handler) = linked_order_engine(&instrument_eth_usdt);
+    let [amended_id, linked_id] = ["LINKED-1", "LINKED-2"].map(ClientOrderId::from);
+    let orders = [(amended_id, linked_id), (linked_id, amended_id)].map(|(id, sibling_id)| {
+        linked_order(OrderType::Limit, &instrument_eth_usdt, side, id)
+            .contingency_type(contingency)
+            .linked_order_ids(vec![sibling_id])
+            .build()
+    });
+    submit_orders(&mut engine, account_id, orders.to_vec());
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        let modify = modify_order(
+            &instrument_eth_usdt,
+            amended_id,
+            None,
+            Some(marketable_price),
+        );
+        engine.process_modify(&modify, account_id);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_types_for(&events, amended_id),
+        vec![OrderEventType::Updated, OrderEventType::Filled]
+    );
+    assert_eq!(
+        event_types_for(&events, linked_id),
+        vec![OrderEventType::Canceled]
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndAgain {
+    Cancel,
+    CancelAll,
+}
+
+// An order which has ended is not found, whether or not the cache shows its end yet
+#[rstest]
+fn test_order_ends_once(
+    instrument_eth_usdt: InstrumentAny,
+    #[values(
+        OrderEventType::Canceled,
+        OrderEventType::Expired,
+        OrderEventType::Filled
+    )]
+    end: OrderEventType,
+    #[values(EndAgain::Cancel, EndAgain::CancelAll)] again: EndAgain,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, _cache, handler) = linked_order_engine(instrument);
+    let id = ClientOrderId::from("ENDS-ONCE");
+    let order = linked_order(OrderType::Limit, instrument, OrderSide::Sell, id)
+        .time_in_force(TimeInForce::Gtd)
+        .expire_time(UnixNanos::from(1_000))
+        .build();
+    let account_id = order.account_id().unwrap();
+    let after_expiry = UnixNanos::from(1_001);
+    let cancel = cancel_bracket_order(instrument, id.as_str());
+    let cancel_all = CancelAllOrders::new(
+        TraderId::test_default(),
+        Some(ClientId::from("CLIENT-001")),
+        StrategyId::test_default(),
+        instrument.id(),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    submit_orders(&mut engine, account_id, vec![order]);
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        match end {
+            OrderEventType::Canceled => engine.process_cancel(&cancel, account_id),
+            OrderEventType::Expired => engine.iterate(after_expiry, AggressorSide::NoAggressor),
+            _ => engine.process_quote_tick(&linked_order_quote(instrument, "1510.00", "1511.00")),
+        }
+
+        match again {
+            EndAgain::Cancel => engine.process_cancel(&cancel, account_id),
+            EndAgain::CancelAll => engine.process_cancel_all(&cancel_all, account_id),
+        }
+    });
+
+    let mut expected = vec![end];
+    if again == EndAgain::Cancel {
+        expected.push(OrderEventType::CancelRejected);
+    }
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(event_types_for(&events, id), expected);
+    assert!(!engine.order_exists(id));
+}
+
+// Ending one of the two cancels the other, which the same operation then reaches itself. The
+// expiry comes at the exact expire time, where the pass after matching expires the orders
+#[rstest]
+fn test_linked_orders_ended_together_end_once(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] liquidation: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, _cache, handler) = linked_order_engine(instrument);
+    let ids = ["LINKED-1", "LINKED-2"].map(ClientOrderId::from);
+    let orders = [(ids[0], ids[1]), (ids[1], ids[0])].map(|(id, sibling_id)| {
+        linked_order(OrderType::Limit, instrument, OrderSide::Sell, id)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![sibling_id])
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(UnixNanos::from(1_000))
+            .build()
+    });
+    submit_orders(&mut engine, account_id, orders.to_vec());
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        if liquidation {
+            let currency = instrument.settlement_currency();
+            engine.liquidate_open_positions(UnixNanos::from(1), true, currency);
+        } else {
+            engine.iterate(UnixNanos::from(1_000), AggressorSide::NoAggressor);
+        }
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+
+    for id in ids {
+        assert_eq!(event_types_for(&events, id).len(), 1, "{events:?}");
+        assert!(!engine.order_exists(id));
+    }
+}
+
+// At the exact expire time the pass after matching expires the limit, which cancels the linked
+// trailing stop the same pass reaches next
+#[rstest]
+#[case::sell(OrderSide::Sell, "1490.00", ("1480.00", "1481.00"))]
+#[case::buy(OrderSide::Buy, "1511.00", ("1520.00", "1521.00"))]
+fn test_canceled_trailing_stop_leaves_book(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] side: OrderSide,
+    #[case] trigger_price: &str,
+    #[case] through_trigger: (&str, &str),
+    #[values(OrderType::TrailingStopMarket, OrderType::TrailingStopLimit)] order_type: OrderType,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, _cache, handler) = linked_order_engine(instrument);
+    let [expiring_id, trailing_id] = ["LINKED-1", "LINKED-2"].map(ClientOrderId::from);
+    let expiring = linked_order(OrderType::Limit, instrument, side, expiring_id)
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![trailing_id])
+        .time_in_force(TimeInForce::Gtd)
+        .expire_time(UnixNanos::from(1_000))
+        .build();
+    let trailing = linked_order(order_type, instrument, side, trailing_id)
+        .trigger_price(Price::from(trigger_price))
+        .trailing_offset(dec!(10))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .limit_offset(dec!(1))
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![expiring_id])
+        .build();
+    submit_orders(&mut engine, account_id, vec![expiring, trailing]);
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.iterate(UnixNanos::from(1_000), AggressorSide::NoAggressor);
+        let (bid, ask) = through_trigger;
+        engine.process_quote_tick(&linked_order_quote(instrument, bid, ask));
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_types_for(&events, expiring_id),
+        vec![OrderEventType::Expired]
+    );
+    assert_eq!(
+        event_types_for(&events, trailing_id),
+        vec![OrderEventType::Canceled]
+    );
+    assert!(!engine.order_exists(trailing_id));
+}
+
+// A venue parks an exit on receipt, so a check before the one on its parent rejects it while it is
+// parked. A cancel can follow that rejection before it is applied or after
+#[rstest]
+fn test_cancel_of_rejected_oto_child_is_refused(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, _cache, handler) = linked_order_engine(instrument);
+    let [entry_id, exit_id] = ["LINKED-1", "LINKED-2"].map(ClientOrderId::from);
+    let mut entry = linked_order(OrderType::Limit, instrument, OrderSide::Buy, entry_id)
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .build();
+    let mut exit = linked_order(OrderType::Limit, instrument, OrderSide::Sell, exit_id)
+        .parent_order_id(entry_id)
+        .build();
+    // The entry names its exit, so the cache holds both before the venue receives either
+    cache_order(&engine.cache, &exit);
+    engine.process_order(&mut entry, account_id);
+    engine.process_status(MarketStatusAction::Pause);
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_order(&mut exit, account_id);
+        engine.process_cancel(
+            &cancel_bracket_order(instrument, exit_id.as_str()),
+            account_id,
+        );
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_types_for(&events, exit_id),
+        vec![OrderEventType::Rejected, OrderEventType::CancelRejected]
+    );
+}
+
+// An engine quoting 1500.00 bid and 1501.00 ask
+fn linked_order_engine(
+    instrument: &InstrumentAny,
+) -> (
+    CachingEngine,
+    Rc<RefCell<Cache>>,
+    TypedIntoMessageSavingHandler<OrderEventAny>,
+) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_position(cache.clone(), instrument.clone());
+    let mut engine = get_order_matching_engine(
+        instrument.clone(),
+        None,
+        Some(cache.clone()),
+        Some(AccountType::Margin),
+        None,
+    );
+    engine.process_quote_tick(&linked_order_quote(instrument, "1500.00", "1501.00"));
+    (engine, cache, handler)
+}
+
+fn linked_order_quote(instrument: &InstrumentAny, bid: &str, ask: &str) -> QuoteTick {
+    QuoteTick::new(
+        instrument.id(),
+        Price::from(bid),
+        Price::from(ask),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    )
+}
+
+// A limit away from the market, or a stop which is already in it
+fn linked_order(
+    order_type: OrderType,
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    client_order_id: ClientOrderId,
+) -> OrderTestBuilder {
+    let (price, trigger_price) = match side {
+        OrderSide::Sell => ("1510.00", "1505.00"),
+        OrderSide::Buy => ("1490.00", "1495.00"),
+    };
+    let mut order = OrderTestBuilder::new(order_type);
+    order
+        .instrument_id(instrument.id())
+        .side(side)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from(price))
+        .trigger_price(Price::from(trigger_price))
+        .client_order_id(client_order_id)
+        .submit(true);
+    order
+}
+
 fn bar_bracket_orders(
     instrument: &InstrumentAny,
     side: OrderSide,
