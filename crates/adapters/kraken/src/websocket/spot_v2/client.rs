@@ -434,9 +434,9 @@ impl KrakenSpotWebSocketClient {
         let replay = SpotReplay::new(self, book_writer);
 
         let handler_task = async move {
-            let mut handler = SpotFeedHandler::new(signal.clone(), cmd_rx, raw_rx, subscriptions);
+            let mut handler = SpotFeedHandler::new(signal, cmd_rx, raw_rx, subscriptions);
             handler.manage_book_writes(book_rx, Arc::clone(&replay.book_requests));
-            replay.run_feed(handler, signal, cmd_tx, out_tx).await;
+            replay.run_feed(handler, cmd_tx, out_tx).await;
         };
 
         if let Err(e) = handler_spawner.spawn(handler_task) {
@@ -1955,6 +1955,8 @@ impl KrakenSpotWebSocketClient {
 #[derive(Clone)]
 struct SpotReplay {
     config: KrakenDataClientConfig,
+    signal: Arc<AtomicBool>,
+    connection_mode: Arc<AtomicU8>,
     auth_token: Arc<tokio::sync::RwLock<Option<SecretString>>>,
     auth_tracker: AuthTracker,
     subscriptions: SubscriptionState,
@@ -1971,6 +1973,8 @@ impl SpotReplay {
     fn new(client: &KrakenSpotWebSocketClient, book_writer: SpotBookWriter) -> Self {
         Self {
             config: client.config.clone(),
+            signal: Arc::clone(&client.signal),
+            connection_mode: client.connection_mode.load_full(),
             auth_token: client.auth_token.clone(),
             auth_tracker: client.auth_tracker.clone(),
             subscriptions: client.subscriptions.clone(),
@@ -1987,13 +1991,12 @@ impl SpotReplay {
     async fn run_feed(
         &self,
         mut handler: SpotFeedHandler,
-        signal: Arc<AtomicBool>,
         cmd_tx: tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
         out_tx: tokio::sync::mpsc::UnboundedSender<KrakenSpotWsMessage>,
     ) {
         while let Some(message) = handler.next().await {
             if matches!(message, KrakenSpotWsMessage::Reconnected) {
-                if signal.load(Ordering::Relaxed) {
+                if self.signal.load(Ordering::Relaxed) {
                     continue;
                 }
 
@@ -2006,7 +2009,7 @@ impl SpotReplay {
                     .replay_subscriptions(handler.book_epoch(), &cmd_tx)
                     .await
                 {
-                    let recovery = self.clone().recover_executions(Arc::clone(&signal));
+                    let recovery = self.clone().recover_executions();
                     handler.recover_executions(Box::pin(recovery));
                 }
             }
@@ -2052,13 +2055,19 @@ impl SpotReplay {
             || payloads.keys().any(|topic| requires_token(topic));
         let mut recover_executions = false;
 
-        if needs_auth && self.config.has_api_credentials() {
+        // A request for a lost connection only holds up the replay on its replacement
+        if needs_auth && self.config.has_api_credentials() && self.is_connected(epoch) {
             self.auth_tracker.invalidate();
 
             // The snapshot deadline recovers a level3 book
             if let Err(e) = self.refresh_authentication().await {
                 recover_executions = payloads.contains_key("executions") && !is_key_refused(&e);
             }
+        }
+
+        // A connection lost during the token request leaves the replay to its replacement
+        if self.signal.load(Ordering::Relaxed) || !self.is_connected(epoch) {
+            return false;
         }
 
         let token = self.auth_token.read().await.clone();
@@ -2086,8 +2095,14 @@ impl SpotReplay {
         recover_executions
     }
 
+    /// Returns `true` if the connection at `epoch` is up.
+    fn is_connected(&self, epoch: u64) -> bool {
+        ConnectionMode::from_atomic(&self.connection_mode).is_active()
+            && self.book_writer.transport_epoch.load(Ordering::Acquire) == epoch
+    }
+
     /// Repeats the token request until Kraken issues a token, then subscribes to executions.
-    async fn recover_executions(self, signal: Arc<AtomicBool>) {
+    async fn recover_executions(self) {
         let mut backoff = ExponentialBackoff::new(
             TOKEN_RETRY_DELAY_INITIAL,
             TOKEN_RETRY_DELAY_MAX,
@@ -2102,7 +2117,7 @@ impl SpotReplay {
             log::warn!("Executions stream is down, requesting another token in {delay:?}");
             tokio::time::sleep(delay).await;
 
-            if signal.load(Ordering::Relaxed) {
+            if self.signal.load(Ordering::Relaxed) {
                 return;
             }
 
@@ -2116,6 +2131,10 @@ impl SpotReplay {
                 }
                 Err(_) => {}
             }
+        }
+
+        if self.signal.load(Ordering::Relaxed) {
+            return;
         }
 
         let token = self.auth_token.read().await.clone();
@@ -3000,14 +3019,122 @@ mod tests {
         let replay = SpotReplay::new(&client, writer);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let repeats = [
-            replay.replay_subscriptions(1, &tx).await,
-            replay.replay_subscriptions(2, &tx).await,
-        ];
+        for epoch in [1, 2] {
+            set_connection(&client, ConnectionMode::Active, epoch);
+            let repeat = replay.replay_subscriptions(epoch, &tx).await;
+            assert_eq!(repeat, expected_repeat);
+        }
+
+        server.abort();
+        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
+    }
+
+    /// A connection that is lost while its replay waits for a token gets no subscribe, since its
+    /// replacement would receive that one too beside its own. Nor does the replay ask for another
+    /// token.
+    #[rstest]
+    #[case::kept(ConnectionMode::Active, 7, None, 2)]
+    #[case::replaced(ConnectionMode::Active, 8, None, 0)]
+    #[case::reconnecting(ConnectionMode::Reconnect, 7, None, 0)]
+    #[case::replaced_without_token(ConnectionMode::Active, 8, Some("EService:Unavailable"), 0)]
+    #[tokio::test]
+    async fn test_replay_leaves_a_lost_connection_to_its_replacement(
+        #[case] mode: ConnectionMode,
+        #[case] epoch: u64,
+        #[case] error: Option<&str>,
+        #[case] expected_subscribes: usize,
+    ) {
+        let topics = ["executions", "trade:BTC/USD"];
+        let (client, requests, server) = client_with_token_response(error, &topics).await;
+        let mut book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        set_connection(&client, ConnectionMode::Active, 7);
+
+        // The replay cannot store the answer while this guard is held
+        let pending = client.auth_token.read().await;
+
+        let change_connection = async {
+            while requests.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            set_connection(&client, mode, epoch);
+            drop(pending);
+        };
+
+        let (repeat, ()) = tokio::join!(replay.replay_subscriptions(7, &tx), change_connection);
         server.abort();
 
-        assert_eq!(repeats, [expected_repeat; 2]);
-        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
+        assert!(!repeat);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.len(), expected_subscribes);
+        assert!(book_rx.try_recv().is_err());
+    }
+
+    /// The replay of a connection that is already lost asks for no token, since the replay on the
+    /// replacement waits for it to end.
+    #[rstest]
+    #[case::replaced(ConnectionMode::Active, 8)]
+    #[case::reconnecting(ConnectionMode::Reconnect, 7)]
+    #[tokio::test]
+    async fn test_replay_requests_no_token_for_a_lost_connection(
+        #[case] mode: ConnectionMode,
+        #[case] epoch: u64,
+    ) {
+        let topics = ["executions", "trade:BTC/USD"];
+        let (client, requests, server) = client_with_token_response(None, &topics).await;
+        let _book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        set_connection(&client, mode, epoch);
+        let repeat = replay.replay_subscriptions(7, &tx).await;
+        server.abort();
+
+        assert!(!repeat);
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert!(rx.is_empty());
+    }
+
+    /// A client stopped while the replay waits for a token subscribes to nothing.
+    #[rstest]
+    #[case::issued(None)]
+    #[case::unavailable(Some("EService:Unavailable"))]
+    #[tokio::test]
+    async fn test_replay_sends_nothing_once_the_client_is_stopped(#[case] error: Option<&str>) {
+        let topics = ["executions", "trade:BTC/USD"];
+        let (client, requests, server) = client_with_token_response(error, &topics).await;
+        let _book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        set_connection(&client, ConnectionMode::Active, 7);
+        client.begin_shutdown();
+        let repeat = replay.replay_subscriptions(7, &tx).await;
+        server.abort();
+
+        assert!(!repeat);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert!(rx.is_empty());
+    }
+
+    /// Puts the transport of `client` on the connection at `epoch`.
+    fn set_connection(client: &KrakenSpotWebSocketClient, mode: ConnectionMode, epoch: u64) {
+        client
+            .connection_mode
+            .load()
+            .store(mode.as_u8(), Ordering::SeqCst);
+        client
+            .book_writer
+            .read()
+            .as_ref()
+            .unwrap()
+            .transport_epoch
+            .store(epoch, Ordering::Release);
     }
 
     /// The answer to a repeated token request ends the recovery: a token resubscribes to executions
@@ -3025,8 +3152,7 @@ mod tests {
         let writer = client.book_writer.read().as_ref().unwrap().clone();
         writer.epoch.store(7, Ordering::Release);
 
-        let recovery =
-            SpotReplay::new(&client, writer).recover_executions(Arc::new(AtomicBool::new(false)));
+        let recovery = SpotReplay::new(&client, writer).recover_executions();
         tokio::time::timeout(Duration::from_secs(3), recovery)
             .await
             .expect("recovery outlived the answer");
@@ -3108,11 +3234,11 @@ mod tests {
         let instrument = InstrumentId::from("BTC/USD.KRAKEN");
         let mut book_rx = book_queue(&client);
         let writer = client.book_writer.read().as_ref().unwrap().clone();
-        let replay = SpotReplay::new(&client, writer.clone());
+        let replay = SpotReplay::new(&client, writer);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         client.subscribe_book(instrument, Some(25)).await.unwrap();
-        writer.transport_epoch.store(1, Ordering::Release);
+        set_connection(&client, ConnectionMode::Active, 1);
         client.unsubscribe_book(instrument).await.unwrap();
         client.subscribe_book(instrument, Some(25)).await.unwrap();
         replay.replay_subscriptions(1, &tx).await;
