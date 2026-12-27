@@ -23,6 +23,10 @@ pub mod manager;
 
 mod reference;
 
+#[cfg(test)]
+#[path = "../../tests/common/option_chains.rs"]
+mod fixtures;
+
 pub use aggregator::{OptionChainAggregator, RebalanceAction};
 pub use atm_tracker::AtmTracker;
 pub use handlers::{OptionChainGreeksHandler, OptionChainQuoteHandler, OptionChainSlicePublisher};

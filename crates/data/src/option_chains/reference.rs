@@ -211,3 +211,47 @@ impl ReferenceSubscription {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::types::price::PRICE_UNDEF;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::zero(Price::from("0"))]
+    #[case::negative(Price::from("-1"))]
+    #[case::undefined(Price::from_raw(PRICE_UNDEF, 0))]
+    fn test_reference_rejects_invalid_prices_without_advancing_time(#[case] invalid: Price) {
+        let mut reference = ReferenceSubscription {
+            command: None,
+            last_timestamp: Some((10.into(), 20.into())),
+            unsubscribe: None,
+        };
+
+        assert!(!reference.accept(invalid, 12.into(), 22.into()));
+        assert_eq!(reference.last_timestamp, Some((10.into(), 20.into())));
+        assert!(reference.accept(Price::from("50100"), 11.into(), 21.into()));
+        assert_eq!(reference.last_timestamp, Some((11.into(), 21.into())));
+    }
+
+    #[rstest]
+    fn test_reference_orders_by_event_time_then_init_time() {
+        let mut reference = ReferenceSubscription {
+            command: None,
+            last_timestamp: None,
+            unsubscribe: None,
+        };
+
+        let price = Price::from("50000");
+
+        assert!(reference.accept(price, 10.into(), 20.into()));
+        assert!(!reference.accept(price, 9.into(), 21.into()));
+        assert!(!reference.accept(price, 10.into(), 19.into()));
+        assert!(reference.accept(price, 10.into(), 20.into()));
+        assert!(reference.accept(price, 10.into(), 21.into()));
+        assert!(reference.accept(price, 11.into(), 15.into()));
+        assert_eq!(reference.last_timestamp, Some((11.into(), 15.into())));
+    }
+}
