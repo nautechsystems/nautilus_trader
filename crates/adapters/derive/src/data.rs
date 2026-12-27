@@ -1797,13 +1797,21 @@ impl DataClient for DeriveDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        // The venue requires both bounds in UNIX seconds. Default end to now
-        // and start to one window of `limit` buckets (or 1000) before end.
+        // The venue requires both bounds in UNIX seconds. Default end to now and
+        // start to `limit` buckets (or 1000) before end, bounded by the epoch.
         let request_time = clock.get_time_ns();
         let now_secs = (request_time.as_u64() / NANOSECONDS_IN_SECOND) as i64;
         let end_ts = end.map_or(now_secs, |dt| dt.as_second());
-        let default_span = i64::from(period) * limit.unwrap_or(DERIVE_CANDLES_DEFAULT_LIMIT) as i64;
-        let start_ts = start.map_or(end_ts - default_span, |dt| dt.as_second());
+
+        let start_ts = start.map_or_else(
+            || {
+                let buckets = i64::try_from(limit.unwrap_or(DERIVE_CANDLES_DEFAULT_LIMIT))
+                    .unwrap_or(i64::MAX);
+                let span = i64::from(period).saturating_mul(buckets);
+                end_ts.saturating_sub(span).max(0)
+            },
+            |dt| dt.as_second(),
+        );
 
         self.spawn_task("request_bars", async move {
             // Venue caps each call at 5000 candles; walk backwards by shrinking

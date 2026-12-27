@@ -3640,6 +3640,63 @@ async fn test_request_bars_emits_response_with_records() {
 }
 
 #[rstest]
+#[case::implicit_pre_epoch(None, 5_000, 0)]
+#[case::implicit_span_overflow(None, usize::MAX / 2, 0)]
+#[case::implicit_limit_overflow(None, usize::MAX, 0)]
+#[case::explicit_span_overflow(Some(1_698_537_600), usize::MAX / 2, 1_698_537_600)]
+#[tokio::test]
+async fn test_request_bars_bounds_weekly_lookback(
+    #[case] start_secs: Option<i64>,
+    #[case] limit: usize,
+    #[case] expected_start_secs: i64,
+) {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    let end_secs = 1_798_329_600;
+    rest_state.candles_pages.lock().await.insert(
+        end_secs,
+        Value::Array(vec![candle_json(1_700_352_000), candle_json(1_700_956_800)]),
+    );
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let bar_type = BarType::from("ETH-PERP.DERIVE-1-WEEK-LAST-EXTERNAL");
+    let start = start_secs.map(datetime_from_secs);
+    let end = datetime_from_secs(end_secs);
+    let request = request_bars_window(bar_type, start, Some(end), Some(limit));
+    let request_id = request.request_id;
+    client.request_bars(request).unwrap();
+
+    let DataResponse::Bars(bars) = recv_response(&mut rx).await else {
+        panic!("expected bars response");
+    };
+
+    let calls = rest_state.candles_calls().await;
+    let timestamps: Vec<_> = bars.data.iter().map(|bar| bar.ts_event).collect();
+    assert_eq!(
+        calls[0],
+        json!({
+            "instrument_name": "ETH-PERP",
+            "start_timestamp": expected_start_secs,
+            "end_timestamp": end_secs,
+            "period": 604_800,
+        }),
+    );
+    assert_eq!(bars.correlation_id, request_id);
+    assert_eq!(bars.bar_type, bar_type);
+    assert_eq!(
+        timestamps,
+        [
+            UnixNanos::from(1_700_956_800_000_000_000),
+            UnixNanos::from(1_701_561_600_000_000_000),
+        ],
+    );
+}
+
+#[rstest]
 #[tokio::test]
 #[ignore = "requires Derive public testnet network access"]
 async fn test_request_bars_testnet() {
