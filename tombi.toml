@@ -1,0 +1,9 @@
+extends = [".nautilus-engineering/tombi.toml"]
+
+[files]
+# `cargo vet` owns the format of its store, and the lock pins the contents of vendored files
+exclude = [
+  ".nautilus-engineering/**/*.toml",
+  ".supply-chain/**/*.toml",
+  "rustfmt.toml"
+]

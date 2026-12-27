@@ -57,7 +57,7 @@ while IFS= read -r file; do
     line_without_comment="${line%%//*}"
 
     # Detect start of use log:: or use tracing:: statement
-    if echo "$line" | grep -qE '^\s*(pub(\([^)]*\))?\s+)?use\s+(log|tracing)::'; then
+    if grep -qE '^\s*(pub(\([^)]*\))?\s+)?use\s+(log|tracing)::' <<< "$line"; then
       in_use_statement=true
       use_statement="$line_without_comment"
       use_start_line=$line_num
@@ -67,12 +67,12 @@ while IFS= read -r file; do
     fi
 
     # Check if statement is complete (ends with semicolon)
-    if [ "$in_use_statement" = true ] && echo "$use_statement" | grep -qE ';\s*$'; then
+    if [ "$in_use_statement" = true ] && grep -qE ';\s*$' <<< "$use_statement"; then
       # Normalize whitespace after comments have been removed line by line
       normalized=$(echo "$use_statement" | sed -e 's/[[:space:]]\+/ /g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 
       # Check if normalized statement contains a forbidden macro as a word
-      if echo "$normalized" | grep -qE '\b(trace|debug|info|warn|error)\b'; then
+      if grep -qE '\b(trace|debug|info|warn|error)\b' <<< "$normalized"; then
         echo -e "${RED}Error:${NC} Invalid logging macro import in $file:$use_start_line"
         echo "  Found: $normalized"
         echo "  Logging macros (trace, debug, info, warn, error) must be fully qualified."
@@ -388,20 +388,20 @@ file_imports_std_process_exit() {
   local use_statement=""
 
   while IFS= read -r line; do
-    if echo "$line" | grep -qE '^\s*use\s+std::process::exit\s*(;|//|$)'; then
+    if grep -qE '^\s*use\s+std::process::exit\s*(;|//|$)' <<< "$line"; then
       return 0
     fi
 
-    if echo "$line" | grep -qE '^\s*use\s+std::process::\{'; then
+    if grep -qE '^\s*use\s+std::process::\{' <<< "$line"; then
       in_use_statement=true
       use_statement="$line"
     elif [ "$in_use_statement" = true ]; then
       use_statement="$use_statement $line"
     fi
 
-    if [ "$in_use_statement" = true ] && echo "$use_statement" | grep -qE ';\s*$'; then
+    if [ "$in_use_statement" = true ] && grep -qE ';\s*$' <<< "$use_statement"; then
       normalized=$(echo "$use_statement" | sed -e 's|//.*||g' -e 's/[[:space:]]\+/ /g')
-      if echo "$normalized" | grep -qE '(^|[,{[:space:]])exit[[:space:]]*([,};]|$)'; then
+      if grep -qE '(^|[,{[:space:]])exit[[:space:]]*([,};]|$)' <<< "$normalized"; then
         return 0
       fi
       in_use_statement=false

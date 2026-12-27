@@ -43,7 +43,7 @@
 /.pre-commit-hooks/              @nautechsystems/core
 /rustfmt.toml                    @nautechsystems/core
 /clippy.toml                     @nautechsystems/core
-/.taplo.toml                     @nautechsystems/core
+/tombi.toml                      @nautechsystems/core
 /.markdownlint.jsonc             @nautechsystems/core
 /.yamllint.yaml                  @nautechsystems/core
 

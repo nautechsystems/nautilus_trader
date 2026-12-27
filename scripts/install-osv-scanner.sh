@@ -35,7 +35,7 @@ fi
 get_version() {
   local executable=$1 output=""
 
-  output=$("$executable" --version 2>&1) || true
+  output=$("$executable" --version 2>&1) || return 0
   if [[ "$output" =~ $VERSION_OUTPUT_PATTERN ]]; then
     printf '%s' "${BASH_REMATCH[2]}"
   fi
@@ -79,6 +79,30 @@ verify_checksum() {
   fi
 }
 
+verify_path_version() {
+  local path_version
+
+  # Drop any cached path to the previous binary before resolving it again
+  hash -r
+
+  if ! command -v osv-scanner > /dev/null 2>&1; then
+    printf 'Warning: %s is not on PATH. Add it to use osv-scanner directly.\n' "$INSTALL_DIR"
+    return
+  fi
+
+  path_version="$(get_version "$(command -v osv-scanner)")"
+  if [[ "$path_version" != "$OSV_SCANNER_VERSION" ]]; then
+    {
+      printf 'Error: osv-scanner version mismatch on PATH\n'
+      printf '  Required: %s\n' "$OSV_SCANNER_VERSION"
+      printf '  Found:    %s (at %s)\n' \
+        "${path_version:-no usable version output}" "$(command -v osv-scanner)"
+      printf 'Another osv-scanner binary may be shadowing %s on PATH.\n' "$TARGET"
+    } >&2
+    exit 1
+  fi
+}
+
 TEMP_DIR=""
 TARGET_TEMP=""
 cleanup() {
@@ -89,10 +113,11 @@ cleanup() {
 if [[ -z "${OSV_SCANNER_PREFIX:-}" ]] && command -v osv-scanner > /dev/null 2>&1; then
   INSTALLED_VERSION="$(get_version "$(command -v osv-scanner)")"
   if [[ "$INSTALLED_VERSION" == "$OSV_SCANNER_VERSION" ]]; then
-    echo "osv-scanner $OSV_SCANNER_VERSION is already installed."
+    echo "osv-scanner $OSV_SCANNER_VERSION is already installed"
     exit 0
   fi
-  echo "Installed version ($INSTALLED_VERSION) differs from required ($OSV_SCANNER_VERSION)"
+  printf 'Installed version (%s) differs from required (%s)\n' \
+    "${INSTALLED_VERSION:-no usable version output}" "$OSV_SCANNER_VERSION"
 fi
 
 case "$(uname -s)" in
@@ -122,8 +147,6 @@ fi
 ASSET="osv-scanner_${OS}_${ARCH}${EXT}"
 BASE_URL="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
 
-echo "Installing osv-scanner ${OSV_SCANNER_VERSION} for ${OS}/${ARCH}"
-
 INSTALL_DIR_REQUESTED="$INSTALL_DIR"
 if ! mkdir -p "$INSTALL_DIR_REQUESTED" ||
   ! INSTALL_DIR=$(cd "$INSTALL_DIR_REQUESTED" && pwd -P); then
@@ -139,10 +162,18 @@ fi
 if [[ -n "${OSV_SCANNER_PREFIX:-}" && -f "$TARGET" ]]; then
   TARGET_VERSION="$(get_version "$TARGET")"
   if [[ "$TARGET_VERSION" == "$OSV_SCANNER_VERSION" ]]; then
-    echo "osv-scanner $OSV_SCANNER_VERSION is already installed at $TARGET."
+    printf 'osv-scanner %s is already installed at %s\n' "$OSV_SCANNER_VERSION" "$TARGET"
+    verify_path_version
     exit 0
   fi
 fi
+
+if ! command -v curl > /dev/null 2>&1; then
+  echo "Error: curl is required to download osv-scanner. Install curl and retry." >&2
+  exit 1
+fi
+
+echo "Installing osv-scanner ${OSV_SCANNER_VERSION} for ${OS}/${ARCH}"
 
 TEMP_DIR=$(mktemp -d)
 trap cleanup EXIT
@@ -186,7 +217,7 @@ ASSET_VERSION="$(get_version "$TEMP_DIR/$ASSET")"
 if [[ "$ASSET_VERSION" != "$OSV_SCANNER_VERSION" ]]; then
   echo "Error: downloaded asset version mismatch" >&2
   echo "  Required: $OSV_SCANNER_VERSION" >&2
-  echo "  Found:    ${ASSET_VERSION:-no version output}" >&2
+  echo "  Found:    ${ASSET_VERSION:-no usable version output}" >&2
   exit 1
 fi
 
@@ -197,23 +228,5 @@ if ! cp "$ASSET" "$TARGET_TEMP" || ! chmod +x "$TARGET_TEMP" || ! mv -f "$TARGET
 fi
 TARGET_TEMP=""
 
-# Drop any cached path to the previous binary before resolving it again
-hash -r
-
-if ! command -v osv-scanner > /dev/null 2>&1; then
-  echo "osv-scanner installed to $TARGET"
-  echo "Warning: $INSTALL_DIR is not on PATH. Add it to use osv-scanner directly."
-  exit 0
-fi
-
-FINAL_VERSION="$(get_version "$(command -v osv-scanner)")"
-if [[ "$FINAL_VERSION" != "$OSV_SCANNER_VERSION" ]]; then
-  echo "Error: version mismatch after install" >&2
-  echo "  Required: $OSV_SCANNER_VERSION" >&2
-  echo "  Found:    $FINAL_VERSION (at $(command -v osv-scanner))" >&2
-  echo "Another osv-scanner binary may be shadowing $TARGET on PATH." >&2
-  exit 1
-fi
-
-echo "osv-scanner installed successfully:"
-osv-scanner --version
+printf 'osv-scanner %s installed to %s\n' "$OSV_SCANNER_VERSION" "$TARGET"
+verify_path_version

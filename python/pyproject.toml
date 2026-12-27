@@ -63,7 +63,7 @@ strip = false
 include = ["**/*.pyi"]
 
 [tool.uv]
-required-version = ">=0.13,<0.14"
+required-version = ">=0.14,<0.15"
 environments = [
   "sys_platform == 'linux'",
   "sys_platform == 'darwin'",

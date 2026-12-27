@@ -54,19 +54,20 @@ repos:
         args: ["-i", "2", "-ci", "-sr", "-ln", "bash", "-w"]
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1-1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
 
   - repo: local
     hooks:
-      - id: taplo-format
-        name: taplo-format
-        entry: taplo format
-        language: rust
+      - id: tombi-format
+        name: tombi-format
+        entry: tombi format
+        language: python
         types: [toml]
+        exclude: \.lock$
         additional_dependencies:
-          - cli:taplo-cli:0.10.0
+          - tombi==1.12.2
 
   - repo: https://github.com/adrienverge/yamllint
     rev: v1.38.0
@@ -91,7 +92,7 @@ repos:
       - id: yamlfmt
 
   - repo: https://github.com/AleksaC/hadolint-py
-    rev: v2.16.1
+    rev: v2.17.0
     hooks:
       - id: hadolint
         name: dockerfile-lint
@@ -497,7 +498,7 @@ repos:
         types: [python]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff
         name: ruff
@@ -535,7 +536,7 @@ repos:
         files: "\\.py$"
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.13 # Must match [uv] in .nautilus-engineering/tools.toml
+    rev: 0.14.0 # Must match [uv] in .nautilus-engineering/tools.toml
     hooks:
       - id: uv-lock
         args: ["--project", "python"]
@@ -567,7 +568,7 @@ repos:
   #  Markdown formatting and linting
   ##############################################################################
   - repo: https://github.com/DavidAnson/markdownlint-cli2
-    rev: v0.24.2
+    rev: v0.25.0
     hooks:
       - id: markdownlint-cli2
         name: markdownlint
@@ -594,6 +595,6 @@ repos:
         entry: mermaid-lint
         language: node
         language_version: "24.24.0"
-        additional_dependencies: ["@mermaid-lint/cli@0.68.0"]
+        additional_dependencies: ["@mermaid-lint/cli@0.86.0"]
         args: [--fix, --no-semantic, --quiet]
         types: [markdown]

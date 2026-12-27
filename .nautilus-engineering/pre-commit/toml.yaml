@@ -1,9 +1,10 @@
 - repo: local
   hooks:
-    - id: taplo-format
-      name: taplo-format
-      entry: taplo format
-      language: rust
+    - id: tombi-format
+      name: tombi-format
+      entry: tombi format
+      language: python
       types: [toml]
+      exclude: \.lock$
       additional_dependencies:
-        - cli:taplo-cli:0.10.0
+        - tombi==1.12.2

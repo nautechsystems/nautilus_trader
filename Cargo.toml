@@ -415,7 +415,7 @@ lychee = "0.24.2"
 
 # cargo-vet supply chain security configuration
 [workspace.metadata.vet]
-store = { path = '.supply-chain' }
+store = { path = ".supply-chain" }
 
 # Minimum age before a crate version may enter Cargo.lock, approximating uv's
 # `exclude-newer` for Cargo. Enforced by scripts/check-cargo-cooldown.sh.
@@ -735,6 +735,6 @@ similar_names = "allow" # Domain terms like trade/trader and side/size are inten
 # indexing_slicing = "warn"   # Prevents panics from out-of-bounds access
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(madsim)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }
 unreachable_pub = "deny"
 unknown_lints = "allow" # Tolerate nightly-only clippy lint names in crate attributes on the pinned stable toolchain

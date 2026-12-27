@@ -3,7 +3,7 @@
 [default]
 locale = "en-us"
 # Preserve accepted identifier spellings, external values, and file references
-extend-ignore-re = ['"[^"\s]*\.(?:json|csv|txt|xml)"', '`licence`']
+extend-ignore-re = ['"[^"\s]*\.(?:json|csv|txt|xml)"', "`licence`"]
 
 [default.extend-identifiers]
 # Regex prefix and established diagnostic spelling
@@ -160,4 +160,4 @@ extend-exclude = [
 # Preserve the existing dataset metadata key and shell variable
 [type.dataset-script]
 extend-glob = ["curate-dataset.sh"]
-extend-ignore-re = ['"licence"', '\$\{licence\}', '(?m)^licence=']
+extend-ignore-re = ['"licence"', '\$\{licence\}', "(?m)^licence="]

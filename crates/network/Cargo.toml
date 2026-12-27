@@ -89,7 +89,7 @@ pyo3-stub-gen = { workspace = true, optional = true }
 sockudo-ws = { workspace = true, optional = true }
 turmoil = { workspace = true, optional = true }
 
-[target.'cfg(madsim)'.dependencies]
+[target."cfg(madsim)".dependencies]
 madsim = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -1,20 +1,20 @@
 version = 1
 repository = "https://github.com/nautechsystems/nautilus_engineering"
-revision = "b8ef69781a04308fe3cb471ea50d903fa82cb720"
-manifest_sha256 = "8689b59a2c9458bdf1a6141a7d95d30934fbd5892c78d6430c055f464b62e471"
+revision = "8d8e0a7f7064fe669a6ba7d4c8cbdd8cca06e7eb"
+manifest_sha256 = "51eb99636768605609e163b8d5a389b5fae262ae090ec7d4e5784ea137647292"
 marker_file = ".nautilus-engineering.syncing"
 profiles = ["sync"]
 
 [[file]]
 artifact = "markdownlint-config"
 path = ".markdownlint.jsonc"
-sha256 = "cd378aae2eb91d098732b00df44c565b7f61460b562ce47af1ab2e155d2a78c6"
+sha256 = "3adf1c1c0396e3f7e91fa38a3e96e9a230a0f0f7ac1694b2c487a482e124d18d"
 executable = false
 
 [[file]]
 artifact = "pre-commit-shell"
 path = ".nautilus-engineering/pre-commit/shell.yaml"
-sha256 = "93af527cd0a362d4edb9d6a44186fbefc70d16af931aa66e0120d1f73bc42fe8"
+sha256 = "ae56862d0bf6e004fd720e64a918bd53498c73d1ce42f0eae43c529b388301b6"
 executable = false
 
 [[file]]
@@ -26,7 +26,7 @@ executable = false
 [[file]]
 artifact = "pre-commit-toml"
 path = ".nautilus-engineering/pre-commit/toml.yaml"
-sha256 = "41cfb8b4a4d14880cdfc265dc031e637fcccf927daa988663d699707b0b95bdd"
+sha256 = "563f9cabae7cc77339f4f16c8a658d1e93ff4122a6d7a3298646691c014e6a1a"
 executable = false
 
 [[file]]
@@ -42,15 +42,15 @@ sha256 = "c507d59dbd62ee7474687ee92b2e93229fc6b35cfa3b2cf5f5419a6b367a2768"
 executable = false
 
 [[file]]
-artifact = "shared-tool-catalog"
-path = ".nautilus-engineering/tools.toml"
-sha256 = "05253f62b861bfa7d541899c8e14411b5cf51d2ce7de41854a150a1f9827d6f3"
+artifact = "tombi-config"
+path = ".nautilus-engineering/tombi.toml"
+sha256 = "0aa784b0e6dd6d9e22e29411458d11ab7767eb8d6b80288a87202fac6bb2b50b"
 executable = false
 
 [[file]]
-artifact = "taplo-config"
-path = ".taplo.toml"
-sha256 = "2ebf46fbb3a9f63bc11c46154e7312cfec48cb99a3af6258c707bb0a318b15f9"
+artifact = "shared-tool-catalog"
+path = ".nautilus-engineering/tools.toml"
+sha256 = "3f6def41c360eaddac0c161b026422911bb13fcf1d7c3e2976308ed37705d654"
 executable = false
 
 [[file]]
@@ -68,37 +68,37 @@ executable = false
 [[file]]
 artifact = "rustfmt-config"
 path = "rustfmt.toml"
-sha256 = "0657f04366f54d76cf2e63e9770fada93d393b9ff88042b6b0cfe12cd60f54bc"
+sha256 = "552d2e39f354103beca0cc5cefc1355e14ce652d8e51aa77ef58ccf2ae49e431"
 executable = false
 
 [[file]]
 artifact = "cargo-tool-version"
 path = "scripts/cargo-tool-version.sh"
-sha256 = "d59b21a6c97ba43be334e230ace18f53b8fb41e4c0c0f0ed8cd78179ea1c1411"
+sha256 = "682516a18b142ef07a1a8b71c82f3032c92ab3cd7b09a52ea27ae2f190449407"
 executable = true
 
 [[file]]
 artifact = "cargo-cooldown-check"
 path = "scripts/check-cargo-cooldown.sh"
-sha256 = "c720cf227000413a9f2cdbba26ea869b225065fec461cdd2b77d4f265e74ca8d"
+sha256 = "1ff47ffc8326e7328adb768b6cbfd500d71444e1735b7b8f75313a031e458894"
 executable = true
 
 [[file]]
 artifact = "markdown-table-check"
 path = "scripts/check-markdown-tables.py"
-sha256 = "84fc80368a4df438abeeef37f1e14fdbbea83ba90f71b08b56a2a55966e6648c"
+sha256 = "5e55e515f1b49b6c78ddcdc351418d29c7db830077b8a46f498a530aa86c3d03"
 executable = false
 
 [[file]]
 artifact = "sync-check"
 path = "scripts/check-nautilus-engineering-sync.bash"
-sha256 = "4d9fd0173ef208e40d55c7aef2939143b564f0b135f35dbc969bcb710b2a4ce9"
+sha256 = "2325d7d832b33a1301888534a924a5003308bd8f2678e82d46fadc632d0bd625"
 executable = true
 
 [[file]]
 artifact = "no-build-package-check"
 path = "scripts/check-no-build-packages.sh"
-sha256 = "e3a0ba4a63ab95b8634ea39c19d98c255180e8118d0de9fcfcbb92ff2bde2263"
+sha256 = "941c00b2b5165a7a16059210b8cd907680611200836585175cb0075aa0420138"
 executable = true
 
 [[file]]
@@ -110,19 +110,19 @@ executable = true
 [[file]]
 artifact = "github-action-pin-check"
 path = "scripts/ci/check-github-action-shas.sh"
-sha256 = "34174316a4f8243fc522a47ac5c11f3b8ed0db8733e65c028afa9816bdf86c3b"
+sha256 = "056f55bad32d7e9880fe814d93fe967d8d95a7803264d8162fed87211466adaa"
 executable = true
 
 [[file]]
 artifact = "python-formatter"
 path = "scripts/format-python.py"
-sha256 = "f5ab0d57579c50d2f02007a9b3e3d5af958b3c0135f0169990e4f5cf9708e348"
+sha256 = "71f53add3e01ad33ade512f6b6d460b8144e6dd17bfb8de0030d45242bc68a00"
 executable = true
 
 [[file]]
 artifact = "osv-scanner-install"
 path = "scripts/install-osv-scanner.sh"
-sha256 = "c0f7b6055dcbfc568c95606f9cef1bf0e8368c6b760f46948836f6cc3319bfb2"
+sha256 = "0543db03c19685de78aea7d22da83cdce912f118d24a47e682405fc6f0789216"
 executable = true
 
 [[file]]
@@ -146,7 +146,7 @@ executable = true
 [[file]]
 artifact = "security-audit"
 path = "scripts/security-audit.py"
-sha256 = "d689f5868bb48f9819f4f3cbf3c76a86de21b82930a10925cbb5a1816e8f315b"
+sha256 = "8cf6e05ddd071e6b9c82dfd9caaa5ed1883ed667d268ccfed64c395e9aceaf88"
 executable = false
 
 [[file]]
@@ -158,7 +158,7 @@ executable = true
 [[file]]
 artifact = "cargo-dependency-update"
 path = "scripts/update-cargo-dependencies.bash"
-sha256 = "e466808b185c45c357f0947224116edced67235630bff95e68fcb9db33c97833"
+sha256 = "e22ad73fd9f2731f82a20f0bbfa691039b43b186bb479c23af04f5631852d78a"
 executable = true
 
 [[file]]

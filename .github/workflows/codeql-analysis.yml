@@ -64,7 +64,11 @@ jobs:
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
-          tools: linked
+          # Pin 2.26.3 to keep Rust analysis near 15 minutes. Later bundles take up to 3 hours
+          # because they expand macros that 2.26.3 skips, so this pin reports fewer Rust findings:
+          # https://github.com/github/codeql/issues/22463
+          tools: >-
+            https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.26.3/codeql-bundle-linux64.tar.zst
           # Prefix inline queries with + to add them to the config file's queries.
           # An unprefixed value replaces the config file's query list.
           # queries: ./path/to/local/query, your-org/your-repo/queries@main

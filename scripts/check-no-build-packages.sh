@@ -2,6 +2,12 @@
 # uv has no native "block third-party sdist builds but not the local project"
 # setting. Keep each `no-build-package` list aligned with its uv.lock so a new
 # third-party package cannot silently fall back to a source build.
+#
+# Each manifest must write the list in this layout, one package per line:
+#
+#   no-build-package = [
+#     "package-name",
+#   ]
 
 set -euo pipefail
 
@@ -9,23 +15,35 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
+LIST_LAYOUT='no-build-package = [
+  "package-name",
+]'
+
+usage() {
+  printf 'Usage: scripts/check-no-build-packages.sh [--pair LOCK:MANIFEST]...\n\n'
+  printf 'Each manifest must write the list in this layout, one package per line:\n\n%s\n' \
+    "$LIST_LAYOUT"
+}
+
 pairs=()
 while (($# > 0)); do
   case "$1" in
     --pair)
       (($# >= 2)) || {
         echo "--pair requires LOCK:MANIFEST" >&2
+        usage >&2
         exit 2
       }
       pairs+=("$2")
       shift 2
       ;;
     -h | --help)
-      echo "Usage: scripts/check-no-build-packages.sh [--pair LOCK:MANIFEST]..."
+      usage
       exit 0
       ;;
     *)
-      echo "Unknown argument: $1" >&2
+      printf 'Unknown argument: %s\n' "$1" >&2
+      usage >&2
       exit 2
       ;;
   esac
@@ -67,16 +85,26 @@ locked_third_party() {
   ' "$1" | LC_ALL=C sort -u
 }
 
+# Exits 3 when a no-build-package list does not use the supported layout
 declared_packages() {
   awk '
-    /^no-build-package = \[/ { in_list=1; next }
-    in_list && /^\]/ { in_list=0; next }
-    in_list && /^[[:space:]]*"/ {
+    /^[[:space:]]*no-build-package[[:space:]]*=/ {
+      if ($0 !~ /^no-build-package = \[[[:space:]]*$/) { unsupported=1; exit }
+      in_list=1
+      next
+    }
+    !in_list { next }
+    /^\][[:space:]]*$/ { in_list=0; next }
+    /^[[:space:]]*"[^"]*",?[[:space:]]*$/ {
       line=$0
       sub(/^[[:space:]]*"/, "", line)
       sub(/",?[[:space:]]*$/, "", line)
       print line
+      next
     }
+    /^[[:space:]]*(#.*)?$/ { next }
+    { unsupported=1; exit }
+    END { if (unsupported || in_list) exit 3 }
   ' "$1"
 }
 
@@ -107,7 +135,7 @@ if ((${#pairs[@]} == 0)); then
 fi
 
 if ((${#pairs[@]} == 0)); then
-  echo "No tracked uv.lock has a no-build-package policy."
+  echo "No tracked uv.lock has a no-build-package policy"
   exit 0
 fi
 
@@ -136,14 +164,26 @@ for pair in "${pairs[@]}"; do
   lock="${pair%:*}"
   manifest="${pair#*:}"
 
-  if ! validate_repo_path "$lock" || ! validate_repo_path "$manifest" ||
-    [[ ! -f "$lock" || ! -f "$manifest" ]]; then
-    echo "ERROR: missing $lock or $manifest" >&2
+  if ! validate_repo_path "$lock" || ! validate_repo_path "$manifest"; then
+    printf 'ERROR: pair paths must be repository-relative without "..", backslashes, or symlinks: %s\n' \
+      "$pair" >&2
+    exit 2
+  fi
+  if [[ ! -f "$lock" || ! -f "$manifest" ]]; then
+    printf 'ERROR: missing %s or %s\n' "$lock" "$manifest" >&2
     exit 2
   fi
 
   locked=$(locked_third_party "$lock")
-  declared_raw=$(declared_packages "$manifest")
+  declared_status=0
+  declared_raw=$(declared_packages "$manifest") || declared_status=$?
+  if ((declared_status == 3)); then
+    printf 'ERROR: unsupported no-build-package layout in %s\n' "$manifest" >&2
+    printf 'Write the list in this layout, one package per line:\n\n%s\n' "$LIST_LAYOUT" >&2
+    exit 2
+  elif ((declared_status != 0)); then
+    exit "$declared_status"
+  fi
   declared_ordered=$(printf '%s\n' "$declared_raw" | LC_ALL=C sort)
   declared_sorted=$(printf '%s\n' "$declared_ordered" | LC_ALL=C uniq)
 

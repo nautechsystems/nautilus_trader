@@ -12,6 +12,18 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Replaced Taplo with Tombi v1.12.2 for TOML formatting
+- Upgraded `cargo-binstall` tool to v1.31.0
+- Upgraded `cargo-nextest` tool to v0.9.154
+- Upgraded `cargo-vet` tool to v0.10.5
+- Upgraded `osv-scanner` tool to v2.8.1
+- Upgraded `prek` tool to v0.6.2
+- Upgraded `uv` tool to v0.14.0
+- Upgraded `hadolint` pre-commit hook to v2.17.0
+- Upgraded `markdownlint-cli2` pre-commit hook to v0.25.0
+- Upgraded `mermaid-lint` pre-commit hook to v0.86.0
+- Upgraded `shellcheck-py` pre-commit hook to v0.12.0.1
+- Upgraded `uv` pre-commit hook to v0.14.0
 - Upgraded `alloy` crate to v2.9.1
 - Upgraded `databento` crate to v0.66.0
 - Upgraded `libc` crate to v0.2.192
@@ -21,7 +33,7 @@ Released on TBD (UTC).
 - Upgraded `uuid` crate to v1.30.0
 - Upgraded `linkify-it-py` package (dev) to v2.2.3
 - Upgraded `myst-parser` package (dev) to v5.2.1
-- Upgraded `ruff` package (dev) to v0.17.8
+- Upgraded `ruff` package (dev) and pre-commit hook to v0.17.8
 - Upgraded `ty` package (dev) to v1.5.0
 - Upgraded `uvicorn` package (test) to v0.58.0
 
