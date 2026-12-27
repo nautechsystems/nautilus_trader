@@ -450,6 +450,7 @@ administration process per wallet. Before authorizing a session:
   explicitly. The client does not read environment variables itself.
 - Generate and securely store the session keypair separately. Pass only its public address to the
   authorization method.
+- Confirm that no [position operation](#submission-coordination) batch for the wallet can still execute.
 
 The Python example reads credentials from the administration process's environment and passes them
 into the client:
@@ -521,8 +522,9 @@ Unresolved-outcome errors include the idempotency key and any known transaction 
 Signed session-key batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
 create a fresh batch, and the client remains blocked. Reconcile the registry and Relayer outcome
 before creating a new client. The same reconciliation is required after a process restart.
-In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from other submitters: a new
-change can sign the same nonce. Position client batches have a longer default deadline of 1,800 seconds.
+In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from all submitters, including the
+interrupted change's own: a new change can sign the same nonce. Position client batches have a longer default
+deadline of 1,800 seconds. If a key may be exposed, revoke it without waiting.
 :::
 
 ### Configure session trading
@@ -766,7 +768,8 @@ Do not restart and blindly retry an unknown submission. A process restart clears
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
 across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
 position operation while a batch signed for the other can still execute: both can sign the same nonce, and at most
-one of those batches can execute.
+one of those batches can execute. Exception: if a session key may be exposed, revoke it without waiting, and repeat
+the revocation if it fails.
 :::
 
 ### Recover an unknown submission
