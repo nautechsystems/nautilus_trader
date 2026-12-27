@@ -71,16 +71,19 @@ use super::{
         DeribitOrderParams, NautilusWsMessage,
     },
 };
-use crate::common::{
-    capabilities,
-    consts::{
-        DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_TESTNET_WS_URL, DERIBIT_WS_HEARTBEAT_SECS,
-        DERIBIT_WS_ORDER_KEY, DERIBIT_WS_ORDER_QUOTA, DERIBIT_WS_SUBSCRIPTION_KEY,
-        DERIBIT_WS_SUBSCRIPTION_QUOTA, DERIBIT_WS_URL,
+use crate::{
+    common::{
+        capabilities,
+        consts::{
+            DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_TESTNET_WS_URL, DERIBIT_WS_HEARTBEAT_SECS,
+            DERIBIT_WS_ORDER_KEY, DERIBIT_WS_ORDER_QUOTA, DERIBIT_WS_SUBSCRIPTION_KEY,
+            DERIBIT_WS_SUBSCRIPTION_QUOTA, DERIBIT_WS_URL,
+        },
+        credential::{Credential, credential_env_vars},
+        enums::DeribitEnvironment,
+        parse::{bar_spec_to_resolution, ensure_supported_bar_price_type},
     },
-    credential::{Credential, credential_env_vars},
-    enums::DeribitEnvironment,
-    parse::{bar_spec_to_resolution, ensure_supported_bar_price_type},
+    config::validate_heartbeat_interval,
 };
 
 /// Authentication timeout in seconds.
@@ -163,7 +166,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if only one of `api_key` or `api_secret` is provided.
+    /// Returns an error if the heartbeat interval is outside [10, 300] seconds or only one of
+    /// `api_key` or `api_secret` is provided.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         url: Option<String>,
@@ -201,6 +205,8 @@ impl DeribitWebSocketClient {
         transport_backend: TransportBackend,
         proxy_url: Option<String>,
     ) -> anyhow::Result<Self> {
+        validate_heartbeat_interval(heartbeat_interval)?;
+
         let url = url.unwrap_or_else(|| match environment {
             DeribitEnvironment::Testnet => DERIBIT_TESTNET_WS_URL.to_string(),
             DeribitEnvironment::Mainnet => DERIBIT_WS_URL.to_string(),
@@ -316,7 +322,7 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if initialization fails.
+    /// Returns an error if the heartbeat interval is outside [10, 300] seconds.
     pub fn new_unauthenticated(
         url: Option<String>,
         heartbeat_interval: u64,
@@ -2245,6 +2251,7 @@ fn grouped_book_channel(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use nautilus_common::config::ConfigError;
     use nautilus_core::UnixNanos;
     use rstest::rstest;
 
@@ -2257,6 +2264,51 @@ mod tests {
         },
         http::models::DeribitInstrument,
     };
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::below_minimum(9)]
+    #[case::above_maximum(301)]
+    fn test_new_rejects_invalid_heartbeat_interval(#[case] interval: u64) {
+        let error = DeribitWebSocketClient::new(
+            None,
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            interval,
+            None,
+            DeribitEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::range(
+                "heartbeat_interval_secs",
+                format!("must be in range [10, 300] seconds, was {interval} seconds"),
+            )),
+        );
+    }
+
+    #[rstest]
+    #[case::minimum(10)]
+    #[case::maximum(300)]
+    fn test_new_accepts_heartbeat_interval_boundary(#[case] interval: u64) {
+        let client = DeribitWebSocketClient::new(
+            None,
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            interval,
+            None,
+            DeribitEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(client.heartbeat_interval, Some(interval));
+    }
 
     #[rstest]
     fn shutdown_from_a_clone_cancels_the_active_retry_token() {

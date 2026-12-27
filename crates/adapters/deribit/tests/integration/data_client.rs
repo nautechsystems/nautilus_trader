@@ -227,6 +227,7 @@ struct TestServerState {
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
     auth_request_count: Arc<AtomicUsize>,
     auth_response_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    heartbeat_refusal: Arc<Mutex<Option<HeartbeatRefusal>>>,
     disconnect_trigger: Arc<AtomicBool>,
     // When true, public/get_instrument responds with a JSON-RPC error,
     // exercising the lazy-load HTTP-failure path.
@@ -256,6 +257,11 @@ struct TestServerState {
     hold_ws_upgrades: Arc<AtomicBool>,
     ws_upgrade_attempts: Arc<AtomicUsize>,
     fail_auth: Arc<AtomicBool>,
+}
+
+struct HeartbeatRefusal {
+    request_tx: tokio::sync::oneshot::Sender<Value>,
+    response_rx: tokio::sync::oneshot::Receiver<Value>,
 }
 
 #[derive(Clone)]
@@ -689,6 +695,7 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     let book_snapshot_payload = load_json("ws_book_snapshot.json");
     let quote_payload = load_json("ws_quote.json");
     let ticker_payload = load_json("ws_ticker.json");
+    let mut pending_heartbeat_reply: Option<tokio::sync::oneshot::Receiver<Value>> = None;
 
     loop {
         if state.disconnect_trigger.load(Ordering::Relaxed) {
@@ -696,7 +703,19 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
             break;
         }
 
-        let message = match tokio::time::timeout(Duration::from_millis(50), socket.recv()).await {
+        let received = tokio::select! {
+            received = tokio::time::timeout(Duration::from_millis(50), socket.recv()) => received,
+            Some(response) = OptionFuture::from(pending_heartbeat_reply.as_mut()) => {
+                pending_heartbeat_reply = None;
+                let Ok(response) = response else { break };
+                if socket.send(Message::Text(response.to_string().into())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let message = match received {
             Ok(Some(Ok(message))) => message,
             Ok(Some(Err(_)) | None) => break,
             Err(_) => continue,
@@ -831,17 +850,14 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                         }
                     }
                     Some("public/set_heartbeat") => {
-                        let response = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": "ok",
-                            "testnet": true
-                        });
-
-                        if socket
-                            .send(Message::Text(response.to_string().into()))
-                            .await
-                            .is_err()
+                        if send_heartbeat_response(
+                            &state,
+                            &mut socket,
+                            payload,
+                            &mut pending_heartbeat_reply,
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -938,6 +954,26 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     *count = count.saturating_sub(1);
 }
 
+async fn send_heartbeat_response(
+    state: &TestServerState,
+    socket: &mut WebSocket,
+    request: Value,
+    pending_reply: &mut Option<tokio::sync::oneshot::Receiver<Value>>,
+) -> Result<(), axum::Error> {
+    let refusal = state.heartbeat_refusal.lock().take();
+    if let Some(refusal) = refusal {
+        refusal.request_tx.send(request).unwrap();
+        *pending_reply = Some(refusal.response_rx);
+        return Ok(());
+    }
+
+    let id = request["id"].as_u64();
+    let response = json!({"jsonrpc": "2.0", "id": id, "result": "ok", "testnet": true});
+    socket
+        .send(Message::Text(response.to_string().into()))
+        .await
+}
+
 fn create_test_router(state: TestServerState) -> Router {
     Router::new()
         .route("/api/v2", post(handle_jsonrpc_request))
@@ -990,6 +1026,68 @@ fn create_test_config(addr: SocketAddr) -> DeribitDataClientConfig {
         transport_backend: TransportBackend::default(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn test_heartbeat_refusal_is_logged_while_data_client_stays_ready() {
+    let _capture_guard = lock_log_capture().await;
+    let logger = install_capturing_debug_logger();
+    let (addr, state) = start_test_server().await.unwrap();
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    *state.heartbeat_refusal.lock() = Some(HeartbeatRefusal {
+        request_tx,
+        response_rx,
+    });
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test-key".into());
+    config.api_secret = Some("test-secret".into());
+    config.heartbeat_interval_secs = 37;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, client.connect())
+        .await
+        .expect("data client must connect before the heartbeat reply")
+        .unwrap();
+    let request = tokio::time::timeout(TEST_TIMEOUT, request_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(state.auth_request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        request,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "public/set_heartbeat",
+            "params": {"interval": 37}
+        }),
+    );
+
+    response_tx
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {"code": -32602, "message": "invalid_params"},
+            "testnet": true
+        }))
+        .unwrap();
+    wait_until_async(
+        || async {
+            logger
+                .contains("Set heartbeat failed: code=-32602, message=invalid_params, request_id=1")
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

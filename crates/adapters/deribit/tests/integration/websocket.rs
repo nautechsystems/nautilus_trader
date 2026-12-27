@@ -206,7 +206,6 @@ struct TestServerState {
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     heartbeat_enabled: Arc<AtomicBool>,
-    heartbeat_interval: Arc<tokio::sync::Mutex<Option<u64>>>,
     test_request_count: Arc<AtomicUsize>,
     test_response_count: Arc<AtomicUsize>,
     disconnect_trigger: Arc<AtomicBool>,
@@ -460,11 +459,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                         }
                     }
                     Some("public/set_heartbeat") => {
-                        if let Some(params) = payload.get("params")
-                            && let Some(interval) = params.get("interval").and_then(|i| i.as_u64())
-                        {
+                        if payload["params"]["interval"].is_u64() {
                             state.heartbeat_enabled.store(true, Ordering::Relaxed);
-                            *state.heartbeat_interval.lock().await = Some(interval);
 
                             let response = json!({
                                 "jsonrpc": "2.0",
@@ -1493,31 +1489,60 @@ async fn test_unsubscribe() {
 }
 
 #[tokio::test]
-async fn test_heartbeat_enable() {
+async fn test_configured_heartbeat_on_connect_and_reconnect() {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
-    let ws_url = format!("ws://{addr}/ws/api/v2");
-
-    let instruments = load_test_instruments();
-
-    let mut client = create_test_client(&ws_url);
-    client.cache_instruments(&instruments);
+    let registry = SocketReconnectRegistry::default();
+    let client_id = ClientId::from("HEARTBEAT-TEST");
+    let endpoint = Ustr::from("heartbeat");
+    let control =
+        SocketControl::with_registry(client_id, Some(*DERIBIT_VENUE), endpoint, &registry);
+    let mut client = DeribitWebSocketClient::new_unauthenticated(
+        Some(format!("ws://{addr}/ws/api/v2")),
+        37,
+        DeribitEnvironment::Testnet,
+    )
+    .unwrap()
+    .with_socket_control(control);
     connect_and_wait(&mut client).await;
 
-    // Heartbeat should be automatically enabled on connect (configured with 30s interval)
+    let heartbeat_requests = || async {
+        state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .map(|(connection, request)| {
+                (*connection, serde_json::from_str::<Value>(request).unwrap())
+            })
+            .filter(|(_, request)| request["method"] == "public/set_heartbeat")
+            .map(|(connection, request)| (connection, request["params"].clone()))
+            .collect::<Vec<_>>()
+    };
+
     wait_until_async(
-        || {
-            let state = state.clone();
-            async move { state.heartbeat_enabled.load(Ordering::Relaxed) }
-        },
+        || async { state.heartbeat_enabled.load(Ordering::Relaxed) },
         Duration::from_secs(5),
     )
     .await;
 
-    let interval = state.heartbeat_interval.lock().await;
-    assert_eq!(*interval, Some(30));
+    let handle = registry.handle(client_id, endpoint).unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted,
+    );
 
+    wait_until_async(
+        || async { heartbeat_requests().await.len() >= 2 },
+        Duration::from_secs(5),
+    )
+    .await;
     client.close().await.expect("close failed");
+
+    assert_eq!(
+        heartbeat_requests().await,
+        vec![(1, json!({"interval": 37})), (2, json!({"interval": 37}))],
+    );
 }
 
 #[tokio::test]
