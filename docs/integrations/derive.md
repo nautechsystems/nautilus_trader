@@ -358,8 +358,9 @@ and prioritize ongoing maintenance.
 
 ### Quotes
 
-`request_quotes` fetches the current ticker. If the request includes a start or end time, the
-snapshot timestamp must fall within those bounds to return a quote.
+`request_quotes` fetches the current ticker. The response is empty if the snapshot timestamp is
+before `start` or after `end`, when set. The adapter emits `DataEvent::RequestFailed` if the
+ticker cannot be fetched or parsed, or if shutdown cancels an accepted request.
 
 WebSocket tickers report complete snapshots for perpetuals, options, and spot. If either side has
 zero price or size, the adapter clears that instrument's internal quote state and emits no
@@ -1348,10 +1349,10 @@ shape. Derive rejects subscriptions to the legacy `ticker` channel.
 
 Null or empty required mark/index prices reject the whole WebSocket ticker frame, including its
 quote, funding rate, and greeks. Missing required fields also reject the frame. The adapter logs a
-warning. On REST, a malformed `public/get_ticker` response fails the request. Quote requests emit no
-response, and option-chain reference prices are unavailable. Subsequent valid updates and requests
-continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields produce no
-corresponding event.
+warning. On REST, a malformed `public/get_ticker` response completes a quote request with
+`DataEvent::RequestFailed` and makes the option-chain reference price unavailable. Subsequent valid
+updates and requests continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields
+produce no corresponding event.
 
 #### Instrument class restrictions
 

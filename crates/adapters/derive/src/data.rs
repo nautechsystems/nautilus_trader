@@ -1461,6 +1461,8 @@ impl DataClient for DeriveDataClient {
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
 
+        let tasks = self.pending_tasks.spawner()?;
+        let cancelled = tasks.cancellation_token();
         let http_client = self.http_client.clone();
         let sender = self.data_sender.clone();
         let clock = self.clock;
@@ -1470,40 +1472,31 @@ impl DataClient for DeriveDataClient {
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
 
-        self.spawn_task(format!("request_quotes {instrument_id}"), async move {
-            let ticker = match http_client.get_ticker(&venue_symbol).await {
-                Ok(ticker) => ticker,
-                Err(e) => {
-                    log::error!("Failed to fetch Derive ticker for {instrument_id}: {e:?}");
-                    return Ok(());
-                }
-            };
+        let fetch_quotes = async move {
+            let ticker = http_client.get_ticker(&venue_symbol).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to fetch Derive ticker for {instrument_id}: {}",
+                    e.redacted_message()
+                )
+            })?;
 
-            let ts_init = clock.get_time_ns();
-
-            let quotes = match parse_ticker_quote_from_rest(
+            let quote = parse_ticker_quote_from_rest(
                 &ticker,
                 price_precision,
                 size_precision,
-                ts_init,
-            ) {
-                Ok(quote) => {
-                    // Drop the snapshot when bounded callers ask for a past window.
-                    let within_start = start_nanos.is_none_or(|nanos| quote.ts_event >= nanos);
-                    let within_end = end_nanos.is_none_or(|nanos| quote.ts_event <= nanos);
-                    if within_start && within_end {
-                        vec![quote]
-                    } else {
-                        Vec::new()
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Failed to parse Derive ticker for {instrument_id}: {e}");
-                    Vec::new()
-                }
+                clock.get_time_ns(),
+            )
+            .with_context(|| format!("Failed to parse Derive ticker for {instrument_id}"))?;
+
+            let within_start = start_nanos.is_none_or(|nanos| quote.ts_event >= nanos);
+            let within_end = end_nanos.is_none_or(|nanos| quote.ts_event <= nanos);
+            let quotes = if within_start && within_end {
+                vec![quote]
+            } else {
+                Vec::new()
             };
 
-            let response = DataResponse::Quotes(QuotesResponse::new(
+            Ok(DataResponse::Quotes(QuotesResponse::new(
                 request_id,
                 client_id,
                 instrument_id,
@@ -1512,14 +1505,29 @@ impl DataClient for DeriveDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
+            )))
+        };
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send Derive quotes response: {e}");
+        tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Derive quote request for {instrument_id} cancelled")),
+                result = fetch_quotes => result,
+            };
+
+            let event = match result {
+                Ok(response) => DataEvent::Response(response),
+                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason: format!("{e:#}"),
+                    response: None,
+                }),
+            };
+
+            if let Err(e) = sender.send(event) {
+                log::error!("Failed to complete Derive quote request {request_id}: {e}");
             }
-
-            Ok(())
-        });
+        })?;
 
         Ok(())
     }

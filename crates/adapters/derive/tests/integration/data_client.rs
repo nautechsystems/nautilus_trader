@@ -4808,13 +4808,48 @@ async fn test_request_instrument_returns_err_for_non_derive_venue() {
     assert!(err.to_string().contains("not for venue"), "{err}");
 }
 
+async fn assert_quote_failure(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    request_id: UUID4,
+    reason: &str,
+) {
+    let event = recv_quote_completion(rx).await;
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected quote request failure, received {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.reason, reason);
+    assert!(failure.response.is_none());
+}
+
+async fn recv_quote_completion(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> DataEvent {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("quote request did not complete")
+        .expect("data event channel closed")
+}
+
+const TICKER_DECODE_FAILURE: &str =
+    "Failed to fetch Derive ticker for ETH-PERP.DERIVE: JSON decode error";
+
 #[rstest]
-#[case("mark_price")]
-#[case("index_price")]
+#[case::null_mark_price("mark_price", Value::Null, TICKER_DECODE_FAILURE)]
+#[case::empty_mark_price("mark_price", json!(""), TICKER_DECODE_FAILURE)]
+#[case::null_index_price("index_price", Value::Null, TICKER_DECODE_FAILURE)]
+#[case::empty_index_price("index_price", json!(""), TICKER_DECODE_FAILURE)]
+#[case::negative_timestamp("timestamp", json!(-1_i64), concat!(
+    "Failed to parse Derive ticker for ETH-PERP.DERIVE: negative Derive ticker timestamp: ",
+    "number too small to fit in target type"
+))]
 #[tokio::test]
-async fn test_required_rest_ticker_decimals_reject_and_recover(
+async fn test_request_quotes_malformed_ticker_then_recovery(
     #[case] field: &str,
-    #[values(Value::Null, json!(""))] invalid: Value,
+    #[case] invalid: Value,
+    #[case] failure_reason: &str,
 ) {
     let rest_state = RestState::default();
     let valid = load_json("perps/http_ticker_eth_snapshot.json");
@@ -4825,40 +4860,59 @@ async fn test_required_rest_ticker_decimals_reject_and_recover(
     let ws_addr = start_ws_server(WsState::default()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
+
     let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
 
     while rx.try_recv().is_ok() {}
-    let id = InstrumentId::from("ETH-PERP.DERIVE");
-    client.request_quotes(request_quotes(id)).unwrap();
-    wait_until_async(
-        || async { rest_state.ticker_calls.lock().await.len() == 1 },
-        Duration::from_secs(5),
-    )
-    .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), rx.recv())
-            .await
-            .is_err()
-    );
-    *rest_state.ticker_response.lock().await = valid;
-    let request = request_quotes(id);
-    let request_id = request.request_id;
-    let before = get_atomic_clock_realtime().get_time_ns();
-    client.request_quotes(request).unwrap();
 
-    let DataResponse::Quotes(response) = recv_response(&mut rx).await else {
-        panic!("expected recovered quote");
+    let request = request_quotes(instrument_id);
+    let failed_request_id = request.request_id;
+    client.request_quotes(request).unwrap();
+    assert_quote_failure(&mut rx, failed_request_id, failure_reason).await;
+
+    *rest_state.ticker_response.lock().await = valid;
+    let client_id = ClientId::from("RECOVERY");
+    let request_id = UUID4::new();
+    let request_params = params(&[("source", json!("recovered")), ("sequence", json!(17))]);
+    let before = get_atomic_clock_realtime().get_time_ns();
+    client
+        .request_quotes(RequestQuotes::new(
+            instrument_id,
+            Some(datetime_from_secs(1_699_999_999)),
+            Some(datetime_from_secs(1_700_000_001)),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::from(17),
+            Some(request_params.clone()),
+        ))
+        .unwrap();
+
+    let event = recv_quote_completion(&mut rx).await;
+
+    let DataEvent::Response(DataResponse::Quotes(response)) = event else {
+        panic!("expected recovered quotes response, received {event:?}");
     };
 
     let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(response.correlation_id, request_id);
-    assert_eq!(response.client_id, *DERIVE_CLIENT_ID);
-    assert_eq!(response.instrument_ids, vec![id]);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_ids, vec![instrument_id]);
+    assert_eq!(
+        response.start,
+        Some(UnixNanos::from(1_699_999_999_000_000_000))
+    );
+    assert_eq!(
+        response.end,
+        Some(UnixNanos::from(1_700_000_001_000_000_000))
+    );
+    assert_eq!(response.params, Some(request_params));
     assert_eq!(response.data.len(), 1);
     let quote = &response.data[0];
-    assert_eq!(quote.instrument_id, id);
+    assert_eq!(quote.instrument_id, instrument_id);
     assert_eq!(quote.bid_price, Price::from("3499.50"));
     assert_eq!(quote.ask_price, Price::from("3501.00"));
     assert_eq!(quote.bid_size, Quantity::from("0.800"));
@@ -4869,48 +4923,21 @@ async fn test_required_rest_ticker_decimals_reject_and_recover(
     );
     assert_eq!([quote.bid_size.precision, quote.ask_size.precision], [3; 2]);
     assert_eq!(quote.ts_event, UnixNanos::from(1_700_000_000_000_000_000));
-    assert!((before..=after).contains(&quote.ts_init));
-    assert!(rx.try_recv().is_err());
+    assert!((before..=response.ts_init).contains(&quote.ts_init));
+    assert!((quote.ts_init..=after).contains(&response.ts_init));
+    assert_eq!(
+        rest_state.ticker_calls().await,
+        vec![json!({"instrument_name": "ETH-PERP"}); 2]
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]
 #[tokio::test]
-async fn test_request_quotes_emits_response_with_single_tick() {
-    let rest_state = RestState::default();
-    let ws_state = WsState::default();
-    *rest_state.ticker_response.lock().await = load_json("perps/http_ticker_eth_snapshot.json");
-    let rest_addr = start_rest_server(rest_state.clone()).await;
-    let ws_addr = start_ws_server(ws_state.clone()).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    replace_data_event_sender(tx);
-
-    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-
-    client
-        .request_quotes(request_quotes(instrument_id))
-        .unwrap();
-
-    let response = recv_response(&mut rx).await;
-
-    let DataResponse::Quotes(quotes) = response else {
-        panic!("expected quotes response");
-    };
-
-    assert_eq!(quotes.instrument_ids, vec![instrument_id]);
-    assert_eq!(quotes.data.len(), 1);
-    assert_eq!(quotes.data[0].bid_price, Price::from("3499.50"));
-    assert_eq!(quotes.data[0].ask_price, Price::from("3501.00"));
-    assert_eq!(quotes.data[0].bid_size, Quantity::from("0.800"));
-    assert_eq!(quotes.data[0].ask_size, Quantity::from("1.200"));
-
-    let calls = rest_state.ticker_calls().await;
-    assert_eq!(calls, vec![json!({"instrument_name": "ETH-PERP"})]);
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_request_quotes_drops_response_on_rest_error() {
+async fn test_request_quotes_completes_on_rest_error() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
     *rest_state.ticker_response.lock().await = json!({
@@ -4922,44 +4949,82 @@ async fn test_request_quotes_drops_response_on_rest_error() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
-    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
 
-    // Drain connect-time Instrument events so the quiet-window check below
-    // cannot consume one in place of a missing QuotesResponse.
     while rx.try_recv().is_ok() {}
 
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+    let request = request_quotes(InstrumentId::from("ETH-PERP.DERIVE"));
+    let request_id = request.request_id;
+    client.request_quotes(request).unwrap();
+    assert_quote_failure(
+        &mut rx,
+        request_id,
+        "Failed to fetch Derive ticker for ETH-PERP.DERIVE: JSON-RPC error -32602",
+    )
+    .await;
+    client.disconnect().await.unwrap();
 
-    client
-        .request_quotes(request_quotes(instrument_id))
-        .unwrap();
-
-    {
-        let state = rest_state.clone();
-        wait_until_async(
-            move || {
-                let state = state.clone();
-                async move { !state.ticker_calls.lock().await.is_empty() }
-            },
-            Duration::from_secs(5),
-        )
-        .await;
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(DataEvent::Response(DataResponse::Quotes(_)))) => {
-                panic!("QuotesResponse must be dropped when get_ticker fails")
-            }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
+    assert_eq!(
+        rest_state.ticker_calls().await,
+        vec![json!({"instrument_name": "ETH-PERP"})]
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
-// Fixture `http_ticker_eth_perp_snapshot.json` has `timestamp = 1_700_000_000_000`
-// ms; offsets below are seconds-since-epoch and snapshot_secs is 1_700_000_000.
+#[rstest]
+#[tokio::test]
+async fn test_request_quotes_cancels_pending_and_refuses_new_work_after_stop() {
+    let rest_state = RestState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
+
+    while rx.try_recv().is_ok() {}
+
+    let mut ticker_response = rest_state.ticker_response.lock().await;
+    *ticker_response = load_json("perps/http_ticker_eth_snapshot.json");
+    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+    let request = request_quotes(instrument_id);
+    let request_id = request.request_id;
+    client.request_quotes(request).unwrap();
+    wait_until_async(
+        || async { !rest_state.ticker_calls.lock().await.is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.stop().unwrap();
+    let admission_error = client
+        .request_quotes(request_quotes(instrument_id))
+        .expect_err("must refuse quotes after shutdown begins");
+    client.disconnect().await.unwrap();
+    drop(ticker_response);
+
+    assert_eq!(
+        admission_error.to_string(),
+        "task group admission is closed"
+    );
+    assert_quote_failure(
+        &mut rx,
+        request_id,
+        "Derive quote request for ETH-PERP.DERIVE cancelled",
+    )
+    .await;
+    assert_eq!(
+        rest_state.ticker_calls().await,
+        vec![json!({"instrument_name": "ETH-PERP"})]
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 #[rstest]
 #[case::unbounded(None, None, 1)]
 #[case::straddle(Some(1_699_999_999), Some(1_700_000_001), 1)]
@@ -4983,24 +5048,32 @@ async fn test_request_quotes_window_filter(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
-    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
 
-    client
-        .request_quotes(request_quotes_window(
-            instrument_id,
-            start_secs.map(datetime_from_secs),
-            end_secs.map(datetime_from_secs),
-        ))
-        .unwrap();
+    while rx.try_recv().is_ok() {}
 
-    let response = recv_response(&mut rx).await;
+    let request = request_quotes_window(
+        instrument_id,
+        start_secs.map(datetime_from_secs),
+        end_secs.map(datetime_from_secs),
+    );
+    let request_id = request.request_id;
+    client.request_quotes(request).unwrap();
 
-    let DataResponse::Quotes(quotes) = response else {
-        panic!("expected quotes response");
+    let event = recv_quote_completion(&mut rx).await;
+    client.disconnect().await.unwrap();
+
+    let DataEvent::Response(DataResponse::Quotes(quotes)) = event else {
+        panic!("expected quotes response, received {event:?}");
     };
 
+    assert_eq!(quotes.correlation_id, request_id);
     assert_eq!(quotes.data.len(), expected_count);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]
