@@ -1545,10 +1545,13 @@ For Bybit testnet clients, you can set:
 We recommend using environment variables to manage your credentials.
 :::
 
-At startup, the execution client queues WebSocket authentication and private subscription requests,
-and reads the account state over signed REST. Startup can complete before Bybit acknowledges the
-WebSocket requests. Trade WebSocket order commands wait for authentication before sending. Check
-your key's permissions for the trading operations you intend to use.
+At startup, the execution client waits for private WebSocket authentication before requesting
+private topic subscriptions. On Mainnet and Testnet, startup also requires trade WebSocket
+authentication. Demo uses REST for orders. The client loads the initial account state over signed
+REST. Startup completes with the required WebSockets connected and authenticated, while private
+subscription acknowledgments can still be pending. The low-level `BybitWebSocketClient` waits
+for authentication before sending trade WebSocket order commands. Check your key's permissions
+for the trading operations you intend to use.
 
 ## Contributing
 
