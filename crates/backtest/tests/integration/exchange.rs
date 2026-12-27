@@ -75,7 +75,7 @@ use nautilus_model::{
         OrderStatus, OrderType, PositionAdjustmentType,
     },
     events::{
-        AccountState, FundingSettlement, OrderEventAny, OrderFilled, PositionEvent,
+        AccountState, FundingSettlement, OrderEventAny, OrderEventType, OrderFilled, PositionEvent,
         order::spec::OrderPendingUpdateSpec,
     },
     fees::MakerTakerFeeRates,
@@ -6418,6 +6418,145 @@ fn test_oto_quantity_preserves_wei_fee_dust(#[case] fee: &str, #[case] net_qty: 
         cache.borrow().position(&position_id).unwrap().quantity,
         Quantity::from(net_qty)
     );
+}
+
+// The first order fills on receipt, in part or in full, before the exchange receives the second. An
+// OCO fill cancels the second, and an OUO fill in part leaves it half of its size to fill
+#[rstest]
+#[case::oco_in_part(
+    ContingencyType::Oco,
+    ("0.500", OrderStatus::PartiallyFilled),
+    ("0.000", OrderStatus::Canceled),
+    &[OrderEventType::Canceled]
+)]
+#[case::oco_in_full(
+    ContingencyType::Oco,
+    ("1.000", OrderStatus::Filled),
+    ("0.000", OrderStatus::Canceled),
+    &[OrderEventType::Canceled]
+)]
+#[case::ouo_in_part(
+    ContingencyType::Ouo,
+    ("0.500", OrderStatus::Canceled),
+    ("0.500", OrderStatus::Filled),
+    &[OrderEventType::Updated, OrderEventType::Accepted, OrderEventType::Filled]
+)]
+fn test_order_is_received_as_first_fill_of_its_list_left_it(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] contingency: ContingencyType,
+    #[case] first_expected: (&str, OrderStatus),
+    #[case] second_expected: (&str, OrderStatus),
+    #[case] second_events: &[OrderEventType],
+    #[values(false, true)] cross_instrument: bool,
+) {
+    let (first_filled, first_status) = first_expected;
+    let (second_filled, second_status) = second_expected;
+    let exchange = get_exchange(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        BookType::L1_MBP,
+        None,
+    );
+    let cache = exchange.borrow().cache().clone();
+    let events = capture_order_events(cache.clone(), false);
+
+    let other = CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt.clone()
+    };
+    let instrument_id = crypto_perpetual_ethusdt.id();
+    let second_instrument_id = if cross_instrument {
+        other.id()
+    } else {
+        instrument_id
+    };
+
+    // The other instrument quotes more than the size of either order
+    for (instrument, size) in [(crypto_perpetual_ethusdt, first_filled), (other, "5.000")] {
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("999.00"),
+            Price::from("999.50"),
+            Quantity::from(size),
+            Quantity::from(size),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+        let mut exchange = exchange.borrow_mut();
+        exchange
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        exchange.process_quote_tick(&quote).unwrap();
+    }
+
+    let first_id = ClientOrderId::from("O-FIRST");
+    let second_id = ClientOrderId::from("O-SECOND");
+    let orders = [
+        (first_id, instrument_id, second_id),
+        (second_id, second_instrument_id, first_id),
+    ]
+    .map(|(client_order_id, instrument_id, linked_id)| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1000.00"))
+            .contingency_type(contingency)
+            .linked_order_ids(vec![linked_id])
+            .build()
+    });
+
+    for order in &orders {
+        let submitted = TestOrderEventStubs::submitted(order, AccountId::test_default());
+        let mut cache = cache.borrow_mut();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache.update_order(&submitted).unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("LINKED-LIST"),
+        instrument_id,
+        StrategyId::test_default(),
+        vec![first_id, second_id],
+        UnixNanos::from(1),
+    );
+    let command = SubmitOrderList::new(
+        TraderId::test_default(),
+        None,
+        StrategyId::test_default(),
+        list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
+        None,
+    );
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::SubmitOrderList(command));
+    exchange.borrow_mut().process(UnixNanos::from(1));
+
+    let events: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter(|event| event.client_order_id() == second_id)
+        .map(OrderEventAny::event_type)
+        .collect();
+    assert_eq!(events, second_events);
+    let cache = cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    let second = cache.order(&second_id).unwrap();
+    assert_eq!(first.filled_qty(), Quantity::from(first_filled));
+    assert_eq!(first.status(), first_status);
+    assert_eq!(second.filled_qty(), Quantity::from(second_filled));
+    assert_eq!(second.status(), second_status);
 }
 
 #[rstest]

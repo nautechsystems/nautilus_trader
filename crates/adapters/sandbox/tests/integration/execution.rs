@@ -9859,6 +9859,136 @@ fn test_inbound_latency_contingent_fill_respects_receipt(
     }
 }
 
+/// The venue receives both orders of a list in one turn, so the cache shows none of the events when
+/// the fill of the first cancels or resizes the second ahead of its receipt.
+#[rstest]
+#[case::oco_in_part(
+    ContingencyType::Oco,
+    [("0.500", OrderStatus::PartiallyFilled), ("0.000", OrderStatus::Canceled)],
+    &[OrderEventType::Canceled]
+)]
+#[case::oco_in_full(
+    ContingencyType::Oco,
+    [("1.000", OrderStatus::Filled), ("0.000", OrderStatus::Canceled)],
+    &[OrderEventType::Canceled]
+)]
+#[case::ouo_in_part(
+    ContingencyType::Ouo,
+    [("0.500", OrderStatus::Canceled), ("0.500", OrderStatus::Filled)],
+    &[OrderEventType::Updated, OrderEventType::Accepted, OrderEventType::Filled]
+)]
+fn test_inbound_latency_order_is_received_as_first_fill_of_its_list_left_it(
+    trader_id: TraderId,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    mut margin_account_state: AccountState,
+    #[case] contingency: ContingencyType,
+    #[case] expected: [(&str, OrderStatus); 2],
+    #[case] second_events: &[OrderEventType],
+    #[values(false, true)] cross_instrument: bool,
+) {
+    let [(first_filled, first_status), (second_filled, second_status)] = expected;
+    let mut other = crypto_perpetual_ethusdt.clone();
+    other.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let other = InstrumentAny::CryptoPerpetual(other);
+    let mut harness = setup_engine_harness(
+        trader_id,
+        &instrument,
+        Some(static_latency_model(1_000_000_000, 0, 0)),
+    );
+    margin_account_state.account_id =
+        AccountId::from(format!("{}-001", instrument.id().venue).as_str());
+    {
+        let mut cache = harness.cache.borrow_mut();
+        cache.add_instrument(other.clone()).unwrap();
+        cache
+            .add_account(AccountAny::Margin(MarginAccount::new(
+                margin_account_state,
+                true,
+            )))
+            .unwrap();
+    }
+
+    let ts = harness.test_clock.borrow().timestamp_ns();
+
+    // The other instrument quotes more than the size of either order
+    for (asset, size) in [(&instrument, first_filled), (&other, "5.000")] {
+        let quote = QuoteTick::new(
+            asset.id(),
+            Price::from("99.00"),
+            Price::from("99.50"),
+            Quantity::from(size),
+            Quantity::from(size),
+            ts,
+            ts,
+        );
+        msgbus::publish_quote(
+            format!("data.quotes.{}.{}", asset.id().venue, asset.id()).into(),
+            &quote,
+        );
+    }
+
+    let first_id = ClientOrderId::from("O-FIRST");
+    let second_id = ClientOrderId::from("O-SECOND");
+    let second_instrument = if cross_instrument {
+        &other
+    } else {
+        &instrument
+    };
+    let orders = [
+        (first_id, &instrument, second_id),
+        (second_id, second_instrument, first_id),
+    ]
+    .map(|(client_order_id, instrument, linked_id)| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from("1.000"))
+            .client_order_id(client_order_id)
+            .contingency_type(contingency)
+            .linked_order_ids(vec![linked_id])
+            .ts_init(ts)
+            .build()
+    });
+
+    for order in &orders {
+        cache_order(&harness, order);
+    }
+
+    msgbus::send_trading_command(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::SubmitOrderList(create_submit_order_list(
+            trader_id,
+            harness.client_id,
+            instrument.id(),
+            &orders,
+        )),
+    );
+    let _ = harness.settle();
+    assert_eq!(
+        cached_status(&harness.cache, &orders[1]),
+        OrderStatus::Submitted
+    );
+
+    advance_and_fire(&harness.test_clock, UnixNanos::from(*ts + 1_000_000_000));
+    let events: Vec<_> = harness
+        .settle()
+        .iter()
+        .filter(|event| event.client_order_id() == second_id)
+        .map(OrderEventAny::event_type)
+        .collect();
+
+    assert_eq!(events, second_events);
+    let cache = harness.cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    let second = cache.order(&second_id).unwrap();
+    assert_eq!(first.filled_qty(), Quantity::from(first_filled));
+    assert_eq!(first.status(), first_status);
+    assert_eq!(second.filled_qty(), Quantity::from(second_filled));
+    assert_eq!(second.status(), second_status);
+}
+
 #[rstest]
 #[case::modify(false)]
 #[case::expire(true)]

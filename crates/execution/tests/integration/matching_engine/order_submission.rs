@@ -965,6 +965,490 @@ fn test_cancel_of_rejected_oto_child_is_refused(
     );
 }
 
+// The exit without a size is in the book, but once the other exit has filled, nothing protects
+// what the entry would still buy
+#[rstest]
+fn test_exit_sized_to_zero_does_not_keep_entry_working(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_position(cache.clone(), instrument.clone());
+    let mut engine = get_order_matching_engine_l2(
+        instrument.clone(),
+        None,
+        Some(cache.clone()),
+        Some(AccountType::Margin),
+        Some(engine_config()),
+    );
+    let [entry_id, exit_id, zero_id] = ["ENTRY", "EXIT", "ZERO"].map(ClientOrderId::from);
+    let entry = linked_order(OrderType::Limit, instrument, OrderSide::Buy, entry_id)
+        .quantity(Quantity::from("10.000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id, zero_id])
+        .build();
+    let exit = linked_order(OrderType::Limit, instrument, OrderSide::Sell, exit_id)
+        .quantity(Quantity::from("4.000"))
+        .reduce_only(true)
+        .parent_order_id(entry_id)
+        .build();
+    let zero = linked_order(OrderType::Limit, instrument, OrderSide::Sell, zero_id)
+        .price(Price::from("1520.00"))
+        .quantity(Quantity::from("0.100"))
+        .quote_quantity(true)
+        .parent_order_id(entry_id)
+        .build();
+    submit_orders(&mut engine, account_id, vec![entry, exit, zero]);
+    add_then_remove_liquidity(
+        &mut engine,
+        instrument,
+        OrderSide::Sell,
+        "1490.00",
+        "4.000",
+        1,
+    );
+    assert!(engine.order_exists(entry_id));
+    assert!(engine.order_exists(exit_id));
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        add_then_remove_liquidity(engine, instrument, OrderSide::Buy, "1510.00", "4.000", 2);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_types_for(&events, exit_id),
+        vec![OrderEventType::Filled]
+    );
+    assert_eq!(
+        event_types_for(&events, entry_id),
+        vec![OrderEventType::Canceled]
+    );
+    assert!(!engine.order_exists(entry_id));
+    assert!(engine.order_exists(zero_id));
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.order(&entry_id).unwrap().filled_qty(),
+        Quantity::from("4.000")
+    );
+    assert_eq!(
+        cache.order(&zero_id).unwrap().quantity(),
+        Quantity::from("0.000")
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndedBy {
+    Cancel,
+    LinkedOcoFill,
+    LinkedOuoFill,
+    Expiry,
+    Rejection,
+    Fill,
+}
+
+impl EndedBy {
+    fn is_linked_fill(self) -> bool {
+        matches!(self, Self::LinkedOcoFill | Self::LinkedOuoFill)
+    }
+
+    fn event_type(self) -> OrderEventType {
+        match self {
+            Self::Cancel | Self::LinkedOcoFill | Self::LinkedOuoFill => OrderEventType::Canceled,
+            Self::Expiry => OrderEventType::Expired,
+            Self::Rejection => OrderEventType::Rejected,
+            Self::Fill => OrderEventType::Filled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ActsNext {
+    Receipt,
+    Restore,
+    Cancel,
+    CancelAll,
+    Modify,
+    Market,
+    ExpireTime,
+    LinkedFill,
+    LinkedCancel,
+    LinkedModify,
+}
+
+// What the cache shows of the orders while the engines act
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CacheShows {
+    EndApplied,
+    Submitted,
+    Initialized,
+}
+
+// An order ends once, whatever ends it, whatever reaches it next, whichever engine holds it and
+// whatever the cache shows. No book holds it afterwards, and each command gets one answer
+#[rstest]
+fn test_ended_order_is_not_acted_on_again(
+    instrument_eth_usdt: InstrumentAny,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(OrderType::Limit, OrderType::StopMarket)] order_type: OrderType,
+    #[values(
+        EndedBy::Cancel,
+        EndedBy::LinkedOcoFill,
+        EndedBy::LinkedOuoFill,
+        EndedBy::Expiry,
+        EndedBy::Rejection,
+        EndedBy::Fill
+    )]
+    end: EndedBy,
+    #[values(false, true)] on_another_instrument: bool,
+) {
+    let instrument = if on_another_instrument {
+        other_instrument(crypto_perpetual_ethusdt)
+    } else {
+        instrument_eth_usdt.clone()
+    };
+    let mut failures = Vec::new();
+
+    for shows in [
+        CacheShows::EndApplied,
+        CacheShows::Submitted,
+        CacheShows::Initialized,
+    ] {
+        // A fill does not reach a linked order which the cache does not show submitted yet
+        if end.is_linked_fill() && shows == CacheShows::Initialized {
+            continue;
+        }
+
+        for next in [
+            ActsNext::Receipt,
+            ActsNext::Restore,
+            ActsNext::Cancel,
+            ActsNext::CancelAll,
+            ActsNext::Modify,
+            ActsNext::Market,
+            ActsNext::ExpireTime,
+            ActsNext::LinkedFill,
+            ActsNext::LinkedCancel,
+            ActsNext::LinkedModify,
+        ] {
+            let mut venue = LinkedOrdersVenue::new(&instrument_eth_usdt, &instrument, shows);
+            let received = venue.end_order(order_type, end, next);
+
+            let mut expected = Vec::new();
+
+            if received && end != EndedBy::Rejection {
+                expected.push(OrderEventType::Accepted);
+            }
+
+            expected.push(end.event_type());
+
+            // The call which ends the order sends its end, and commands only clear the other book
+            let at_once = venue.events() == expected;
+
+            // Commands wait until every order of a list is received
+            if received {
+                venue.deliver_commands();
+            }
+
+            let left_book = !venue.holds_order();
+            venue.act(next);
+            let left_book = left_book && !venue.holds_order();
+            let events = venue.events();
+            let closed = venue.apply_events();
+
+            match next {
+                ActsNext::Cancel => expected.push(OrderEventType::CancelRejected),
+                ActsNext::Modify => expected.push(OrderEventType::ModifyRejected),
+                _ => {}
+            }
+
+            if events != expected || !at_once || !left_book || !closed {
+                failures.push(format!(
+                    "{shows:?}, {next:?}: {events:?}, at once: {at_once}, left book: {left_book}, \
+                     closed: {closed}"
+                ));
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// A venue with the order which ends and its linked order. One engine holds both, unless they are
+// on two instruments
+struct LinkedOrdersVenue {
+    linked_engine: CachingEngine,
+    other_engine: Option<CachingEngine>,
+    matching_orders: MatchingOrders,
+    cache: Rc<RefCell<Cache>>,
+    handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    unapplied: Rc<RefCell<Vec<OrderEventAny>>>,
+    instrument: InstrumentAny,
+    shows: CacheShows,
+    account_id: AccountId,
+    order_id: ClientOrderId,
+    linked_id: ClientOrderId,
+    arriving: Option<OrderAny>,
+}
+
+impl LinkedOrdersVenue {
+    fn new(
+        linked_instrument: &InstrumentAny,
+        instrument: &InstrumentAny,
+        shows: CacheShows,
+    ) -> Self {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let handler = order_event_handler_with_cache(cache.clone());
+        let matching_orders = MatchingOrders::default();
+        let unapplied = Rc::new(RefCell::new(Vec::new()));
+
+        // Distinct raw IDs keep the venue order IDs of two engines apart
+        let build_engine = |instrument: &InstrumentAny, raw_id: u32| {
+            let mut engine = CachingEngine {
+                engine: OrderMatchingEngine::new(
+                    instrument.clone(),
+                    raw_id,
+                    FillModelHandle::default(),
+                    FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+                    BookType::L1_MBP,
+                    OmsType::Netting,
+                    AccountType::Margin,
+                    Rc::new(RefCell::new(VirtualClock::new())),
+                    cache.clone(),
+                    OrderMatchingEngineConfig::default(),
+                ),
+                cache: cache.clone(),
+            };
+            engine.set_matching_orders(matching_orders.clone());
+
+            if shows != CacheShows::EndApplied {
+                let events = unapplied.clone();
+                engine.set_event_handler(Rc::new(move |event| events.borrow_mut().push(event)));
+            }
+
+            engine.process_quote_tick(&linked_order_quote(instrument, "1500.00", "1501.00"));
+            engine
+        };
+        let linked_engine = build_engine(linked_instrument, 1);
+        let other_engine =
+            (instrument.id() != linked_instrument.id()).then(|| build_engine(instrument, 2));
+
+        Self {
+            linked_engine,
+            other_engine,
+            matching_orders,
+            cache,
+            handler,
+            unapplied,
+            instrument: instrument.clone(),
+            shows,
+            // The account which `OrderTestBuilder` submits to
+            account_id: AccountId::from("ACCOUNT-001"),
+            order_id: ClientOrderId::from("ENDS"),
+            linked_id: ClientOrderId::from("LINKED"),
+            arriving: None,
+        }
+    }
+
+    fn engine(&mut self) -> &mut CachingEngine {
+        self.other_engine
+            .as_mut()
+            .unwrap_or(&mut self.linked_engine)
+    }
+
+    fn holds_order(&self) -> bool {
+        self.linked_engine.order_exists(self.order_id)
+            || self
+                .other_engine
+                .as_ref()
+                .is_some_and(|engine| engine.order_exists(self.order_id))
+    }
+
+    // Delivers the queued commands, as a venue does once its calls to the engines return
+    fn deliver_commands(&mut self) {
+        while let Some(command) = self.matching_orders.pop_command() {
+            let engine = if command.instrument_id() == self.linked_engine.instrument.id() {
+                &mut self.linked_engine
+            } else {
+                self.other_engine.as_mut().unwrap()
+            };
+            engine.process_oto_command(&command);
+        }
+    }
+
+    // Ends the order, a sell limit or a buy stop at 1510.00 linked to a buy limit below the market.
+    // Returns whether the venue received it before: an order which fills on receipt ends the next
+    // one of its list before that is received
+    fn end_order(&mut self, order_type: OrderType, end: EndedBy, next: ActsNext) -> bool {
+        let received = !(end.is_linked_fill() && next == ActsNext::Receipt);
+        let linked_instrument = self.linked_engine.instrument.clone();
+        let instrument = self.instrument.clone();
+        let account_id = self.account_id;
+        let submitted = self.shows != CacheShows::Initialized;
+
+        let contingency = if end == EndedBy::LinkedOuoFill {
+            ContingencyType::Ouo
+        } else {
+            ContingencyType::Oco
+        };
+
+        let side = if order_type == OrderType::Limit {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let mut order = linked_order(order_type, &instrument, side, self.order_id);
+        order
+            .contingency_type(contingency)
+            .linked_order_ids(vec![self.linked_id])
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(UnixNanos::from(1_000))
+            .submit(submitted);
+
+        if end == EndedBy::Rejection {
+            // The limit would take liquidity, and the stop is in the market
+            order.price(Price::from("1500.00")).post_only(true);
+        } else {
+            order.trigger_price(Price::from("1510.00"));
+        }
+
+        let mut linked = linked_order(
+            OrderType::Limit,
+            &linked_instrument,
+            OrderSide::Buy,
+            self.linked_id,
+        );
+        linked
+            .contingency_type(contingency)
+            .linked_order_ids(vec![self.order_id])
+            .submit(submitted);
+
+        if end == EndedBy::LinkedOcoFill {
+            // More than the quoted size, so the linked order keeps working after its fill
+            linked.quantity(Quantity::from("15.000"));
+        }
+
+        if !received {
+            linked.price(Price::from("1501.00"));
+        }
+
+        let mut order = order.build();
+        let mut linked = linked.build();
+        cache_order(&self.cache, &order);
+        self.linked_engine.process_order(&mut linked, account_id);
+
+        if !received {
+            // The venue reads a list whole, before the engines receive its first order
+            self.arriving = Some(order);
+            return false;
+        }
+
+        self.engine().process_order(&mut order, account_id);
+
+        match end {
+            EndedBy::Cancel => {
+                let cancel = cancel_bracket_order(&instrument, self.order_id.as_str());
+                self.engine().process_cancel(&cancel, account_id);
+            }
+            EndedBy::LinkedOcoFill | EndedBy::LinkedOuoFill => {
+                let quote = linked_order_quote(&linked_instrument, "1489.00", "1490.00");
+                self.linked_engine.process_quote_tick(&quote);
+            }
+            EndedBy::Expiry => self
+                .engine()
+                .iterate(UnixNanos::from(1_001), AggressorSide::NoAggressor),
+            EndedBy::Rejection => {}
+            EndedBy::Fill => {
+                let quote = linked_order_quote(&instrument, "1510.00", "1511.00");
+                self.engine().process_quote_tick(&quote);
+            }
+        }
+
+        true
+    }
+
+    fn act(&mut self, next: ActsNext) {
+        let linked_instrument = self.linked_engine.instrument.clone();
+        let instrument = self.instrument.clone();
+        let account_id = self.account_id;
+        let order_id = self.order_id;
+        let cached = self.cache.borrow().order_owned(&order_id).unwrap();
+
+        match next {
+            ActsNext::Receipt => {
+                // A second submit of a received order reads it from the cache
+                let mut arriving = self.arriving.take().unwrap_or(cached);
+                self.engine().process_order(&mut arriving, account_id);
+            }
+            ActsNext::Restore => self.engine().restore_open_order(&cached, account_id),
+            ActsNext::Cancel => {
+                let cancel = cancel_bracket_order(&instrument, order_id.as_str());
+                self.engine().process_cancel(&cancel, account_id);
+            }
+            ActsNext::CancelAll => {
+                let cancel_all = cancel_all_orders(&instrument);
+                self.engine().process_cancel_all(&cancel_all, account_id);
+            }
+            ActsNext::Modify => {
+                let modify = modify_order(&instrument, order_id, Some("2.000"), None);
+                self.engine().process_modify(&modify, account_id);
+            }
+            ActsNext::Market => {
+                let quote = linked_order_quote(&instrument, "1510.00", "1511.00");
+                self.engine().process_quote_tick(&quote);
+            }
+            ActsNext::ExpireTime => self
+                .engine()
+                .iterate(UnixNanos::from(1_001), AggressorSide::NoAggressor),
+            ActsNext::LinkedFill => {
+                let quote = linked_order_quote(&linked_instrument, "1489.00", "1490.00");
+                self.linked_engine.process_quote_tick(&quote);
+            }
+            ActsNext::LinkedCancel => {
+                let cancel = cancel_bracket_order(&linked_instrument, self.linked_id.as_str());
+                self.linked_engine.process_cancel(&cancel, account_id);
+            }
+            ActsNext::LinkedModify => {
+                let modify =
+                    modify_order(&linked_instrument, self.linked_id, None, Some("1489.00"));
+                self.linked_engine.process_modify(&modify, account_id);
+            }
+        }
+
+        self.deliver_commands();
+    }
+
+    // The events of the order, whether or not the cache shows them
+    fn events(&self) -> Vec<OrderEventType> {
+        let mut events = get_order_event_handler_messages(&self.handler);
+        events.extend(self.unapplied.borrow().iter().cloned());
+        event_types_for(&events, self.order_id)
+    }
+
+    // Applies to the cache what it does not show yet, and returns whether it shows the order closed
+    fn apply_events(&self) -> bool {
+        if self.shows == CacheShows::Initialized {
+            for id in [self.linked_id, self.order_id] {
+                let order = self.cache.borrow().order_owned(&id).unwrap();
+                let submitted = TestOrderEventStubs::submitted(&order, self.account_id);
+                self.cache.borrow_mut().update_order(&submitted).unwrap();
+            }
+        }
+
+        for event in self.unapplied.borrow_mut().drain(..) {
+            msgbus::send_order_event(MessagingSwitchboard::exec_engine_process(), event);
+        }
+
+        self.cache
+            .borrow()
+            .order(&self.order_id)
+            .unwrap()
+            .is_closed()
+    }
+}
+
 fn cancel_all_orders(instrument: &InstrumentAny) -> CancelAllOrders {
     CancelAllOrders::new(
         TraderId::test_default(),

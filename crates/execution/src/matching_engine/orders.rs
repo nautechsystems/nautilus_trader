@@ -68,7 +68,8 @@ pub enum OtoCommand {
         parent_order_id: ClientOrderId,
         quantity: Quantity,
     },
-    /// Cancels a child ahead of all queued commands.
+    /// Cancels a child ahead of all queued commands, or takes an order which the engine of another
+    /// instrument has ended out of the book.
     ///
     /// `cancel_contingencies` controls cancellation of linked orders. The cascade skips the linked
     /// order IDs in `excluded`.

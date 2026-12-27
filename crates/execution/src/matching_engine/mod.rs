@@ -320,7 +320,8 @@ impl OrderMatchingEngine {
     /// Attaches pending order state shared with this venue's other instrument engines.
     ///
     /// Call this before processing orders.
-    /// Cross-instrument OTO orders require the shared record and protocol in [`MatchingOrders`].
+    /// Linked orders on several instruments require the shared record and protocol in
+    /// [`MatchingOrders`].
     pub fn set_matching_orders(&mut self, orders: MatchingOrders) {
         self.orders = orders;
     }
@@ -2524,7 +2525,9 @@ impl OrderMatchingEngine {
     ///
     /// Validates the order against instrument precision, expiration, and contingency
     /// rules before accepting or rejecting it. The order must already be in the cache;
-    /// an order that is not is logged as an error and ignored.
+    /// an order that is not is logged as an error and ignored. An order which has ended,
+    /// such as one canceled by the fill of a linked order, is ignored. Any other is received
+    /// as cached, with the updates and fills of this venue which the cache does not show yet.
     ///
     /// # Panics
     ///
@@ -2597,6 +2600,9 @@ impl OrderMatchingEngine {
                 };
 
                 if self.order_has_ended(&order) {
+                    // The engine of another instrument can end an order which rests in this book
+                    self.delete_core_order(*client_order_id);
+                    self.remove_queue_position(*client_order_id);
                     return;
                 }
 
@@ -2652,6 +2658,17 @@ impl OrderMatchingEngine {
             &[order.client_order_id()],
         );
 
+        // The fill of an earlier order in its list can end or resize this one before it is received
+        let Some(snapshot) = self.order_snapshot(order.client_order_id()) else {
+            return;
+        };
+
+        if self.order_has_ended(&snapshot) {
+            return;
+        }
+
+        *order = snapshot;
+
         if self.config.support_contingent_orders
             && order.parent_order_id().is_some()
             && !self.prepare_oto_submission(order, account_id)
@@ -2669,16 +2686,6 @@ impl OrderMatchingEngine {
 
     fn prepare_oto_submission(&mut self, order: &mut OrderAny, account_id: AccountId) -> bool {
         let id = order.client_order_id();
-
-        let Some(snapshot) = self.order_snapshot(id) else {
-            return false;
-        };
-
-        if self.order_has_ended(&snapshot) {
-            return false;
-        }
-
-        *order = snapshot;
         self.account_ids.insert(order.trader_id(), account_id);
         self.orders.pending_oto_order_ids.borrow_mut().insert(id);
 
@@ -6026,6 +6033,7 @@ impl OrderMatchingEngine {
                     let was_released = child.filled_qty().non_zero()
                         || (child.is_open() && !Self::is_awaiting_release(&child));
 
+                    // An exit sized to zero is still working, but it protects nothing
                     self.order_has_ended(&child)
                         || child.leaves_qty().is_zero()
                         || (child.instrument_id() == self.instrument.id()
@@ -7072,17 +7080,7 @@ impl OrderMatchingEngine {
         let cancel_contingencies = cancel_contingencies.unwrap_or(true);
 
         if order.instrument_id() != self.instrument.id() && order.parent_order_id().is_some() {
-            let mut commands = self.orders.commands.borrow_mut();
-            if !commands.iter().any(|command| matches!(command,
-                OtoCommand::Cancel { client_order_id, .. } if *client_order_id == order.client_order_id()))
-            {
-                // A sibling fill can cancel a queued release before that release is delivered
-                commands.push_front(OtoCommand::Cancel {
-                    instrument_id: order.instrument_id(), client_order_id: order.client_order_id(),
-                    cancel_contingencies, excluded: excluded.to_vec(),
-                });
-            }
-
+            self.queue_cancel(order, cancel_contingencies, excluded);
             return;
         }
 
@@ -7115,6 +7113,26 @@ impl OrderMatchingEngine {
         // OTO children are sized from this order's fills, and OTO siblings count them, so keep
         // them until the cache shows the order closed
         self.purge_cached_filled_qty_if_closed(order.client_order_id());
+    }
+
+    fn queue_cancel(
+        &self,
+        order: &OrderAny,
+        cancel_contingencies: bool,
+        excluded: &[ClientOrderId],
+    ) {
+        let mut commands = self.orders.commands.borrow_mut();
+        if !commands.iter().any(|command| matches!(command,
+            OtoCommand::Cancel { client_order_id, .. } if *client_order_id == order.client_order_id()))
+        {
+            // A sibling fill can cancel a queued release before that release is delivered
+            commands.push_front(OtoCommand::Cancel {
+                instrument_id: order.instrument_id(),
+                client_order_id: order.client_order_id(),
+                cancel_contingencies,
+                excluded: excluded.to_vec(),
+            });
+        }
     }
 
     fn update_order(
@@ -8296,10 +8314,16 @@ impl OrderMatchingEngine {
     }
 
     // Takes the order out of the book first, so that no later match, expiry or command finds it
-    // there while the cache still shows it open
+    // there while the cache still shows it open. The book of another instrument's engine loses it
+    // when the venue delivers the queued command
     fn dispatch_terminal_event(&mut self, order: &OrderAny, event: OrderEventAny) {
         self.delete_core_order(order.client_order_id());
         self.remove_queue_position(order.client_order_id());
+
+        if order.instrument_id() != self.instrument.id() {
+            self.queue_cancel(order, false, &[]);
+        }
+
         self.orders
             .pending_oto_order_ids
             .borrow_mut()
