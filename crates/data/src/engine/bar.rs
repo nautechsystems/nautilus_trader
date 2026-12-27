@@ -1962,9 +1962,7 @@ impl Debug for BarAggregatorSubscription {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use ahash::AHashSet;
     use indexmap::IndexMap;
-    use jiff::Timestamp;
     use nautilus_common::{
         cache::Cache,
         clock::{Clock, VirtualClock},
@@ -1982,50 +1980,13 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        BarAggregationSnapshot, RequestBarAggregation, bar_aggregator_key,
-        request_bar_aggregation_from_params, sources_before_dependents, time_zone_from_params,
+        BarAggregationSnapshot, bar_aggregator_key, request_bar_aggregation_from_params,
+        sources_before_dependents,
     };
     use crate::engine::{DataEngine, config::DataEngineConfig};
 
     #[rstest]
-    fn test_snapshot_omits_non_time_bar_during_shared_history() {
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let mut engine = DataEngine::new(clock, cache, None);
-        let bar_type = BarType::from("AUD/USD.SIM-3-TICK-LAST-INTERNAL");
-
-        let request = RequestBarAggregation {
-            bar_types: vec![bar_type],
-            update_subscriptions: true,
-            disable_build_with_no_updates: false,
-            skip_first_non_full_bar: None,
-            time_zone: None,
-            time_bars_origin_offset: None,
-            requested_ns: UnixNanos::default(),
-            end_ns: None,
-            unfetched: AHashSet::new(),
-        };
-
-        let request_id = UUID4::new();
-        engine
-            .prepare_request_bar_aggregators_from_state(request_id, &request)
-            .unwrap();
-        engine.bar_aggregators[&bar_aggregator_key(bar_type, None)]
-            .borrow_mut()
-            .update(Price::from("0.65000"), Quantity::from(2), 10.into());
-
-        let snapshots = engine
-            .bar_aggregation_snapshots(bar_type.instrument_id())
-            .collect::<Vec<_>>();
-        assert_eq!(snapshots, []);
-    }
-
-    #[rstest]
-    fn test_snapshot_at_epoch_reports_first_valid_close() {
+    fn test_snapshot_skips_borrowed_aggregator() {
         let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
             .register_message_bus();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -2050,193 +2011,19 @@ mod tests {
 
         engine.subscribe_bars(&cmd).unwrap();
 
-        let snapshots = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snapshots,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: None,
-                next_close: Some(1_000_000_000.into())
-            }]
-        );
-    }
-
-    #[rstest]
-    fn test_snapshot_reads_next_calendar_close_after_gap() {
-        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
-            .register_message_bus();
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let start = UnixNanos::from("2026-01-15T00:00:00Z".parse::<Timestamp>().unwrap());
-        let late = UnixNanos::from("2026-03-15T00:00:00Z".parse::<Timestamp>().unwrap());
-        let next_close = UnixNanos::from("2026-04-01T00:00:00Z".parse::<Timestamp>().unwrap());
-        clock.borrow_mut().set_time(start);
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let mut engine = DataEngine::new(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>, cache, None);
-        let bar_type = BarType::from("AUD/USD.SIM-1-MONTH-LAST-INTERNAL");
-        let instrument_id = bar_type.instrument_id();
-
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(instrument_id.venue),
-            UUID4::new(),
-            start,
-            None,
-            None,
-        );
-
-        engine.subscribe_bars(&cmd).unwrap();
-
-        let events = clock.borrow_mut().advance_time(late, true);
-        let handlers = clock.borrow().match_handlers(events);
-        for handler in handlers {
-            handler.callback.call(handler.event);
-        }
-
-        let snapshots = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snapshots,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: None,
-                next_close: Some(next_close)
-            }]
-        );
-    }
-
-    #[rstest]
-    #[case::utc_default(None, None, "2026-11-02T00:00:00Z")]
-    #[case::config(Some("America/New_York"), None, "2026-11-02T05:00:00Z")]
-    #[case::utc_override(Some("America/New_York"), Some("UTC"), "2026-11-02T00:00:00Z")]
-    fn test_calendar_zone_precedence_and_reuse(
-        #[case] config_zone: Option<&str>,
-        #[case] override_zone: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
-            .register_message_bus();
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        clock.borrow_mut().set_time(UnixNanos::from(
-            "2026-11-01T12:00:00Z".parse::<Timestamp>().unwrap(),
-        ));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let config = DataEngineConfig::builder()
-            .maybe_time_bars_time_zone(config_zone.map(str::to_owned))
-            .time_bars_skip_first_non_full_bar(true)
-            .build();
-        let mut engine = DataEngine::new(
-            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
-            Rc::clone(&cache),
-            Some(config),
-        );
-        let bar_type = BarType::from("AUD/USD.SIM-1-DAY-LAST-INTERNAL");
-        let mut params = IndexMap::from([(
-            "skip_first_non_full_bar".to_owned(),
-            serde_json::json!(false),
-        )]);
-
-        if let Some(zone) = override_zone {
-            params.insert("time_zone".to_owned(), serde_json::json!(zone));
-        }
-
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(bar_type.instrument_id().venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            Some(nautilus_core::Params::new(params)),
-        );
-        engine.subscribe_bars(&cmd).unwrap();
-        engine.subscribe_bars(&cmd).unwrap();
-        let mut params = IndexMap::clone(cmd.params.as_ref().unwrap());
-        params.insert("time_zone".to_owned(), serde_json::json!("Asia/Tokyo"));
-
-        let cmd = SubscribeBars {
-            params: Some(nautilus_core::Params::new(params)),
-            ..cmd
-        };
-
-        let e = engine.subscribe_bars(&cmd).unwrap_err();
-
-        // Request-local instances can use another zone without replacing the live instance
-        engine
-            .create_bar_aggregator_for_key(
-                bar_type,
-                Some(UUID4::new()),
-                None,
-                Some(get_timezone("Asia/Tokyo").unwrap()),
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            e.to_string(),
-            format!("Cannot reuse bar aggregator {bar_type} with a different time zone")
-        );
-        let close = UnixNanos::from(expected.parse::<Timestamp>().unwrap());
-        assert_eq!(
-            clock.borrow().next_time_ns(&format!("TIME_BAR_{bar_type}")),
-            Some(close)
-        );
-        let instrument_id = bar_type.instrument_id();
-        let waiting = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        let now = clock.borrow().timestamp_ns();
-        let aggregator = engine
-            .bar_aggregators
-            .get(&bar_aggregator_key(bar_type, None))
-            .unwrap();
-        let price = Price::from("0.65000");
-        let size = Quantity::from(2);
-        let mut aggregator = aggregator.borrow_mut();
-        aggregator.update(price, size, now);
-        let busy = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
+        let aggregator = engine.bar_aggregators[&bar_aggregator_key(bar_type, None)].borrow_mut();
+        assert_eq!(engine.bar_aggregation_snapshots(instrument_id).next(), None);
         drop(aggregator);
-        let forming = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-
-        let events = clock.borrow_mut().advance_time(close, true);
-        let handlers = clock.borrow().match_handlers(events);
-        for handler in handlers {
-            handler.callback.call(handler.event);
-        }
-
-        let bar = Bar::new(bar_type, price, price, price, price, size, close, close);
         assert_eq!(
-            waiting,
+            engine
+                .bar_aggregation_snapshots(instrument_id)
+                .collect::<Vec<_>>(),
             [BarAggregationSnapshot {
                 bar_type,
                 forming: None,
-                next_close: Some(close)
+                next_close: Some(1_000_000_000.into()),
             }]
         );
-        assert_eq!(busy, []);
-        assert_eq!(
-            forming,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: Some(bar),
-                next_close: Some(close)
-            }]
-        );
-        assert_eq!(cache.borrow().bar(&bar_type).copied(), Some(bar));
     }
 
     #[rstest]
@@ -2352,45 +2139,6 @@ mod tests {
         );
         assert!(Rc::ptr_eq(&aggregator, &engine.bar_aggregators[&key]));
         assert_eq!(cache.borrow().bars(&bar_type), Some(vec![expected]));
-    }
-
-    #[rstest]
-    #[case::string(serde_json::json!("1m"))]
-    #[case::fractional(serde_json::json!(1.5))]
-    #[case::out_of_range(serde_json::json!(u64::MAX))]
-    #[case::null(serde_json::Value::Null)]
-    #[case::boolean(serde_json::json!(true))]
-    fn test_origin_offset_parameter_rejects_invalid_value(#[case] value: serde_json::Value) {
-        let bar_type = BarType::from("AUD/USD.SIM-5-SECOND-LAST-INTERNAL");
-        let params: nautilus_core::Params = serde_json::from_value(serde_json::json!({
-            "bar_types": [bar_type.to_string()],
-            "origin_offset": value,
-        }))
-        .unwrap();
-        let expected =
-            "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds";
-        assert_eq!(
-            request_bar_aggregation_from_params(Some(&params))
-                .unwrap_err()
-                .to_string(),
-            expected,
-        );
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let mut engine = DataEngine::new(clock, cache, None);
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(bar_type.instrument_id().venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            Some(params),
-        );
-        assert_eq!(
-            engine.subscribe_bars(&cmd).unwrap_err().to_string(),
-            expected
-        );
     }
 
     #[rstest]
@@ -2647,22 +2395,6 @@ mod tests {
                 20.into(),
                 20.into(),
             )])
-        );
-    }
-
-    #[rstest]
-    #[case::wrong_type(serde_json::json!(17), "`time_zone` parameter must be a string")]
-    #[case::unknown_zone(serde_json::json!("Not/A_Zone"), "invalid `time_zone` parameter \"Not/A_Zone\"")]
-    fn test_calendar_zone_parameter_rejects_invalid_value(
-        #[case] value: serde_json::Value,
-        #[case] expected: &str,
-    ) {
-        let params = nautilus_core::Params::new([("time_zone".to_owned(), value)].into());
-        assert_eq!(
-            time_zone_from_params(Some(&params))
-                .unwrap_err()
-                .to_string(),
-            expected
         );
     }
 

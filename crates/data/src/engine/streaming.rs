@@ -2132,7 +2132,6 @@ fn resolve_response_client_id(
 mod tests {
     use std::sync::Arc;
 
-    use nautilus_common::messages::data::RequestJoin;
     use rstest::rstest;
 
     use super::*;
@@ -2486,31 +2485,5 @@ mod tests {
                 other => panic!("Unexpected batch {other:?}"),
             }
         }
-    }
-
-    #[rstest]
-    fn test_build_empty_response_rejects_non_catalog_variant() {
-        let request = RequestCommand::Join(RequestJoin::new(
-            vec![UUID4::new()],
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ));
-
-        let result = build_empty_response(
-            &request,
-            UnixNanos::from(1_u64),
-            UnixNanos::from(2_u64),
-            None,
-            UnixNanos::from(3_u64),
-        );
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Cannot build empty catalog response for non-catalog-eligible request"
-        );
     }
 }

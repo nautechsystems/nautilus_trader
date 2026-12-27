@@ -944,9 +944,12 @@ fn test_continuous_future_request_preserves_bar_type_chain(
 }
 
 #[rstest]
+#[case::request_type(false)]
+#[case::bar_types_override(true)]
 fn test_continuous_future_request_uses_quote_tick_source(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[case] override_request_type: bool,
 ) {
     let _ = stub_msgbus;
     let clock = data_engine_clock_at(20);
@@ -970,7 +973,7 @@ fn test_continuous_future_request_uses_quote_tick_source(
 
     let target_bar_type = BarType::from("ES.GLBX-2-TICK-BID-INTERNAL");
     let parent_id = UUID4::new();
-    let params = params_from_json(json!({
+    let mut params = json!({
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
         "continuous_future_transitions": [
             {
@@ -981,13 +984,22 @@ fn test_continuous_future_request_uses_quote_tick_source(
                 "post_price": "110.00"
             }
         ]
-    }));
+    });
+
+    let request_bar_type = if override_request_type {
+        params["bar_types"] = json!([target_bar_type.to_string()]);
+        BarType::from("ES.GLBX-2-TICK-LAST-INTERNAL")
+    } else {
+        target_bar_type
+    };
+
+    let params = params_from_json(params);
     let (response_handler, response_saver) =
         get_response_saving_handler::<BarsResponse>(Some(Ustr::from("continuous-quote-bars")));
     msgbus::register_response_handler(&parent_id, response_handler);
 
     let request = RequestBars::new(
-        target_bar_type,
+        request_bar_type,
         Some(UnixNanos::from(0).to_datetime_utc()),
         Some(UnixNanos::from(20).to_datetime_utc()),
         None,
@@ -1523,6 +1535,190 @@ fn test_continuous_future_params_require_request_bars(
 
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("RequestBars"));
+}
+
+#[rstest]
+#[case(
+    json!({"pre_instrument_id": "ESH24"}),
+    json!({}),
+    "Invalid continuous future transition instrument id"
+)]
+#[case(
+    json!({"transition_time_ns": null}),
+    json!({}),
+    "Invalid continuous future transition_time_ns"
+)]
+#[case(
+    json!({"pre_price": "not-a-price"}),
+    json!({}),
+    "Invalid continuous future transition price"
+)]
+#[case(
+    json!({"post_price": "0"}),
+    json!({"continuous_future_adjustment_mode": "FORWARD_RATIO"}),
+    "Continuous future ratio adjustment requires positive prices"
+)]
+#[case(
+    json!({"pre_price": "0"}),
+    json!({"continuous_future_adjustment_mode": "BACKWARD_RATIO"}),
+    "Continuous future ratio adjustment requires positive prices"
+)]
+#[case(
+    json!({}),
+    json!({"last_post_instrument_id": "ESZ24.GLBX"}),
+    "Continuous future last_post_instrument_id ESZ24.GLBX was not found in transitions"
+)]
+#[case(
+    json!({}),
+    json!({"first_pre_instrument_id": "ESZ24.GLBX"}),
+    "Continuous future first_pre_instrument_id ESZ24.GLBX was not found in transitions"
+)]
+fn test_continuous_future_request_rejects_invalid_transition_metadata(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] transition_overrides: Value,
+    #[case] params_overrides: Value,
+    #[case] expected: &str,
+) {
+    let mut transition = json!({
+        "transition_time_ns": 10,
+        "pre_instrument_id": "ESH24.GLBX",
+        "post_instrument_id": "ESM24.GLBX",
+        "pre_price": "100.00",
+        "post_price": "110.00"
+    });
+    let transition_row = transition.as_object_mut().unwrap();
+    for (key, value) in transition_overrides.as_object().unwrap() {
+        transition_row.insert(key.clone(), value.clone());
+    }
+
+    let mut params_value = json!({
+        "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
+        "continuous_future_transitions": [transition]
+    });
+    let params_row = params_value.as_object_mut().unwrap();
+    for (key, value) in params_overrides.as_object().unwrap() {
+        params_row.insert(key.clone(), value.clone());
+    }
+
+    let params = params_from_json(params_value);
+    let request = continuous_future_validation_request(params);
+
+    let error = data_engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap_err();
+
+    assert!(error.to_string().starts_with(expected), "{error}");
+}
+
+#[rstest]
+#[case::raw_mark(
+    &["ES.GLBX-5-MINUTE-MARK-INTERNAL"],
+    "Cannot request ES.GLBX-5-MINUTE-MARK-INTERNAL: historical MARK and INDEX aggregation requires source bars"
+)]
+#[case::raw_index(
+    &["ES.GLBX-5-MINUTE-INDEX-INTERNAL"],
+    "Cannot request ES.GLBX-5-MINUTE-INDEX-INTERNAL: historical MARK and INDEX aggregation requires source bars"
+)]
+#[case::disconnected_price(
+    &["ES.GLBX-5-MINUTE-LAST-INTERNAL", "ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL"],
+    "Cannot aggregate ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL from ES.GLBX-5-MINUTE-LAST-INTERNAL: the specified source bar chain is disconnected"
+)]
+#[case::disconnected_interval(
+    &["ES.GLBX-2-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL"],
+    "Cannot aggregate ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL from ES.GLBX-2-MINUTE-INDEX-INTERNAL: the specified source bar chain is disconnected"
+)]
+#[case::cycle(
+    &["ES.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-10-MINUTE-LAST-INTERNAL@15-MINUTE-INTERNAL", "ES.GLBX-15-MINUTE-LAST-INTERNAL@10-MINUTE-INTERNAL"],
+    "Cannot request ES.GLBX-10-MINUTE-LAST-INTERNAL@15-MINUTE-INTERNAL: its source bar types form a circle"
+)]
+#[case::duplicate_source(
+    &["ES.GLBX-5-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-5-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL"],
+    "Cannot aggregate ES.GLBX-5-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL: ES.GLBX-5-MINUTE-INDEX-INTERNAL already has a source"
+)]
+fn test_continuous_future_request_rejects_invalid_bar_chains(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] bar_types: &[&str],
+    #[case] expected: &str,
+) {
+    let pre_id = InstrumentId::from("ESH24.GLBX");
+    let post_id = InstrumentId::from("ESM24.GLBX");
+    let mut params = IndexMap::clone(&continuous_future_transitions_params(10, pre_id, post_id));
+    params.insert("bar_types".to_owned(), json!(bar_types));
+    let request = continuous_future_validation_request(Params::new(params));
+
+    let error = data_engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), expected);
+}
+
+#[rstest]
+#[case::empty(None, None, "Continuous future transitions must not be empty")]
+#[case::unsorted(
+    Some(9),
+    Some("ESM24.GLBX"),
+    "Continuous future transition times must be strictly increasing"
+)]
+#[case::discontinuous(
+    Some(20),
+    Some("ESZ24.GLBX"),
+    "Continuous future chain discontinuity for ES.GLBX-1-TICK-LAST-INTERNAL: previous post ESM24.GLBX != current pre ESZ24.GLBX"
+)]
+fn test_continuous_future_request_rejects_invalid_transition_chains(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] second_time: Option<u64>,
+    #[case] second_pre: Option<&str>,
+    #[case] expected: &str,
+) {
+    let first = json!({
+        "transition_time_ns": 10,
+        "pre_instrument_id": "ESH24.GLBX",
+        "post_instrument_id": "ESM24.GLBX",
+        "pre_price": "100.00",
+        "post_price": "110.00"
+    });
+
+    let transitions = second_time.map_or_else(Vec::new, |time| {
+        vec![
+            first,
+            json!({
+                "transition_time_ns": time,
+                "pre_instrument_id": second_pre.unwrap(),
+                "post_instrument_id": "ESU24.GLBX",
+                "pre_price": "120.00",
+                "post_price": "150.00"
+            }),
+        ]
+    });
+
+    let params = params_from_json(json!({"continuous_future_transitions": transitions}));
+    let request = continuous_future_validation_request(params);
+
+    let error = data_engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap_err();
+
+    assert!(error.to_string().starts_with(expected), "{error}");
+}
+
+fn continuous_future_validation_request(params: Params) -> RequestCommand {
+    RequestCommand::Bars(RequestBars::new(
+        BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL"),
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    ))
 }
 
 #[rstest]
