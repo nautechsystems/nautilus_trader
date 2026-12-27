@@ -19655,8 +19655,8 @@ async fn test_spot_ws_reconnect_replaces_a_pending_token_request(#[case] request
     assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 2);
 }
 
-/// A connection lost during the first token request after a reconnect takes that replay's subscribe
-/// with it, so its replacement receives only its own.
+/// A connection lost during the first token request after a reconnect leaves the subscribe to the
+/// replay on its replacement, so Kraken gets it once.
 #[rstest]
 #[tokio::test]
 async fn test_spot_ws_reconnect_replaces_the_first_token_request() {
