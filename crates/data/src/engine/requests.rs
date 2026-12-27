@@ -18,9 +18,9 @@ use std::{cmp, str::FromStr};
 use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
-use jiff::{SignedDuration, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nautilus_common::messages::data::{
-    DataResponse, PARAMS_CONTINUOUS_FUTURE_TRANSITIONS, RequestBars, RequestCommand, SubscribeBars,
+    PARAMS_CONTINUOUS_FUTURE_TRANSITIONS, RequestBars, RequestCommand, SubscribeBars,
 };
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
@@ -155,27 +155,25 @@ impl ContinuousFutureRequest {
             transition_start_index,
             cmp::min(segment_index, transition_stop_index),
         );
-        let range: Box<dyn Iterator<Item = usize>> = if is_backward {
-            Box::new(clamped_segment_index..transition_stop_index)
+
+        let range = if is_backward {
+            clamped_segment_index..transition_stop_index
         } else {
-            Box::new(transition_start_index..clamped_segment_index)
+            transition_start_index..clamped_segment_index
         };
 
         for index in range {
             let row = &self.transitions[index];
+            let (from, to) = if is_backward {
+                (row.pre_price, row.post_price)
+            } else {
+                (row.post_price, row.pre_price)
+            };
 
             if is_ratio {
-                cumulative *= if is_backward {
-                    row.post_price / row.pre_price
-                } else {
-                    row.pre_price / row.post_price
-                };
+                cumulative *= to / from;
             } else {
-                cumulative += if is_backward {
-                    row.post_price - row.pre_price
-                } else {
-                    row.pre_price - row.post_price
-                };
+                cumulative += to - from;
             }
         }
 
@@ -239,6 +237,23 @@ pub(super) struct ContinuousFutureSegment {
     pub(super) end_ns: u64,
 }
 
+pub(super) fn request_dates(req: &RequestCommand) -> (Option<Timestamp>, Option<Timestamp>) {
+    match req {
+        RequestCommand::Data(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Instrument(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Instruments(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookDeltas(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookDepth(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Quotes(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Trades(cmd) => (cmd.start, cmd.end),
+        RequestCommand::FundingRates(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Bars(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookSnapshot(_)
+        | RequestCommand::OptionChainReferencePrice(_)
+        | RequestCommand::Join(_) => (None, None),
+    }
+}
+
 pub(super) fn request_params(req: &RequestCommand) -> Option<&Params> {
     match req {
         RequestCommand::Data(cmd) => cmd.params.as_ref(),
@@ -253,22 +268,6 @@ pub(super) fn request_params(req: &RequestCommand) -> Option<&Params> {
         RequestCommand::OptionChainReferencePrice(cmd) => cmd.params.as_ref(),
         RequestCommand::Bars(cmd) => cmd.params.as_ref(),
         RequestCommand::Join(cmd) => cmd.params.as_ref(),
-    }
-}
-
-pub(super) fn response_params(resp: &DataResponse) -> Option<&Params> {
-    match resp {
-        DataResponse::Data(resp) => resp.params.as_ref(),
-        DataResponse::Instrument(resp) => resp.params.as_ref(),
-        DataResponse::Instruments(resp) => resp.params.as_ref(),
-        DataResponse::Book(resp) => resp.params.as_ref(),
-        DataResponse::BookDeltas(resp) => resp.params.as_ref(),
-        DataResponse::BookDepth(resp) => resp.params.as_ref(),
-        DataResponse::Quotes(resp) => resp.params.as_ref(),
-        DataResponse::Trades(resp) => resp.params.as_ref(),
-        DataResponse::FundingRates(resp) => resp.params.as_ref(),
-        DataResponse::OptionChainReferencePrice(resp) => resp.params.as_ref(),
-        DataResponse::Bars(resp) => resp.params.as_ref(),
     }
 }
 
@@ -901,6 +900,19 @@ mod tests {
             request.adjustment_for_segment(segment_index),
             Decimal::from_str(expected).unwrap()
         );
+    }
+
+    #[rstest]
+    fn test_continuous_future_adjustment_for_forward_ratio() {
+        let mut params = IndexMap::clone(&transition_params("FORWARD_RATIO"));
+        params.insert("first_pre_instrument_id".to_string(), json!("ESM24.GLBX"));
+        let request =
+            continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(request.adjustment_for_segment(1), Decimal::ONE);
+        assert_eq!(request.adjustment_for_segment(2), Decimal::new(8, 1));
     }
 
     #[rstest]

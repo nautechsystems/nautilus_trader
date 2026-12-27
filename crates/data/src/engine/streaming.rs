@@ -46,7 +46,11 @@ use nautilus_persistence::catalog::{
 use serde_json::Value;
 use ustr::Ustr;
 
-use super::{DataEngine, requests::request_params};
+use super::{
+    DataEngine,
+    requests::{request_dates, request_params},
+    responses::datetime_to_unix_nanos_or_zero,
+};
 
 const PARAM_SKIP_CATALOG_DATA: &str = "skip_catalog_data";
 pub(super) const PARAM_UPDATE_CATALOG: &str = "update_catalog";
@@ -450,12 +454,8 @@ impl DataEngine {
             .and_then(|p| p.get(PARAM_SUBSCRIPTION_NAME))
             .is_none();
 
-        let (start_dt, end_dt) = bound_request_dates(
-            request_start(&req),
-            request_end(&req),
-            now_dt,
-            query_past_data,
-        );
+        let (start, end) = request_dates(&req);
+        let (start_dt, end_dt) = bound_request_dates(start, end, now_dt, query_past_data);
         let start_ns = datetime_to_unix_nanos_or_zero(start_dt);
         let end_ns = datetime_to_unix_nanos_or_zero(end_dt);
 
@@ -533,12 +533,8 @@ impl DataEngine {
         let query_past = request_params(&parent)
             .and_then(|p| p.get(PARAM_SUBSCRIPTION_NAME))
             .is_none();
-        let (start, end) = bound_request_dates(
-            request_start(&parent),
-            request_end(&parent),
-            now_ns.to_datetime_utc(),
-            query_past,
-        );
+        let (start, end) = request_dates(&parent);
+        let (start, end) = bound_request_dates(start, end, now_ns.to_datetime_utc(), query_past);
         let start_ns = datetime_to_unix_nanos_or_zero(start);
         let end_ns = datetime_to_unix_nanos_or_zero(end);
         anyhow::ensure!(start_ns <= end_ns, "Request start exceeds end");
@@ -683,12 +679,8 @@ impl DataEngine {
 
         if plan.is_empty() {
             let now = self.clock.borrow().timestamp_ns();
-            let (start, end) = bound_request_dates(
-                request_start(&parent),
-                request_end(&parent),
-                now.to_datetime_utc(),
-                true,
-            );
+            let (start, end) = request_dates(&parent);
+            let (start, end) = bound_request_dates(start, end, now.to_datetime_utc(), true);
             let response = build_empty_response(
                 &parent,
                 datetime_to_unix_nanos_or_zero(start),
@@ -937,11 +929,13 @@ impl DataEngine {
     fn catalog_response_context(&mut self, leg: &RequestCommand) -> CatalogResponseContext {
         let ts_init = self.clock.borrow().timestamp_ns();
 
+        let (start, end) = request_dates(leg);
+
         CatalogResponseContext {
-            start: request_start(leg)
+            start: start
                 .map(datetime_to_unix_nanos_or_zero)
                 .expect("catalog leg has bounded start"),
-            end: request_end(leg)
+            end: end
                 .map(datetime_to_unix_nanos_or_zero)
                 .expect("catalog leg has bounded end"),
             client_id: self
@@ -1275,13 +1269,13 @@ fn response_write_bounds(
     request: &RequestCommand,
     response: &DataResponse,
 ) -> (Option<UnixNanos>, Option<UnixNanos>) {
+    let (start, end) = request_dates(request);
+
     (
-        request_start(request)
+        start
             .map(datetime_to_unix_nanos_or_zero)
             .or(response.start()),
-        request_end(request)
-            .map(datetime_to_unix_nanos_or_zero)
-            .or(response.end()),
+        end.map(datetime_to_unix_nanos_or_zero).or(response.end()),
     )
 }
 
@@ -1671,36 +1665,6 @@ fn response_instrument_ids(
     ids
 }
 
-fn request_start(req: &RequestCommand) -> Option<Timestamp> {
-    match req {
-        RequestCommand::Data(cmd) => cmd.start,
-        RequestCommand::Instrument(cmd) => cmd.start,
-        RequestCommand::Instruments(cmd) => cmd.start,
-        RequestCommand::Quotes(cmd) => cmd.start,
-        RequestCommand::Trades(cmd) => cmd.start,
-        RequestCommand::FundingRates(cmd) => cmd.start,
-        RequestCommand::Bars(cmd) => cmd.start,
-        RequestCommand::BookDeltas(cmd) => cmd.start,
-        RequestCommand::BookDepth(cmd) => cmd.start,
-        _ => None,
-    }
-}
-
-fn request_end(req: &RequestCommand) -> Option<Timestamp> {
-    match req {
-        RequestCommand::Data(cmd) => cmd.end,
-        RequestCommand::Instrument(cmd) => cmd.end,
-        RequestCommand::Instruments(cmd) => cmd.end,
-        RequestCommand::Quotes(cmd) => cmd.end,
-        RequestCommand::Trades(cmd) => cmd.end,
-        RequestCommand::FundingRates(cmd) => cmd.end,
-        RequestCommand::Bars(cmd) => cmd.end,
-        RequestCommand::BookDeltas(cmd) => cmd.end,
-        RequestCommand::BookDepth(cmd) => cmd.end,
-        _ => None,
-    }
-}
-
 fn request_filter_expr(params: Option<&Params>) -> Option<String> {
     params
         .and_then(|params| params.get_str("filter_expr"))
@@ -1719,20 +1683,11 @@ fn bound_request_dates(
     let mut end = end.unwrap_or(now);
 
     if query_past_data {
-        if start > now {
-            start = now;
-        }
-
-        if end > now {
-            end = now;
-        }
+        start = start.min(now);
+        end = end.min(now);
     }
 
     (start, end)
-}
-
-fn datetime_to_unix_nanos_or_zero(dt: Timestamp) -> UnixNanos {
-    UnixNanos::from(u64::try_from(dt.as_nanosecond().max(0)).unwrap_or(0))
 }
 
 fn catalog_request_start(request: &RequestCommand, start: Timestamp) -> Timestamp {

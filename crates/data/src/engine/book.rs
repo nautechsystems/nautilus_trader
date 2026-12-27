@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
+use std::{cell::RefCell, hash::Hash, num::NonZeroUsize, rc::Rc};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
     cache::Cache,
     messages::data::{SubscribeBookSnapshots, SubscribeCommand},
@@ -96,14 +96,12 @@ impl DataEngine {
             anyhow::bail!("Cannot subscribe for synthetic instrument `OrderBookDelta` data");
         }
 
-        let had_deltas =
-            self.has_book_delta_subscription_key(instrument_id, cmd.client_id, cmd.venue);
-
         self.retain_book_subscription(SubscribeCommand::BookDeltas(cmd.clone()))?;
-
-        self.increment_book_delta_subscription(instrument_id, cmd.client_id, cmd.venue);
-
-        Ok(!had_deltas)
+        let key = (instrument_id, cmd.client_id, cmd.venue);
+        Ok(increment_book_subscription(
+            &mut self.book_deltas_counts,
+            key,
+        ))
     }
 
     pub(super) fn subscribe_book_depth(
@@ -117,14 +115,12 @@ impl DataEngine {
             anyhow::bail!("Cannot subscribe for synthetic instrument `OrderBookDepth` data");
         }
 
-        let had_depth =
-            self.has_book_depth_subscription_key(instrument_id, cmd.client_id, cmd.venue);
-
         self.retain_book_subscription(SubscribeCommand::BookDepth(cmd.clone()))?;
-
-        self.increment_book_depth_subscription(instrument_id, cmd.client_id, cmd.venue);
-
-        Ok(!had_depth)
+        let key = (instrument_id, cmd.client_id, cmd.venue);
+        Ok(increment_book_subscription(
+            &mut self.book_depth_counts,
+            key,
+        ))
     }
 
     pub(super) fn subscribe_book_snapshots(
@@ -218,13 +214,14 @@ impl DataEngine {
             .single_instrument_id()
             .expect("instrument command has one member at this boundary");
 
-        match self.decrement_book_delta_subscription(instrument_id, cmd.client_id, cmd.venue) {
-            BookDeltasUnsubscribeResult::NotSubscribed => {
+        let key = (instrument_id, cmd.client_id, cmd.venue);
+        match decrement_book_subscription(&mut self.book_deltas_counts, key) {
+            BookUnsubscribeResult::NotSubscribed => {
                 log::warn!("Cannot unsubscribe from `OrderBookDeltas` data: not subscribed");
                 return false;
             }
-            BookDeltasUnsubscribeResult::Decremented => return false,
-            BookDeltasUnsubscribeResult::Removed => {}
+            BookUnsubscribeResult::Decremented => return false,
+            BookUnsubscribeResult::Removed => {}
         }
 
         true
@@ -235,13 +232,14 @@ impl DataEngine {
             .single_instrument_id()
             .expect("instrument command has one member at this boundary");
 
-        match self.decrement_book_depth_subscription(instrument_id, cmd.client_id, cmd.venue) {
-            BookDeltasUnsubscribeResult::NotSubscribed => {
+        let key = (instrument_id, cmd.client_id, cmd.venue);
+        match decrement_book_subscription(&mut self.book_depth_counts, key) {
+            BookUnsubscribeResult::NotSubscribed => {
                 log::warn!("Cannot unsubscribe from `OrderBookDepth` data: not subscribed");
                 return false;
             }
-            BookDeltasUnsubscribeResult::Decremented => return false,
-            BookDeltasUnsubscribeResult::Removed => {}
+            BookUnsubscribeResult::Decremented => return false,
+            BookUnsubscribeResult::Removed => {}
         }
 
         true
@@ -253,12 +251,12 @@ impl DataEngine {
             .expect("instrument command has one member at this boundary");
 
         match self.decrement_book_snapshot_subscription(instrument_id, cmd.interval_ms) {
-            BookSnapshotUnsubscribeResult::NotSubscribed => {
+            BookUnsubscribeResult::NotSubscribed => {
                 log::warn!("Cannot unsubscribe from `OrderBook` snapshots: not subscribed");
                 return;
             }
-            BookSnapshotUnsubscribeResult::Decremented => return,
-            BookSnapshotUnsubscribeResult::Removed => {}
+            BookUnsubscribeResult::Decremented => return,
+            BookUnsubscribeResult::Removed => {}
         }
 
         if self.has_book_snapshot_subscriptions(&instrument_id) {
@@ -506,109 +504,18 @@ impl DataEngine {
             .any(|(id, _)| id == instrument_id)
     }
 
-    fn has_book_delta_subscription_key(
-        &self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) -> bool {
-        self.book_deltas_counts
-            .contains_key(&(instrument_id, client_id, venue))
-    }
-
-    fn has_book_depth_subscription_key(
-        &self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) -> bool {
-        self.book_depth_counts
-            .contains_key(&(instrument_id, client_id, venue))
-    }
-
-    fn increment_book_delta_subscription(
-        &mut self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) {
-        let key = (instrument_id, client_id, venue);
-
-        if let Some(count) = self.book_deltas_counts.get_mut(&key) {
-            *count += 1;
-        } else {
-            self.book_deltas_counts.insert(key, 1);
-        }
-    }
-
-    fn decrement_book_delta_subscription(
-        &mut self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) -> BookDeltasUnsubscribeResult {
-        let key = (instrument_id, client_id, venue);
-
-        let Some(count) = self.book_deltas_counts.get_mut(&key) else {
-            return BookDeltasUnsubscribeResult::NotSubscribed;
-        };
-
-        if *count > 1 {
-            *count -= 1;
-            return BookDeltasUnsubscribeResult::Decremented;
-        }
-
-        self.book_deltas_counts.shift_remove(&key);
-        BookDeltasUnsubscribeResult::Removed
-    }
-
-    fn increment_book_depth_subscription(
-        &mut self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) {
-        let key = (instrument_id, client_id, venue);
-        *self.book_depth_counts.entry(key).or_insert(0) += 1;
-    }
-
-    fn decrement_book_depth_subscription(
-        &mut self,
-        instrument_id: InstrumentId,
-        client_id: Option<ClientId>,
-        venue: Option<Venue>,
-    ) -> BookDeltasUnsubscribeResult {
-        let key = (instrument_id, client_id, venue);
-
-        let Some(count) = self.book_depth_counts.get_mut(&key) else {
-            return BookDeltasUnsubscribeResult::NotSubscribed;
-        };
-
-        if *count > 1 {
-            *count -= 1;
-            return BookDeltasUnsubscribeResult::Decremented;
-        }
-
-        self.book_depth_counts.shift_remove(&key);
-        BookDeltasUnsubscribeResult::Removed
-    }
-
     fn increment_book_snapshot_subscription(
         &mut self,
         cmd: &SubscribeBookSnapshots,
         parent: Option<(Ustr, InstrumentClass)>,
-    ) -> bool {
+    ) {
         let instrument_id = cmd
             .single_instrument_id()
             .expect("instrument command has one member at this boundary");
         let key = (instrument_id, cmd.interval_ms);
-
-        if let Some(count) = self.book_snapshot_counts.get_mut(&key) {
-            *count += 1;
-            return false;
+        if !increment_book_subscription(&mut self.book_snapshot_counts, key) {
+            return;
         }
-
-        self.book_snapshot_counts.insert(key, 1);
 
         let snapshot_infos = if let Some(snapshot_infos) = self.book_intervals.get(&cmd.interval_ms)
         {
@@ -632,27 +539,19 @@ impl DataEngine {
         };
 
         snapshot_infos.borrow_mut().insert(instrument_id, snap_info);
-
-        true
     }
 
     fn decrement_book_snapshot_subscription(
         &mut self,
         instrument_id: InstrumentId,
         interval_ms: NonZeroUsize,
-    ) -> BookSnapshotUnsubscribeResult {
+    ) -> BookUnsubscribeResult {
         let key = (instrument_id, interval_ms);
 
-        let Some(count) = self.book_snapshot_counts.get_mut(&key) else {
-            return BookSnapshotUnsubscribeResult::NotSubscribed;
-        };
-
-        if *count > 1 {
-            *count -= 1;
-            return BookSnapshotUnsubscribeResult::Decremented;
+        let result = decrement_book_subscription(&mut self.book_snapshot_counts, key);
+        if !matches!(result, BookUnsubscribeResult::Removed) {
+            return result;
         }
-
-        self.book_snapshot_counts.shift_remove(&key);
 
         let remove_interval = if let Some(snapshot_infos) = self.book_intervals.get(&interval_ms) {
             let mut snapshot_infos = snapshot_infos.borrow_mut();
@@ -674,7 +573,7 @@ impl DataEngine {
             }
         }
 
-        BookSnapshotUnsubscribeResult::Removed
+        BookUnsubscribeResult::Removed
     }
 
     fn schedule_book_snapshotter(
@@ -1133,21 +1032,40 @@ pub(crate) type BookSnapshotInfos = Rc<RefCell<IndexMap<InstrumentId, BookSnapsh
 /// Reference count key for a book snapshot subscription.
 pub(crate) type BookSnapshotKey = (InstrumentId, NonZeroUsize);
 
-/// Outcome of decrementing a book snapshot subscription.
-pub(crate) enum BookSnapshotUnsubscribeResult {
-    /// No matching subscription was found.
-    NotSubscribed,
-    /// The reference count was decremented but other consumers remain.
-    Decremented,
-    /// The last consumer was removed; tear down associated state.
-    Removed,
-}
-
 /// Reference count key for a book deltas subscription.
 pub(crate) type BookDeltasKey = (InstrumentId, Option<ClientId>, Option<Venue>);
 
-/// Outcome of decrementing a book deltas subscription.
-pub(crate) enum BookDeltasUnsubscribeResult {
+fn increment_book_subscription<K: Eq + Hash>(counts: &mut IndexMap<K, usize>, key: K) -> bool {
+    match counts.entry(key) {
+        Entry::Occupied(mut entry) => {
+            *entry.get_mut() += 1;
+            false
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(1);
+            true
+        }
+    }
+}
+
+fn decrement_book_subscription<K: Eq + Hash>(
+    counts: &mut IndexMap<K, usize>,
+    key: K,
+) -> BookUnsubscribeResult {
+    let Entry::Occupied(mut entry) = counts.entry(key) else {
+        return BookUnsubscribeResult::NotSubscribed;
+    };
+
+    if *entry.get() > 1 {
+        *entry.get_mut() -= 1;
+        return BookUnsubscribeResult::Decremented;
+    }
+
+    entry.shift_remove();
+    BookUnsubscribeResult::Removed
+}
+
+enum BookUnsubscribeResult {
     /// No matching subscription was found.
     NotSubscribed,
     /// The reference count was decremented but other consumers remain.

@@ -134,7 +134,7 @@ use requests::{
     ContinuousFutureRequest, ContinuousFutureRequestState, ContinuousFutureSegment,
     ContinuousFutureSource, RequestBarAggregation, continuous_future_request_from_bars,
     continuous_future_subscription_from_bars, has_continuous_future_params,
-    request_bar_aggregation_from_params, request_params, response_params,
+    request_bar_aggregation_from_params, request_params,
 };
 use responses::{
     append_failure, log_if_empty_response, parent_request_window, rebind_response_correlation,
@@ -480,7 +480,7 @@ impl DataEngine {
     pub fn start(&mut self) {
         self.is_stopped = false;
 
-        for client in self.get_clients_mut() {
+        for client in self.clients.values_mut() {
             client.is_stopped = false;
             if client.start().is_err() {
                 log::error!("Failed to start data client {}", client.client_id());
@@ -514,7 +514,7 @@ impl DataEngine {
     pub fn stop(&mut self) {
         self.is_stopped = true;
 
-        for client in self.get_clients_mut() {
+        for client in self.clients.values_mut() {
             client.is_stopped = true;
             if client.stop().is_err() {
                 log::error!("Failed to stop data client {}", client.client_id());
@@ -535,7 +535,7 @@ impl DataEngine {
         self.unsubscribe_all_option_chains();
         self.is_stopped = false;
 
-        for client in self.get_clients_mut() {
+        for client in self.clients.values_mut() {
             client.is_stopped = false;
             match client.reset() {
                 Ok(()) => client.clear_subscription_state(),
@@ -605,7 +605,7 @@ impl DataEngine {
 
         self.unsubscribe_all_option_chains();
 
-        for client in self.get_clients_mut() {
+        for client in self.clients.values_mut() {
             if client.dispose().is_err() {
                 log::error!("Failed to dispose data client {}", client.client_id());
             }
@@ -703,14 +703,10 @@ impl DataEngine {
     pub async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.unsubscribe_all_option_chains();
 
-        let futures: Vec<_> = self
-            .get_clients_mut()
-            .into_iter()
-            .map(|client| async move {
-                let client_id = client.client_id();
-                (client_id, client.disconnect().await)
-            })
-            .collect();
+        let futures = self.clients.values_mut().map(|client| async move {
+            let client_id = client.client_id();
+            (client_id, client.disconnect().await)
+        });
 
         let results = join_all(futures).await;
 
@@ -736,17 +732,13 @@ impl DataEngine {
     /// Returns `true` if all registered data clients are currently connected.
     #[must_use]
     pub fn check_connected(&self) -> bool {
-        self.get_clients()
-            .iter()
-            .all(|client| client.is_connected())
+        self.clients.values().all(|client| client.is_connected())
     }
 
     /// Returns `true` if all registered data clients are currently disconnected.
     #[must_use]
     pub fn check_disconnected(&self) -> bool {
-        self.get_clients()
-            .iter()
-            .all(|client| !client.is_connected())
+        self.clients.values().all(|client| !client.is_connected())
     }
 
     /// Returns all custom data types currently subscribed across all clients.
@@ -1242,6 +1234,15 @@ impl DataEngine {
         }
 
         let (prepared, result) = self.prepare_unsubscribe_members(cmd);
+        self.dispatch_unsubscribe_groups(prepared, acquisition_id);
+        result
+    }
+
+    fn dispatch_unsubscribe_groups(
+        &mut self,
+        prepared: Vec<UnsubscribeCommand>,
+        acquisition_id: Option<UUID4>,
+    ) {
         if let Some(acquisition_id) = acquisition_id {
             for command in prepared {
                 for client in self.clients.values_mut() {
@@ -1249,7 +1250,7 @@ impl DataEngine {
                 }
             }
 
-            return result;
+            return;
         }
 
         for command in UnsubscribeCommand::group(prepared) {
@@ -1263,8 +1264,6 @@ impl DataEngine {
                 );
             }
         }
-
-        result
     }
 
     fn prepare_unsubscribe_members(
@@ -1476,16 +1475,16 @@ impl DataEngine {
     ) -> anyhow::Result<bool> {
         let key = (client_id, key);
 
-        if self
-            .subscriptions_external
-            .get_mut(&key)
+        let active = self.subscriptions_external.get_mut(&key);
+        if active
+            .as_ref()
             .is_some_and(|active| active.acquisitions.contains(&command.command_id()))
         {
             return Ok(false);
         }
 
         // External owners share the first acquisition's source parameters
-        let params = self.subscriptions_external.get_mut(&key).map_or_else(
+        let params = active.map_or_else(
             || command.params().cloned(),
             |active| active.command.params().cloned(),
         );
@@ -1518,54 +1517,12 @@ impl DataEngine {
         let mut releases = IndexMap::new();
 
         for member in split_unsubscribe(cmd) {
-            let key = (client_id, SubscriptionKey::from_unsubscribe(&member));
-
-            if let UnsubscribeCommand::Bars(bars) = &member {
-                let bar_type = bars
-                    .single_bar_type()
-                    .expect("member receives one bar type");
-                let key = bar_type.standard();
-                if self.subscriptions_bar_aggregation.contains_key(&key)
-                    || self.continuous_future_subscriptions.contains_key(&key)
-                {
-                    self.unsubscribe_bars(bars);
-                }
-            }
-
-            if matches!(
-                member,
-                UnsubscribeCommand::BookDeltas(_) | UnsubscribeCommand::BookDepth(_)
-            ) && self.subscriptions_external.contains(&key)
-            {
-                if !self.release_book_subscription(&member) {
-                    continue;
-                }
-
-                match &member {
-                    UnsubscribeCommand::BookDeltas(command) => {
-                        self.unsubscribe_book_deltas(command);
-                    }
-                    UnsubscribeCommand::BookDepth(command) => {
-                        self.unsubscribe_book_depth(command);
-                    }
-                    _ => unreachable!("only delta and depth subscriptions retain external books"),
-                }
-            }
-
-            let (acquisition_id, command) = match self.subscriptions_external.release(&key) {
-                SubscriptionRelease::Retained => continue,
-                SubscriptionRelease::Final(subscribe) => (
-                    subscribe.command_id(),
-                    subscribe.into_unsubscribe(
-                        cmd.command_id(),
-                        cmd.ts_init(),
-                        cmd.correlation_id(),
-                    ),
-                ),
-                SubscriptionRelease::Untracked => (cmd.command_id(), member),
+            let Some((acquisition_id, command)) =
+                self.release_external_subscription(client_id, cmd, member)
+            else {
+                continue;
             };
 
-            self.subscriptions_external.remove(&key);
             releases
                 .entry(acquisition_id)
                 .or_insert_with(Vec::new)
@@ -1579,6 +1536,59 @@ impl DataEngine {
         if self.config.debug {
             log::debug!("Skipping unsubscribe command for external client {client_id}: {cmd:?}");
         }
+    }
+
+    fn release_external_subscription(
+        &mut self,
+        client_id: ClientId,
+        cmd: &UnsubscribeCommand,
+        member: UnsubscribeCommand,
+    ) -> Option<(UUID4, UnsubscribeCommand)> {
+        let key = (client_id, SubscriptionKey::from_unsubscribe(&member));
+
+        if let UnsubscribeCommand::Bars(bars) = &member {
+            let bar_type = bars
+                .single_bar_type()
+                .expect("member receives one bar type");
+            let key = bar_type.standard();
+            if self.subscriptions_bar_aggregation.contains_key(&key)
+                || self.continuous_future_subscriptions.contains_key(&key)
+            {
+                self.unsubscribe_bars(bars);
+            }
+        }
+
+        if matches!(
+            member,
+            UnsubscribeCommand::BookDeltas(_) | UnsubscribeCommand::BookDepth(_)
+        ) && self.subscriptions_external.contains(&key)
+        {
+            if !self.release_book_subscription(&member) {
+                return None;
+            }
+
+            match &member {
+                UnsubscribeCommand::BookDeltas(command) => {
+                    self.unsubscribe_book_deltas(command);
+                }
+                UnsubscribeCommand::BookDepth(command) => {
+                    self.unsubscribe_book_depth(command);
+                }
+                _ => unreachable!("only delta and depth subscriptions retain external books"),
+            }
+        }
+
+        let (acquisition_id, command) = match self.subscriptions_external.release(&key) {
+            SubscriptionRelease::Retained => return None,
+            SubscriptionRelease::Final(subscribe) => (
+                subscribe.command_id(),
+                subscribe.into_unsubscribe(cmd.command_id(), cmd.ts_init(), cmd.correlation_id()),
+            ),
+            SubscriptionRelease::Untracked => (cmd.command_id(), member),
+        };
+
+        self.subscriptions_external.remove(&key);
+        Some((acquisition_id, command))
     }
 
     fn subscribe_quotes(&mut self, cmd: &SubscribeQuotes) -> anyhow::Result<bool> {
@@ -2247,7 +2257,12 @@ impl DataEngine {
             self.complete_request_history(resp.correlation_id());
         }
 
-        self.process_request_bar_aggregation_response(&resp, envelope.completed());
+        self.process_request_bar_aggregation_response(
+            *envelope.correlation_id(),
+            &resp,
+            envelope.completed(),
+        );
+
         if self.handle_book_deltas_envelope(&mut envelope) {
             self.deliver_response_envelope(&envelope);
         }
@@ -2306,7 +2321,7 @@ impl DataEngine {
                 }
             }
             DataResponse::OptionChainReferencePrice(r) => {
-                self.process_request_bar_aggregation_response(resp, true);
+                self.process_request_bar_aggregation_response(correlation_id, resp, true);
                 self.handle_option_chain_reference_price_response(&correlation_id, r);
                 return false;
             }

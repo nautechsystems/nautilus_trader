@@ -24,7 +24,8 @@ use super::{
     SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeBarAggregator, TimeEvent,
     TimeEventCallback, TypedHandler, UUID4, UnixNanos, UnsubscribeBars, Venue, WeakCell,
     bar_aggregator_key, continuous_future_request_from_bars,
-    continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus, response_params,
+    continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus,
+    responses::{parent_response_params, response_data_count},
     switchboard,
 };
 
@@ -161,7 +162,7 @@ impl DataEngine {
     }
 
     fn dispatch_next_continuous_future_segment(&mut self, request_id: UUID4) -> anyhow::Result<()> {
-        let Some(state) = self.continuous_future_requests.get(&request_id).cloned() else {
+        let Some(state) = self.continuous_future_requests.get(&request_id) else {
             anyhow::bail!("No active continuous future request for {request_id}");
         };
 
@@ -175,7 +176,8 @@ impl DataEngine {
 
         self.apply_continuous_future_adjustment(request_id, &state.request, segment.index)?;
         let source = state.request.source_for_segment(segment.instrument_id);
-        let child = self.build_continuous_future_child_request(request_id, &state, segment, source);
+        let child = self.build_continuous_future_child_request(request_id, state, segment, source);
+
         if let Some(active) = self.continuous_future_requests.get_mut(&request_id) {
             active.cursor_ns = UnixNanos::from(segment.end_ns.saturating_add(1));
         }
@@ -268,14 +270,7 @@ impl DataEngine {
             return;
         };
 
-        let mut params = state.parent.params.as_deref().cloned().unwrap_or_default();
-        if state.data_count != 0 {
-            params.insert(
-                "data_count".to_string(),
-                serde_json::json!(state.data_count),
-            );
-        }
-
+        let params = parent_response_params(state.parent.params.as_ref(), state.data_count);
         let response = DataResponse::Bars(BarsResponse::new(
             request_id,
             state.response_client_id,
@@ -287,7 +282,7 @@ impl DataEngine {
             Some(state.start_ns),
             Some(state.end_ns),
             self.clock.borrow().timestamp_ns(),
-            Some(Params::new(params)),
+            Some(params),
         ));
         self.response(response);
     }
@@ -348,12 +343,7 @@ impl DataEngine {
     }
 
     fn process_continuous_future_payload(&mut self, parent_id: UUID4, resp: &DataResponse) {
-        let data_count = response_params(resp)
-            .and_then(|params| params.get("data_count"))
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| resp.record_count().map(|count| count as u64))
-            .unwrap_or(0);
-
+        let data_count = response_data_count(resp);
         if let Some(state) = self.continuous_future_requests.get_mut(&parent_id) {
             state.data_count += data_count;
         }

@@ -68,7 +68,7 @@ impl DataEngine {
                 if request_id.is_some()
                     || bar_type.instrument_id() != instrument_id
                     || self.bar_aggregators_pending_stop.contains(key)
-                    || self.has_pending_shared_bar_aggregation(bar_type)
+                    || self.pending_shared_bar_aggregation(bar_type).is_some()
                 {
                     return None;
                 }
@@ -390,7 +390,7 @@ impl DataEngine {
             }
 
             let stop_after_request = self.bar_aggregators_pending_stop.contains(&key)
-                && !self.has_pending_shared_bar_aggregation(bar_type);
+                && self.pending_shared_bar_aggregation(bar_type).is_none();
 
             if (!state.update_subscriptions || stop_after_request)
                 && let Err(e) = self.stop_bar_aggregator(bar_type, aggregator_request_id)
@@ -428,49 +428,44 @@ impl DataEngine {
 
     pub(super) fn process_request_bar_aggregation_response(
         &mut self,
+        request_id: UUID4,
         resp: &DataResponse,
         completed: bool,
     ) {
-        let correlation_id = *resp.correlation_id();
-
-        let Some(state) = self.request_bar_aggregations.get(&correlation_id).cloned() else {
+        let Some(state) = self.request_bar_aggregations.get(&request_id) else {
             return;
         };
 
         // Closes during the replay need to see how far the whole response reaches
-        self.record_response_history(&state, resp);
+        self.record_response_history(state, resp);
 
         match resp {
             DataResponse::Quotes(r) => {
                 for quote in r.data.iter() {
-                    self.update_request_bar_aggregators_from_quote(&state, correlation_id, *quote);
+                    self.update_request_bar_aggregators_from_quote(state, request_id, *quote);
                 }
             }
             DataResponse::Trades(r) => {
                 for trade in r.data.iter() {
-                    self.update_request_bar_aggregators_from_trade(&state, correlation_id, *trade);
+                    self.update_request_bar_aggregators_from_trade(state, request_id, *trade);
                 }
             }
             DataResponse::Bars(r) => {
                 for bar in r.data.iter() {
-                    self.update_request_bar_aggregators_from_bar(&state, correlation_id, *bar);
+                    self.update_request_bar_aggregators_from_bar(state, request_id, *bar);
                 }
             }
             _ => {}
         }
 
         if completed {
-            self.cleanup_request_bar_aggregators(&correlation_id);
+            self.cleanup_request_bar_aggregators(&request_id);
         }
     }
 
     /// Records that request history reaches the last item `resp` holds for each instrument, which
     /// is all that a failed request covers. A request for several instruments can fail for some.
-    pub(super) fn record_response_history(
-        &self,
-        state: &RequestBarAggregation,
-        resp: &DataResponse,
-    ) {
+    fn record_response_history(&self, state: &RequestBarAggregation, resp: &DataResponse) {
         self.update_live_request_aggregators(state, |aggregator| {
             let instrument_id = aggregator.bar_type().instrument_id();
             let end = match resp {
@@ -557,7 +552,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_quote(
+    fn update_request_bar_aggregators_from_quote(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -582,7 +577,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_trade(
+    fn update_request_bar_aggregators_from_trade(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -607,7 +602,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_bar(
+    fn update_request_bar_aggregators_from_bar(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -749,7 +744,7 @@ impl DataEngine {
         }
 
         if self.bar_aggregators.contains_key(&key) {
-            let result = if self.has_pending_shared_bar_aggregation(bar_type) {
+            let result = if self.pending_shared_bar_aggregation(bar_type).is_some() {
                 // Release live data without canceling an accepted historical aggregation
                 self.unsubscribe_bar_aggregator_handlers(&key);
                 self.bar_aggregators_pending_stop.insert(key);
@@ -782,35 +777,34 @@ impl DataEngine {
     fn release_composite_bar_source(&mut self, command: &UnsubscribeBars) {
         // After stopping a composite, release its source through `unsubscribe_bars`, which frees
         // the client feed recorded in the source's retained command.
-        if command
+        let bar_type = command
             .single_bar_type()
-            .expect("retained aggregation has one bar type")
-            .is_composite()
-        {
-            let source_type = command
-                .single_bar_type()
-                .expect("retained aggregation has one bar type")
-                .composite();
+            .expect("retained aggregation has one bar type");
 
-            if self
-                .bar_aggregators
-                .contains_key(&bar_aggregator_key(source_type, None))
-            {
-                self.unsubscribe_bars(&UnsubscribeBars::new(
-                    source_type,
-                    command.client_id,
-                    command.venue,
-                    UUID4::new(),
-                    command.ts_init,
-                    Some(command.command_id),
-                    command.params.clone(),
-                ));
-            }
+        if !bar_type.is_composite() {
+            return;
+        }
+
+        let source_type = bar_type.composite();
+
+        if self
+            .bar_aggregators
+            .contains_key(&bar_aggregator_key(source_type, None))
+        {
+            self.unsubscribe_bars(&UnsubscribeBars::new(
+                source_type,
+                command.client_id,
+                command.venue,
+                UUID4::new(),
+                command.ts_init,
+                Some(command.command_id),
+                command.params.clone(),
+            ));
         }
     }
 
-    fn has_pending_shared_bar_aggregation(&self, bar_type: BarType) -> bool {
-        self.request_bar_aggregations.values().any(|state| {
+    fn pending_shared_bar_aggregation(&self, bar_type: BarType) -> Option<&RequestBarAggregation> {
+        self.request_bar_aggregations.values().find(|state| {
             state.update_subscriptions
                 && state
                     .bar_types
@@ -837,10 +831,10 @@ impl DataEngine {
             process_engine_bar(&cache, validate_sequence, true, bar);
         };
 
-        let clock = Rc::clone(&self.clock);
-        let config = self.config.clone();
-
         if bar_type.spec().is_time_aggregated() {
+            let clock = Rc::clone(&self.clock);
+            let config = &self.config;
+
             Box::new(TimeBarAggregator::new(
                 bar_type,
                 price_precision,
@@ -1260,14 +1254,8 @@ impl DataEngine {
     // so live data starts for it with the earliest of them
     fn resolve_live_start(&self, bar_type: BarType) -> UnixNanos {
         let mut start = self.clock.borrow().timestamp_ns();
-        let pending = self.request_bar_aggregations.values().find(|state| {
-            state.update_subscriptions
-                && state
-                    .bar_types
-                    .iter()
-                    .any(|requested| requested.standard() == bar_type.standard())
-        });
-        let Some(state) = pending else {
+
+        let Some(state) = self.pending_shared_bar_aggregation(bar_type) else {
             return start;
         };
 
