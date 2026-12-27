@@ -1438,6 +1438,20 @@ impl DeribitHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<TradeTick>> {
+        let mut trades = Vec::new();
+        self.collect_trades(instrument_id, start, end, limit, &mut trades)
+            .await?;
+        Ok(trades)
+    }
+
+    pub(crate) async fn collect_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        trades: &mut Vec<TradeTick>,
+    ) -> anyhow::Result<()> {
         // Get instrument from cache to determine precisions
         let (price_precision, size_precision) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
@@ -1461,7 +1475,6 @@ impl DeribitHttpClient {
         let end_ms = end_dt.as_millisecond();
         let start_ns = datetime_to_unix_nanos(start);
         let end_ns = datetime_to_unix_nanos(end);
-        let mut all_trades = Vec::new();
         let mut paginator = TradePaginator::new(start_ms, end_ms);
 
         loop {
@@ -1507,11 +1520,12 @@ impl DeribitHttpClient {
                 ) {
                     Ok(mut trade) if timestamp_in_window(trade.ts_event, start_ns, end_ns) => {
                         trade.ts_init = trade.ts_event;
-                        all_trades.push(trade);
+                        trades.push(trade);
+
                         if let Some(max) = limit
-                            && all_trades.len() >= max as usize
+                            && trades.len() >= max as usize
                         {
-                            return Ok(all_trades);
+                            return Ok(());
                         }
                     }
                     Ok(_) => {}
@@ -1533,13 +1547,13 @@ impl DeribitHttpClient {
 
         log::debug!(
             "Fetched {} historical trades for {} from {} to {}",
-            all_trades.len(),
+            trades.len(),
             instrument_id,
             start_dt,
             end_dt
         );
 
-        Ok(all_trades)
+        Ok(())
     }
 
     pub(crate) async fn request_funding_rates(

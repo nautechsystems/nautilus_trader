@@ -363,6 +363,10 @@ The adapter completes each accepted request for instruments (single or bulk), tr
 rates, book snapshots, and book summaries once with its original request ID. If a lookup for a
 configured product type fails, the bulk instrument response carries any usable instruments in `data`
 along with `failure_reason`.
+
+A trade history request can return rows collected before a page fails or the request is canceled.
+When partial rows are available, `on_historical_trades()` receives them before `on_data_response()`
+reports `failure_reason`.
 See [Historical completion](../concepts/actors.md#historical-completion).
 
 ### Notification coalescing
