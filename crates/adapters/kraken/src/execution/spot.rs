@@ -1093,6 +1093,7 @@ impl KrakenSpotExecutionClient {
             | KrakenSpotWsMessage::Trade(_)
             | KrakenSpotWsMessage::Book { .. }
             | KrakenSpotWsMessage::Ohlc(_)
+            | KrakenSpotWsMessage::Instrument { .. }
             | KrakenSpotWsMessage::L3Snapshot(_)
             | KrakenSpotWsMessage::L3Update(_)
             | KrakenSpotWsMessage::SubscriptionAck { .. } => {}

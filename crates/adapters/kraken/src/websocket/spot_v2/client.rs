@@ -652,6 +652,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -706,6 +707,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -760,6 +762,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -844,6 +847,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1093,6 +1097,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1204,6 +1209,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1275,6 +1281,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1385,6 +1392,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(self.get_next_req_id()),
         };
@@ -1513,6 +1521,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(self.get_next_req_id()),
         };
@@ -1530,6 +1539,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1735,6 +1745,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1816,6 +1827,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: Some(snap_orders),
                 snap_trades: Some(snap_trades),
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1836,6 +1848,58 @@ impl KrakenSpotWebSocketClient {
                 .await
                 .insert(key.to_string(), payload);
         }
+
+        Ok(())
+    }
+
+    /// Subscribes to the public `instrument` channel for reference data updates.
+    ///
+    /// When `include_tokenized_assets` is `true`, the snapshot and updates include
+    /// tokenized assets (xStocks) alongside regular spot pairs.
+    pub async fn subscribe_instruments(
+        &self,
+        include_tokenized_assets: bool,
+    ) -> Result<(), KrakenWsError> {
+        let key = KrakenWsChannel::Instrument.as_ref();
+        if !self.subscriptions.add_reference(key) {
+            return Ok(());
+        }
+
+        self.subscriptions.mark_subscribe(key);
+        let req_id = self.get_next_req_id();
+
+        let request = KrakenWsRequest {
+            method: KrakenWsMethod::Subscribe,
+            params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
+                channel: KrakenWsChannel::Instrument,
+                symbol: None,
+                snapshot: Some(true),
+                depth: None,
+                interval: None,
+                event_trigger: None,
+                token: None,
+                snap_orders: None,
+                snap_trades: None,
+                include_tokenized_assets: include_tokenized_assets.then_some(true),
+            })),
+            req_id: Some(req_id),
+        };
+
+        let payload = match self.send_command(&request).await {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.subscriptions.remove_reference(key);
+                self.subscriptions.mark_unsubscribe(key);
+                self.subscriptions.confirm_unsubscribe(key);
+                return Err(e);
+            }
+        };
+
+        self.subscriptions.confirm_subscribe(key);
+        self.subscription_payloads
+            .write()
+            .await
+            .insert(key.to_string(), payload);
 
         Ok(())
     }
@@ -1884,6 +1948,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1920,6 +1985,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -2588,6 +2654,7 @@ mod tests {
                 token: Some(SecretString::from(SECRET_MARKER)),
                 snap_orders: Some(true),
                 snap_trades: Some(false),
+                include_tokenized_assets: None,
             })),
             req_id: Some(426),
         };
