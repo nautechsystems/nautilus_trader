@@ -1203,10 +1203,23 @@ be active or an in-scope non-flat position. Bulk order reads also fail when the 
 an in-scope order from an open orders endpoint or an in-scope history order that may be active.
 
 For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
-or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
-status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
-logs missing historical instruments and fails on closed history parse errors.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
+or fill has no cached instrument or the adapter cannot parse a closed history order. Unbounded
+mass status logs missing historical instruments and fails on closed history parse errors.
+
+Bounded mass status uses and declares the same cutoff for closed orders and fills. It includes
+active orders regardless of age.
+
+- It keeps available reports and marks history incomplete if an in-window closed history order cannot be
+  parsed, an in-window closed order or fill lacks a cached instrument, or a fill lacks an order
+  report. It also marks history incomplete if the cutoff is at least 30 minutes old when report
+  collection ends because of Deribit's [recent closed-order retention](https://docs.deribit.com/articles/accessing-historical-trades-orders).
+- A fill parse error, including a commission conversion error, fails the request.
+- If a successful position snapshot omits an instrument in the order or fill reports, the adapter
+  emits an explicit flat report when the cache has an open position or the adapter skipped an
+  in-window historical row it could not parse or map. This rule excludes spot pairs and expired
+  options.
+
+See [Bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
 account to appear in the engine cache. Connect fails if the account is still missing.

@@ -97,11 +97,12 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny, OrderFilled, order::spec::OrderPendingUpdateSpec},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TradeId, TraderId,
-        VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TradeId,
+        TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
+    position::Position,
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, CurrencyLookupError, Money, Price, Quantity},
 };
@@ -4436,10 +4437,17 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
     ]);
     set_open_orders(&state, &open_orders).await;
     *state.positions_result.lock().await = Some(positions_result.clone());
+    let mut recent_btc = valid_btc_trade();
+    recent_btc["timestamp"] = json!(ts_ms);
     let mut recent_eth = uncached_eth_trade();
     recent_eth["timestamp"] = json!(ts_ms);
-    *state.user_trades_result.lock().await =
-        trades_result(&[valid_btc_trade(), recent_eth.clone()]);
+    *state.user_trades_result.lock().await = trades_result(&[recent_btc, recent_eth]);
+    let mut closed = reconciliation_order("BTC-ORDER-VALID", "BTC-PERPETUAL", "filled", ts_ms);
+    closed["filled_amount"] = json!(10);
+    state.order_lookup_responses.lock().await.insert(
+        "private/get_order_history_by_currency".to_owned(),
+        (StatusCode::OK, json!({"result": [closed]})),
+    );
 
     let mut scoped = connect_scoped_client(addr, Some(btc_scope())).await;
     let orders = scoped
@@ -4455,7 +4463,7 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
         .await
         .expect("out-of-scope position is omitted");
     let mass_status = scoped
-        .generate_mass_status(Some(60))
+        .generate_mass_status(Some(15))
         .await
         .expect("complete scoped mass status")
         .expect("mass status");
@@ -4469,7 +4477,10 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].instrument_id, btc);
     assert!(mass_status.reports_complete());
-    assert_eq!(mass_status.lookback_start(), None);
+    assert_eq!(
+        mass_status.lookback_start(),
+        Some(mass_status.ts_init - DurationNanos::from_mins(15)),
+    );
 
     set_open_orders(&state, &[]).await;
     *state.positions_result.lock().await = Some(json!([]));
@@ -4497,7 +4508,7 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
         Some(json!([reconciliation_position("BTC-PERPETUAL", 50)]));
     set_open_orders(&state, &[]).await;
     let mass_status = open_miss
-        .generate_mass_status(Some(60))
+        .generate_mass_status(Some(15))
         .await
         .expect("bounded historical miss returns the other reports")
         .expect("mass status");
@@ -4523,7 +4534,10 @@ async fn test_bulk_reconciliation_classifies_mixed_instrument_misses() {
         "error was: {fill_error}"
     );
     assert!(!mass_status.reports_complete());
-    assert!(mass_status.lookback_start().is_some());
+    assert_eq!(
+        mass_status.lookback_start(),
+        Some(mass_status.ts_init - DurationNanos::from_mins(15)),
+    );
     assert_eq!(
         mass_status
             .fill_reports()
@@ -4635,11 +4649,17 @@ async fn test_unmappable_required_order_fails_periodic_and_startup_reads(
 }
 
 #[rstest]
-#[case::in_window(Some(0), "Unknown Deribit time_in_force 'future_tif'", true)]
-#[case::out_of_window(Some(7_200_000), "Unknown Deribit time_in_force 'future_tif'", false)]
+#[case::in_window(Some(0), "Unknown Deribit time_in_force 'future_tif'", true, false)]
+#[case::out_of_window(
+    Some(7_200_000),
+    "Unknown Deribit time_in_force 'future_tif'",
+    false,
+    true
+)]
 #[case::unrepresentable_timestamp(
     None,
     "Deribit order last_update_timestamp overflows nanoseconds",
+    true,
     true
 )]
 #[tokio::test]
@@ -4647,10 +4667,22 @@ async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
     #[case] age_ms: Option<u64>,
     #[case] reason: &str,
     #[case] incomplete: bool,
+    #[case] retains_open_order: bool,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
     let now = now_millis();
+    let old = now - 10_800_000;
+    set_open_orders(
+        &state,
+        &[reconciliation_order(
+            "BTC-HISTORY-BAD",
+            "BTC-PERPETUAL",
+            "open",
+            old,
+        )],
+    )
+    .await;
     let mut bad = reconciliation_order("BTC-HISTORY-BAD", "BTC-PERPETUAL", "cancelled", now);
     if let Some(age_ms) = age_ms {
         bad["time_in_force"] = json!("future_tif");
@@ -4670,7 +4702,7 @@ async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
     );
 
     let mass = client
-        .generate_mass_status(Some(60))
+        .generate_mass_status(Some(15))
         .await
         .unwrap()
         .unwrap();
@@ -4682,7 +4714,13 @@ async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
     client.disconnect().await.unwrap();
 
     let orders = mass.order_reports();
-    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders
+            .get(&VenueOrderId::from("BTC-HISTORY-BAD"))
+            .map(|report| (report.order_status, report.ts_last)),
+        retains_open_order.then_some((OrderStatus::Accepted, UnixNanos::from_millis(old))),
+    );
+    assert_eq!(orders.len(), 1 + usize::from(retains_open_order));
     let report = &orders[&VenueOrderId::from("BTC-ORDER-VALID")];
     assert_eq!(report.instrument_id, test_instrument_id());
     assert_eq!(report.order_status, OrderStatus::Filled);
@@ -4697,7 +4735,7 @@ async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
     assert_eq!(mass.reports_complete(), !incomplete);
     assert_eq!(
         mass.lookback_start(),
-        incomplete.then(|| mass.ts_init.saturating_sub(DurationNanos::from_mins(60))),
+        Some(mass.ts_init - DurationNanos::from_mins(15)),
     );
 
     for e in [direct, unbounded] {
@@ -4707,6 +4745,141 @@ async fn test_unmappable_closed_order_marks_only_bounded_history_incomplete(
         );
         assert!(format!("{e:#}").contains(reason));
     }
+}
+
+#[rstest]
+#[case::complete(15, true, true)]
+#[case::beyond_recent_retention(60, true, false)]
+#[case::missing_fill_order(15, false, false)]
+#[tokio::test]
+async fn test_bounded_mass_status_retains_active_orders_and_checks_history_coverage(
+    #[case] lookback_mins: u64,
+    #[case] linked: bool,
+    #[case] complete: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let now = now_millis();
+    let old = now - 7_200_000;
+    let mut trade = valid_btc_trade();
+    trade["timestamp"] = json!(now);
+    *state.user_trades_result.lock().await = trades_result(&[trade]);
+
+    set_open_orders(
+        &state,
+        &[
+            reconciliation_order("OLD-OPEN", "BTC-PERPETUAL", "open", old),
+            reconciliation_order("CLOSED-DURING-READ", "BTC-PERPETUAL", "open", old),
+        ],
+    )
+    .await;
+
+    let mut canceled =
+        reconciliation_order("CLOSED-DURING-READ", "BTC-PERPETUAL", "cancelled", old);
+    canceled["last_update_timestamp"] = json!(now);
+    let mut history = vec![
+        reconciliation_order("OLD-HISTORY-OPEN", "BTC-PERPETUAL", "open", old),
+        reconciliation_order("OLD-CLOSED", "BTC-PERPETUAL", "cancelled", old),
+        canceled,
+    ];
+
+    if linked {
+        let mut order = reconciliation_order("BTC-ORDER-VALID", "BTC-PERPETUAL", "filled", old);
+        order["last_update_timestamp"] = json!(now);
+        order["filled_amount"] = json!(10);
+        history.push(order);
+    }
+
+    state.order_lookup_responses.lock().await.insert(
+        "private/get_order_history_by_currency".to_owned(),
+        (StatusCode::OK, json!({"result": history})),
+    );
+    let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
+    let mass = client
+        .generate_mass_status(Some(lookback_mins))
+        .await
+        .unwrap()
+        .unwrap();
+    let unbounded = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    let start = mass.ts_init - DurationNanos::from_mins(lookback_mins);
+    assert_eq!(mass.lookback_start(), Some(start));
+    assert_eq!(mass.reports_complete(), complete);
+    let orders = mass.order_reports();
+    assert_eq!(orders.len(), 3 + usize::from(linked));
+
+    for id in ["OLD-OPEN", "OLD-HISTORY-OPEN"] {
+        let report = &orders[&VenueOrderId::from(id)];
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.ts_last, UnixNanos::from_millis(old));
+    }
+
+    let canceled = &orders[&VenueOrderId::from("CLOSED-DURING-READ")];
+    assert_eq!(canceled.order_status, OrderStatus::Canceled);
+    assert_eq!(canceled.ts_last, UnixNanos::from_millis(now));
+
+    if linked {
+        let updated = &orders[&VenueOrderId::from("BTC-ORDER-VALID")];
+        assert_eq!(updated.ts_accepted, UnixNanos::from_millis(old));
+        assert_eq!(updated.ts_last, UnixNanos::from_millis(now));
+    }
+
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&VenueOrderId::from("BTC-ORDER-VALID")].len(), 1);
+    assert_valid_fill(&fills[&VenueOrderId::from("BTC-ORDER-VALID")][0]);
+    assert_eq!(unbounded.lookback_start(), None);
+    assert!(unbounded.reports_complete());
+    assert_eq!(
+        unbounded.order_reports()[&VenueOrderId::from("OLD-CLOSED")].order_status,
+        OrderStatus::Canceled,
+    );
+    assert_eq!(
+        unbounded.order_reports()[&VenueOrderId::from("CLOSED-DURING-READ")].order_status,
+        OrderStatus::Accepted,
+    );
+}
+
+#[rstest]
+#[case::currency(None)]
+#[case::instrument(Some(test_instrument_id()))]
+#[tokio::test]
+async fn test_fill_reports_filter_exact_start_after_millisecond_query(
+    #[case] instrument_id: Option<InstrumentId>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let client = cached_http_client(addr).await;
+    let floor_ms = now_millis() - 1_000;
+    let floor = UnixNanos::from_millis(floor_ms);
+    let mut before = bad_btc_trade(UNREPRESENTABLE_FEE);
+    before["timestamp"] = json!(floor_ms);
+    let mut inside = valid_btc_trade();
+    inside["timestamp"] = json!(floor_ms + 1);
+    *state.user_trades_result.lock().await = trades_result(&[before, inside]);
+
+    let reports = client
+        .request_fill_reports(
+            AccountId::from("DERIBIT-001"),
+            instrument_id,
+            Some(floor + DurationNanos::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+    let required = client
+        .request_fill_reports(
+            AccountId::from("DERIBIT-001"),
+            instrument_id,
+            Some(floor),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].ts_event, UnixNanos::from_millis(floor_ms + 1));
+    assert_valid_fill(&reports[0]);
+    assert_commission_failure(&required);
 }
 
 #[rstest]
@@ -4804,16 +4977,196 @@ async fn test_incomplete_window_emits_flat_report_for_closed_cached_position() {
     client.disconnect().await.unwrap();
 
     let btc = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
-    let reports = mass_status
-        .position_reports()
-        .get(&btc)
-        .cloned()
-        .expect("closed cached instrument has an explicit flat report");
+    let reports = mass_status.position_reports();
+    let report = &reports[&btc][0];
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].instrument_id, btc);
-    assert_eq!(reports[0].quantity, Quantity::from("0"));
+    assert_eq!(reports[&btc].len(), 1);
+    assert_eq!(report.account_id, client.account_id());
+    assert_eq!(report.instrument_id, btc);
+    assert_eq!(report.position_side, PositionSide::Flat);
+    assert_eq!(report.quantity, Quantity::from("0"));
     assert!(!mass_status.reports_complete());
-    assert!(mass_status.lookback_start().is_some());
+    assert_eq!(
+        mass_status.lookback_start(),
+        Some(mass_status.ts_init - DurationNanos::from_mins(60)),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bounded_mass_status_fails_when_positions_result_is_null() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut client = connect_scoped_client(addr, Some(btc_scope())).await;
+    *state.positions_result.lock().await = Some(Value::Null);
+
+    let error = client.generate_mass_status(Some(15)).await.unwrap_err();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "JSON error: Response contains neither result nor error"
+    );
+}
+
+#[rstest]
+#[case::future_empty(DeribitProductType::Future, false)]
+#[case::future_retained(DeribitProductType::Future, true)]
+#[case::spot_empty(DeribitProductType::Spot, false)]
+#[case::spot_retained(DeribitProductType::Spot, true)]
+#[tokio::test]
+async fn test_complete_window_reconciles_close_without_opening_fill(
+    #[case] product: DeribitProductType,
+    #[case] retained: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+
+    let (symbol, instrument_json, qty, fee_currency) = if product == DeribitProductType::Spot {
+        (
+            "BTC_USDC",
+            "http_get_instrument_routed_spot.json",
+            "0.0002",
+            "USDC",
+        )
+    } else {
+        ("BTC-PERPETUAL", "http_get_instrument.json", "10", "BTC")
+    };
+
+    let instrument_id = InstrumentId::from(format!("{symbol}.DERIBIT").as_str());
+    let account_id = AccountId::from("DERIBIT-001");
+    let trader_id = TraderId::from("TESTER-001");
+    let closing_id = ClientOrderId::from("O-VALID");
+    let trade_id = TradeId::from("BTC-VALID");
+    let venue_order_id = VenueOrderId::from("BTC-ORDER-VALID");
+    let opening_trade_id = TradeId::from("BTC-OPENING");
+    let position_id = PositionId::from("P-RETAINED");
+    let now = now_millis();
+    let opening_ts = UnixNanos::from_millis(now - 1_200_000);
+    let commission = Money::from(format!("0.0001 {fee_currency}").as_str());
+
+    *state.positions_result.lock().await = Some(json!([]));
+    let mut trade = valid_btc_trade();
+    trade["instrument_name"] = json!(symbol);
+    trade["timestamp"] = json!(now);
+    trade["direction"] = json!("sell");
+    trade["amount"] = json!(qty);
+    trade["fee_currency"] = json!(fee_currency);
+    trade["reduce_only"] = json!(product != DeribitProductType::Spot);
+    *state.user_trades_result.lock().await = trades_result(&[trade]);
+    let mut closed = reconciliation_order(venue_order_id.as_str(), symbol, "filled", now);
+    closed["direction"] = json!("sell");
+    closed["label"] = json!(closing_id.as_str());
+    closed["amount"] = json!(qty);
+    closed["filled_amount"] = json!(qty);
+    closed["reduce_only"] = json!(product != DeribitProductType::Spot);
+    closed["average_price"] = json!("50000.0");
+    state.order_lookup_responses.lock().await.insert(
+        "private/get_order_history_by_currency".to_owned(),
+        (StatusCode::OK, json!({"result": [closed]})),
+    );
+
+    let qty = Quantity::from(qty);
+    let mut exec_config = create_test_exec_config(addr);
+    exec_config.product_types = vec![product];
+
+    let mut node = LiveNodeBuilder::new(trader_id, Environment::Live)
+        .unwrap()
+        .with_delay_post_stop_secs(0)
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            reconciliation: true,
+            reconciliation_lookback_mins: Some(15),
+            ..Default::default()
+        })
+        .add_exec_client(
+            None,
+            Box::new(DeribitExecutionClientFactory::new()),
+            Box::new(exec_config),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let cache = node.kernel().cache.clone();
+    let definition = load_json(instrument_json);
+    let definition = definition.get("result").unwrap_or(&definition).to_string();
+    let instrument = parse_deribit_instrument_any(
+        &serde_json::from_str(&definition).unwrap(),
+        opening_ts,
+        opening_ts,
+    )
+    .unwrap()
+    .unwrap();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    add_test_account_to_cache(&cache, account_id);
+
+    if retained {
+        let opening = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(qty)
+            .price(Price::from("49900.0"))
+            .build();
+        let opening_fill = TestOrderEventStubs::filled(
+            &opening,
+            &instrument,
+            Some(opening_trade_id),
+            Some(position_id),
+            Some(Price::from("49900.0")),
+            Some(qty),
+            Some(LiquiditySide::Taker),
+            Some(Money::from_decimal(dec!(0.0002), commission.currency).unwrap()),
+            Some(opening_ts),
+            Some(account_id),
+        );
+        let position = Position::new(&instrument, opening_fill.into());
+        let closing = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(closing_id)
+            .side(OrderSide::Sell)
+            .quantity(qty)
+            .price(Price::from("50000.0"))
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&closing, account_id);
+        let accepted = TestOrderEventStubs::accepted(&closing, account_id, venue_order_id);
+        let mut cache = cache.borrow_mut();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        cache
+            .add_order(closing, Some(position_id), Some(*DERIBIT_CLIENT_ID), false)
+            .unwrap();
+        cache.update_order(&submitted).unwrap();
+        cache.update_order(&accepted).unwrap();
+    }
+
+    node.start().await.unwrap();
+    node.stop().await.unwrap();
+
+    let cache = cache.borrow();
+    let closing = cache.order(&closing_id).unwrap();
+    assert_eq!(closing.status(), OrderStatus::Filled);
+    assert_eq!(closing.filled_qty(), qty);
+    assert_eq!(closing.trade_ids(), vec![&trade_id]);
+    let positions = cache.positions_refs(None, Some(&instrument_id), None, Some(&account_id), None);
+    assert_eq!(positions.len(), usize::from(retained));
+
+    if retained {
+        let position = &positions[0];
+        assert_eq!(position.id, position_id);
+        assert_eq!(position.side, PositionSide::Flat);
+        assert_eq!(position.quantity, Quantity::from("0"));
+        assert_eq!(position.trade_ids(), vec![opening_trade_id, trade_id]);
+        assert_eq!(position.events[1].last_px, Price::from("50000.0"));
+        assert_eq!(position.events[1].last_qty, qty);
+        assert_eq!(position.events[1].commission, Some(commission));
+        assert_eq!(position.events[1].ts_event, UnixNanos::from_millis(now));
+    }
 }
 
 #[rstest]
@@ -4879,7 +5232,7 @@ async fn test_historical_miss_outside_window_and_commission_stay_distinct() {
     *state.user_trades_result.lock().await = trades_result(&[uncached_eth_trade()]);
     let mut client = connect_scoped_client(addr, None).await;
     let mass_status = client
-        .generate_mass_status(Some(60))
+        .generate_mass_status(Some(15))
         .await
         .expect("old historical miss is outside the bounded window")
         .expect("mass status");
@@ -4891,7 +5244,10 @@ async fn test_historical_miss_outside_window_and_commission_stay_distinct() {
     client.disconnect().await.unwrap();
 
     assert!(mass_status.reports_complete());
-    assert_eq!(mass_status.lookback_start(), None);
+    assert_eq!(
+        mass_status.lookback_start(),
+        Some(mass_status.ts_init - DurationNanos::from_mins(15)),
+    );
     assert!(unbounded.reports_complete());
     assert_eq!(unbounded.lookback_start(), None);
 }

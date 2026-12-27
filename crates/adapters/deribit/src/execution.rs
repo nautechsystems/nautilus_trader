@@ -100,6 +100,7 @@ use crate::{
 
 const ACCOUNT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(5);
+const ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_mins(30);
 
 /// Deribit live execution client.
 ///
@@ -923,10 +924,15 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
-        self.core
-            .cache()
-            .instrument(&instrument_id)
-            .is_none_or(|instrument| !is_expired_option(instrument, self.clock.get_time_ns()))
+        instrument_id.venue == *DERIBIT_VENUE
+            && self.reconciliation_scope().includes(instrument_id)
+            && self
+                .core
+                .cache()
+                .instrument(&instrument_id)
+                .is_some_and(|instrument| {
+                    position_snapshot_covers(instrument, self.clock.get_time_ns())
+                })
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
@@ -1325,6 +1331,25 @@ impl ExecutionClient for DeribitExecutionClient {
         let mut position_reports = position_read.reports;
 
         let now = self.clock.get_time_ns();
+
+        let complete = start.is_none_or(|start| {
+            !historical_incomplete
+                && start > now.saturating_sub(ORDER_HISTORY_RETENTION)
+                && fill_orders_reported(&order_reports, &fill_reports)
+        });
+
+        if start.is_some() {
+            add_flat_reports_without_position(
+                &mut position_reports,
+                &order_reports,
+                &fill_reports,
+                &self.http_client,
+                &self.core,
+                historical_incomplete,
+                now,
+            );
+        }
+
         reconcile_option_position_reports(
             &self.http_client,
             &options,
@@ -1349,14 +1374,8 @@ impl ExecutionClient for DeribitExecutionClient {
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
 
-        if start.is_some() && historical_incomplete {
-            add_flat_reports_without_position(
-                &mut mass_status,
-                &self.http_client,
-                self.core.account_id,
-                now,
-            );
-            mass_status.set_report_window(start, false);
+        if let Some(start) = start {
+            mass_status.set_report_window(Some(start), complete);
         }
 
         Ok(Some(mass_status))
@@ -2174,61 +2193,84 @@ async fn collect_option_deliveries(
     deliveries
 }
 
+fn fill_orders_reported(order_reports: &[OrderStatusReport], fill_reports: &[FillReport]) -> bool {
+    if fill_reports.is_empty() {
+        return true;
+    }
+
+    let order_ids: AHashSet<_> = order_reports
+        .iter()
+        .map(|report| report.venue_order_id)
+        .collect();
+    fill_reports
+        .iter()
+        .all(|fill| order_ids.contains(&fill.venue_order_id))
+}
+
 fn add_flat_reports_without_position(
-    mass_status: &mut ExecutionMassStatus,
+    position_reports: &mut Vec<PositionStatusReport>,
+    order_reports: &[OrderStatusReport],
+    fill_reports: &[FillReport],
     http_client: &DeribitHttpClient,
-    account_id: AccountId,
+    core: &ExecutionClientCore,
+    historical_incomplete: bool,
     ts_init: UnixNanos,
 ) {
-    let reported: Vec<InstrumentId> = mass_status.position_reports().keys().copied().collect();
-    let mut missing = Vec::new();
+    let retained: AHashSet<_> = if historical_incomplete {
+        AHashSet::new()
+    } else {
+        core.cache()
+            .positions_open_refs(
+                Some(&DERIBIT_VENUE),
+                None,
+                None,
+                Some(&core.account_id),
+                None,
+            )
+            .iter()
+            .map(|position| position.instrument_id)
+            .collect()
+    };
 
-    for report in mass_status.order_reports().values() {
-        if position_snapshot_covers(http_client, report.instrument_id, ts_init)
-            && !reported.contains(&report.instrument_id)
-            && !missing.contains(&report.instrument_id)
-        {
-            missing.push(report.instrument_id);
-        }
-    }
-
-    for fills in mass_status.fill_reports().values() {
-        let Some(fill) = fills.first() else {
-            continue;
-        };
-
-        if position_snapshot_covers(http_client, fill.instrument_id, ts_init)
-            && !reported.contains(&fill.instrument_id)
-            && !missing.contains(&fill.instrument_id)
-        {
-            missing.push(fill.instrument_id);
-        }
-    }
-
-    missing.sort();
-
-    if missing.is_empty() {
+    if !historical_incomplete && retained.is_empty() {
         return;
     }
 
-    let flats = missing
+    let reported: AHashSet<_> = position_reports
+        .iter()
+        .map(|report| report.instrument_id)
+        .collect();
+    let candidates: AHashSet<_> = order_reports
+        .iter()
+        .map(|order| order.instrument_id)
+        .chain(fill_reports.iter().map(|fill| fill.instrument_id))
+        .filter(|id| (historical_incomplete || retained.contains(id)) && !reported.contains(id))
+        .collect();
+
+    let mut missing: Vec<_> = candidates
         .into_iter()
-        .map(|instrument_id| {
-            PositionStatusReport::new(
-                account_id,
-                instrument_id,
-                PositionSide::Flat,
-                Quantity::from("0"),
-                ts_init,
-                ts_init,
-                None,
-                None,
-                None,
-            )
+        .filter(|id| {
+            http_client
+                .get_instrument(&id.symbol.inner())
+                .is_some_and(|instrument| position_snapshot_covers(&instrument, ts_init))
         })
         .collect();
 
-    mass_status.add_position_reports(flats);
+    missing.sort();
+
+    position_reports.extend(missing.into_iter().map(|instrument_id| {
+        PositionStatusReport::new(
+            core.account_id,
+            instrument_id,
+            PositionSide::Flat,
+            Quantity::from("0"),
+            ts_init,
+            ts_init,
+            None,
+            None,
+            None,
+        )
+    }));
 }
 
 fn publish_account_instrument(sender: Option<&EventSender<DataEvent>>, instrument: InstrumentAny) {
@@ -2260,17 +2302,8 @@ fn execution_instrument_changed(previous: &InstrumentAny, current: &InstrumentAn
                 || previous.info() != current.info())
 }
 
-fn position_snapshot_covers(
-    http_client: &DeribitHttpClient,
-    instrument_id: InstrumentId,
-    now: UnixNanos,
-) -> bool {
-    http_client
-        .get_instrument(&instrument_id.symbol.inner())
-        .is_some_and(|instrument| {
-            !matches!(instrument, InstrumentAny::CurrencyPair(_))
-                && !is_expired_option(&instrument, now)
-        })
+fn position_snapshot_covers(instrument: &InstrumentAny, now: UnixNanos) -> bool {
+    !matches!(instrument, InstrumentAny::CurrencyPair(_)) && !is_expired_option(instrument, now)
 }
 
 fn is_expired_option(instrument: &InstrumentAny, now: UnixNanos) -> bool {
@@ -2605,7 +2638,7 @@ mod tests {
         #[case] keep_option: bool,
         mut crypto_option_btc_deribit: CryptoOption,
     ) {
-        let (client, _, cache) = submission_test_rig(TimeInForce::Gtc);
+        let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
         let now = client.clock.get_time_ns();
         let option = &mut crypto_option_btc_deribit;
 
@@ -2621,8 +2654,9 @@ mod tests {
             .borrow_mut()
             .add_instrument(option_instrument.clone())
             .unwrap();
+        cache.borrow_mut().add_instrument(spot.clone()).unwrap();
         let http_client = &client.http_client;
-        http_client.cache_instruments(&[option_instrument, spot.clone()]);
+        http_client.cache_instruments(&[option_instrument.clone(), spot.clone()]);
         let account_id = AccountId::from("DERIBIT-001");
 
         let report = |id| {
@@ -2664,10 +2698,15 @@ mod tests {
             keep_option
         );
         assert_eq!(
-            position_snapshot_covers(http_client, option_id, now),
+            position_snapshot_covers(&option_instrument, now),
             keep_option
         );
-        assert!(!position_snapshot_covers(http_client, spot.id(), now));
+        assert!(!position_snapshot_covers(&spot, now));
+        assert!(!client.provides_bulk_position_coverage(spot.id()));
+        assert!(!client.provides_bulk_position_coverage(InstrumentId::from("UNKNOWN.DERIBIT")));
+
+        client.config.load_ids = Some(vec![spot.id()]);
+        assert!(!client.provides_bulk_position_coverage(option_id));
     }
 
     #[rstest]
