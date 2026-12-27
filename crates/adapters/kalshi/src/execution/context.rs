@@ -3296,7 +3296,7 @@ mod tests {
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let body = &fixtures["reject_post_only"];
-        let error = KalshiHttpError::Venue {
+        let e = KalshiHttpError::Venue {
             status: 400,
             evidence: Box::new(ResponseEvidence {
                 body: body.to_string().into(),
@@ -3305,7 +3305,7 @@ mod tests {
                 request_id: None,
             }),
         };
-        assert!(submission.resolve(Err(error)));
+        assert!(submission.resolve(Err(e)));
         assert!(matches!(
             output.try_recv().unwrap(),
             ExecutionEvent::Order(OrderEventAny::Rejected(event))
