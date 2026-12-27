@@ -649,8 +649,10 @@ REST and WebSocket support `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `12h`, and `1d`
 shorter periods: subscriptions reject `1w` locally. REST requests accept it, but Lighter Mainnet returns
 `20001 invalid param`, and the [REST schema](https://docs.lighter.xyz/api/candlesticks/candles) omits it.
 
-REST history skips gap rows with missing, null, or nonpositive OHLC values: they cannot form valid
-Nautilus bars. Later valid rows still load.
+REST history includes completed bars whose close falls within the inclusive request bounds.
+Each bar stores the candle open in `ts_event` and the exact close in `ts_init`.
+
+REST history skips gap rows with missing, null, or nonpositive OHLC values. Later valid rows still load.
 
 Set `LighterCandlesQuery.merge_mark_price` to `true` to merge mark-price samples into REST trade candles.
 `LighterCandle` keeps optional uppercase `O`, `H`, `L`, and `C` fields for unadjusted prices that differ
@@ -676,10 +678,11 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
   terminal orders and native fills, verify settlement receipts against its exposure, and authorize
   the same final YES price before the close can publish.
 - **Trades**: Trade subscriptions use the public WebSocket stream and exclude `market-settlement` rows.
-  Perpetual and spot trade history uses public `/api/v1/recentTrades` without credentials, filtering at
-  most 100 trades to the requested time range without pagination. Binary option trade history always
-  paginates public `/api/v1/trades` with `type=trade` (also filtering `market-settlement` locally) so
-  open and closed books remain queryable even when `recentTrades` is empty.
+  Perpetual and spot trade history fetches up to 100 recent trades from public `/api/v1/recentTrades`
+  without credentials or pagination. Binary option trade history always paginates public `/api/v1/trades`
+  with `type=trade` (also filtering `market-settlement` locally) so open and closed books remain queryable
+  even when `recentTrades` is empty. Both history paths filter the fetched trades to the inclusive request
+  bounds and use venue trade time for both `ts_event` and `ts_init`.
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
 
@@ -1687,6 +1690,8 @@ Historical funding requests use public `/api/v1/fundings`, not account-specific 
 
 - `1h` resolution sets `interval=60`.
 - `direction=long` stays positive. `short` becomes negative.
+- `request_funding_rates` applies inclusive request bounds to settlement times. Each row uses its settlement
+  time for both `ts_event` and `ts_init`.
 - Pagination covers the requested range up to the adapter's [page cap](#historical-request-limits),
   subject to an explicit `limit`.
 

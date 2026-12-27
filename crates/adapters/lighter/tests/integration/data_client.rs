@@ -88,12 +88,12 @@ use nautilus_lighter::{
 };
 use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{BarSpecification, BarType, Data, OrderBookDeltas},
+    data::{Bar, BarSpecification, BarType, Data, OrderBookDeltas, TradeTick},
     enums::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
         InstrumentCloseType, MarketStatusAction, OmsType, PriceType, RecordFlag,
     },
-    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, TradeId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, analysis::book_check_integrity},
     types::{Price, Quantity},
@@ -2096,7 +2096,7 @@ async fn test_request_bars_emits_response() {
         AggregationSource::External,
     );
 
-    let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let start = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
     client
@@ -2118,10 +2118,47 @@ async fn test_request_bars_emits_response() {
     .await
     .expect("expected Bars response");
 
-    if let DataEvent::Response(DataResponse::Bars(response)) = event {
-        assert_eq!(response.bar_type, bar_type);
-        assert_eq!(response.data.len(), 2);
-    }
+    let DataEvent::Response(mut response) = event else {
+        panic!("expected bars response");
+    };
+
+    response.trim_to_bounds();
+
+    let DataResponse::Bars(response) = response else {
+        panic!("expected bars response");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_700_000_060_000);
+    let end_ns = UnixNanos::from_millis(1_700_000_120_000);
+
+    let expected = [
+        Bar::new(
+            bar_type,
+            Price::from("2361.11"),
+            Price::from("2362.22"),
+            Price::from("2360.00"),
+            Price::from("2361.31"),
+            Quantity::from("1.2345"),
+            UnixNanos::from_millis(1_700_000_000_000),
+            start_ns,
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("2361.31"),
+            Price::from("2363.00"),
+            Price::from("2361.10"),
+            Price::from("2362.50"),
+            Quantity::from("0.5000"),
+            start_ns,
+            end_ns,
+        ),
+    ];
+
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, Some(start_ns));
+    assert_eq!(response.end, Some(end_ns));
+    assert!(response.ts_init > end_ns);
+    assert_eq!(&response.data[..], &expected);
 
     client.disconnect().await.expect("disconnect");
 }
@@ -2157,27 +2194,43 @@ async fn test_request_funding_rates_emits_response() {
     .await
     .expect("expected FundingRates response");
 
-    let DataEvent::Response(DataResponse::FundingRates(response)) = event else {
+    let DataEvent::Response(mut response) = event else {
         panic!("expected FundingRates response");
     };
 
+    response.trim_to_bounds();
+
+    let DataResponse::FundingRates(response) = response else {
+        panic!("expected FundingRates response");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_778_702_400_000);
+    let end_ns = UnixNanos::from_millis(1_778_706_000_000);
     assert_eq!(response.instrument_id, eth_perp_id());
+    assert_eq!(response.start, Some(start_ns));
+    assert_eq!(response.end, Some(end_ns));
+    assert!(response.ts_init > end_ns);
     assert_eq!(response.data.len(), 2);
-    assert_eq!(response.data[0].rate, dec!(0.000012));
-    assert_eq!(response.data[0].interval, Some(60));
-    assert_eq!(
-        response.data[0].ts_event,
-        UnixNanos::from(1_778_702_400_000_000_000)
-    );
-    assert_eq!(response.data[1].rate, dec!(-0.000002));
-    assert_eq!(response.data[1].interval, Some(60));
+
+    for (update, (ts, rate)) in response
+        .data
+        .iter()
+        .zip([(start_ns, dec!(0.000012)), (end_ns, dec!(-0.000002))])
+    {
+        assert_eq!(update.instrument_id, eth_perp_id());
+        assert_eq!(update.rate, rate);
+        assert_eq!(update.interval, Some(60));
+        assert_eq!(update.next_funding_ns, None);
+        assert_eq!(update.ts_event, ts);
+        assert_eq!(update.ts_init, ts);
+    }
 
     let queries = state.funding_queries.lock().await;
     assert_eq!(queries.len(), 1);
     assert_eq!(queries[0].market_id, 0);
     assert_eq!(queries[0].resolution, LighterFundingResolution::OneHour);
     assert_eq!(queries[0].start_timestamp, 1_778_702_400_000);
-    assert_eq!(queries[0].end_timestamp, 1_778_706_000_000);
+    assert_eq!(queries[0].end_timestamp, 1_778_706_001_000);
     assert_eq!(queries[0].count_back, 100);
     drop(queries);
 
@@ -4726,30 +4779,58 @@ async fn test_request_trades_clamps_limit_handles_null_and_sorts_range() {
     .await
     .expect("sorted trades response");
 
-    let DataEvent::Response(DataResponse::Trades(sorted_resp)) = sorted_event else {
+    let DataEvent::Response(mut response) = sorted_event else {
         panic!("expected TradesResponse");
     };
 
-    assert_eq!(
-        sorted_resp
-            .data
-            .iter()
-            .map(|trade| trade.trade_id.to_string())
-            .collect::<Vec<_>>(),
-        vec!["19211490282", "19211490283", "19211490284"],
-    );
-    assert_eq!(
-        sorted_resp
-            .data
-            .iter()
-            .map(|trade| trade.ts_event.as_u64())
-            .collect::<Vec<_>>(),
-        vec![
-            1_777_945_103_092_000_000,
-            1_777_945_103_093_000_000,
-            1_777_945_103_094_000_000,
-        ],
-    );
+    response.trim_to_bounds();
+
+    let DataResponse::Trades(sorted_resp) = response else {
+        panic!("expected TradesResponse");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_777_945_103_092);
+    let end_ns = UnixNanos::from_millis(1_777_945_103_094);
+
+    let expected = [
+        (
+            "19211490282",
+            "2361.31",
+            "0.0005",
+            AggressorSide::Sell,
+            start_ns,
+        ),
+        (
+            "19211490283",
+            "2361.32",
+            "0.0006",
+            AggressorSide::Buy,
+            UnixNanos::from_millis(1_777_945_103_093),
+        ),
+        (
+            "19211490284",
+            "2361.33",
+            "0.0007",
+            AggressorSide::Sell,
+            end_ns,
+        ),
+    ]
+    .map(|(id, price, size, side, ts)| {
+        TradeTick::new(
+            eth_perp_id(),
+            Price::from(price),
+            Quantity::from(size),
+            side,
+            TradeId::new(id),
+            ts,
+            ts,
+        )
+    });
+
+    assert_eq!(sorted_resp.start, Some(start_ns));
+    assert_eq!(sorted_resp.end, Some(end_ns));
+    assert!(sorted_resp.ts_init > end_ns);
+    assert_eq!(&sorted_resp.data[..], &expected);
 
     let queries = state.recent_trades_queries.lock().await;
     assert_eq!(queries[1].get("market_id").map(String::as_str), Some("0"));
