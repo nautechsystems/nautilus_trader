@@ -64,7 +64,10 @@ use super::{
 };
 use crate::{
     common::{Credential, build_publisher_venue_map, load_publishers},
-    decode::{decode_instrument_def_msg, decode_record, skip_glbx_outright_without_multiplier},
+    decode::{
+        QueuePriorityTracker, decode_instrument_def_msg, decode_record,
+        skip_glbx_outright_without_multiplier, split_update,
+    },
     symbology::{
         check_consistent_symbology, dataset_uses_futures_symbology, infer_symbology_type,
         nautilus_symbol, raw_symbol, resolve_futures_instrument_id,
@@ -617,6 +620,7 @@ impl DatabentoFeedHandler {
 
         let mut buffering_start = None;
         let mut buffered_deltas: AHashMap<InstrumentId, Vec<OrderBookDelta>> = AHashMap::new();
+        let mut priority_tracker = QueuePriorityTracker::default();
         let mut initialized_books = HashSet::new();
         let mut trade_sources: AHashMap<InstrumentId, u8> = AHashMap::new();
         let timeout = Duration::from_secs(5); // Hardcoded timeout for now
@@ -952,6 +956,8 @@ impl DatabentoFeedHandler {
                 };
 
                 if let Some(msg) = record.get::<dbn::MboMsg>() {
+                    let old_size = priority_tracker.observe(msg);
+
                     if let Some(Data::BookDelta(delta)) = &data1 {
                         initialized_books.insert(delta.instrument_id);
 
@@ -961,12 +967,22 @@ impl DatabentoFeedHandler {
                             msg.flags.raw(),
                         );
 
-                        match process_mbo_delta(
-                            *delta,
-                            msg.flags.raw(),
-                            &mut buffering_start,
-                            &mut buffered_deltas,
-                        ) {
+                        let deltas = match old_size {
+                            Some(old_size) => process_mbo_split(
+                                *delta,
+                                old_size,
+                                &mut buffering_start,
+                                &mut buffered_deltas,
+                            ),
+                            None => process_mbo_delta(
+                                *delta,
+                                msg.flags.raw(),
+                                &mut buffering_start,
+                                &mut buffered_deltas,
+                            ),
+                        };
+
+                        match deltas {
                             Some(deltas) => data1 = Some(Data::BookDeltas(Box::new(deltas))),
                             None => continue,
                         }
@@ -1582,6 +1598,19 @@ fn process_mbo_delta(
         buffering_start,
         buffered_deltas,
     )
+}
+
+/// Processes an MBO update that lost its place, as a delete and then an add.
+fn process_mbo_split(
+    update: OrderBookDelta,
+    old_size: u32,
+    buffering_start: &mut Option<UnixNanos>,
+    buffered_deltas: &mut AHashMap<InstrumentId, Vec<OrderBookDelta>>,
+) -> Option<OrderBookDeltas> {
+    let (delete, add) = split_update(update, old_size);
+    // The delete never carries `F_LAST`, so it waits in the buffer for the add
+    process_mbo_delta(delete, delete.flags, buffering_start, buffered_deltas);
+    process_mbo_delta(add, add.flags, buffering_start, buffered_deltas)
 }
 
 /// Flushes the buffered deltas for `instrument_id` when `flags` marks a

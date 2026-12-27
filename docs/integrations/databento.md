@@ -818,6 +818,26 @@ anchor, the client buffers replayed MBO deltas and drops replayed MBO trades. It
 non-snapshot `F_LAST` boundary has a `ts_recv` later than the session start time. If that record carries a
 live delta, the client includes it in the same batch as the replayed deltas.
 
+For CME Globex (`GLBX.MDP3`), an order that is modified at the same price loses its place in the queue when
+its new size exceeds what was left after the fills in the same match event. This covers size increases and
+iceberg refills. The DBN loader, historical client, and live client emit such a modify as a `Delete`
+followed by an `Add`, so the L3 book moves the order to the back of its price level. Only the `Add` can
+carry `F_LAST`, which keeps the pair in one event.
+
+All other modifies remain an `Update`, as do those in other datasets and in snapshots. If an order's `Add`
+was not received, its first modify also remains an `Update`, as its earlier size is unknown. Reload any
+`GLBX.MDP3` deltas saved with an earlier version to apply this rule.
+
+Replay these deltas as complete events. `BacktestNode` does this by default, as described in
+[order book delta replay](../concepts/backtesting/apis-and-runs.md#order-book-delta-replay). If the deltas are
+replayed one at a time, by passing loader output directly to `BacktestEngine.add_data()` or by setting
+`batch_deltas=False`, the matching engine runs between the `Delete` and the `Add`. When the order is the only
+one at the best price, the best price moves briefly, which can fill orders that should not fill. To use
+`BacktestEngine` directly, first group the deltas of each event into one `OrderBookDeltas`.
+
+When one trade refills two icebergs at the same price, the order of the modify records does not give their new
+queue order, so their positions in the book can differ from those at CME.
+
 ### MBP-1 (market by price, top-of-book)
 
 MBP-1 represents top-of-book quotes and trades. Some messages carry trade data.
