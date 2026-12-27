@@ -432,7 +432,7 @@ Construction fails when the funder equals the signing address. Before signing, t
 - Reads the signed nonce from the wallet's on-chain counter.
 
 Polygon RPC defaults to `https://polygon.drpc.org`. Pass `base_url_rpc` to the
-`PolymarketPositionClient` constructor to use another trusted Polygon endpoint.
+`PolymarketPositionClient` constructor to use another trusted Polygon endpoint. Rust callers use `with_rpc_url`.
 
 ## Session keys
 
@@ -748,7 +748,7 @@ submitted ID.
 
 ### Submission coordination
 
-Clients in the same process share submission state for each wallet. A later operation requires a matching
+Position clients in the same process share submission state for each wallet. A later operation requires a matching
 terminal Relayer result and an advanced wallet nonce, or an automatic [expiry check](#expiry-checks)
 after the signed deadline passes on a finalized Polygon block. A failed or invalid operation that does not
 advance the nonce remains blocked until then.
@@ -762,7 +762,8 @@ execute.
 :::warning
 Do not restart and blindly retry an unknown submission. A process restart clears local submission state but
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
-across processes or external wallet tools.
+across processes, external wallet tools, or `PolymarketSessionKeyClient`. Avoid overlapping session-key changes with
+unresolved position operations: both can sign the same nonce, and at most one of those batches can execute.
 :::
 
 ### Recover an unknown submission
@@ -792,11 +793,12 @@ retained record, preventing safe recovery without further evidence.
    transaction ID. Match the intended wallet, target, and calldata against finalized on-chain
    transaction receipts and effects. A successful HTTP response, a Relayer failure, or an advanced
    nonce alone does not establish whether the intended operation executed. If it executed, do not
-   repeat it.
+   repeat it; once the finalized nonce is also above the reserved nonce, the batch can no longer execute and a restart
+   safely unblocks the wallet. Before any restart, resolve any other submission or session-key change in the process.
 1. **Keep the wallet blocked while execution remains unknown.** To reconcile by expiry, perform all
    the [expiry checks](#expiry-checks) below. If the nonce advanced, inspect the transaction that
    consumed it instead of assuming failure.
-1. **Prove that retrying is safe before restarting.** Establish that the intended operation did not execute.
+1. **Prove that retrying is safe before restarting to retry.** Establish that the intended operation did not execute.
    Also establish that the original signed batch can no longer execute. If the record is missing, the RPC
    cannot provide consistent finalized state, or contract behavior is unverified, resolve the uncertainty with
    Polymarket before retrying.
@@ -822,8 +824,9 @@ When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_
 nonce has not advanced, the client automatically runs this check on the next operation using
 `eth_getBlockByNumber("finalized", false)`, a canonical `eth_call` pinned to that block's hash, and one at `latest`.
 It releases the expired reservation only when all three conditions hold and fails closed on RPC errors or a
-changed nonce, including one that changes during the check. Manual verification remains necessary across
-process restarts or for unverified contracts.
+changed nonce, including one that changes during the check. It does not run this check while the Relayer still
+reports a non-terminal state, such as after a `wait()` timeout. Manual verification remains necessary in that
+case, across process restarts, or for unverified contracts.
 Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
 the deployed contracts and the [JSON-RPC reference](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 for block-specific calls.
