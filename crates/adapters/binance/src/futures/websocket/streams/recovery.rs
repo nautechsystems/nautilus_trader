@@ -35,7 +35,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     enums::OrderType,
-    identifiers::{ClientOrderId, InstrumentId},
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::Instrument,
     reports::OrderStatusReport,
 };
@@ -280,6 +280,9 @@ where
         }
     }
 
+    // The old stream may have filled an open order since the snapshot
+    let snapshot = refresh_open_order_snapshot(ctx, snapshot).await;
+
     // Emit before dispatching the replacement stream, so its events follow the reports
     let missing = request_missing_order_reports(ctx, &snapshot).await;
     emit_recovered_reports(ctx, snapshot, missing);
@@ -471,6 +474,41 @@ async fn request_open_order_snapshot(ctx: &RecoveryCtx) -> anyhow::Result<OpenOr
     }
 
     Ok(OpenOrderSnapshot { tracked, reports })
+}
+
+/// Requests the open orders again, so the reports include every fill the old
+/// stream delivered. Keeps the first answer if the request fails.
+async fn refresh_open_order_snapshot(
+    ctx: &RecoveryCtx,
+    first: OpenOrderSnapshot,
+) -> OpenOrderSnapshot {
+    let OpenOrderSnapshot {
+        mut tracked,
+        mut reports,
+    } = match request_open_order_snapshot(ctx).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            log::warn!("Keeping the first open orders for recovery reconcile: {e:#}");
+            return first;
+        }
+    };
+
+    // Keep the first capture, so orders closed or amended since then are recognized
+    tracked.extend(first.tracked);
+
+    // Tracked orders no longer listed are queried one by one, external orders are not
+    let listed: AHashSet<(InstrumentId, VenueOrderId)> = reports
+        .iter()
+        .map(|report| (report.instrument_id, report.venue_order_id))
+        .collect();
+    reports.extend(first.reports.into_iter().filter(|report| {
+        !listed.contains(&(report.instrument_id, report.venue_order_id))
+            && report
+                .client_order_id
+                .is_none_or(|id| !tracked.contains_key(&id))
+    }));
+
+    OpenOrderSnapshot { tracked, reports }
 }
 
 /// Requests a report for each tracked order missing from the open lists (filled
@@ -1433,13 +1471,15 @@ mod tests {
     struct GapVenue {
         open_at_connect: Value,
         open: Value,
+        /// Answer to later open orders requests, null when they fail. Defaults to `open`.
+        open_after_drain: Option<Value>,
         orders: Vec<Value>,
         /// Answers to the first order queries, null for an unknown order.
         stale_orders: Vec<Value>,
         algo_orders: Vec<Value>,
         stream: Vec<Value>,
         connected: AtomicBool,
-        open_queried: AtomicBool,
+        open_queries: AtomicUsize,
         order_queries: AtomicUsize,
     }
 
@@ -1448,12 +1488,13 @@ mod tests {
             Self {
                 open_at_connect: json!([]),
                 open: json!([]),
+                open_after_drain: None,
                 orders: Vec::new(),
                 stale_orders: Vec::new(),
                 algo_orders: Vec::new(),
                 stream: Vec::new(),
                 connected: AtomicBool::new(false),
-                open_queried: AtomicBool::new(false),
+                open_queries: AtomicUsize::new(0),
                 order_queries: AtomicUsize::new(0),
             }
         }
@@ -1476,11 +1517,18 @@ mod tests {
         };
         let order = match uri.path() {
             "/fapi/v1/openOrders" if venue.connected.load(Ordering::SeqCst) => {
-                venue.open_queried.store(true, Ordering::SeqCst);
-                Some(venue.open.clone())
+                let is_first = venue.open_queries.fetch_add(1, Ordering::SeqCst) == 0;
+                match &venue.open_after_drain {
+                    Some(open) if !is_first => (!open.is_null()).then(|| open.clone()),
+                    _ => Some(venue.open.clone()),
+                }
             }
             "/fapi/v1/openOrders" => Some(venue.open_at_connect.clone()),
-            "/fapi/v1/openAlgoOrders" => Some(json!([])),
+            "/fapi/v1/openAlgoOrders" => {
+                let fails = venue.open_after_drain == Some(Value::Null)
+                    && venue.open_queries.load(Ordering::SeqCst) > 1;
+                (!fails).then(|| json!([]))
+            }
             "/fapi/v1/algoOrder" => find(
                 &venue.algo_orders,
                 [("clientAlgoId", "clientAlgoId"), ("algoId", "algoId")],
@@ -1724,7 +1772,7 @@ mod tests {
     async fn spawn_old_stream(ctx: &RecoveryCtx, venue: Arc<GapVenue>, updates: Vec<Value>) {
         let old_stream = async_stream::stream! {
             wait_until_async(
-                || async { venue.open_queried.load(Ordering::SeqCst) },
+                || async { venue.open_queries.load(Ordering::SeqCst) > 0 },
                 Duration::from_secs(5),
             )
             .await;
@@ -1991,6 +2039,80 @@ mod tests {
             order.filled_qty().as_decimal(),
             Decimal::from_str(expected_filled).unwrap()
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_books_gap_fill_when_old_stream_fills_open_order(
+        #[values(false, true)] repeated: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // Trade 1 for 4 falls in the gap, trade 2 for 1 follows the open orders response
+        let old_events = vec![
+            stream_trade_lite("O-1", 2, "1"),
+            stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 2, ("1", "5")),
+        ];
+        let stream = if repeated {
+            old_events.clone()
+        } else {
+            Vec::new()
+        };
+        let stream_len = stream.len();
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]);
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            open_after_drain: Some(json!([venue_order("O-1", "PARTIALLY_FILLED", "5", 3_000)])),
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue, old_events).await;
+
+        let events = recover_and_drain(&ctx, &mut events, stream_len).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("5.000"));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("5.000"));
+    }
+
+    #[rstest]
+    #[case::request_failed(Value::Null, true)]
+    #[case::external_order_closed(json!([]), false)]
+    #[tokio::test]
+    async fn test_recovery_keeps_first_open_order_report(
+        #[case] open_after_drain: Value,
+        #[case] tracked: bool,
+    ) {
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]);
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            open_after_drain: Some(open_after_drain),
+            ..Default::default()
+        })
+        .await;
+
+        if tracked {
+            track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        }
+
+        let events = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("Expected one order status report, was {events:?}");
+        };
+        assert_eq!(report.client_order_id, Some(ClientOrderId::from("O-1")));
+        assert_eq!(report.filled_qty, Quantity::from("4.000"));
     }
 
     #[rstest]
