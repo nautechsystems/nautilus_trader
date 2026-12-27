@@ -601,11 +601,10 @@ impl CoinbaseExecutionClient {
             }
         };
 
-        if order.order_id != order_id.as_str()
-            || listed_product.is_some_and(|product| product != order.product_id)
+        if listed_product.is_some_and(|product| product != order.product_id)
             || !fill_products.contains(&(order_id, order.product_id))
         {
-            log::warn!("Coinbase Get Order response did not match order {order_id} and its fill");
+            log::warn!("Coinbase Get Order response product mismatch for order {order_id}");
             return Ok(None);
         }
 

@@ -1293,8 +1293,12 @@ impl CoinbaseHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails, the order cannot be found, or the response
-    /// cannot be parsed.
+    /// Returns an error if:
+    /// - Neither order ID is provided.
+    /// - The HTTP request fails.
+    /// - The order cannot be found.
+    /// - The response cannot be parsed.
+    /// - The response order ID differs from the requested `venue_order_id`.
     pub async fn request_order_status_report(
         &self,
         account_id: AccountId,
@@ -1329,6 +1333,11 @@ impl CoinbaseHttpClient {
             })?;
 
         let response: OrderResponse = serde_json::from_value(json)?;
+        anyhow::ensure!(
+            response.order.order_id == venue_order_id.as_str(),
+            "Coinbase Get Order response venue order ID mismatch for {venue_order_id}: returned {}",
+            response.order.order_id,
+        );
         Ok(response.order)
     }
 

@@ -216,14 +216,19 @@ async fn test_targeted_order_report_scope(
 }
 
 #[rstest]
-#[case::not_found("/orders/historical/unrelated", false)]
-#[case::malformed("/orders/historical/venue-order-1", true)]
+#[case::not_found(None, None)]
+#[case::malformed(Some(json!({})), Some("missing field `order`"))]
+#[case::wrong_id(
+    Some(json!({"order": order(CASH_PRODUCT, "SPOT", "OPEN", "different-order")})),
+    Some("Coinbase Get Order response venue order ID mismatch for venue-order-1: returned different-order")
+)]
 #[tokio::test]
 async fn test_targeted_order_report_distinguishes_absence_from_failure(
-    #[case] path: &str,
-    #[case] error: bool,
+    #[case] response: Option<Value>,
+    #[case] expected_error: Option<&str>,
 ) {
-    let venue = ReportsVenue::new(AccountType::Cash, [(path, json!({}))]).await;
+    let path = "/orders/historical/venue-order-1";
+    let venue = ReportsVenue::new(AccountType::Cash, response.map(|body| (path, body))).await;
     let cmd = GenerateOrderStatusReportBuilder::default()
         .venue_order_id(Some(VenueOrderId::from(ORDER_ID)))
         .ts_init(UnixNanos::default())
@@ -232,13 +237,13 @@ async fn test_targeted_order_report_distinguishes_absence_from_failure(
 
     let result = venue.client.generate_order_status_report(&cmd).await;
 
-    if error {
-        assert_eq!(result.unwrap_err().to_string(), "missing field `order`");
+    if let Some(expected_error) = expected_error {
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
     } else {
         assert_eq!(result.unwrap(), None);
     }
 
-    assert_eq!(*venue.requests.lock(), ["/orders/historical/venue-order-1"]);
+    assert_eq!(*venue.requests.lock(), [path]);
 }
 
 #[rstest]

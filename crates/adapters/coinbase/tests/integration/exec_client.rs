@@ -779,6 +779,59 @@ async fn test_exec_client_request_order_status_reports_encodes_rfc3339_start_dat
 }
 
 #[rstest]
+#[case::matching("venue-1", None)]
+#[case::mismatched(
+    "venue-2",
+    Some("Coinbase Get Order response venue order ID mismatch for venue-1: returned venue-2")
+)]
+#[tokio::test]
+async fn test_exec_client_request_order_status_report_by_venue_order_id(
+    #[case] returned_id: &str,
+    #[case] expected_error: Option<&str>,
+) {
+    let state = TestState::default();
+    let path = "/orders/historical/venue-1";
+    let response = json!({"order": order_json(returned_id, "BTC-USD", "venue-client", "OPEN")});
+    state.enqueue(path, response.clone());
+    state.enqueue(path, response.clone());
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+
+    let raw = client.get_order("venue-1").await.unwrap();
+    let report = client
+        .request_order_status_report(
+            account_id(),
+            Some(ClientOrderId::new("different-client")),
+            Some(VenueOrderId::new("venue-1")),
+        )
+        .await;
+    let requests: Vec<_> = state
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+
+    assert_eq!(raw, response);
+
+    if let Some(expected_error) = expected_error {
+        assert_eq!(report.unwrap_err().to_string(), expected_error);
+        assert_eq!(requests, [path, path]);
+    } else {
+        let report = report.unwrap();
+        assert_eq!(report.account_id, account_id());
+        assert_eq!(report.instrument_id, InstrumentId::from("BTC-USD.COINBASE"));
+        assert_eq!(report.venue_order_id, VenueOrderId::new("venue-1"));
+        assert_eq!(
+            report.client_order_id,
+            Some(ClientOrderId::new("venue-client"))
+        );
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(requests, [path, path, "/market/products/BTC-USD"]);
+    }
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_exec_client_request_order_status_report_by_client_order_id_fallback() {
     let state = TestState::default();
