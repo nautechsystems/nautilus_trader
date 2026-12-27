@@ -59,10 +59,11 @@ use nautilus_common::{
         data::{
             DataResponseEnvelope, RequestBars, RequestBookSnapshot, RequestCustomData,
             RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
+            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
+            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes,
+            SubscribeTrades, SubscriptionError, UnsubscribeBars, UnsubscribeBookDeltas,
+            UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeInstrumentStatus,
+            UnsubscribeMarkPrices, UnsubscribeQuotes,
         },
         system::SocketState,
     },
@@ -1834,6 +1835,72 @@ async fn test_data_client_subscribe_quotes() {
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_bar_commands_report_only_accepted_members() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let invalid_bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-MID-EXTERNAL");
+    let bar_types = [invalid_bar_type, bar_type];
+    let candles = [json!({"type": "candle", "coin": "BTC", "interval": "1m"})];
+
+    let subscribe = SubscribeBars::new(
+        bar_types,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let subscribe_error = client.subscribe_bars(subscribe).unwrap_err();
+    wait_until_async(
+        || async { *state.subscriptions.lock().await == candles },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let unsubscribe = UnsubscribeBars::new(
+        bar_types,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsubscribe_error = client.unsubscribe_bars(&unsubscribe).unwrap_err();
+    wait_until_async(
+        || async { *state.unsubscriptions.lock().await == candles },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    for error in [subscribe_error, unsubscribe_error] {
+        let partial = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert_eq!(partial.bar_types_accepted, [bar_type]);
+        assert!(partial.instrument_ids_accepted.is_empty());
+        assert_eq!(
+            partial.source.to_string(),
+            "Hyperliquid candles do not support MID bars"
+        );
+    }
+
+    assert_eq!(*state.subscriptions.lock().await, candles);
+    assert_eq!(*state.unsubscriptions.lock().await, candles);
 }
 
 #[rstest]
@@ -5148,6 +5215,62 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case("BID")]
+#[case("ASK")]
+#[case("MID")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_bars_rejects_quote_price_types(#[case] price_type: &str) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let request_id = UUID4::new();
+
+    let request = RequestBars::new(
+        bar_type,
+        None,
+        None,
+        None,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_bars(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timeout waiting for bars failure")
+        .expect("channel closed");
+    client.disconnect().await.unwrap();
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected failed bar request, was: {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        format!("bar request failed: Hyperliquid candles do not support {price_type} bars")
+    );
+    assert!(failure.response.is_none());
+    assert!(state.candle_snapshot_requests.lock().await.is_empty());
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 const BAR_WINDOW_END_MS: i64 = 1_740_000_000_000;

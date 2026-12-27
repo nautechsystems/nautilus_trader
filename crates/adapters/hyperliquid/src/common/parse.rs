@@ -538,7 +538,10 @@ fn determine_tpsl_type(
 ///
 /// # Errors
 ///
-/// Returns an error if the bar type uses an unsupported aggregation or step value.
+/// Returns an error if:
+/// - The aggregation source is not `AggregationSource::External`.
+/// - The price type is not `PriceType::Last`.
+/// - The bar aggregation and step do not map to a Hyperliquid candle interval.
 pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBarInterval> {
     let spec = bar_type.spec();
     let step = spec.step.get();
@@ -548,7 +551,7 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
         "Only EXTERNAL aggregation is supported"
     );
     anyhow::ensure!(
-        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        spec.price_type == PriceType::Last,
         "Hyperliquid candles do not support {} bars",
         spec.price_type
     );
@@ -1360,9 +1363,12 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case("BID")]
+    #[case("ASK")]
+    #[case("MID")]
     #[case("MARK")]
     #[case("INDEX")]
-    fn test_bar_type_to_interval_rejects_reference_candles(#[case] price_type: &str) {
+    fn test_bar_type_to_interval_rejects_non_last_candles(#[case] price_type: &str) {
         let bar_type = BarType::from(
             format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str(),
         );

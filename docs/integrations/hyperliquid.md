@@ -1251,6 +1251,10 @@ def on_data(self, data: CustomData) -> None:
 
 ### Supported bar intervals
 
+Hyperliquid builds venue candles from trades. Live subscriptions and historical requests for
+`EXTERNAL` bars require `LAST`. The adapter rejects other price types before sending a candle
+subscription or history request. For live bars built from quotes, use `INTERNAL` aggregation.
+
 | Resolution | Hyperliquid candle |
 | ---------- | ------------------ |
 | 1-MINUTE   | `1m`               |

@@ -1531,6 +1531,8 @@ impl DataClient for HyperliquidDataClient {
 
     fn unsubscribe_bars(&mut self, unsubscription: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&unsubscription.bar_types, |bar_type| {
+            bar_type_to_interval(&bar_type)?;
+
             let ws = self.ws_client.clone();
             self.spawn_task("unsubscribe_bars", async move {
                 ws.unsubscribe_bars(bar_type).await

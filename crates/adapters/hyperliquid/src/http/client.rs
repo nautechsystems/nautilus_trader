@@ -4172,13 +4172,14 @@ impl HyperliquidHttpClient {
     ///
     /// Returns an error if:
     /// - The instrument is not found in cache.
-    /// - The bar aggregation is unsupported by Hyperliquid.
+    /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
+    /// - The bar interval is unsupported by Hyperliquid.
     /// - The API request fails.
     /// - Parsing fails.
     ///
     /// # References
     ///
-    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candles-snapshot>
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot>
     pub async fn request_bars(
         &self,
         bar_type: BarType,
@@ -4186,6 +4187,8 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<u32>,
     ) -> Result<Vec<Bar>> {
+        let interval =
+            bar_type_to_interval(&bar_type).map_err(|e| Error::bad_request(e.to_string()))?;
         let instrument = self.resolve_history_instrument(bar_type.instrument_id())?;
 
         // Use raw_symbol which has the correct Hyperliquid API format:
@@ -4196,9 +4199,6 @@ impl HyperliquidHttpClient {
 
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-
-        let interval =
-            bar_type_to_interval(&bar_type).map_err(|e| Error::bad_request(e.to_string()))?;
 
         // Hyperliquid uses millisecond timestamps
         let now = jiff::Timestamp::now();

@@ -331,13 +331,14 @@ impl HyperliquidHttpClient {
     ///
     /// Returns an error if:
     /// - The instrument is not found in cache.
-    /// - The bar aggregation is unsupported by Hyperliquid.
+    /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
+    /// - The bar interval is unsupported by Hyperliquid.
     /// - The API request fails.
     /// - Parsing fails.
     ///
     /// # References
     ///
-    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candles-snapshot>
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot>
     #[pyo3(name = "request_bars", signature = (bar_type, start=None, end=None, limit=None))]
     fn py_request_bars<'py>(
         &self,

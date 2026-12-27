@@ -682,6 +682,56 @@ async fn test_request_bars_defaults_start_from_fixed_end() {
 }
 
 #[rstest]
+#[case("BID")]
+#[case("ASK")]
+#[case("MID")]
+#[tokio::test]
+async fn test_request_bars_rejects_quote_price_types(#[case] price_type: &str) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+
+    let bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let error = client
+        .request_bars(bar_type, None, None, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::BadRequest(ref message)
+            if message == &format!("Hyperliquid candles do not support {price_type} bars")
+    ));
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_rejects_quote_price_before_caching_outcome() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let symbol = "20-YES-OUTCOME";
+    let bar_type = BarType::from(format!("{symbol}.HYPERLIQUID-1-MINUTE-MID-EXTERNAL").as_str());
+    assert_eq!(client.get_asset_index(symbol), None);
+
+    let error = client
+        .request_bars(bar_type, None, None, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::BadRequest(ref message) if message == "Hyperliquid candles do not support MID bars"
+    ));
+    assert_eq!(client.get_asset_index(symbol), None);
+    assert_eq!(client.get_price_precision(symbol), None);
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_request_bars_missing_cached_instrument_returns_bad_request_lookup_error() {
     let client = HyperliquidHttpClient::new(HyperliquidEnvironment::Mainnet, 60, None)

@@ -36,6 +36,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use nautilus_common::testing::wait_until_async;
+use nautilus_core::UnixNanos;
 use nautilus_hyperliquid::{
     common::enums::HyperliquidEnvironment,
     data_types::{
@@ -45,7 +46,7 @@ use nautilus_hyperliquid::{
     websocket::{client::HyperliquidWebSocketClient, messages::NautilusWsMessage},
 };
 use nautilus_model::{
-    data::{BarType, Data},
+    data::{Bar, BarType, Data},
     identifiers::{AccountId, InstrumentId},
 };
 use nautilus_network::websocket::TransportBackend;
@@ -349,7 +350,10 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
     let router = Router::new()
         .route("/ws", get(handle_ws_upgrade))
         .with_state(state);
+    serve_ws(router).await
+}
 
+async fn serve_ws(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind websocket listener");
@@ -498,6 +502,28 @@ async fn recv_reconnected(client: &mut HyperliquidWebSocketClient) {
     })
     .await
     .expect("timed out waiting for reconnect notification");
+}
+
+async fn recv_candle(ws_client: &mut HyperliquidWebSocketClient) -> Bar {
+    let event = tokio::time::timeout(Duration::from_secs(5), ws_client.next_event())
+        .await
+        .expect("timed out waiting for candle")
+        .expect("WebSocket stream closed");
+
+    let NautilusWsMessage::Candle(bar) = event else {
+        panic!("Expected a candle, was: {event:?}");
+    };
+
+    bar
+}
+
+async fn recv_client_command(socket: &mut WebSocket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.recv())
+        .await
+        .expect("timed out waiting for WebSocket command")
+        .expect("WebSocket stream closed")
+        .unwrap();
+    serde_json::from_str(&frame.into_text().unwrap()).unwrap()
 }
 
 #[rstest]
@@ -1683,6 +1709,103 @@ async fn test_unsubscribed_channel_not_resubscribed_after_disconnect() {
     );
 
     client.disconnect().await.expect("close failed");
+}
+
+#[rstest]
+#[case("BID")]
+#[case("ASK")]
+#[case("MID")]
+#[tokio::test]
+async fn test_candle_subscription_rejects_quote_price_types(#[case] price_type: &str) {
+    let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel(1);
+
+    let router = Router::new().route(
+        "/ws",
+        get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |socket| async move {
+                socket_tx.send(socket).await.unwrap();
+            })
+        }),
+    );
+
+    let addr = serve_ws(router).await;
+    let ws_url = format!("ws://{addr}/ws");
+    let mut ws_client = connect_client(&ws_url, None).await;
+    ws_client.connect().await.unwrap();
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), socket_rx.recv())
+        .await
+        .expect("timed out waiting for WebSocket upgrade")
+        .unwrap();
+
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let invalid_bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let subscription = json!({"type": "candle", "coin": "BTC", "interval": "1m"});
+    let subscribe = json!({"method": "subscribe", "subscription": subscription});
+    ws_client.subscribe_bars(bar_type).await.unwrap();
+    assert_eq!(recv_client_command(&mut socket).await, subscribe);
+    let ack = json!({"channel": "subscriptionResponse", "data": subscribe});
+    socket
+        .send(Message::Text(ack.to_string().into()))
+        .await
+        .unwrap();
+
+    let mut candle = load_json("ws_candle.json");
+    let open_ms = 1_703_875_200_000_u64;
+    candle["data"]["t"] = json!(open_ms);
+    candle["data"]["T"] = json!(open_ms + 59_999);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(recv_candle(&mut ws_client).await.bar_type, bar_type);
+    assert_eq!(ws_client.subscription_count(), 1);
+
+    let subscribe_error = ws_client
+        .subscribe_bars(invalid_bar_type)
+        .await
+        .unwrap_err();
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), Some(bar_type));
+    let unsubscribe_error = ws_client
+        .unsubscribe_bars(invalid_bar_type)
+        .await
+        .unwrap_err();
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), Some(bar_type));
+
+    // The next command proves neither rejected command reached the socket
+    ws_client
+        .subscribe_quotes(bar_type.instrument_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_client_command(&mut socket).await,
+        json!({"method": "subscribe", "subscription": {"type": "bbo", "coin": "BTC"}})
+    );
+
+    candle["data"]["t"] = json!(open_ms + 60_000);
+    candle["data"]["T"] = json!(open_ms + 119_999);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+    let following = recv_candle(&mut ws_client).await;
+    assert_eq!(ws_client.subscription_count(), 1);
+
+    ws_client.unsubscribe_bars(bar_type).await.unwrap();
+    let unsubscribe = recv_client_command(&mut socket).await;
+
+    let expected_error = format!("Hyperliquid candles do not support {price_type} bars");
+    assert_eq!(subscribe_error.to_string(), expected_error);
+    assert_eq!(unsubscribe_error.to_string(), expected_error);
+    assert_eq!(following.bar_type, bar_type);
+    assert_eq!(following.ts_event, UnixNanos::from_millis(open_ms + 60_000));
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), None);
+    assert_eq!(ws_client.subscription_count(), 0);
+    assert_eq!(
+        unsubscribe,
+        json!({"method": "unsubscribe", "subscription": subscription})
+    );
+    ws_client.disconnect().await.unwrap();
 }
 
 #[rstest]
