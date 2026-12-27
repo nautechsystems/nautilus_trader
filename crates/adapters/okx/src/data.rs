@@ -2851,7 +2851,7 @@ impl DataClient for OKXDataClient {
 
         self.spawn_task(async move {
             let mut instrument = match http
-                .fetch_instrument(instrument_id, instrument_families.as_deref())
+                .fetch_instrument(instrument_id, instrument_families.as_deref(), publish)
                 .await
                 .context("fetch instrument from API")
             {
@@ -6188,11 +6188,11 @@ mod tests {
 
         assert_eq!(
             client.http_client.inst_id_code(&raw_symbol),
-            accepted.then_some(code)
+            (accepted && !dated).then_some(code)
         );
         assert_eq!(
             client.http_client.trade_quote_ccy_list(&raw_symbol),
-            accepted.then(|| vec![Ustr::from("USDT")])
+            (accepted && !dated).then(|| vec![Ustr::from("USDT")])
         );
         assert_eq!(
             receiver.try_recv().unwrap_err(),
@@ -6200,6 +6200,225 @@ mod tests {
         );
         let queries = state.instrument_queries.lock().await;
         assert_instrument_family_queries(&queries, inst_type, families, symbol);
+    }
+
+    #[rstest]
+    #[case::start_only(Some("2026-12-26T22:00:00Z"), None)]
+    #[case::end_only(None, Some("2026-12-26T23:00:00Z"))]
+    #[tokio::test]
+    async fn bounded_instrument_request_leaves_live_caches_unchanged(
+        #[case] start: Option<&str>,
+        #[case] end: Option<&str>,
+        #[values(OKXInstrumentType::Events, OKXInstrumentType::Swap)] inst_type: OKXInstrumentType,
+        #[values(false, true)] preloaded: bool,
+    ) {
+        let (fixture, cached_tick, fresh_tick, lot_size, fresh_code, fresh_currencies) =
+            match inst_type {
+                OKXInstrumentType::Events => (
+                    "http_get_instruments_events.json",
+                    "0.005",
+                    "0.001",
+                    "0.1",
+                    631_644,
+                    None,
+                ),
+                OKXInstrumentType::Swap => (
+                    "http_get_instruments_swap.json",
+                    "0.5",
+                    "0.1",
+                    "1",
+                    10_458,
+                    Some(vec![Ustr::from("USDC"), Ustr::from("USDT")]),
+                ),
+                _ => unreachable!(),
+            };
+
+        let mut fresh = test_payload(fixture)["data"][0].clone();
+        fresh["tradeQuoteCcyList"] = json!(fresh_currencies.clone().unwrap_or_default());
+        let symbol = Ustr::from(fresh["instId"].as_str().unwrap());
+        let instrument_id = parse_instrument_id(symbol);
+
+        let cached_code = fresh_code + 1;
+        let cached_currencies = fresh_currencies.as_ref().map(|_| vec![Ustr::from("USD")]);
+        let mut initial = fresh.clone();
+        initial["tickSz"] = json!(cached_tick);
+        initial["instIdCode"] = json!(cached_code);
+        initial["tradeQuoteCcyList"] = json!(cached_currencies.clone().unwrap_or_default());
+        let mut cached_wire: OKXInstrument = serde_json::from_value(initial.clone()).unwrap();
+        cached_wire.inst_id_code = None;
+        cached_wire.trade_quote_ccy_list.clear();
+        let cached = parse_instrument_any(&cached_wire, None, None, UnixNanos::from(1))
+            .unwrap()
+            .unwrap();
+
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(
+                json!({"code": "0", "msg": "", "data": [initial]}),
+            )),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let mut client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                instrument_types: vec![inst_type],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        if preloaded {
+            client
+                .http_client
+                .request_instrument(instrument_id)
+                .await
+                .unwrap();
+
+            // Seed definitions without duplicating metadata so the HTTP lookups read the side caches
+            assert_eq!(
+                apply_instrument_definitions(
+                    std::slice::from_ref(&cached),
+                    &client.instruments_by_symbol,
+                    &client.http_client,
+                    client.ws_public.as_ref(),
+                    client.ws_business.as_ref(),
+                    &client.data_sender,
+                ),
+                1,
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(DataEvent::Data(Data::Instrument(instrument))) if instrument.id() == instrument_id
+            ));
+        }
+
+        let cached_before = preloaded.then_some(&cached);
+        let code_before = preloaded.then_some(cached_code);
+        let currencies_before = cached_currencies.filter(|_| preloaded);
+        assert_instrument_request_caches(&client, instrument_id, cached_before);
+        assert_eq!(client.http_client.inst_id_code(&symbol), code_before);
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            currencies_before,
+        );
+
+        *state.instruments_payload.lock().await = json!({"code": "0", "msg": "", "data": [fresh]});
+        let request_id = UUID4::new();
+        let client_id = ClientId::from("REQUEST-CLIENT");
+        let start = start.map(|value| value.parse().unwrap());
+        let end = end.map(|value| value.parse().unwrap());
+        let params = serde_json::from_value::<Params>(json!({"label": "bounded"})).unwrap();
+        client
+            .request_instrument(RequestInstrument::new(
+                instrument_id,
+                start,
+                end,
+                Some(client_id),
+                request_id,
+                UnixNanos::default(),
+                Some(params.clone()),
+            ))
+            .unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("bounded request timed out");
+
+        let Some(DataEvent::ResponseEnvelope(envelope)) = reply else {
+            panic!("expected bounded response without publication, was {reply:?}");
+        };
+
+        let Some(DataResponse::Instrument(response)) = envelope.response() else {
+            panic!("expected single instrument response");
+        };
+
+        assert!(envelope.completed());
+        assert_eq!(envelope.correlation_id(), &request_id);
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.client_id, client_id);
+        assert_eq!(response.instrument_id, instrument_id);
+        assert_eq!(response.start, datetime_to_unix_nanos(start));
+        assert_eq!(response.end, datetime_to_unix_nanos(end));
+        assert_eq!(response.params, Some(params));
+        assert_eq!(response.data.id(), instrument_id);
+        assert_eq!(response.data.price_increment(), Price::from(fresh_tick));
+        assert_eq!(response.data.size_increment(), Quantity::from(lot_size));
+        let info = response.data.info().unwrap();
+        assert_eq!(info.get_u64("inst_id_code"), Some(fresh_code));
+        assert_eq!(
+            info.get("okx_trade_quote_ccy_list"),
+            fresh_currencies
+                .as_ref()
+                .map(|currencies| json!(currencies))
+                .as_ref(),
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+        assert_instrument_request_caches(&client, instrument_id, cached_before);
+        assert_eq!(client.http_client.inst_id_code(&symbol), code_before);
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            currencies_before,
+        );
+
+        let live_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                instrument_id,
+                None,
+                None,
+                Some(client_id),
+                live_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let (publication, reply) = tokio::time::timeout(Duration::from_secs(2), async {
+            (receiver.recv().await, receiver.recv().await)
+        })
+        .await
+        .expect("live request timed out");
+
+        let Some(DataEvent::Data(Data::Instrument(published))) = publication else {
+            panic!("expected live instrument publication, was {publication:?}");
+        };
+
+        let Some(DataEvent::ResponseEnvelope(envelope)) = reply else {
+            panic!("expected live response, was {reply:?}");
+        };
+
+        let Some(DataResponse::Instrument(live_response)) = envelope.response() else {
+            panic!("expected single instrument response");
+        };
+
+        assert!(envelope.completed());
+        assert_eq!(envelope.correlation_id(), &live_id);
+        assert_eq!(live_response.correlation_id, live_id);
+        assert_eq!((live_response.start, live_response.end), (None, None));
+        assert!(live_response.data.same_definition(&response.data));
+        assert!(published.same_definition(&live_response.data));
+        assert_eq!(published.ts_init(), live_response.data.ts_init());
+        assert_instrument_request_caches(&client, instrument_id, Some(&live_response.data));
+
+        client.http_client.cache_instrument(cached);
+        assert_eq!(client.http_client.inst_id_code(&symbol), Some(fresh_code));
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            fresh_currencies
+        );
+        client.disconnect().await.unwrap();
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
     }
 
     #[rstest]
@@ -6294,7 +6513,7 @@ mod tests {
         );
         assert!(published.same_definition(&response.data));
         assert_eq!(published.ts_init(), response.data.ts_init());
-        assert_event_request_caches(&client, &published);
+        assert_instrument_request_caches(&client, id, Some(&published));
 
         let settlement = test_payload("ws_instruments_events.json")["data"][0].clone();
         let received_at = UnixNanos::from(published.ts_init().as_u64() + 1);
@@ -6327,7 +6546,7 @@ mod tests {
             "Settling",
         );
         assert_eq!(settling.ts_init(), received_at);
-        assert_event_request_caches(&client, &settling);
+        assert_instrument_request_caches(&client, id, Some(&settling));
         assert_eq!(
             status,
             InstrumentStatus::new(
@@ -6465,8 +6684,12 @@ mod tests {
         assert_eq!(info.get_str("state"), Some(expected_state));
     }
 
-    fn assert_event_request_caches(client: &OKXDataClient, expected: &InstrumentAny) {
-        let symbol = expected.raw_symbol().inner();
+    fn assert_instrument_request_caches(
+        client: &OKXDataClient,
+        id: InstrumentId,
+        expected: Option<&InstrumentAny>,
+    ) {
+        let symbol = id.symbol.inner();
 
         for cached in [
             client.instruments_by_symbol.get_cloned(&symbol),
@@ -6484,9 +6707,16 @@ mod tests {
                 .get(&symbol)
                 .cloned(),
         ] {
-            let cached = cached.expect("event definition cached");
-            assert!(cached.same_definition(expected));
-            assert_eq!(cached.ts_init(), expected.ts_init());
+            assert_eq!(
+                cached.as_ref().map(Instrument::id),
+                expected.map(Instrument::id),
+            );
+
+            if let (Some(cached), Some(expected)) = (cached, expected) {
+                assert!(cached.same_definition(expected));
+                assert_eq!(cached.ts_event(), expected.ts_event());
+                assert_eq!(cached.ts_init(), expected.ts_init());
+            }
         }
     }
 

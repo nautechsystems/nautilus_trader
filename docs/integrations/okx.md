@@ -117,6 +117,10 @@ client searches the configured series listings for an `EVENTS` definition with t
 queried series ID. When the list is unset or empty, the client searches the available series by instrument ID.
 If no definition matches, the request fails without updating the instrument caches.
 
+For a single-instrument request with `start` or `end`, the data client fetches the current definition.
+It returns the definition and supplied bounds only in the correlated response and leaves live
+instrument metadata and definition caches unchanged.
+
 The by-ID event lookup also serves direct `OKXHttpClient.request_instrument` calls. If its reply omits
 `seriesId` or returns it empty, the adapter reuses a cached series that passes the same identity
 checks as a WebSocket update. Otherwise, a reply without a series yields a definition without one.

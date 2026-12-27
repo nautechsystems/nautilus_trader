@@ -2538,15 +2538,6 @@ impl OKXHttpClient {
             .collect()
     }
 
-    fn cache_trade_quote_ccy_list_from_instrument(&self, instrument: &OKXInstrument) {
-        if !instrument.trade_quote_ccy_list.is_empty() {
-            self.apply_trade_quote_ccy_lists(
-                [(instrument.inst_id, instrument.trade_quote_ccy_list.clone())],
-                false,
-            );
-        }
-    }
-
     fn resolve_spot_trade_quote_ccy(
         &self,
         instrument_type: OKXInstrumentType,
@@ -2893,7 +2884,7 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument = self.fetch_instrument(instrument_id, None).await?;
+        let instrument = self.fetch_instrument(instrument_id, None, true).await?;
         Ok(self.cache_latest_instrument_with(&instrument, merge_event_series_definition))
     }
 
@@ -2927,6 +2918,7 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
         instrument_families: Option<&[String]>,
+        cache_metadata: bool,
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
@@ -2970,9 +2962,8 @@ impl OKXHttpClient {
             "Instrument {instrument_id} filtered out by instrument_families config"
         );
 
-        self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
-        if let Some(code) = raw_inst.inst_id_code {
-            self.inst_id_codes.insert(raw_inst.inst_id, code);
+        if cache_metadata {
+            self.cache_instrument_metadata(&raw_inst);
         }
 
         // Skip pre-open instruments which have incomplete/empty field values
@@ -2995,6 +2986,19 @@ impl OKXHttpClient {
         };
 
         Ok(instrument)
+    }
+
+    fn cache_instrument_metadata(&self, instrument: &OKXInstrument) {
+        if !instrument.trade_quote_ccy_list.is_empty() {
+            self.apply_trade_quote_ccy_lists(
+                [(instrument.inst_id, instrument.trade_quote_ccy_list.clone())],
+                false,
+            );
+        }
+
+        if let Some(code) = instrument.inst_id_code {
+            self.inst_id_codes.insert(instrument.inst_id, code);
+        }
     }
 
     async fn fetch_event_instrument(
