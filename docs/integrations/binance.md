@@ -1413,14 +1413,29 @@ quota and shared REST cooldowns.
 
 ### WebSocket API limits
 
-The WebSocket API (used for order entry and user data streams) shares the same weight quota as the
-REST API:
+Binance charges connection weight to the per-IP `REQUEST_WEIGHT` budget for its request/response
+WebSocket APIs, which handle order entry and user data operations. Market data streams have separate
+limits.
 
-| Limit Type       | Value  | Notes                                 |
-| ---------------- | ------ | ------------------------------------- |
-| Request weight   | Shared | Counts against REST API weight quota. |
-| Handshake        | 5      | Weight cost per connection attempt.   |
-| Ping/pong frames | 5/sec  | Maximum ping/pong rate.               |
+| Product          | Connection weight       | IP request-weight budget                                  |
+| ---------------- | ----------------------- | --------------------------------------------------------- |
+| [Global Spot]    | 2 per connection        | Shared across WebSocket API connections from the same IP. |
+| [USD-M Futures]  | 5 per handshake attempt | Shared across `ws-fapi` and `ws-fapi-mm`.                 |
+| [COIN-M Futures] | 5 per handshake attempt | Shared with the REST API.                                 |
+
+USD-M Futures has a separate REST request-weight budget. Binance also counts single and batch
+order placement, modification, and cancellation over REST against the WebSocket API weight
+budget, including requests with zero REST weight. REST and the WebSocket API share the per-UID
+`ORDERS` limit.
+
+Binance limits ping and pong frames to five per second on the USD-M and COIN-M Futures WebSocket
+APIs. The [Spot WebSocket API keepalive rules] require a pong with the server ping's payload within
+one minute.
+
+[Global Spot]: https://developers.binance.com/en/docs/products/spot/web-socket-api#ip-limits
+[Spot WebSocket API keepalive rules]: https://developers.binance.com/en/docs/products/spot/web-socket-api#general-api-information
+[USD-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits
+[COIN-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/websocket-api-general-info#websocket-api-rate-limits
 
 ### Adapter pacing
 
