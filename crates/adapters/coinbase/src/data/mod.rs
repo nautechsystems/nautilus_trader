@@ -67,6 +67,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
+use nautilus_network::error::SendError;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -77,7 +78,9 @@ pub(crate) mod poll;
 use crate::{
     book::{
         BookSequenceOutcome,
-        recovery::{spawn_recovery_monitor, spawn_recovery_task, spawn_task, start_recovery},
+        recovery::{
+            BookRecovery, spawn_recovery_monitor, spawn_recovery_task, spawn_task, start_recovery,
+        },
         sync::BookSyncTracker,
     },
     common::{
@@ -96,7 +99,10 @@ use crate::{
     },
     provider::{CoinbaseInstrumentProvider, InstrumentDefinitions},
     websocket::{
-        client::CoinbaseWebSocketClient, handler::NautilusWsMessage, parse::candle_bar_type,
+        client::{BookWriteResponse, CoinbaseWebSocketClient},
+        error::CoinbaseWsError,
+        handler::{BookPublication, FeedOutput, NautilusWsMessage},
+        parse::candle_bar_type,
     },
 };
 
@@ -358,7 +364,7 @@ impl CoinbaseDataClient {
             .await
             .context("failed to connect to Coinbase WebSocket")?;
 
-        let Some(mut out_rx) = self.ws_client.take_out_rx() else {
+        let Some(mut out_rx) = self.ws_client.take_data_rx() else {
             self.ws_client
                 .disconnect()
                 .await
@@ -393,13 +399,11 @@ impl CoinbaseDataClient {
                         break;
                     }
                     msg_opt = out_rx.recv() => {
-                        match msg_opt {
-                            Some(msg) => dispatch_ws_message(msg, &data_sender, &status_subs, &books),
-                            None => {
-                                log::debug!("WebSocket output channel closed");
-                                break;
-                            }
-                        }
+                        let Some(output) = msg_opt else {
+                            log::debug!("WebSocket output channel closed");
+                            break;
+                        };
+                        dispatch_feed_output(output, &data_sender, &status_subs, &books);
                     }
                 }
             }
@@ -469,6 +473,30 @@ impl CoinbaseDataClient {
 
     fn product_id(instrument_id: InstrumentId) -> Ustr {
         instrument_id.symbol.inner()
+    }
+
+    fn resolve_book_subscriptions(&self) {
+        let current = self.book_products.load();
+        let mut resolved = None;
+
+        for (&instrument_id, &provisional_id) in current.iter() {
+            if provisional_id != Self::product_id(instrument_id) {
+                continue;
+            }
+
+            let wire_id = self.resolve_wire_product_id(provisional_id);
+            if wire_id != provisional_id {
+                self.ws_client
+                    .resolve_book_subscription(provisional_id, wire_id);
+                resolved
+                    .get_or_insert_with(|| (**current).clone())
+                    .insert(instrument_id, wire_id);
+            }
+        }
+
+        if let Some(products) = resolved {
+            self.book_products.store(products);
+        }
     }
 
     // Resolves a caller-supplied product id to Coinbase's canonical alias (if
@@ -566,14 +594,22 @@ struct BookRouter {
 }
 
 impl BookRouter {
-    /// Returns whether the deltas may be emitted.
-    fn accept(&self, deltas: &OrderBookDeltas) -> bool {
-        let instrument_id = deltas.instrument_id;
-
-        // An unsubscribed book emits nothing, including frames still in flight
-        if !self.products.contains_key(&instrument_id) {
-            return false;
+    fn publish(
+        &self,
+        deltas: OrderBookDeltas,
+        publication: &BookPublication,
+        data_sender: &EventSender<DataEvent>,
+    ) {
+        if self.accept(&deltas, publication)
+            && let Err(e) = data_sender.send(DataEvent::Data(Data::BookDeltas(Box::new(deltas))))
+        {
+            log::error!("Failed to send order book deltas: {e}");
         }
+    }
+
+    /// Returns whether the deltas may be emitted.
+    fn accept(&self, deltas: &OrderBookDeltas, publication: &BookPublication) -> bool {
+        let instrument_id = deltas.instrument_id;
 
         let is_snapshot = deltas
             .deltas
@@ -581,45 +617,53 @@ impl BookRouter {
             .is_some_and(|delta| delta.action == BookAction::Clear);
 
         if is_snapshot {
-            return self.sync.record_snapshot(instrument_id, Instant::now());
+            return self
+                .sync
+                .record_snapshot_if(instrument_id, Instant::now(), || publication.is_current());
         }
 
-        match self.sync.validate_update(instrument_id, Instant::now()) {
+        let outcome = self
+            .sync
+            .validate_update_if(instrument_id, Instant::now(), || publication.is_current());
+
+        match outcome {
             BookSequenceOutcome::Accept => true,
             BookSequenceOutcome::Suppress => false,
             BookSequenceOutcome::Recover => {
                 log::warn!("Book update for unsynced {instrument_id}; requesting a fresh snapshot");
-                self.start_recovery(instrument_id);
+                self.start_recovery(instrument_id, || {
+                    self.sync
+                        .claim_recovery_if(instrument_id, || publication.is_current())
+                });
+
                 false
             }
         }
     }
 
+    fn handle_lost_snapshot(&self, instrument_id: InstrumentId, publication: &BookPublication) {
+        self.start_recovery(instrument_id, || {
+            self.sync
+                .claim_lost_snapshot_recovery(instrument_id, || publication.is_current())
+        });
+    }
+
     fn handle_sequence_gap(&self, expected: u64, received: u64) {
         log::warn!("WebSocket sequence gap: expected {expected}, was {received}");
 
-        for instrument_id in self
-            .sync
-            .mark_connection_gap(&self.products, Instant::now())
-        {
+        for instrument_id in self.sync.mark_connection_gap() {
             log::warn!(
                 "Book for {instrument_id} out of sync after sequence gap; requesting a fresh snapshot"
             );
-            self.start_recovery(instrument_id);
+            self.start_recovery(instrument_id, || self.sync.claim_recovery(instrument_id));
         }
     }
 
     /// Restarts synchronization for every subscribed book after the connection changes.
     fn resync(&self) {
-        self.sync.reset_on_reconnect(&self.products);
-
-        if self.snapshot_timeout.is_zero() {
-            return;
-        }
-
-        let pending =
-            self.sync
-                .seed_pending_snapshots(&self.products, self.snapshot_timeout, Instant::now());
+        let pending = self
+            .sync
+            .resync(&self.products, self.snapshot_timeout, Instant::now());
 
         if pending > 0 {
             spawn_recovery_monitor(
@@ -632,15 +676,86 @@ impl BookRouter {
         }
     }
 
-    fn start_recovery(&self, instrument_id: InstrumentId) {
+    fn watch_initial_snapshot(
+        self,
+        instrument_id: InstrumentId,
+        wire_id: Ustr,
+        response: BookWriteResponse,
+        cancel: CancellationToken,
+    ) {
+        let guard = cancel.clone().drop_guard();
+        let tracker = self.sync;
+        let ws = self.ws;
+        let timeout = self.snapshot_timeout;
+        let spawner = self.tasks;
+
+        spawn_task(&spawner.clone(), async move {
+            let _guard = guard;
+            let result = response
+                .await
+                .unwrap_or_else(|e| Err(CoinbaseWsError::ChannelSend(e.to_string())));
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            match result {
+                Ok(()) | Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged)) => {
+                    if !snapshot_expired(&cancel, timeout).await {
+                        return;
+                    }
+
+                    log::warn!(
+                        "Initial book snapshot missing for {instrument_id}; requesting a fresh snapshot"
+                    );
+                }
+                Err(e) => {
+                    log::warn!("Initial book subscription send failed for {instrument_id}: {e}");
+                }
+            }
+
+            if let Some(recovery) = tracker.claim_subscription_recovery(instrument_id, &cancel) {
+                spawn_recovery_task(instrument_id, wire_id, recovery, ws, timeout, &spawner);
+            }
+        });
+    }
+
+    fn start_recovery(
+        &self,
+        instrument_id: InstrumentId,
+        claim: impl FnOnce() -> Option<Arc<BookRecovery>>,
+    ) {
         start_recovery(
             instrument_id,
             &self.products,
-            &self.sync,
             &self.ws,
             self.snapshot_timeout,
             &self.tasks,
+            claim,
         );
+    }
+}
+
+fn dispatch_feed_output(
+    output: FeedOutput,
+    data_sender: &EventSender<DataEvent>,
+    status_subs: &Arc<Mutex<AHashMap<InstrumentId, Ustr>>>,
+    books: &BookRouter,
+) {
+    match output {
+        FeedOutput::Message(msg) => dispatch_ws_message(msg, data_sender, status_subs, books),
+        FeedOutput::Book {
+            deltas,
+            publication,
+        } => {
+            books.publish(deltas, &publication, data_sender);
+        }
+        FeedOutput::LostSnapshot {
+            instrument_id,
+            publication,
+        } => {
+            books.handle_lost_snapshot(instrument_id, &publication);
+        }
     }
 }
 
@@ -661,14 +776,8 @@ fn dispatch_ws_message(
                 log::error!("Failed to send quote tick: {e}");
             }
         }
-        NautilusWsMessage::Deltas(deltas) => {
-            if !books.accept(&deltas) {
-                return;
-            }
-
-            if let Err(e) = data_sender.send(DataEvent::Data(Data::BookDeltas(Box::new(deltas)))) {
-                log::error!("Failed to send order book deltas: {e}");
-            }
+        NautilusWsMessage::Deltas(_) => {
+            log::warn!("Ignoring book deltas without a confirmed subscription write");
         }
         NautilusWsMessage::Bar(bar) => {
             if let Err(e) = data_sender.send(DataEvent::Data(Data::Bar(bar))) {
@@ -753,6 +862,8 @@ impl DataClient for CoinbaseDataClient {
         self.session_established.store(false, Ordering::Relaxed);
         self.instrument_status_subs.lock().clear();
         self.ws_client.reset_market_data_subscriptions();
+        self.ws_client.reset_book_subscriptions();
+        self.book_products.store(AHashMap::new());
         self.book_sync.clear();
         Ok(())
     }
@@ -805,6 +916,7 @@ impl DataClient for CoinbaseDataClient {
             }
 
             // Subscriptions accepted before bootstrap may use an unresolved product ID
+            self.resolve_book_subscriptions();
             self.ws_client
                 .resolve_market_data_subscriptions(|instrument_id| {
                     self.resolve_wire_product_id(Self::product_id(instrument_id))
@@ -880,59 +992,35 @@ impl DataClient for CoinbaseDataClient {
                 return Ok(());
             }
 
-            let ws = self.ws_client.clone();
             let subscribed_id = Self::product_id(instrument_id);
             let wire_id = self.resolve_wire_product_id(subscribed_id);
-            if wire_id != subscribed_id {
-                ws.register_subscription_alias(wire_id, subscribed_id);
-            }
-
-            let spawner = self
-                .session_tasks
-                .spawner()
-                .context("Coinbase data session task admission is closed")?;
 
             // The gate holds back frames from any earlier subscription until this write completes
             let gate = SnapshotGate::default();
             gate.lock().close();
-            self.book_products.insert(instrument_id, wire_id);
             let cancel =
                 self.book_sync
                     .record_subscription(instrument_id, Instant::now(), gate.clone());
-            let guard = cancel.clone().drop_guard();
-            let tracker = self.book_sync.clone();
-            let timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
+            self.book_products.insert(instrument_id, wire_id);
 
-            spawn_task(&spawner.clone(), async move {
-                let _guard = guard;
-                let result = ws.subscribe_book(wire_id, cancel.clone(), gate).await;
-
-                if cancel.is_cancelled() {
-                    return;
-                }
-
-                match result {
-                    Ok(()) => {
-                        if !snapshot_expired(&cancel, timeout).await {
-                            return;
-                        }
-
-                        log::warn!(
-                            "Initial book snapshot missing for {instrument_id}; requesting a fresh snapshot"
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Initial book subscription send failed for {instrument_id}: {e}"
-                        );
-                    }
-                }
-
-                if let Some(recovery) = tracker.claim_subscription_recovery(instrument_id, &cancel)
+            let response =
+                match self
+                    .ws_client
+                    .subscribe_book(wire_id, subscribed_id, cancel.clone(), gate)
                 {
-                    spawn_recovery_task(instrument_id, wire_id, recovery, ws, timeout, &spawner);
-                }
-            });
+                    Ok(response) => response,
+                    Err(e) => {
+                        self.book_products.remove(&instrument_id);
+                        self.book_sync.remove(instrument_id);
+                        return Err(e.into());
+                    }
+                };
+
+            if let (Some(response), Ok(books)) = (response, self.book_router()) {
+                books.watch_initial_snapshot(instrument_id, wire_id, response, cancel);
+            } else {
+                cancel.cancel();
+            }
 
             Ok(())
         })
@@ -1068,23 +1156,16 @@ impl DataClient for CoinbaseDataClient {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             log::debug!("Unsubscribing from book deltas: {instrument_id}");
 
-            let ws = self.ws_client.clone();
-
             let Some(wire_id) = self.book_products.get_cloned(&instrument_id) else {
                 return Ok(());
             };
 
-            // Removing the book cancels its recovery and pending snapshot wait
-            self.book_products.remove(&instrument_id);
-            self.book_sync.remove(instrument_id);
-
-            self.spawn_command(async move {
-                if let Err(e) = ws.unsubscribe(CoinbaseWsChannel::Level2, &[wire_id]).await {
-                    log::error!("Failed to unsubscribe from book deltas: {e:?}");
-                }
-            });
-
-            Ok(())
+            self.ws_client
+                .unsubscribe_book(wire_id, || {
+                    self.book_products.remove(&instrument_id);
+                    self.book_sync.remove(instrument_id);
+                })
+                .map_err(Into::into)
         })
     }
 
@@ -1645,7 +1726,12 @@ mod tests {
         messages::data::{SubscribeMarkPrices, SubscriptionError},
     };
     use nautilus_core::{UUID4, UnixNanos};
-    use nautilus_model::{data::BarType, identifiers::InstrumentId};
+    use nautilus_live::book::recovery::BookRecoveryOutcome;
+    use nautilus_model::{
+        data::{BarType, OrderBookDelta},
+        enums::RecordFlag,
+        identifiers::InstrumentId,
+    };
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
@@ -1653,6 +1739,7 @@ mod tests {
     use crate::{
         common::{consts::COINBASE_CLIENT_ID, testing::load_test_fixture},
         http::{models::ProductsResponse, parse::parse_instrument},
+        websocket::handler::tests::book_publication,
     };
 
     #[rstest]
@@ -1792,6 +1879,101 @@ mod tests {
             snapshot_timeout: Duration::from_secs(10),
             tasks: tasks.spawner().unwrap(),
         }
+    }
+
+    #[rstest]
+    fn test_dispatch_book_output_preserves_current_owner_and_recovery() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let sender = tx.into();
+        let status_subs = Arc::new(Mutex::new(AHashMap::new()));
+        let tasks = TaskGroup::new();
+        let books = test_book_router(&tasks);
+        let id = InstrumentId::from("BTC-USD.COINBASE");
+        let now = Instant::now();
+        books.products.insert(id, id.symbol.inner());
+        let wait = books
+            .sync
+            .record_subscription(id, now, SnapshotGate::default());
+        let mut clear = OrderBookDelta::clear(id, 37, UnixNanos::from(12), UnixNanos::from(17));
+        clear.flags |= RecordFlag::F_LAST as u8;
+        let snapshot = OrderBookDeltas::new(id, vec![clear]);
+        let retired = book_publication(false);
+        let current = book_publication(true);
+
+        dispatch_feed_output(
+            FeedOutput::Message(NautilusWsMessage::Deltas(snapshot.clone())),
+            &sender,
+            &status_subs,
+            &books,
+        );
+        dispatch_feed_output(
+            FeedOutput::Book {
+                deltas: snapshot.clone(),
+                publication: Arc::new(retired.clone()),
+            },
+            &sender,
+            &status_subs,
+            &books,
+        );
+
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert!(!wait.is_cancelled());
+
+        dispatch_feed_output(
+            FeedOutput::Book {
+                deltas: snapshot.clone(),
+                publication: Arc::new(current.clone()),
+            },
+            &sender,
+            &status_subs,
+            &books,
+        );
+
+        let DataEvent::Data(Data::BookDeltas(emitted)) = rx.try_recv().unwrap() else {
+            panic!("Expected a book snapshot");
+        };
+
+        assert_eq!(*emitted, snapshot);
+        assert_eq!(emitted.deltas, snapshot.deltas);
+        assert_eq!(emitted.flags, snapshot.flags);
+        assert_eq!(emitted.ts_event, snapshot.ts_event);
+        assert_eq!(emitted.ts_init, snapshot.ts_init);
+        assert!(wait.is_cancelled());
+
+        assert_eq!(books.sync.mark_connection_gap(), [id]);
+        let recovery = books.sync.claim_recovery(id).unwrap();
+        dispatch_feed_output(
+            FeedOutput::LostSnapshot {
+                instrument_id: id,
+                publication: retired,
+            },
+            &sender,
+            &status_subs,
+            &books,
+        );
+
+        assert!(matches!(
+            *recovery.outcome.borrow(),
+            BookRecoveryOutcome::Pending
+        ));
+        dispatch_feed_output(
+            FeedOutput::LostSnapshot {
+                instrument_id: id,
+                publication: current,
+            },
+            &sender,
+            &status_subs,
+            &books,
+        );
+
+        assert!(matches!(
+            &*recovery.outcome.borrow(),
+            BookRecoveryOutcome::Rejected(CoinbaseWsError::ChannelSend(message))
+                if message == "book snapshot could not be retained before write confirmation"
+        ));
     }
 
     #[rstest]
@@ -1991,12 +2173,7 @@ mod tests {
             .unwrap();
 
         // Select recovery candidates before BookRouter starts any recovery tasks
-        assert_eq!(
-            client
-                .book_sync
-                .mark_connection_gap(&client.book_products, Instant::now()),
-            [btc]
-        );
+        assert_eq!(client.book_sync.mark_connection_gap(), [btc]);
 
         client.teardown_partial_connect().await.unwrap();
     }

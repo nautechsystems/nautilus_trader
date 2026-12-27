@@ -15,9 +15,17 @@
 
 //! Feed handler for parsing Coinbase WebSocket messages into Nautilus types.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    collections::VecDeque,
+    fmt::Debug,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use futures_util::future::BoxFuture;
 use nautilus_core::{
     AtomicMap, UnixNanos,
     string::secret::SecretString,
@@ -30,7 +38,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     reports::OrderStatusReport,
 };
-use nautilus_network::{RECONNECTED, websocket::WebSocketClient};
+use nautilus_network::{RECONNECTED, error::SendError, websocket::WebSocketClient};
 use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +50,8 @@ use crate::{
         client::{COINBASE_WS_SUBSCRIPTION_KEYS, MarketDataTopic},
         error::CoinbaseWsError,
         messages::{
-            CoinbaseWsMessage, WsEventType, WsMarketTradesEvent, WsOrderUpdate, WsTickerEvent,
+            CoinbaseWsMessage, WsEventType, WsL2DataEvent, WsMarketTradesEvent, WsOrderUpdate,
+            WsTickerEvent,
         },
         parse::{
             candle_bar_type, parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update,
@@ -101,6 +110,38 @@ pub enum HandlerCommand {
     RemoveBarType { key: String },
     /// Sets the account ID used when emitting user-channel execution reports.
     SetAccountId(AccountId),
+}
+
+#[derive(Debug)]
+pub(super) enum FeedCommand {
+    Direct(HandlerCommand),
+    Book(BookCommand),
+}
+
+impl From<HandlerCommand> for FeedCommand {
+    fn from(command: HandlerCommand) -> Self {
+        Self::Direct(command)
+    }
+}
+
+pub(super) struct BookCommand {
+    pub(super) product_id: Ustr,
+    pub(super) payloads: Vec<SecretString>,
+    pub(super) publication: Option<Arc<BookWriteCancellation>>,
+    pub(super) cancel: CancellationToken,
+    pub(super) gate: SnapshotGate,
+    pub(super) completion: tokio::sync::oneshot::Sender<Result<(), CoinbaseWsError>>,
+}
+
+impl Debug for BookCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "BookCommand({}, {})",
+            self.product_id,
+            self.payloads.len()
+        )
+    }
 }
 
 impl Debug for HandlerCommand {
@@ -169,6 +210,74 @@ pub enum NautilusWsMessage {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BookPublication {
+    cancel: Arc<BookWriteCancellation>,
+    epoch: u64,
+    current_epoch: Arc<AtomicU64>,
+    attempt_cancel: Option<CancellationToken>,
+}
+
+impl BookPublication {
+    pub(crate) fn is_current(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self.current_epoch.load(Ordering::Acquire) == self.epoch
+            && self
+                .attempt_cancel
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct BookWriteCancellation {
+    cancelled: AtomicBool,
+    signal: CancellationToken,
+}
+
+impl BookWriteCancellation {
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.signal.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if !self.is_cancelled() {
+            self.signal.cancelled().await;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FeedOutput {
+    Message(NautilusWsMessage),
+    Book {
+        deltas: OrderBookDeltas,
+        publication: Arc<BookPublication>,
+    },
+    LostSnapshot {
+        instrument_id: InstrumentId,
+        publication: BookPublication,
+    },
+}
+
+impl FeedOutput {
+    pub(super) fn into_message(self) -> Option<NautilusWsMessage> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Book {
+                deltas,
+                publication,
+            } if publication.is_current() => Some(NautilusWsMessage::Deltas(deltas)),
+            Self::Book { .. } | Self::LostSnapshot { .. } => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct SequencedEnvelope {
     sequence_num: u64,
@@ -186,9 +295,15 @@ struct VenueError {
 pub struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<std::sync::atomic::AtomicBool>,
-    client: Option<WebSocketClient>,
-    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    client: Option<Arc<WebSocketClient>>,
+    connection_epoch: u64,
+    frame_epoch: u64,
+    cmd_rx: FeedCommands,
+    raw_rx: FeedFrames,
+    frames_received: u64,
+    pending_sends: VecDeque<PendingSend>,
+    books_written: AHashSet<Ustr>,
+    books_confirmed: AHashMap<Ustr, (InstrumentId, Arc<BookPublication>)>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     /// Shared with [`super::client::CoinbaseWebSocketClient`]; consulted in
     /// `resolve_instrument_id_from_aliases` to re-key inbound messages whose wire
@@ -198,6 +313,7 @@ pub struct FeedHandler {
     bar_types: AHashMap<String, BarType>,
     account_id: Option<AccountId>,
     buffer: Vec<NautilusWsMessage>,
+    book_output: VecDeque<FeedOutput>,
     last_heartbeat_counter: Option<u64>,
     highest_sequence_num: Option<u64>,
 }
@@ -210,18 +326,39 @@ impl FeedHandler {
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
         subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
     ) -> Self {
+        Self::with_frames(
+            signal,
+            FeedCommands::Direct(cmd_rx),
+            FeedFrames::Direct(raw_rx),
+            subscription_aliases,
+        )
+    }
+
+    pub(super) fn with_frames(
+        signal: Arc<std::sync::atomic::AtomicBool>,
+        cmd_rx: FeedCommands,
+        raw_rx: FeedFrames,
+        subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
+    ) -> Self {
         Self {
             clock: get_atomic_clock_realtime(),
             signal,
             client: None,
+            connection_epoch: 0,
+            frame_epoch: 0,
             cmd_rx,
             raw_rx,
+            frames_received: 0,
+            pending_sends: VecDeque::new(),
+            books_written: AHashSet::new(),
+            books_confirmed: AHashMap::new(),
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases,
             market_data_subscriptions: None,
             bar_types: AHashMap::new(),
             account_id: None,
             buffer: Vec::new(),
+            book_output: VecDeque::new(),
             last_heartbeat_counter: None,
             highest_sequence_num: None,
         }
@@ -252,171 +389,333 @@ impl FeedHandler {
     ///
     /// Returns `None` when the handler should shut down.
     pub async fn next(&mut self) -> Option<NautilusWsMessage> {
-        // Check signal before draining buffer so disconnect takes
-        // priority over pending buffered messages
-        if self.signal.load(std::sync::atomic::Ordering::Acquire) {
-            self.buffer.clear();
-            return None;
-        }
-
-        if let Some(msg) = self.buffer.pop() {
-            return Some(msg);
-        }
-
         loop {
-            if self.signal.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(message) = self.next_output().await?.into_message() {
+                return Some(message);
+            }
+        }
+    }
+
+    pub(super) async fn next_output(&mut self) -> Option<FeedOutput> {
+        loop {
+            if self.signal.load(Ordering::Acquire) {
+                self.buffer.clear();
+                self.book_output.clear();
                 return None;
             }
 
-            tokio::select! {
-                Some(cmd) = self.cmd_rx.recv() => {
-                    match cmd {
-                        HandlerCommand::SetClient(client) => {
-                            self.client = Some(client);
-                        }
-                        HandlerCommand::Subscribe { channel, product_ids, payload } => {
-                            self.send_subscribe(channel, &product_ids, &payload).await;
-                        }
-                        HandlerCommand::Unsubscribe { payload, .. } => {
-                            self.send_subscription(&payload).await;
-                        }
-                        HandlerCommand::BookSubscription { payloads, cancel, gate, completion } => {
-                            let result = tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => continue,
-                                result = self.send_book_subscription(&payloads) => result,
-                            };
+            if let Some(msg) = self.buffer.pop() {
+                return Some(FeedOutput::Message(msg));
+            }
 
-                            if result.is_ok() {
-                                gate.open();
-                            }
-                            let _ = completion.send(result);
-                        }
-                        HandlerCommand::Disconnect => {
-                            if let Some(client) = self.client.take() {
-                                // Transition to CLOSED immediately without waiting
-                                // for ACTIVE (avoids blocking during reconnect)
-                                client.notify_closed();
-                            }
-                            return None;
-                        }
-                        HandlerCommand::InitializeInstruments(instruments) => {
-                            for inst in instruments {
-                                self.instruments.insert(inst.id(), inst);
-                            }
-                        }
-                        HandlerCommand::UpdateInstrument(inst) => {
-                            self.instruments.insert(inst.id(), *inst);
-                        }
-                        HandlerCommand::AddBarType { key, bar_type } => {
-                            self.bar_types.insert(key, bar_type);
-                        }
-                        HandlerCommand::RemoveBarType { key } => {
-                            self.bar_types.remove(&key);
-                        }
-                        HandlerCommand::SetAccountId(account_id) => {
-                            self.account_id = Some(account_id);
-                        }
+            if let Some(output) = self.book_output.pop_front() {
+                return Some(output);
+            }
+
+            match self.next_input().await? {
+                FeedInput::SendCompleted => {}
+                FeedInput::Command(FeedCommand::Direct(cmd)) => {
+                    if !self.handle_command(cmd) {
+                        return None;
                     }
                 }
-                Some(raw) = self.raw_rx.recv() => {
-                    match raw {
-                        Message::Text(text) => {
-                            if let Some(msg) = self.handle_text(&text) {
-                                return Some(msg);
-                            }
-                        }
-                        Message::Ping(data) => {
-                            if let Some(client) = &self.client
-                                && let Err(e) = client.send_pong(data.to_vec()).await
-                            {
-                                log::warn!("Failed to send pong: {e}");
-                            }
-                        }
-                        Message::Close(_) => return None,
-                        _ => {}
+                FeedInput::Command(FeedCommand::Book(book)) => self.handle_book_command(book),
+                FeedInput::Frame(epoch, raw) => {
+                    self.frames_received += 1;
+
+                    if let Some(output) = self.handle_frame(epoch, raw).await? {
+                        return Some(FeedOutput::Message(output));
                     }
                 }
-                else => return None,
             }
         }
     }
 
-    async fn send_subscribe(
-        &self,
-        channel: CoinbaseWsChannel,
-        product_ids: &[Ustr],
-        payload: &SecretString,
+    async fn next_input(&mut self) -> Option<FeedInput> {
+        let Some(pending) = self.pending_sends.front_mut() else {
+            return receive_input(&mut self.cmd_rx, &mut self.raw_rx).await;
+        };
+
+        if let PendingSend::Book(book) = pending {
+            match book.progress {
+                BookWriteProgress::Queued => book.start(
+                    self.frames_received + self.raw_rx.len() as u64,
+                    self.market_data_subscriptions
+                        .is_some()
+                        .then_some(&mut self.books_written),
+                ),
+                BookWriteProgress::Draining(through) if self.frames_received >= through => {
+                    self.finish_book_write(Some(Ok(())));
+                    return Some(FeedInput::SendCompleted);
+                }
+                BookWriteProgress::Draining(_) => {
+                    return receive_input(&mut self.cmd_rx, &mut self.raw_rx).await;
+                }
+                BookWriteProgress::Sending(_) => {}
+            }
+        }
+
+        tokio::select! {
+            biased;
+            result = pending.receipt() => {
+                self.advance_send(result);
+                Some(FeedInput::SendCompleted)
+            }
+            input = receive_input(&mut self.cmd_rx, &mut self.raw_rx) => input,
+        }
+    }
+
+    async fn handle_frame(
+        &mut self,
+        epoch: Option<u64>,
+        frame: Message,
+    ) -> Option<Option<NautilusWsMessage>> {
+        if let Some(epoch) = epoch {
+            if epoch < self.frame_epoch {
+                return Some(None);
+            }
+
+            if epoch > self.frame_epoch {
+                self.reset_frame_sequence(epoch);
+            }
+
+            if matches!(&frame, Message::Text(text) if text.as_str() == RECONNECTED) {
+                return Some(Some(self.handle_reconnected(epoch)));
+            }
+        }
+
+        match frame {
+            Message::Text(text) => Some(self.handle_text(&text)),
+            Message::Ping(data) => {
+                if let Some(client) = &self.client
+                    && let Err(e) = client.send_pong(data.to_vec()).await
+                {
+                    log::warn!("Failed to send pong: {e}");
+                }
+
+                Some(None)
+            }
+            Message::Close(_) => None,
+            _ => Some(None),
+        }
+    }
+
+    fn handle_command(&mut self, cmd: HandlerCommand) -> bool {
+        match cmd {
+            HandlerCommand::SetClient(client) => {
+                // Tagged ingress starts at the transport's initial epoch and advances on reconnect markers
+                if matches!(self.raw_rx, FeedFrames::Direct(_)) {
+                    self.connection_epoch = client.connection_epoch();
+                    self.frame_epoch = self.connection_epoch;
+                }
+
+                self.client = Some(Arc::new(client));
+            }
+            HandlerCommand::Subscribe {
+                channel,
+                product_ids,
+                payload,
+            } => {
+                self.queue_subscription(payload, Some((channel, product_ids)));
+            }
+            HandlerCommand::Unsubscribe { payload, .. } => {
+                self.queue_subscription(payload, None);
+            }
+            HandlerCommand::BookSubscription {
+                payloads,
+                cancel,
+                gate,
+                completion,
+            } => {
+                self.queue_book_subscription(None, payloads, None, cancel, gate, completion);
+            }
+            HandlerCommand::Disconnect => {
+                if let Some(client) = self.client.take() {
+                    client.notify_closed();
+                }
+
+                return false;
+            }
+            HandlerCommand::InitializeInstruments(instruments) => {
+                for inst in instruments {
+                    self.instruments.insert(inst.id(), inst);
+                }
+            }
+            HandlerCommand::UpdateInstrument(inst) => {
+                self.instruments.insert(inst.id(), *inst);
+            }
+            HandlerCommand::AddBarType { key, bar_type } => {
+                self.bar_types.insert(key, bar_type);
+            }
+            HandlerCommand::RemoveBarType { key } => {
+                self.bar_types.remove(&key);
+            }
+            HandlerCommand::SetAccountId(account_id) => {
+                self.account_id = Some(account_id);
+            }
+        }
+
+        true
+    }
+
+    fn handle_book_command(&mut self, book: BookCommand) {
+        if book.publication.is_none() {
+            self.books_confirmed.remove(&book.product_id);
+        }
+
+        self.queue_book_subscription(
+            Some(book.product_id),
+            book.payloads,
+            book.publication,
+            book.cancel,
+            book.gate,
+            book.completion,
+        );
+    }
+
+    fn queue_subscription(
+        &mut self,
+        payload: SecretString,
+        subscribe: Option<(CoinbaseWsChannel, Vec<Ustr>)>,
     ) {
-        // A queued replay can outlive the owner that requested it
-        if matches!(
-            channel,
-            CoinbaseWsChannel::Ticker
-                | CoinbaseWsChannel::MarketTrades
-                | CoinbaseWsChannel::Candles
-        ) && let Some(subscriptions) = &self.market_data_subscriptions
-        {
-            let subscriptions = subscriptions.load();
-
-            if product_ids
-                .iter()
-                .any(|&product_id| !subscriptions.contains_key(&(channel, product_id)))
-            {
-                return;
-            }
-        }
-
-        self.send_subscription(payload).await;
-    }
-
-    async fn send_subscription(&self, payload: &SecretString) {
-        let Some(client) = &self.client else {
+        let Some(client) = self.client.clone() else {
             log::warn!("Cannot send subscription, no WebSocket client set");
             return;
         };
 
-        if let Err(e) = client
-            .send_text(
-                payload.expose_secret().to_owned(),
-                Some(COINBASE_WS_SUBSCRIPTION_KEYS.as_slice()),
-            )
-            .await
-        {
-            log::error!("Failed to send subscription: {e}");
-        }
+        let subscriptions = self.market_data_subscriptions.clone();
+
+        self.pending_sends
+            .push_back(PendingSend::Subscription(Box::pin(async move {
+                if let Some((channel, products)) = subscribe
+                    && matches!(
+                        channel,
+                        CoinbaseWsChannel::Ticker
+                            | CoinbaseWsChannel::MarketTrades
+                            | CoinbaseWsChannel::Candles
+                    )
+                    && let Some(subscriptions) = subscriptions
+                {
+                    let subscriptions = subscriptions.load();
+
+                    if products
+                        .iter()
+                        .any(|&product_id| !subscriptions.contains_key(&(channel, product_id)))
+                    {
+                        return;
+                    }
+                }
+
+                if let Err(e) = client
+                    .send_text(
+                        payload.expose_secret().to_owned(),
+                        Some(COINBASE_WS_SUBSCRIPTION_KEYS.as_slice()),
+                    )
+                    .await
+                {
+                    log::error!("Failed to send subscription: {e}");
+                }
+            })));
     }
 
-    async fn send_book_subscription(
-        &self,
-        payloads: &[SecretString],
-    ) -> Result<(), CoinbaseWsError> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| CoinbaseWsError::ChannelSend("no WebSocket client set".to_string()))?;
+    fn queue_book_subscription(
+        &mut self,
+        product_id: Option<Ustr>,
+        payloads: Vec<SecretString>,
+        publication: Option<Arc<BookWriteCancellation>>,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+        completion: tokio::sync::oneshot::Sender<Result<(), CoinbaseWsError>>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            let _ = completion.send(Err(CoinbaseWsError::ChannelSend(
+                "no WebSocket client set".to_string(),
+            )));
+            return;
+        };
 
-        // Bound to one connection so a reconnect cannot split an unsubscribe from its subscribe
-        let epoch = client.connection_epoch();
+        if payloads.is_empty() {
+            self.pending_sends
+                .push_back(PendingSend::Subscription(Box::pin(async move {
+                    if !cancel.is_cancelled() {
+                        gate.open();
+                        let _ = completion.send(Ok(()));
+                    }
+                })));
 
-        for payload in payloads {
-            client
-                .send_text_on_connection(
-                    payload.expose_secret().to_owned(),
-                    Some(COINBASE_WS_SUBSCRIPTION_KEYS.as_slice()),
-                    epoch,
-                )
-                .await
-                .map_err(CoinbaseWsError::TransportSend)?;
+            return;
         }
 
-        Ok(())
+        self.pending_sends
+            .push_back(PendingSend::Book(Box::new(PendingBookWrite {
+                product_id,
+                client,
+                epoch: product_id.map(|_| self.connection_epoch),
+                replace: payloads.len() > 1,
+                payloads: payloads.into_iter(),
+                publication,
+                cancel,
+                gate,
+                completion,
+                progress: BookWriteProgress::Queued,
+                snapshot: None,
+            })));
+    }
+
+    fn advance_send(&mut self, result: BookWriteResult) {
+        let Some(PendingSend::Book(book)) = self.pending_sends.front_mut() else {
+            self.pending_sends.pop_front();
+            return;
+        };
+
+        if matches!(result, Some(Ok(()))) {
+            if !book.payloads.as_slice().is_empty() {
+                book.progress = BookWriteProgress::Queued;
+                return;
+            }
+
+            let queued_frames = self.raw_rx.len();
+            if book.snapshot.is_some() && queued_frames > 0 {
+                // Frames queued before the receipt still belong to this write's snapshot gate
+                book.progress =
+                    BookWriteProgress::Draining(self.frames_received + queued_frames as u64);
+                return;
+            }
+        }
+
+        self.finish_book_write(result);
+    }
+
+    fn finish_book_write(&mut self, result: BookWriteResult) {
+        let Some(PendingSend::Book(book)) = self.pending_sends.pop_front() else {
+            return;
+        };
+
+        let product_id = book.product_id;
+
+        if let Some((snapshot, publication)) = book.finish(result)
+            && let Some(product_id) = product_id
+            && let Some(requested) = self.subscription_aliases.get_cloned(&product_id)
+        {
+            let instrument_id = instrument_id_from_product(&requested);
+            let publication = Arc::new(publication);
+            if let Some(snapshot) = snapshot {
+                snapshot.release(instrument_id, &publication, &mut self.book_output);
+            }
+
+            self.books_confirmed
+                .insert(product_id, (instrument_id, publication));
+        }
     }
 
     fn handle_text(&mut self, text: &str) -> Option<NautilusWsMessage> {
         if text == RECONNECTED {
-            self.last_heartbeat_counter = None;
-            self.highest_sequence_num = None;
-            return Some(NautilusWsMessage::Reconnected);
+            let epoch = self
+                .client
+                .as_ref()
+                .map_or(self.connection_epoch, |client| client.connection_epoch());
+            self.reset_frame_sequence(epoch);
+            return Some(self.handle_reconnected(epoch));
         }
 
         let ts_init = self.clock.get_time_ns();
@@ -424,6 +723,8 @@ impl FeedHandler {
         let msg: CoinbaseWsMessage = match serde_json::from_str(text) {
             Ok(m) => m,
             Err(e) => {
+                self.invalidate_book_prefix();
+
                 // Coinbase rejects requests (e.g. over the rate limit) with an error frame that
                 // has no channel or product
                 if let Ok(error) = serde_json::from_str::<VenueError>(text)
@@ -443,16 +744,18 @@ impl FeedHandler {
         };
 
         let sequence_num = msg.sequence_num();
-        let obsolete_book_frame = matches!(msg, CoinbaseWsMessage::L2Data { .. })
-            && self
-                .highest_sequence_num
-                .is_some_and(|highest| sequence_num <= highest);
+        let obsolete = self
+            .highest_sequence_num
+            .is_some_and(|highest| sequence_num <= highest);
         let gap = self.note_sequence_num(sequence_num);
 
-        let output = if obsolete_book_frame {
-            None
-        } else {
-            self.dispatch_message(msg, ts_init)
+        let output = match msg {
+            CoinbaseWsMessage::L2Data { .. } if self.frame_epoch != self.connection_epoch => None,
+            CoinbaseWsMessage::L2Data { events, .. } if obsolete => {
+                self.record_obsolete_book_snapshots(&events);
+                None
+            }
+            _ => self.dispatch_message(msg, ts_init),
         };
 
         match gap {
@@ -465,6 +768,23 @@ impl FeedHandler {
             }
             None => output,
         }
+    }
+
+    fn handle_reconnected(&mut self, epoch: u64) -> NautilusWsMessage {
+        if epoch != self.connection_epoch {
+            self.connection_epoch = epoch;
+            self.books_written.clear();
+            self.books_confirmed.clear();
+        }
+
+        self.invalidate_book_prefix();
+        NautilusWsMessage::Reconnected
+    }
+
+    fn reset_frame_sequence(&mut self, epoch: u64) {
+        self.frame_epoch = epoch;
+        self.last_heartbeat_counter = None;
+        self.highest_sequence_num = None;
     }
 
     fn dispatch_message(
@@ -519,11 +839,23 @@ impl FeedHandler {
         let highest = self.highest_sequence_num;
         self.highest_sequence_num = Some(highest.unwrap_or_default().max(sequence_num));
 
-        highest.and_then(|highest| {
+        if self.frame_epoch != self.connection_epoch {
+            return None;
+        }
+
+        let gap = highest.and_then(|highest| {
             let expected = highest.saturating_add(1);
             (sequence_num != expected || sequence_num == highest)
                 .then_some((expected, sequence_num))
-        })
+        });
+
+        match gap {
+            Some((expected, received)) if received > expected => self.note_book_gap(),
+            Some(_) => self.invalidate_book_prefix(),
+            None => {}
+        }
+
+        gap
     }
 
     fn note_heartbeat_counter(&mut self, counter: u64) -> Option<(u64, u64)> {
@@ -537,7 +869,7 @@ impl FeedHandler {
 
     fn handle_l2_events(
         &mut self,
-        events: &[crate::websocket::messages::WsL2DataEvent],
+        events: &[WsL2DataEvent],
         timestamp: &str,
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
@@ -550,36 +882,18 @@ impl FeedHandler {
         };
 
         let mut first: Option<NautilusWsMessage> = None;
-        let aliases = self.subscription_aliases.load();
-
+        let aliases = self
+            .market_data_subscriptions
+            .is_none()
+            .then(|| self.subscription_aliases.load());
+        let aliases = aliases.as_ref().map(|aliases| aliases.as_ref());
         for event in events {
-            let instrument_id = resolve_instrument_id_from_aliases(&aliases, &event.product_id);
-
-            let instruments = self.instruments.load();
-            let instrument = match instruments.get(&instrument_id) {
-                Some(inst) => inst,
-                None => {
-                    log::warn!("No instrument cached for {instrument_id}");
-                    continue;
+            if let Some(msg) = self.handle_l2_event(event, aliases, ts_event, ts_init) {
+                if first.is_none() {
+                    first = Some(msg);
+                } else {
+                    self.buffer.push(msg);
                 }
-            };
-
-            let result = match event.event_type {
-                WsEventType::Snapshot => parse_ws_l2_snapshot(event, instrument, ts_event, ts_init),
-                WsEventType::Update => parse_ws_l2_update(event, instrument, ts_event, ts_init),
-            };
-
-            match result {
-                Ok(deltas) => {
-                    let msg = NautilusWsMessage::Deltas(deltas);
-
-                    if first.is_none() {
-                        first = Some(msg);
-                    } else {
-                        self.buffer.push(msg);
-                    }
-                }
-                Err(e) => log::warn!("Failed to parse L2 event: {e}"),
             }
         }
 
@@ -587,6 +901,110 @@ impl FeedHandler {
             self.buffer.reverse();
         }
         first
+    }
+
+    fn handle_l2_event(
+        &mut self,
+        event: &WsL2DataEvent,
+        direct_aliases: Option<&AHashMap<Ustr, Ustr>>,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> Option<NautilusWsMessage> {
+        let product_id = event.product_id;
+        let pending = direct_aliases.is_none() && self.pending_book_snapshot(product_id).is_some();
+
+        let (instrument_id, publication) = if let Some(aliases) = direct_aliases {
+            (
+                resolve_instrument_id_from_aliases(aliases, &product_id),
+                None,
+            )
+        } else if pending {
+            let requested = self.subscription_aliases.get_cloned(&product_id)?;
+            (instrument_id_from_product(&requested), None)
+        } else {
+            let (instrument_id, publication) = self.books_confirmed.get(&product_id)?;
+            if !publication.is_current() {
+                return None;
+            }
+
+            (*instrument_id, Some(Arc::clone(publication)))
+        };
+
+        let instruments = self.instruments.load();
+
+        let Some(instrument) = instruments.get(&instrument_id) else {
+            log::warn!("No instrument cached for {instrument_id}");
+            return None;
+        };
+
+        let result = match event.event_type {
+            WsEventType::Snapshot => parse_ws_l2_snapshot(event, instrument, ts_event, ts_init),
+            WsEventType::Update => parse_ws_l2_update(event, instrument, ts_event, ts_init),
+        }
+        .inspect_err(|e| log::warn!("Failed to parse L2 event: {e}"));
+
+        let frames_received = self.frames_received;
+        if pending && let Some(prefix) = self.pending_book_snapshot(product_id) {
+            prefix.record(frames_received, event.event_type, result.ok());
+            return None;
+        }
+
+        let deltas = result.ok()?;
+
+        if let Some(publication) = publication {
+            self.book_output.push_back(FeedOutput::Book {
+                deltas,
+                publication,
+            });
+
+            return None;
+        }
+
+        Some(NautilusWsMessage::Deltas(deltas))
+    }
+
+    fn pending_book_snapshot(&mut self, product_id: Ustr) -> Option<&mut PendingBookSnapshot> {
+        let Some(PendingSend::Book(book)) = self.pending_sends.front_mut() else {
+            return None;
+        };
+
+        if book.product_id != Some(product_id) {
+            return None;
+        }
+
+        book.snapshot.as_mut()
+    }
+
+    fn invalidate_book_prefix(&mut self) {
+        if let Some(PendingSend::Book(book)) = self.pending_sends.front_mut()
+            && let Some(snapshot) = book.snapshot.as_mut()
+        {
+            snapshot.invalidate();
+        }
+    }
+
+    fn note_book_gap(&mut self) {
+        let frame = self.frames_received;
+
+        if let Some(PendingSend::Book(book)) = self.pending_sends.front_mut()
+            && let Some(snapshot) = book.snapshot.as_mut()
+            && frame > snapshot.frames_before_write
+        {
+            snapshot.note_gap();
+        }
+    }
+
+    fn record_obsolete_book_snapshots(&mut self, events: &[WsL2DataEvent]) {
+        let frames_received = self.frames_received;
+
+        for event in events
+            .iter()
+            .filter(|event| event.event_type == WsEventType::Snapshot)
+        {
+            if let Some(prefix) = self.pending_book_snapshot(event.product_id) {
+                prefix.record(frames_received, event.event_type, None);
+            }
+        }
     }
 
     fn handle_market_trades(
@@ -871,6 +1289,326 @@ impl FeedHandler {
     }
 }
 
+enum FeedInput {
+    Command(FeedCommand),
+    Frame(Option<u64>, Message),
+    SendCompleted,
+}
+
+#[derive(Debug)]
+pub(super) enum FeedCommands {
+    Direct(tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>),
+    Client(tokio::sync::mpsc::UnboundedReceiver<FeedCommand>),
+}
+
+impl FeedCommands {
+    async fn recv(&mut self) -> Option<FeedCommand> {
+        match self {
+            Self::Direct(commands) => commands.recv().await.map(FeedCommand::Direct),
+            Self::Client(commands) => commands.recv().await,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum FeedFrames {
+    Direct(tokio::sync::mpsc::UnboundedReceiver<Message>),
+    Connection(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
+}
+
+impl FeedFrames {
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(frames) => frames.len(),
+            Self::Connection(frames) => frames.len(),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
+        match self {
+            Self::Direct(frames) => Some((None, frames.recv().await?)),
+            Self::Connection(frames) => {
+                let (epoch, frame) = frames.recv().await?;
+                Some((Some(epoch), frame))
+            }
+        }
+    }
+}
+
+async fn receive_input(cmd_rx: &mut FeedCommands, raw_rx: &mut FeedFrames) -> Option<FeedInput> {
+    tokio::select! {
+        Some(cmd) = cmd_rx.recv() => Some(FeedInput::Command(cmd)),
+        Some((epoch, frame)) = raw_rx.recv() => Some(FeedInput::Frame(epoch, frame)),
+        else => None,
+    }
+}
+
+type BookWriteResult = Option<Result<(), CoinbaseWsError>>;
+
+enum PendingSend {
+    Subscription(BoxFuture<'static, ()>),
+    Book(Box<PendingBookWrite>),
+}
+
+impl Debug for PendingSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingSend")
+    }
+}
+
+impl PendingSend {
+    async fn receipt(&mut self) -> BookWriteResult {
+        if let Self::Book(book) = self
+            && let BookWriteProgress::Sending(send) = &mut book.progress
+        {
+            return send.await;
+        }
+
+        if let Self::Subscription(send) = self {
+            send.await;
+        }
+
+        None
+    }
+}
+
+enum BookWriteProgress {
+    Queued,
+    Sending(BoxFuture<'static, BookWriteResult>),
+    Draining(u64),
+}
+
+struct PendingBookWrite {
+    product_id: Option<Ustr>,
+    client: Arc<WebSocketClient>,
+    epoch: Option<u64>,
+    replace: bool,
+    payloads: std::vec::IntoIter<SecretString>,
+    publication: Option<Arc<BookWriteCancellation>>,
+    cancel: CancellationToken,
+    gate: SnapshotGate,
+    completion: tokio::sync::oneshot::Sender<Result<(), CoinbaseWsError>>,
+    progress: BookWriteProgress,
+    snapshot: Option<PendingBookSnapshot>,
+}
+
+impl PendingBookWrite {
+    fn start(&mut self, frames_before_write: u64, books_written: Option<&mut AHashSet<Ustr>>) {
+        let epoch = *self
+            .epoch
+            .get_or_insert_with(|| self.client.connection_epoch());
+        let payload = self
+            .payloads
+            .next()
+            .expect("queued write must have a payload");
+
+        if let Some(publication) = &self.publication
+            && !publication.is_cancelled()
+            && self.payloads.as_slice().is_empty()
+            && let Some(books_written) = books_written
+            && let Some(product_id) = self.product_id
+            && !self.cancel.is_cancelled()
+            && self.client.connection_epoch() == epoch
+        {
+            self.snapshot = Some(PendingBookSnapshot {
+                frames_before_write,
+                // Coinbase's subscription response does not identify the generation of a snapshot
+                fresh_product: books_written.len() < BOOK_WRITE_HISTORY_MAX
+                    && books_written.insert(product_id),
+                attempt_cancel: self.replace.then(|| self.cancel.clone()),
+                state: SnapshotPrefix::Waiting,
+            });
+        }
+
+        let client = self.client.clone();
+        let cancel = self.cancel.clone();
+        let publication = self.publication.clone();
+        self.progress = BookWriteProgress::Sending(Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                () = publication_cancelled(publication.as_deref()) => {
+                    Some(Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged)))
+                }
+                result = write_book_payload(&client, &payload, epoch) => Some(result),
+            }
+        }));
+    }
+
+    fn finish(
+        self,
+        result: BookWriteResult,
+    ) -> Option<(Option<PendingBookSnapshot>, BookPublication)> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+
+        let mut result = result?;
+        if result.is_ok()
+            && (Some(self.client.connection_epoch()) != self.epoch
+                || self
+                    .publication
+                    .as_deref()
+                    .is_some_and(BookWriteCancellation::is_cancelled))
+        {
+            result = Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged));
+        }
+
+        let written = result.is_ok();
+        if written {
+            self.gate.open();
+        }
+
+        if let Err(Err(e)) = self.completion.send(result) {
+            log::debug!("Book subscription write did not complete: {e}");
+        }
+
+        if !written {
+            return None;
+        }
+
+        let publication = BookPublication {
+            cancel: self.publication?,
+            epoch: self.epoch?,
+            current_epoch: self.client.connection_epoch_atomic(),
+            attempt_cancel: None,
+        };
+
+        publication
+            .is_current()
+            .then_some((self.snapshot, publication))
+    }
+}
+
+async fn publication_cancelled(publication: Option<&BookWriteCancellation>) {
+    match publication {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_book_payload(
+    client: &WebSocketClient,
+    payload: &SecretString,
+    epoch: u64,
+) -> Result<(), CoinbaseWsError> {
+    if client.connection_epoch() != epoch {
+        return Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged));
+    }
+
+    client
+        .send_text_on_connection(
+            payload.expose_secret().to_owned(),
+            Some(COINBASE_WS_SUBSCRIPTION_KEYS.as_slice()),
+            epoch,
+        )
+        .await
+        .map_err(CoinbaseWsError::TransportSend)
+}
+
+const BOOK_WRITE_HISTORY_MAX: usize = 4_096;
+const BOOK_PREFIX_EVENTS_MAX: usize = 64;
+const BOOK_PREFIX_DELTAS_MAX: usize = 65_536;
+
+enum SnapshotPrefix {
+    Waiting,
+    WaitingAfterGap,
+    Buffered {
+        events: Vec<OrderBookDeltas>,
+        deltas_count: usize,
+    },
+    Lost,
+}
+
+struct PendingBookSnapshot {
+    frames_before_write: u64,
+    fresh_product: bool,
+    attempt_cancel: Option<CancellationToken>,
+    state: SnapshotPrefix,
+}
+
+impl PendingBookSnapshot {
+    fn record(
+        &mut self,
+        frames_received: u64,
+        event_type: WsEventType,
+        deltas: Option<OrderBookDeltas>,
+    ) {
+        if frames_received <= self.frames_before_write {
+            return;
+        }
+
+        match (&mut self.state, event_type, deltas) {
+            (
+                SnapshotPrefix::Waiting | SnapshotPrefix::WaitingAfterGap,
+                WsEventType::Snapshot,
+                Some(deltas),
+            ) if self.fresh_product && deltas.deltas.len() <= BOOK_PREFIX_DELTAS_MAX => {
+                self.state = SnapshotPrefix::Buffered {
+                    deltas_count: deltas.deltas.len(),
+                    events: vec![deltas],
+                };
+            }
+            (SnapshotPrefix::Waiting | SnapshotPrefix::WaitingAfterGap, WsEventType::Update, _)
+            | (SnapshotPrefix::Lost, _, _) => {}
+            (
+                SnapshotPrefix::Buffered {
+                    events,
+                    deltas_count,
+                },
+                WsEventType::Update,
+                Some(deltas),
+            ) if events.len() < BOOK_PREFIX_EVENTS_MAX
+                && *deltas_count + deltas.deltas.len() <= BOOK_PREFIX_DELTAS_MAX =>
+            {
+                *deltas_count += deltas.deltas.len();
+                events.push(deltas);
+            }
+            _ => self.state = SnapshotPrefix::Lost,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        if matches!(self.state, SnapshotPrefix::Buffered { .. }) {
+            self.state = SnapshotPrefix::Lost;
+        }
+    }
+
+    fn note_gap(&mut self) {
+        if matches!(self.state, SnapshotPrefix::Waiting) {
+            self.state = SnapshotPrefix::WaitingAfterGap;
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn release(
+        self,
+        instrument_id: InstrumentId,
+        publication: &Arc<BookPublication>,
+        output: &mut VecDeque<FeedOutput>,
+    ) {
+        match self.state {
+            SnapshotPrefix::Waiting => {}
+            SnapshotPrefix::Buffered { events, .. } => {
+                output.extend(events.into_iter().map(|deltas| FeedOutput::Book {
+                    deltas,
+                    publication: publication.clone(),
+                }));
+            }
+            SnapshotPrefix::WaitingAfterGap | SnapshotPrefix::Lost => {
+                output.push_back(FeedOutput::LostSnapshot {
+                    instrument_id,
+                    publication: BookPublication {
+                        attempt_cancel: self.attempt_cancel,
+                        ..publication.as_ref().clone()
+                    },
+                });
+            }
+        }
+    }
+}
+
 fn market_data_destinations<'a>(
     subscriptions: Option<&'a AHashMap<MarketDataTopic, Vec<InstrumentId>>>,
     aliases: &AHashMap<Ustr, Ustr>,
@@ -891,19 +1629,42 @@ fn market_data_destinations<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, atomic::AtomicBool};
+pub(crate) mod tests {
+    use std::{
+        num::NonZeroU32,
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
 
+    use futures_util::StreamExt;
     use nautilus_model::{
         enums::BookAction,
         identifiers::Symbol,
         instruments::CurrencyPair,
         types::{Currency, Price, Quantity},
     };
+    use nautilus_network::{
+        ratelimiter::quota::Quota,
+        websocket::{WebSocketConfig, channel_message_handler},
+    };
     use rstest::rstest;
 
     use super::*;
     use crate::common::{consts::COINBASE_VENUE, testing::load_test_fixture};
+
+    pub(crate) fn book_publication(current: bool) -> BookPublication {
+        let cancel = Arc::new(BookWriteCancellation::default());
+        if !current {
+            cancel.cancel();
+        }
+
+        BookPublication {
+            cancel,
+            epoch: 0,
+            current_epoch: Arc::new(AtomicU64::new(0)),
+            attempt_cancel: None,
+        }
+    }
 
     fn test_handler() -> FeedHandler {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -934,6 +1695,1396 @@ mod tests {
                 .build()
                 .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn pending_book_write_keeps_other_books_and_retirement_moving() {
+        let (client, _network_rx, mut wire_rx, server) = capture_book_writes(1, None).await;
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = FeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            Arc::new(AtomicMap::new()),
+        );
+
+        let instrument = btc_usd_instrument();
+        let instrument_id = instrument.id();
+        handler.instruments.insert(instrument_id, instrument);
+        handler.handle_command(HandlerCommand::SetClient(client));
+
+        let cancel = CancellationToken::new();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        let (completion, mut response) = tokio::sync::oneshot::channel();
+        handler.queue_book_subscription(
+            None,
+            vec![SecretString::from("unused")],
+            None,
+            cancel.clone(),
+            gate.clone(),
+            completion,
+        );
+
+        let Some(PendingSend::Book(book)) = handler.pending_sends.front_mut() else {
+            panic!("Expected the pending book write");
+        };
+
+        let write_cancel = cancel.clone();
+        book.progress = BookWriteProgress::Sending(Box::pin(async move {
+            write_cancel.cancelled().await;
+            None
+        }));
+
+        let payload = r#"{"type":"unsubscribe","channel":"level2","product_ids":["ETH-USD"]}"#;
+        let (completion, unsubscribe) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(HandlerCommand::BookSubscription {
+                payloads: vec![SecretString::from(payload)],
+                cancel: CancellationToken::new(),
+                gate: SnapshotGate::default(),
+                completion,
+            })
+            .unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next())).is_pending());
+        assert_eq!(handler.pending_sends.len(), 2);
+
+        raw_tx
+            .send(Message::Text(
+                load_test_fixture("ws_l2_data_snapshot.json").into(),
+            ))
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let NautilusWsMessage::Deltas(deltas) = message else {
+            panic!("Expected the BTC-USD snapshot, received {message:?}");
+        };
+
+        assert_eq!(deltas.instrument_id, instrument_id);
+        assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+        assert!(gate.lock().is_closed());
+        assert_eq!(
+            response.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Empty
+        );
+        assert_eq!(
+            wire_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        cancel.cancel();
+
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = async { tokio::join!(wire_rx.recv(), unsubscribe) } => result,
+                item = handler.next() => panic!("Unexpected feed output: {item:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(observed.0.unwrap(), (0, payload.to_owned()));
+        observed.1.unwrap().unwrap();
+        assert_eq!(
+            response.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
+        assert!(gate.lock().is_closed());
+
+        cmd_tx.send(HandlerCommand::Disconnect).unwrap();
+        assert!(handler.next().await.is_none());
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_direct_book_write_completes_without_sending() {
+        let (client, raw_rx, mut wire, server) = capture_book_writes(1, None).await;
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = FeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            Arc::new(AtomicMap::new()),
+        );
+
+        handler.handle_command(HandlerCommand::SetClient(client));
+        let (completion, receipt) = tokio::sync::oneshot::channel();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        commands
+            .send(HandlerCommand::BookSubscription {
+                payloads: Vec::new(),
+                cancel: CancellationToken::new(),
+                gate: gate.clone(),
+                completion,
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                received = receipt => received.unwrap().unwrap(),
+                output = handler.next_output() => panic!("Unexpected feed output: {output:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!gate.lock().is_closed());
+        assert_eq!(
+            wire.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn direct_book_write_uses_the_active_socket_before_reconnect_notification() {
+        let (client, mut network, mut wire, server) = capture_book_writes(2, None).await;
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = FeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            Arc::new(AtomicMap::new()),
+        );
+
+        handler.handle_command(HandlerCommand::SetClient(client));
+        let client = handler.client.as_ref().unwrap();
+        let epoch = client.connection_epoch();
+        assert!(client.request_reconnect());
+        let marker = tokio::time::timeout(Duration::from_secs(5), network.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.connection_epoch(), epoch + 1);
+
+        let (completion, receipt) = tokio::sync::oneshot::channel();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        commands
+            .send(HandlerCommand::BookSubscription {
+                payloads: vec![
+                    SecretString::from("unsubscribe"),
+                    SecretString::from("subscribe"),
+                ],
+                cancel: CancellationToken::new(),
+                gate: gate.clone(),
+                completion,
+            })
+            .unwrap();
+
+        let (unsubscribe, subscribe) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = async {
+                    receipt.await.unwrap().unwrap();
+                    (wire.recv().await.unwrap(), wire.recv().await.unwrap())
+                } => result,
+                message = handler.next() => panic!("Unexpected feed output: {message:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(unsubscribe, (1, "unsubscribe".to_owned()));
+        assert_eq!(subscribe, (1, "subscribe".to_owned()));
+        assert!(!gate.lock().is_closed());
+        raw.send(marker).unwrap();
+        let reconnected = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reconnected, NautilusWsMessage::Reconnected));
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn first_book_write_releases_only_its_snapshot_and_updates_after_receipt() {
+        let (mut handler, raw, server) = managed_book_feed().await;
+        let mut stale = book_frame("ws_l2_data_snapshot.json", 0);
+        stale["events"][0]["updates"][0]["new_quantity"] = serde_json::json!("9.00000000");
+        send_frame(&raw, &stale);
+        let write = stall_book_subscribe(&mut handler, false);
+
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 1));
+        send_frame(&raw, &book_frame("ws_ticker.json", 2));
+        let quote = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            quote,
+            FeedOutput::Message(NautilusWsMessage::Quote(_))
+        ));
+        assert!(write.gate.lock().is_closed());
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+
+        // The receipt can become ready while the update is still in the raw channel
+        send_frame(&raw, &book_frame("ws_l2_data_update.json", 3));
+        write.receipt.send(Some(Ok(()))).unwrap();
+        let mut outputs = Vec::new();
+
+        for index in 0..2 {
+            let output = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let FeedOutput::Book {
+                deltas,
+                publication,
+            } = output
+            else {
+                panic!("Expected a guarded book event, received {output:?}");
+            };
+
+            assert!(publication.is_current());
+            assert_eq!(deltas.instrument_id, InstrumentId::from("BTC-USD.COINBASE"));
+            outputs.push(deltas);
+
+            if index == 0 {
+                let mut later = book_frame("ws_l2_data_update.json", 4);
+                later["events"][0]["updates"][0]["new_quantity"] = serde_json::json!("3.00000000");
+                send_frame(&raw, &later);
+            }
+        }
+
+        let [snapshot, update] = outputs.as_slice() else {
+            panic!("Expected a snapshot followed by an update");
+        };
+
+        assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+        assert_eq!(snapshot.deltas[1].order.size, Quantity::from("1.50000000"));
+        assert_eq!(update.deltas[0].action, BookAction::Update);
+        assert_eq!(update.deltas[0].order.size, Quantity::from("2.00000000"));
+        assert!(!write.gate.lock().is_closed());
+        write.response.await.unwrap().unwrap();
+
+        let current = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(current, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current() && deltas.deltas[0].order.size == Quantity::from("3.00000000"))
+        );
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn queued_book_write_cannot_publish_frames_from_the_retired_book() {
+        let (client, _network_rx, mut wire, server) = capture_book_writes(1, None).await;
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Direct(raw_rx));
+        let old = stall_book_subscribe(&mut handler, false);
+        old.receipt.send(Some(Ok(()))).unwrap();
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 0));
+        let queued = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+        old.response.await.unwrap().unwrap();
+
+        let FeedOutput::Book { publication, .. } = queued else {
+            panic!("Expected a guarded snapshot, received {queued:?}");
+        };
+
+        assert!(publication.is_current());
+        old.publication.cancel();
+
+        let (receipt, ready) = tokio::sync::oneshot::channel();
+        let (completion, _) = tokio::sync::oneshot::channel();
+        handler.queue_book_subscription(
+            None,
+            vec![SecretString::from("other book")],
+            None,
+            CancellationToken::new(),
+            SnapshotGate::default(),
+            completion,
+        );
+
+        let Some(PendingSend::Book(other)) = handler.pending_sends.front_mut() else {
+            panic!("Expected the other book's pending write");
+        };
+
+        other.start(handler.frames_received, None);
+        other.progress = BookWriteProgress::Sending(Box::pin(async { ready.await.unwrap() }));
+
+        let (completion, response) = tokio::sync::oneshot::channel();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        handler.handle_book_command(BookCommand {
+            product_id: Ustr::from("BTC-USD"),
+            payloads: vec![SecretString::from("new book")],
+            publication: Some(Arc::default()),
+            cancel: CancellationToken::new(),
+            gate: gate.clone(),
+            completion,
+        });
+
+        let mut stale = book_frame("ws_l2_data_snapshot.json", 1);
+        stale["events"][0]["updates"][0]["new_quantity"] = serde_json::json!("9.00000000");
+        send_frame(&raw, &stale);
+        send_frame(&raw, &book_frame("ws_ticker.json", 2));
+        let barrier = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(matches!(
+            barrier,
+            Some(FeedOutput::Message(NautilusWsMessage::Quote(_)))
+        ));
+        assert!(!publication.is_current());
+        assert!(gate.lock().is_closed());
+
+        receipt.send(Some(Ok(()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                output = handler.next_output() => panic!("Unexpected book output: {output:?}"),
+                result = response => result.unwrap().unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), wire.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent, (0, "new book".to_owned()));
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 3));
+        let fresh = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(fresh, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current() && deltas.deltas[1].order.size == Quantity::from("1.50000000"))
+        );
+        assert!(!gate.lock().is_closed());
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[rstest]
+    #[case::initial(false)]
+    #[case::replacement(true)]
+    #[tokio::test]
+    async fn superseded_book_write_cannot_consume_the_replay_snapshot(#[case] replace: bool) {
+        let (client, mut network_raw, mut wire, server) = capture_book_writes(2, None).await;
+        let old_epoch = client.connection_epoch();
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Connection(raw_rx));
+        let client = handler.client.as_ref().unwrap().clone();
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.cmd_rx = FeedCommands::Client(cmd_rx);
+
+        let (completion, obsolete_receipt) = tokio::sync::oneshot::channel();
+        let obsolete = Arc::new(BookWriteCancellation::default());
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+
+        let payloads = if replace {
+            vec![
+                SecretString::from("obsolete unsubscribe"),
+                SecretString::from("obsolete subscribe"),
+            ]
+        } else {
+            vec![SecretString::from("obsolete subscribe")]
+        };
+
+        let product_id = Ustr::from("BTC-USD");
+        commands
+            .send(FeedCommand::Book(BookCommand {
+                product_id,
+                payloads,
+                publication: Some(obsolete.clone()),
+                cancel: CancellationToken::new(),
+                gate: gate.clone(),
+                completion,
+            }))
+            .unwrap();
+
+        assert!(client.request_reconnect());
+        let marker = tokio::time::timeout(Duration::from_secs(5), network_raw.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.to_text().unwrap(), RECONNECTED);
+        let epoch = client.connection_epoch();
+        assert_eq!(epoch, old_epoch + 1);
+
+        // Force the reconnect frame to win while the old command is still unread
+        assert!(matches!(
+            handler.handle_frame(Some(epoch), marker).await,
+            Some(Some(NautilusWsMessage::Reconnected))
+        ));
+        obsolete.cancel();
+        let (completion, replay_receipt) = tokio::sync::oneshot::channel();
+        commands
+            .send(FeedCommand::Book(BookCommand {
+                product_id,
+                payloads: vec![SecretString::from("replay subscribe")],
+                publication: Some(Arc::default()),
+                cancel: CancellationToken::new(),
+                gate: gate.clone(),
+                completion,
+            }))
+            .unwrap();
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                observed = wire.recv() => observed.unwrap(),
+                output = handler.next_output() => panic!("Unexpected feed output: {output:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(sent, (1, "replay subscribe".to_owned()));
+        assert!(matches!(
+            obsolete_receipt.await.unwrap(),
+            Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged))
+        ));
+
+        let fresh = book_frame("ws_l2_data_snapshot.json", 0);
+        raw.send((epoch, Message::Text(fresh.to_string().into())))
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(output, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current() && deltas.deltas[1].order.size == Quantity::from("1.50000000"))
+        );
+        replay_receipt.await.unwrap().unwrap();
+        assert!(!gate.lock().is_closed());
+        assert_eq!(
+            wire.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn startup_book_write_stays_on_initial_epoch_until_reconnect_marker() {
+        let (client, mut network_raw, mut wire, server) = capture_book_writes(2, None).await;
+        let initial_epoch = client.connection_epoch();
+        assert!(client.request_reconnect());
+        let marker = tokio::time::timeout(Duration::from_secs(5), network_raw.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let epoch = client.connection_epoch();
+        assert_eq!(epoch, initial_epoch + 1);
+
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Connection(raw_rx));
+        let product_id = Ustr::from("BTC-USD");
+        let (completion, startup_receipt) = tokio::sync::oneshot::channel();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        handler.handle_book_command(BookCommand {
+            product_id,
+            payloads: vec![SecretString::from("startup subscribe")],
+            publication: Some(Arc::default()),
+            cancel: CancellationToken::new(),
+            gate: gate.clone(),
+            completion,
+        });
+
+        let unsent = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                receipt = startup_receipt => receipt.unwrap(),
+                output = handler.next_output() => panic!("Unexpected feed output: {output:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            unsent,
+            Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged))
+        ));
+        assert!(gate.lock().is_closed());
+        assert_eq!(
+            wire.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        raw.send((epoch, marker)).unwrap();
+        let reconnect = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reconnect,
+            Some(FeedOutput::Message(NautilusWsMessage::Reconnected))
+        ));
+        let (completion, replay_receipt) = tokio::sync::oneshot::channel();
+        handler.handle_book_command(BookCommand {
+            product_id,
+            payloads: vec![SecretString::from("replay subscribe")],
+            publication: Some(Arc::default()),
+            cancel: CancellationToken::new(),
+            gate: gate.clone(),
+            completion,
+        });
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                observed = wire.recv() => observed.unwrap(),
+                output = handler.next_output() => panic!("Unexpected feed output: {output:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(sent, (1, "replay subscribe".to_owned()));
+        let image = book_frame("ws_l2_data_snapshot.json", 0);
+        raw.send((epoch, Message::Text(image.to_string().into())))
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(received, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current() && deltas.deltas[1].order.size == Quantity::from("1.50000000"))
+        );
+        replay_receipt.await.unwrap().unwrap();
+        assert!(!gate.lock().is_closed());
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn immediate_replacement_snapshot_retries_before_publishing_a_current_image() {
+        use nautilus_common::live::dst::time::Instant;
+
+        use crate::book::sync::BookSyncTracker;
+
+        let (client, _network_rx, mut wire, server) = capture_book_writes(1, None).await;
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Direct(raw_rx));
+        let product_id = Ustr::from("BTC-USD");
+        let id = InstrumentId::from("BTC-USD.COINBASE");
+        let tracker = BookSyncTracker::default();
+        tracker.record_subscription(id, Instant::now(), SnapshotGate::default());
+        assert!(tracker.record_snapshot(id, Instant::now()));
+        assert_eq!(tracker.mark_connection_gap(), [id]);
+        let recovery = tracker.claim_recovery(id).unwrap();
+        handler.books_written.insert(product_id);
+
+        let (attempts, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let recovering = recovery.run(
+            id,
+            Duration::ZERO,
+            |cancel, gate| {
+                let (completion, written) = tokio::sync::oneshot::channel();
+                attempts.send((cancel, gate, completion)).unwrap();
+                async move { written.await.unwrap() }
+            },
+            |_| true,
+            CoinbaseWsError::ChannelSend,
+            || CoinbaseWsError::Timeout("Unexpected deadline for disabled wait".to_string()),
+        );
+
+        let unsub = r#"{"type":"unsubscribe","channel":"level2","product_ids":["BTC-USD"]}"#;
+        let sub = r#"{"type":"subscribe","channel":"level2","product_ids":["BTC-USD"]}"#;
+
+        let responding = async {
+            let mut publication: Option<Arc<BookWriteCancellation>> = None;
+
+            for attempt in 0..2 {
+                let (cancel, gate, completion) = attempt_rx.recv().await.unwrap();
+
+                if let Some(old) = publication.replace(Arc::default()) {
+                    old.cancel();
+                    tokio::time::resume();
+                }
+
+                handler.handle_book_command(BookCommand {
+                    product_id,
+                    payloads: vec![SecretString::from(unsub), SecretString::from(sub)],
+                    publication: publication.clone(),
+                    cancel,
+                    gate: gate.clone(),
+                    completion,
+                });
+
+                let unsubscribe = send_pending_book_payload(&mut handler).await;
+                handler.advance_send(unsubscribe);
+                let subscribe = send_pending_book_payload(&mut handler).await;
+                assert!(matches!(subscribe, Some(Ok(()))));
+                assert_eq!(wire.recv().await.unwrap(), (0, unsub.to_owned()));
+                assert_eq!(wire.recv().await.unwrap(), (0, sub.to_owned()));
+
+                if attempt == 0 {
+                    // Hold the receipt after the real write while the managed feed sees the old image
+                    let (receipt, ready) = tokio::sync::oneshot::channel();
+
+                    let Some(PendingSend::Book(book)) = handler.pending_sends.front_mut() else {
+                        panic!("Expected the replacement subscribe write");
+                    };
+
+                    book.progress =
+                        BookWriteProgress::Sending(Box::pin(async { ready.await.unwrap() }));
+                    send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 0));
+                    send_frame(&raw, &book_frame("ws_ticker.json", 1));
+                    assert!(matches!(
+                        handler.next_output().await,
+                        Some(FeedOutput::Message(NautilusWsMessage::Quote(_)))
+                    ));
+                    assert!(gate.lock().is_closed());
+                    receipt.send(subscribe).unwrap();
+                    let lost = handler.next_output().await.unwrap();
+
+                    let FeedOutput::LostSnapshot {
+                        instrument_id,
+                        publication,
+                    } = lost
+                    else {
+                        panic!("Expected a book-local snapshot loss, received {lost:?}");
+                    };
+
+                    assert_eq!(instrument_id, id);
+                    tokio::time::pause();
+                    assert!(
+                        tracker
+                            .claim_lost_snapshot_recovery(id, || publication.is_current())
+                            .is_none()
+                    );
+                } else {
+                    handler.advance_send(subscribe);
+                    assert!(!gate.lock().is_closed());
+                    let mut fresh = book_frame("ws_l2_data_snapshot.json", 2);
+                    fresh["events"][0]["updates"][0]["new_quantity"] =
+                        serde_json::json!("3.00000000");
+                    send_frame(&raw, &fresh);
+                    let image = handler.next_output().await.unwrap();
+
+                    let FeedOutput::Book {
+                        deltas,
+                        publication,
+                    } = image
+                    else {
+                        panic!("Expected the confirmed replacement snapshot, received {image:?}");
+                    };
+
+                    assert_eq!(deltas.instrument_id, id);
+                    assert_eq!(deltas.deltas[1].order.size, Quantity::from("3.00000000"));
+                    assert!(
+                        tracker.record_snapshot_if(id, Instant::now(), || publication.is_current())
+                    );
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(recovering, responding);
+        })
+        .await
+        .unwrap();
+
+        assert!(recovery.is_accepted());
+        assert_eq!(
+            wire.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert_eq!(
+            attempt_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        finish_test_feed(handler, server).await;
+    }
+
+    async fn send_pending_book_payload(handler: &mut FeedHandler) -> BookWriteResult {
+        let Some(pending) = handler.pending_sends.front_mut() else {
+            panic!("Expected a pending book write");
+        };
+
+        let PendingSend::Book(book) = pending else {
+            panic!("Expected a pending book write");
+        };
+
+        book.start(handler.frames_received, Some(&mut handler.books_written));
+        pending.receipt().await
+    }
+
+    #[tokio::test]
+    async fn late_old_connection_snapshot_cannot_seed_the_new_book_write() {
+        let (client, mut network_raw, _wire, server) = capture_book_writes(2, None).await;
+        let old_epoch = client.connection_epoch();
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Connection(raw_rx));
+        let client = handler.client.as_ref().unwrap().clone();
+
+        assert!(client.request_reconnect());
+        let marker = tokio::time::timeout(Duration::from_secs(5), network_raw.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.to_text().unwrap(), RECONNECTED);
+        let epoch = client.connection_epoch();
+        assert_eq!(epoch, old_epoch + 1);
+        raw.send((epoch, marker)).unwrap();
+        let reconnect = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reconnect,
+            Some(FeedOutput::Message(NautilusWsMessage::Reconnected))
+        ));
+
+        let write = stall_book_subscribe(&mut handler, false);
+        let mut stale = book_frame("ws_l2_data_snapshot.json", 0);
+        stale["events"][0]["updates"][0]["new_quantity"] = serde_json::json!("9.00000000");
+        raw.send((old_epoch, Message::Text(stale.to_string().into())))
+            .unwrap();
+        let fresh = book_frame("ws_l2_data_snapshot.json", 0);
+        raw.send((epoch, Message::Text(fresh.to_string().into())))
+            .unwrap();
+        write.receipt.send(Some(Ok(()))).unwrap();
+
+        let output = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let FeedOutput::Book {
+            deltas,
+            publication,
+        } = output
+        else {
+            panic!("Expected only the new epoch's snapshot, received {output:?}");
+        };
+
+        assert_eq!(deltas.deltas[1].order.size, Quantity::from("1.50000000"));
+        assert!(publication.is_current());
+        write.response.await.unwrap().unwrap();
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_socket_keeps_unrelated_frames_before_reconnect_marker() {
+        let (client, mut network, _wire, server) = capture_book_writes(2, None).await;
+        let initial_epoch = client.connection_epoch();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = managed_book_handler(client, FeedFrames::Connection(rx));
+        let product = Ustr::from("BTC-USD");
+        let id = instrument_id_from_product(&product);
+        handler
+            .market_data_subscriptions
+            .as_ref()
+            .unwrap()
+            .insert((CoinbaseWsChannel::MarketTrades, product), vec![id]);
+        let client = handler.client.as_ref().unwrap().clone();
+
+        let send = |epoch, fixture, sequence| {
+            let frame = book_frame(fixture, sequence);
+            tx.send((epoch, Message::Text(frame.to_string().into())))
+                .unwrap();
+        };
+
+        send(initial_epoch, "ws_ticker.json", 100);
+        let old = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap();
+        assert!(matches!(old, Some(NautilusWsMessage::Quote(quote)) if quote.instrument_id == id));
+
+        assert!(client.request_reconnect());
+        let marker = tokio::time::timeout(Duration::from_secs(5), network.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let epoch = client.connection_epoch();
+        assert_eq!(epoch, initial_epoch + 1);
+        send(epoch, "ws_ticker.json", 0);
+        send(initial_epoch, "ws_ticker.json", 101);
+        send(epoch, "ws_market_trades.json", 1);
+        tx.send((epoch, marker)).unwrap();
+        send(epoch, "ws_ticker.json", 3);
+
+        let frames = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = Vec::new();
+            for _ in 0..6 {
+                frames.push(handler.next().await.unwrap());
+            }
+
+            frames
+        })
+        .await
+        .unwrap();
+
+        let timeline: Vec<_> = frames
+            .iter()
+            .map(|frame| match frame {
+                NautilusWsMessage::Quote(quote) if quote.instrument_id == id => "quote",
+                NautilusWsMessage::Trade(trade)
+                    if trade.instrument_id == id && trade.trade_id.as_str() == "995098700" =>
+                {
+                    "trade one"
+                }
+                NautilusWsMessage::Trade(trade)
+                    if trade.instrument_id == id && trade.trade_id.as_str() == "995098701" =>
+                {
+                    "trade two"
+                }
+                NautilusWsMessage::Reconnected => "reconnected",
+                NautilusWsMessage::SequenceGap {
+                    expected: 2,
+                    received: 3,
+                } => "gap",
+                _ => panic!("Unexpected frame: {frame:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            timeline,
+            [
+                "quote",
+                "trade one",
+                "trade two",
+                "reconnected",
+                "gap",
+                "quote"
+            ]
+        );
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn usable_snapshot_after_gap_can_still_complete_pending_book_write() {
+        let (mut handler, raw, server) = managed_book_feed().await;
+        let write = stall_book_subscribe(&mut handler, false);
+        send_frame(&raw, &book_frame("ws_subscriptions.json", 0));
+        send_frame(&raw, &book_frame("ws_heartbeats.json", 2));
+        let gap = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(matches!(
+            gap,
+            Some(FeedOutput::Message(NautilusWsMessage::SequenceGap {
+                expected: 1,
+                received: 2
+            }))
+        ));
+        assert!(write.gate.lock().is_closed());
+
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 3));
+        write.receipt.send(Some(Ok(()))).unwrap();
+        let image = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(image, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current() && deltas.deltas[0].action == BookAction::Clear)
+        );
+        write.response.await.unwrap().unwrap();
+        assert!(!write.gate.lock().is_closed());
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[tokio::test]
+    async fn unrelated_repeated_update_does_not_invalidate_a_waiting_book() {
+        let (mut handler, raw, server) = managed_book_feed().await;
+        let write = stall_book_subscribe(&mut handler, false);
+        send_frame(&raw, &book_frame("ws_subscriptions.json", 0));
+        let mut update = book_frame("ws_l2_data_update.json", 0);
+        update["events"][0]["product_id"] = serde_json::json!("ETH-USD");
+        send_frame(&raw, &update);
+
+        let gap = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(matches!(
+            gap,
+            Some(FeedOutput::Message(NautilusWsMessage::SequenceGap {
+                expected: 1,
+                received: 0
+            }))
+        ));
+        assert!(write.gate.lock().is_closed());
+
+        write.receipt.send(Some(Ok(()))).unwrap();
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+        write.response.await.unwrap().unwrap();
+        assert!(!write.gate.lock().is_closed());
+
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 1));
+        let image = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap();
+        assert!(
+            matches!(image, Some(FeedOutput::Book { deltas, publication })
+            if publication.is_current()
+                && deltas.instrument_id == btc_usd_instrument().id()
+                && deltas.deltas[0].action == BookAction::Clear)
+        );
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum EarlySnapshotFailure {
+        Ambiguous,
+        Gap,
+        HistoryFull,
+        Missing,
+        Obsolete,
+        Overflow,
+        Replacement,
+    }
+
+    #[rstest]
+    #[case::ambiguous(EarlySnapshotFailure::Ambiguous)]
+    #[case::gap(EarlySnapshotFailure::Gap)]
+    #[case::history_full(EarlySnapshotFailure::HistoryFull)]
+    #[case::missing(EarlySnapshotFailure::Missing)]
+    #[case::obsolete(EarlySnapshotFailure::Obsolete)]
+    #[case::overflow(EarlySnapshotFailure::Overflow)]
+    #[case::replacement(EarlySnapshotFailure::Replacement)]
+    #[tokio::test]
+    async fn unsafe_early_snapshot_reports_only_its_book(#[case] failure: EarlySnapshotFailure) {
+        let (mut handler, raw, server) = managed_book_feed().await;
+
+        match failure {
+            EarlySnapshotFailure::Ambiguous | EarlySnapshotFailure::Replacement => {
+                handler.books_written.insert(Ustr::from("BTC-USD"));
+            }
+            EarlySnapshotFailure::HistoryFull => {
+                for index in 0..BOOK_WRITE_HISTORY_MAX {
+                    handler
+                        .books_written
+                        .insert(Ustr::from(&format!("TEST-{index}")));
+                }
+            }
+            EarlySnapshotFailure::Gap
+            | EarlySnapshotFailure::Missing
+            | EarlySnapshotFailure::Obsolete
+            | EarlySnapshotFailure::Overflow => {}
+        }
+
+        let replaces = failure == EarlySnapshotFailure::Replacement;
+        let write = stall_book_subscribe(&mut handler, replaces);
+
+        let mut subscription_state = book_frame("ws_subscriptions.json", 0);
+        subscription_state["events"][0]["subscriptions"] =
+            serde_json::json!({"ticker": ["BTC-USD"]});
+        send_frame(&raw, &subscription_state);
+
+        let snapshot_sequence = u64::from(failure != EarlySnapshotFailure::Obsolete);
+
+        if failure != EarlySnapshotFailure::Missing {
+            send_frame(
+                &raw,
+                &book_frame("ws_l2_data_snapshot.json", snapshot_sequence),
+            );
+        }
+
+        let next_sequence = match failure {
+            EarlySnapshotFailure::Ambiguous
+            | EarlySnapshotFailure::HistoryFull
+            | EarlySnapshotFailure::Replacement => 2,
+            EarlySnapshotFailure::Gap => {
+                send_frame(&raw, &book_frame("ws_l2_data_update.json", 3));
+                4
+            }
+            EarlySnapshotFailure::Missing => {
+                send_frame(&raw, &book_frame("ws_heartbeats.json", 2));
+                3
+            }
+            EarlySnapshotFailure::Obsolete => 1,
+            EarlySnapshotFailure::Overflow => {
+                for sequence in 2..BOOK_PREFIX_EVENTS_MAX as u64 + 2 {
+                    send_frame(&raw, &book_frame("ws_l2_data_update.json", sequence));
+                }
+
+                BOOK_PREFIX_EVENTS_MAX as u64 + 2
+            }
+        };
+
+        // All frames are already queued, and the receipt wins the first select
+        write.receipt.send(Some(Ok(()))).unwrap();
+
+        let expected_gap = match failure {
+            EarlySnapshotFailure::Gap => Some((2, 3)),
+            EarlySnapshotFailure::Missing => Some((1, 2)),
+            EarlySnapshotFailure::Obsolete => Some((1, 0)),
+            _ => None,
+        };
+
+        if let Some((expected_gap, received_gap)) = expected_gap {
+            let gap = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+                .await
+                .unwrap();
+            assert!(matches!(
+                gap,
+                Some(FeedOutput::Message(NautilusWsMessage::SequenceGap { expected, received }))
+                    if expected == expected_gap && received == received_gap
+            ));
+            assert!(write.gate.lock().is_closed());
+        }
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let FeedOutput::LostSnapshot {
+            instrument_id,
+            publication,
+        } = lost
+        else {
+            panic!("Expected a book-local snapshot loss, received {lost:?}");
+        };
+
+        assert_eq!(instrument_id, InstrumentId::from("BTC-USD.COINBASE"));
+        assert!(publication.is_current());
+        assert!(!write.gate.lock().is_closed());
+        write.response.await.unwrap().unwrap();
+        write.cancel.cancel();
+        assert_eq!(publication.is_current(), !replaces);
+
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", next_sequence));
+        let ordinary = tokio::time::timeout(Duration::from_secs(5), handler.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ordinary, FeedOutput::Book { deltas, publication }
+            if publication.is_current() && deltas.deltas[0].action == BookAction::Clear));
+
+        finish_test_feed(handler, server).await;
+    }
+
+    #[rstest]
+    #[case::write_failed(false, false)]
+    #[case::cancelled(true, true)]
+    #[case::owner_retired(false, true)]
+    #[tokio::test]
+    async fn pending_book_prefix_expires_with_its_write_or_owner(
+        #[case] cancel: bool,
+        #[case] write_succeeds: bool,
+    ) {
+        let (mut handler, raw, server) = managed_book_feed().await;
+        let mut write = stall_book_subscribe(&mut handler, false);
+        send_frame(&raw, &book_frame("ws_l2_data_snapshot.json", 0));
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+
+        if cancel {
+            write.cancel.cancel();
+        } else if write_succeeds {
+            write.publication.cancel();
+        }
+
+        let result = if write_succeeds {
+            Ok(())
+        } else {
+            Err(CoinbaseWsError::TransportSend(SendError::WriteTimeout))
+        };
+
+        write.receipt.send(Some(result)).unwrap();
+
+        assert!(futures_util::poll!(Box::pin(handler.next_output())).is_pending());
+        assert!(write.gate.lock().is_closed());
+
+        match (cancel, write_succeeds) {
+            (true, _) => assert_eq!(
+                write.response.try_recv().unwrap_err(),
+                tokio::sync::oneshot::error::TryRecvError::Closed
+            ),
+            (false, false) => assert!(matches!(
+                write.response.try_recv().unwrap(),
+                Err(CoinbaseWsError::TransportSend(SendError::WriteTimeout))
+            )),
+            (false, true) => assert!(matches!(
+                write.response.try_recv().unwrap(),
+                Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged))
+            )),
+        }
+
+        finish_test_feed(handler, server).await;
+    }
+
+    async fn managed_book_feed() -> (
+        FeedHandler,
+        tokio::sync::mpsc::UnboundedSender<Message>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, _network_rx, _wire, server) = capture_book_writes(1, None).await;
+        let (raw, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        (
+            managed_book_handler(client, FeedFrames::Direct(raw_rx)),
+            raw,
+            server,
+        )
+    }
+
+    fn managed_book_handler(client: WebSocketClient, raw_rx: FeedFrames) -> FeedHandler {
+        let (_commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let product = Ustr::from("BTC-USD");
+        let aliases = Arc::new(AtomicMap::new());
+        aliases.insert(product, product);
+        let instrument = btc_usd_instrument();
+        let subscriptions = Arc::new(AtomicMap::new());
+        subscriptions.insert((CoinbaseWsChannel::Ticker, product), vec![instrument.id()]);
+        let mut handler = FeedHandler::with_frames(
+            Arc::new(AtomicBool::new(false)),
+            FeedCommands::Client(cmd_rx),
+            raw_rx,
+            aliases,
+        )
+        .with_market_data_subscriptions(Some(subscriptions));
+        handler.instruments.insert(instrument.id(), instrument);
+        handler.handle_command(HandlerCommand::SetClient(client));
+        handler
+    }
+
+    struct StalledBookWrite {
+        receipt: tokio::sync::oneshot::Sender<BookWriteResult>,
+        response: crate::websocket::client::BookWriteResponse,
+        cancel: CancellationToken,
+        publication: Arc<BookWriteCancellation>,
+        gate: SnapshotGate,
+    }
+
+    fn stall_book_subscribe(handler: &mut FeedHandler, replace: bool) -> StalledBookWrite {
+        let (receipt, ready) = tokio::sync::oneshot::channel();
+        let (completion, response) = tokio::sync::oneshot::channel();
+        let publication = Arc::new(BookWriteCancellation::default());
+        let cancel = CancellationToken::new();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        let mut payloads = Vec::new();
+        if replace {
+            payloads.push(SecretString::from("unsubscribe"));
+        }
+
+        payloads.push(SecretString::from("subscribe"));
+
+        handler.queue_book_subscription(
+            Some(Ustr::from("BTC-USD")),
+            payloads,
+            Some(publication.clone()),
+            cancel.clone(),
+            gate.clone(),
+            completion,
+        );
+
+        if replace {
+            let Some(PendingSend::Book(book)) = handler.pending_sends.front_mut() else {
+                panic!("Expected a pending book write");
+            };
+
+            book.start(handler.frames_received, Some(&mut handler.books_written));
+            handler.advance_send(Some(Ok(())));
+        }
+
+        let Some(PendingSend::Book(book)) = handler.pending_sends.front_mut() else {
+            panic!("Expected a pending book write");
+        };
+
+        book.start(
+            handler.frames_received + handler.raw_rx.len() as u64,
+            Some(&mut handler.books_written),
+        );
+        book.progress = BookWriteProgress::Sending(Box::pin(async { ready.await.unwrap() }));
+
+        StalledBookWrite {
+            receipt,
+            response,
+            cancel,
+            publication,
+            gate,
+        }
+    }
+
+    fn book_frame(fixture: &str, sequence: u64) -> serde_json::Value {
+        let mut frame: serde_json::Value =
+            serde_json::from_str(&load_test_fixture(fixture)).unwrap();
+        frame["sequence_num"] = serde_json::json!(sequence);
+        frame
+    }
+
+    fn send_frame(raw: &tokio::sync::mpsc::UnboundedSender<Message>, frame: &serde_json::Value) {
+        raw.send(Message::Text(frame.to_string().into())).unwrap();
+    }
+
+    async fn finish_test_feed(handler: FeedHandler, server: tokio::task::JoinHandle<()>) {
+        handler.client.unwrap().disconnect().await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn book_replacement_does_not_split_across_connections() {
+        let (client, raw_rx, mut wire_rx, server) =
+            capture_book_writes(2, Some(Quota::per_minute(NonZeroU32::MIN))).await;
+        let epoch = client.connection_epoch();
+        let unsubscribe = r#"{"type":"unsubscribe","channel":"level2","product_ids":["BTC-USD"]}"#;
+        let subscribe = r#"{"type":"subscribe","channel":"level2","product_ids":["BTC-USD"]}"#;
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = FeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            Arc::new(AtomicMap::new()),
+        );
+
+        handler.handle_command(HandlerCommand::SetClient(client));
+        let client = handler.client.as_ref().unwrap().clone();
+        let (completion, receipt) = tokio::sync::oneshot::channel();
+        handler.queue_book_subscription(
+            Some(Ustr::from("BTC-USD")),
+            vec![
+                SecretString::from(unsubscribe),
+                SecretString::from(subscribe),
+            ],
+            Some(Arc::default()),
+            CancellationToken::new(),
+            SnapshotGate::default(),
+            completion,
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                frame = wire_rx.recv() => frame.unwrap(),
+                frame = handler.next() => panic!("Unexpected feed output: {frame:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(first, (0, unsubscribe.to_owned()));
+
+        assert!(client.request_reconnect());
+        let reconnected = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reconnected, NautilusWsMessage::Reconnected));
+        assert_eq!(client.connection_epoch(), epoch + 1);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = receipt => result.unwrap(),
+                frame = handler.next() => panic!("Unexpected feed output: {frame:?}"),
+            }
+        })
+        .await;
+
+        tokio::time::resume();
+        assert!(matches!(
+            result.unwrap(),
+            Err(CoinbaseWsError::TransportSend(SendError::ConnectionChanged)),
+        ));
+
+        client
+            .send_text_on_connection("barrier".to_owned(), None, epoch + 1)
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), wire_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, (1, "barrier".to_owned()));
+        drop(commands);
+        client.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn capture_book_writes(
+        connections: usize,
+        quota: Option<Quota>,
+    ) -> (
+        WebSocketClient,
+        tokio::sync::mpsc::UnboundedReceiver<Message>,
+        tokio::sync::mpsc::UnboundedReceiver<(usize, String)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{}", listener.local_addr().unwrap()))
+            .build()
+            .unwrap();
+        let (wire_tx, wire_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let mut peers = tokio::task::JoinSet::new();
+
+            for connection in 0..connections {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tx = wire_tx.clone();
+
+                peers.spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(message)) = socket.next().await {
+                        if let Message::Text(payload) = message {
+                            tx.send((connection, payload.to_string())).unwrap();
+                        }
+                    }
+                });
+            }
+
+            while let Some(outcome) = peers.join_next().await {
+                outcome.unwrap();
+            }
+        });
+
+        let (network_handler, network_rx) = channel_message_handler();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(network_handler)
+            .keyed_quotas(
+                quota
+                    .into_iter()
+                    .map(|quota| (COINBASE_WS_SUBSCRIPTION_KEYS[0].to_string(), quota))
+                    .collect(),
+            )
+            .connect()
+            .await
+            .unwrap();
+        (client, network_rx, wire_rx, server)
+    }
+
+    #[rstest]
+    fn unowned_managed_book_does_not_fall_back_to_canonical() {
+        let mut handler =
+            test_handler().with_market_data_subscriptions(Some(Arc::new(AtomicMap::new())));
+        let instrument = btc_usd_instrument();
+        handler.instruments.insert(instrument.id(), instrument);
+
+        let snapshot = load_test_fixture("ws_l2_data_snapshot.json");
+        assert!(handler.handle_text(&snapshot).is_none());
+        assert!(handler.buffer.is_empty());
     }
 
     #[rstest]

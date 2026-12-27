@@ -105,8 +105,9 @@ BTC-USDC:  alias="BTC-USD" alias_to=[]             # alias of BTC-USD
 Coinbase reports the canonical product ID in WebSocket updates for aliased products.
 The adapter records the `product_id -> alias` map at instrument bootstrap.
 
-- The adapter subscribes with the canonical product ID and emits updates under the subscribed
-  instrument ID.
+- The adapter subscribes with the canonical product ID and emits updates under the requested
+  instrument ID. Instrument bootstrap resolves the canonical ID for queued `level2`, `ticker`,
+  and `market_trades` subscriptions before the WebSocket opens.
 - The `ticker`, `market_trades`, and [`candles`](#bars) channels each use one subscription per
   canonical product until the last instrument subscribed to that product and channel unsubscribes.
   The adapter applies each subscribed instrument's price and size precision to its updates.
@@ -338,19 +339,25 @@ products on a connection. A skip, repeat, or backward step signals a gap. Becaus
 carry no per-book sequence, a gap stops output from all synced books. The adapter drops `level2`
 envelopes whose `sequence_num` is at or below the highest seen on that connection.
 
-Each affected book recovers independently. The adapter unsubscribes and resubscribes that product
-because a duplicate subscribe returns no new snapshot. A book resumes only when the adapter accepts
-a snapshot for that product. During replacement, the adapter waits for both writes to complete on
-the same connection before accepting snapshots.
+Because a duplicate subscribe returns no fresh snapshot, the adapter unsubscribes and resubscribes
+each affected product on the same connection. The book resumes when it accepts a snapshot after
+both writes succeed. The adapter continues to process frames for other books during recovery.
 
-On reconnect, the adapter resets sequence tracking and replays subscriptions to get fresh snapshots.
-A pending initial subscription keeps waiting, and a running recovery retains its
-[retry budget](../developer_guide/adapters.md#recovery-state-and-retry-budgets).
+For the first `level2` subscribe attempt for a canonical product on a connection, the adapter can
+retain a snapshot and consecutive updates that arrive before the write completes. The buffer has
+a size limit. The adapter publishes retained data after the write succeeds. A discarded snapshot
+candidate can start recovery for that book. Snapshots that arrive after confirmation follow the
+usual acceptance path.
+
+On reconnect, the adapter resets sequence tracking and replays retained subscriptions, including
+pending subscribe requests, to get fresh snapshots. A pending initial snapshot wait continues, and
+a running recovery retains its [retry budget](../developer_guide/adapters.md#recovery-state-and-retry-budgets).
+
+An explicit data client reset clears `level2` subscriptions. Subscribe again to receive book data.
 
 `book_snapshot_timeout_secs` bounds initial, post-reconnect, and replacement snapshot waits.
-An initial or post-reconnect deadline can start recovery while the book still needs a snapshot.
-A replacement deadline ends that attempt. Setting the timeout to `0` disables snapshot deadlines.
-Sequence gaps can still start recovery, and the shared retry budget still applies.
+An initial or post-reconnect timeout can start recovery. A replacement timeout ends that attempt.
+Set the timeout to `0` to disable snapshot deadlines. Stream events can still start recovery.
 
 ### Live recovery validation
 
